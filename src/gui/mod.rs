@@ -305,6 +305,12 @@ impl eframe::App for GuiApp {
             self.run_command(id);
         }
 
+        // OSC-52 would go to this process's stdout, where no terminal reads it.
+        self.app.drain_clipboard(|text| {
+            ctx.copy_text(text.to_string());
+            Ok(())
+        });
+
         if !self.app.running {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;

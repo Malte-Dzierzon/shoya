@@ -497,6 +497,12 @@ pub struct App {
     pub lexicon: LexiconScreen,
     pub refine: RefineScreen,
     pub toast: Option<Toast>,
+    /// Text a front end should put on the system clipboard, taken once on the
+    /// next drain. The mechanism is front-end specific — the terminal writes
+    /// OSC-52 to its own stdout, the window asks egui — so `apply` records the
+    /// request rather than making it. Writing OSC-52 from here toasted "copied"
+    /// in the GUI and copied nothing.
+    pub(crate) clipboard_request: Option<String>,
     /// True while a pipeline run is live (drives the tab-3 spinner badge).
     pub run_active: bool,
     /// True while a volume export is being written (guards against overlapping
@@ -639,6 +645,7 @@ impl App {
             lexicon: LexiconScreen::new(),
             refine: RefineScreen::new(),
             toast: None,
+            clipboard_request: None,
             run_active: false,
             export_active: false,
             run_ctl: None,
@@ -3580,23 +3587,10 @@ impl App {
                 }
             }
             Action::RefineCopyBlock { text } => {
-                match crate::remote::copy_to_clipboard(&text) {
-                    Ok(()) => self.toast = Some(Toast::info("copied block".to_string())),
-                    Err(_) => {
-                        self.toast = Some(Toast::warn("couldn't copy — terminal blocked clipboard"))
-                    }
-                }
+                self.request_copy(text, "copied block".to_string());
             }
             Action::ReaderCopy { text, lines } => {
-                // OSC-52 has no reliable success signal, so always toast.
-                match crate::remote::copy_to_clipboard(&text) {
-                    Ok(()) => {
-                        self.toast = Some(Toast::info(format!("copied {lines} translated lines")))
-                    }
-                    Err(_) => {
-                        self.toast = Some(Toast::warn("couldn't copy — terminal blocked clipboard"))
-                    }
-                }
+                self.request_copy(text, format!("copied {lines} translated lines"));
             }
         }
     }
@@ -3620,16 +3614,35 @@ impl App {
         }
     }
 
+    /// Ask whichever front end is running to copy `text`, and say so.
+    ///
+    /// Neither sink can confirm a copy — OSC-52 has no reply and egui's is
+    /// fire-and-forget — so the toast is optimistic in both, as it already was
+    /// in the terminal.
+    fn request_copy(&mut self, text: String, said: String) {
+        self.clipboard_request = Some(text);
+        self.toast = Some(Toast::info(said));
+    }
+
+    /// Hands any pending copy to the front end's `sink` and warns if it failed.
+    /// Called once per frame; the terminal's sink writes OSC-52, the window's
+    /// asks egui. Toast construction stays here rather than widening `Toast`.
+    pub(crate) fn drain_clipboard(&mut self, sink: impl FnOnce(&str) -> std::io::Result<()>) {
+        let Some(text) = self.clipboard_request.take() else {
+            return;
+        };
+        if sink(&text).is_err() {
+            self.toast = Some(Toast::warn("couldn't copy — clipboard unavailable"));
+        }
+    }
+
     fn copy_auth_code(&mut self) {
         let Some(prompt) = self.remote_auth_code.as_ref() else {
             return;
         };
         let code = prompt.code.clone();
-        // OSC-52 cannot be confirmed, so the code stays visible.
-        match crate::remote::copy_to_clipboard(&code) {
-            Ok(()) => self.toast = Some(Toast::info(format!("copied {code} — paste at GitHub"))),
-            Err(_) => self.toast = Some(Toast::warn("couldn't copy — type the code shown")),
-        }
+        // The code stays on screen: no sink can confirm the copy landed.
+        self.request_copy(code.clone(), format!("copied {code} — paste at GitHub"));
     }
 
     fn start_remote_login(&mut self) {
@@ -8159,6 +8172,75 @@ mod live_settings_tests {
         st.openrouter_key = "sk-something-new".into();
         app.apply(st.save_action());
         assert!(app.refine_stale, "the agent holds a client built from the key");
+    }
+}
+
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    fn app() -> App {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        App::new(EventTx(tx), AppConfig::default())
+    }
+
+    /// `apply` used to write OSC-52 to stdout itself, which only a terminal
+    /// reads — so the window's `y` and `⌃B` toasted "copied" and copied
+    /// nothing. It records the request; the front end owns the sink.
+    #[test]
+    fn a_copy_command_records_a_request_rather_than_writing_to_stdout() {
+        for (action, want) in [
+            (
+                Action::ReaderCopy {
+                    text: "แถวหนึ่ง".to_string(),
+                    lines: 1,
+                },
+                "แถวหนึ่ง",
+            ),
+            (
+                Action::RefineCopyBlock {
+                    text: "a block".to_string(),
+                },
+                "a block",
+            ),
+        ] {
+            let mut app = app();
+            app.apply(action);
+            assert_eq!(app.clipboard_request.as_deref(), Some(want));
+            assert!(app.toast.is_some(), "the copy is reported");
+        }
+    }
+
+    #[test]
+    fn the_front_ends_sink_is_handed_the_text_once() {
+        let mut app = app();
+        app.apply(Action::RefineCopyBlock {
+            text: "once".to_string(),
+        });
+
+        let mut seen = Vec::new();
+        app.drain_clipboard(|t| {
+            seen.push(t.to_string());
+            Ok(())
+        });
+        app.drain_clipboard(|t| {
+            seen.push(t.to_string());
+            Ok(())
+        });
+
+        assert_eq!(seen, vec!["once".to_string()]);
+    }
+
+    #[test]
+    fn a_sink_that_fails_says_so_instead_of_claiming_the_copy() {
+        let mut app = app();
+        app.apply(Action::RefineCopyBlock {
+            text: "blocked".to_string(),
+        });
+        app.drain_clipboard(|_| Err(std::io::Error::other("no clipboard")));
+        let msg = app.toast.as_ref().expect("a toast").msg.clone();
+        assert!(msg.contains("couldn't copy"), "got {msg:?}");
     }
 }
 

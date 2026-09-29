@@ -162,6 +162,9 @@ async fn run(
     // would be identical is skipped outright rather than re-diffed.
     let mut dirty = true;
     while app.running {
+        // Drained before the paint so the warning toast, if any, shows on it.
+        app.drain_clipboard(crate::remote::copy_to_clipboard);
+
         if dirty {
             present(terminal, app, full)?;
         }

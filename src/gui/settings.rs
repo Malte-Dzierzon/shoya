@@ -334,7 +334,7 @@ fn account_tab(
                         actions.push(Action::OpenAuthUrl);
                     }
                     if ui.button("Copy code").clicked() {
-                        ui.ctx().copy_text(prompt.code.clone());
+                        actions.push(Action::CopyAuthCode);
                     }
                 });
             });
