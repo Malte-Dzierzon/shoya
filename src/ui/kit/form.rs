@@ -158,14 +158,18 @@ impl Field {
     /// The value as displayed, masking a secret.
     pub fn display_value(&self) -> String {
         match &self.kind {
-            Kind::Text { value, placeholder, .. } => {
+            Kind::Text {
+                value, placeholder, ..
+            } => {
                 if value.is_empty() {
                     placeholder.clone()
                 } else {
                     value.clone()
                 }
             }
-            Kind::Secret { value, from_env, .. } => {
+            Kind::Secret {
+                value, from_env, ..
+            } => {
                 if *from_env {
                     "set by environment".to_string()
                 } else if value.is_empty() {
@@ -175,9 +179,7 @@ impl Field {
                 }
             }
             Kind::Number { value, .. } => value.to_string(),
-            Kind::Select { options, index } => {
-                options.get(*index).cloned().unwrap_or_default()
-            }
+            Kind::Select { options, index } => options.get(*index).cloned().unwrap_or_default(),
             Kind::Toggle { on } => if *on { "on" } else { "off" }.to_string(),
             Kind::Combo { value, .. } => value.clone(),
             Kind::Chips { items, .. } => items.join(", "),
@@ -273,10 +275,7 @@ pub fn render_field(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let row = Rect {
-        height: 1,
-        ..area
-    };
+    let row = Rect { height: 1, ..area };
     let id = ZoneId::new(ZoneKind::Field, opts.id_base + index as u32);
     let st = if field.disabled {
         ui.hit_only(row, id).with_disabled(true)
@@ -309,7 +308,9 @@ pub fn render_field(
     // labels at 80 columns.
     let label_cols = opts.label_cols.min(row.width / 2).max(6);
     let label_style = if st.disabled {
-        Style::default().fg(ui.theme.ink_faint).bg(base.bg.unwrap_or(ui.surface()))
+        Style::default()
+            .fg(ui.theme.ink_faint)
+            .bg(base.bg.unwrap_or(ui.surface()))
     } else if selected || st.focused {
         Style::default()
             .fg(ui.theme.ink)
@@ -344,14 +345,13 @@ pub fn render_field(
     render_value(ui, value_rect, field, index, st, base);
 }
 
-fn render_value(
-    ui: &mut Ui,
-    area: Rect,
-    field: &Field,
-    index: usize,
-    st: State,
-    base: Style,
-) {
+/// Keys edit the selected row, so the caret follows selection as well as the
+/// kit focus ring — arrow navigation only ever sets `selected`.
+fn takes_typing(st: State) -> bool {
+    (st.selected || st.focused) && !st.disabled
+}
+
+fn render_value(ui: &mut Ui, area: Rect, field: &Field, index: usize, st: State, base: Style) {
     if area.width == 0 {
         return;
     }
@@ -378,7 +378,10 @@ fn render_value(
                 Line::from(vec![
                     Span::styled(
                         g.as_str().to_string(),
-                        Style::default().fg(color).bg(bg).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(color)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         format!(" {}", if *on { "on" } else { "off" }),
@@ -391,7 +394,11 @@ fn render_value(
         Kind::Number { .. } | Kind::Select { .. } => {
             render_stepper(ui, area, field, index, st, base);
         }
-        Kind::Combo { value, cursor, known } => {
+        Kind::Combo {
+            value,
+            cursor,
+            known,
+        } => {
             render_combo(ui, area, value, *cursor, known, index, st, base);
         }
         Kind::Chips {
@@ -401,14 +408,18 @@ fn render_value(
         } => {
             render_chips(ui, area, items, buffer, *cursor, index, st, base);
         }
-        Kind::Secret { from_env, value, cursor } => {
+        Kind::Secret {
+            from_env,
+            value,
+            cursor,
+        } => {
             if *from_env {
                 ui.line(
                     area,
                     Line::from(Span::styled(field.display_value(), dim)),
                     base,
                 );
-            } else if st.focused && !st.disabled {
+            } else if takes_typing(st) {
                 // A secret is edited at the end only, so the caret sits after
                 // the mask rather than inside a value the user cannot see.
                 let shown = if value.is_empty() {
@@ -437,8 +448,12 @@ fn render_value(
                 );
             }
         }
-        Kind::Text { value, cursor, placeholder } => {
-            if st.focused && !st.disabled {
+        Kind::Text {
+            value,
+            cursor,
+            placeholder,
+        } => {
+            if takes_typing(st) {
                 let (before, after) = caret_halves(value, *cursor, area.width as usize - 1);
                 ui.line(
                     area,
@@ -503,10 +518,7 @@ fn render_stepper(ui: &mut Ui, area: Rect, field: &Field, index: usize, st: Stat
     let block = STEPPER_VALUE_COLS.min(area.width.saturating_sub(2));
     let shown = thai_display_safe(&truncate_cols(&value, block as usize));
 
-    let left = Rect {
-        width: 1,
-        ..area
-    };
+    let left = Rect { width: 1, ..area };
     if !st.disabled && !at_min {
         ui.zones.push_hit(left, dec_id(index));
     }
@@ -604,7 +616,7 @@ fn render_combo(
         width: block,
         ..area
     };
-    if st.focused && !st.disabled {
+    if takes_typing(st) {
         let (before, after) = caret_halves(value, cursor, block.saturating_sub(2) as usize);
         ui.line(
             field,
@@ -721,7 +733,7 @@ fn render_chips(
         height: 1,
         ..area
     };
-    if st.focused && !st.disabled {
+    if takes_typing(st) {
         let (before, after) = caret_halves(buffer, cursor, rest.width.saturating_sub(1) as usize);
         ui.line(
             rest,
@@ -738,10 +750,8 @@ fn render_chips(
     } else {
         // The add affordance only claims a target when there is room to draw it.
         if !st.disabled && rest.width >= 1 {
-            ui.zones.push_hit(
-                Rect { width: 1, ..rest },
-                chip_id(index, items.len()),
-            );
+            ui.zones
+                .push_hit(Rect { width: 1, ..rest }, chip_id(index, items.len()));
         }
         ui.line(
             rest,
@@ -759,16 +769,15 @@ pub fn render_help(ui: &mut Ui, area: Rect, field: Option<&Field>) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let style = Style::default().fg(ui.theme.ink_faint).bg(ui.theme.bg_elevated);
+    let style = Style::default()
+        .fg(ui.theme.ink_faint)
+        .bg(ui.theme.bg_elevated);
     ui.fill(area, style);
     let Some(help) = field.and_then(|f| f.help.as_deref()) else {
         return;
     };
     ui.text(
-        Rect {
-            height: 1,
-            ..area
-        },
+        Rect { height: 1, ..area },
         truncate_cols(help, area.width as usize),
         style,
     );
@@ -939,7 +948,10 @@ mod tests {
         );
         let shown = f.display_value();
         assert!(!shown.contains("supersecret"), "leaked: {shown:?}");
-        assert!(shown.contains("1234"), "the tail identifies which key: {shown:?}");
+        assert!(
+            shown.contains("1234"),
+            "the tail identifies which key: {shown:?}"
+        );
         assert!(shown.starts_with('•'));
     }
 
@@ -1044,7 +1056,11 @@ mod tests {
         let (_, zones) = paint(80, 4, &Focus::new(), &mut st, &fs);
         assert!(!zones.contains(dec_id(0)));
         assert!(!zones.contains(inc_id(0)));
-        assert!(!zones.tab_order().any(|z| z == ZoneId::new(ZoneKind::Field, 0)));
+        assert!(
+            !zones
+                .tab_order()
+                .any(|z| z == ZoneId::new(ZoneKind::Field, 0))
+        );
     }
 
     #[test]
@@ -1084,7 +1100,10 @@ mod tests {
         );
         let joined = lines.join("\n");
         assert!(joined.contains("field-35"), "got:\n{joined}");
-        assert!(!joined.contains("field-0\n"), "should have scrolled past the top");
+        assert!(
+            !joined.contains("field-0\n"),
+            "should have scrolled past the top"
+        );
     }
 
     #[test]
