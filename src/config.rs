@@ -94,19 +94,27 @@ pub fn resolve_api_key(cfg: &AppConfig) -> Option<String> {
     })
 }
 
+/// First non-empty value among `vars`.
+///
+/// Returns `None` under `cfg(test)` whatever the environment holds. The suite is
+/// promised to run offline, but an exported `OPENROUTER_API_KEY` used to reach
+/// two tests through this function: the Settings key field went read-only, and
+/// `begin_translation` got as far as spawning a real pipeline off the runtime.
+fn first_env(vars: &[&str]) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    vars.iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
 /// The API key supplied via the environment (HONYA_API_KEY, then
 /// OPENROUTER_API_KEY), if any. When this is set it overrides the saved config
 /// key, so the in-app Settings editor surfaces it as read-only.
 pub fn api_key_from_env() -> Option<String> {
-    for var in ["HONYA_API_KEY", "OPENROUTER_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    first_env(&["HONYA_API_KEY", "OPENROUTER_API_KEY"])
 }
 
 pub fn resolve_tokenrouter_key(cfg: &AppConfig) -> Option<String> {
@@ -120,15 +128,7 @@ pub fn resolve_tokenrouter_key(cfg: &AppConfig) -> Option<String> {
 }
 
 pub fn tokenrouter_key_from_env() -> Option<String> {
-    for var in ["HONYA_TOKENROUTER_API_KEY", "TOKENROUTER_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    first_env(&["HONYA_TOKENROUTER_API_KEY", "TOKENROUTER_API_KEY"])
 }
 
 /// TypeSafe key for the System One review gate. Only the TypeSafe transport
@@ -144,15 +144,7 @@ pub fn resolve_typesafe_key(cfg: &AppConfig) -> Option<String> {
 }
 
 pub fn typesafe_key_from_env() -> Option<String> {
-    for var in ["HONYA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    first_env(&["HONYA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"])
 }
 
 pub fn resolve_google_key(cfg: &AppConfig) -> Option<String> {
@@ -166,15 +158,7 @@ pub fn resolve_google_key(cfg: &AppConfig) -> Option<String> {
 }
 
 pub fn google_key_from_env() -> Option<String> {
-    for var in ["HONYA_GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"] {
-        if let Ok(v) = std::env::var(var) {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    first_env(&["HONYA_GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"])
 }
 
 pub fn resolve_cloudflare_account_id(cfg: &AppConfig) -> Option<String> {
@@ -188,19 +172,11 @@ pub fn resolve_cloudflare_account_id(cfg: &AppConfig) -> Option<String> {
 }
 
 pub fn cloudflare_account_id_from_env() -> Option<String> {
-    for var in [
+    first_env(&[
         "HONYA_CLOUDFLARE_ACCOUNT_ID",
         "CLOUDFLARE_ACCOUNT_ID",
         "CF_ACCOUNT_ID",
-    ] {
-        if let Ok(v) = std::env::var(var) {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    ])
 }
 
 pub fn resolve_cloudflare_api_token(cfg: &AppConfig) -> Option<String> {
@@ -214,20 +190,12 @@ pub fn resolve_cloudflare_api_token(cfg: &AppConfig) -> Option<String> {
 }
 
 pub fn cloudflare_api_token_from_env() -> Option<String> {
-    for var in [
+    first_env(&[
         "HONYA_CLOUDFLARE_API_TOKEN",
         "CLOUDFLARE_API_TOKEN",
         "CLOUDFLARE_API_KEY",
         "CF_API_TOKEN",
-    ] {
-        if let Ok(v) = std::env::var(var) {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    ])
 }
 
 pub fn resolve_cloudflare_credentials(cfg: &AppConfig) -> Option<(String, String)> {
@@ -262,7 +230,7 @@ pub fn env_truthy(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::env_truthy;
+    use super::{api_key_from_env, env_truthy, first_env};
 
     #[test]
     fn env_truthy_reads_common_forms() {
@@ -277,5 +245,19 @@ mod tests {
         }
         unsafe { std::env::remove_var("HONYA_TEST_TRUTHY") };
         assert!(!env_truthy("HONYA_TEST_TRUTHY"));
+    }
+
+    /// CLAUDE.md promises the suite runs offline. A developer with a real key
+    /// exported would otherwise see the Settings field go read-only and
+    /// `begin_translation` reach its `tokio::spawn`, off the runtime.
+    ///
+    /// `PATH` stands in for a provider variable because it is always set and
+    /// never empty: in the shipped binary this would be `Some`, so `None` here
+    /// is the gate and not an absent environment.
+    #[test]
+    fn the_environment_is_invisible_to_the_suite() {
+        assert!(std::env::var_os("PATH").is_some(), "PATH is the premise");
+        assert_eq!(first_env(&["PATH"]), None);
+        assert_eq!(api_key_from_env(), None);
     }
 }
