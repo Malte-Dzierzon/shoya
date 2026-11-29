@@ -20,9 +20,8 @@ use crate::ui::text::{col_width, truncate_cols};
 #[derive(Debug, Clone)]
 pub struct Segment {
     pub label: String,
-    /// A secondary mark shown before the label when there is room — honya's CJK
-    /// tab glyphs live here, so they enrich the bar without being the only way
-    /// to tell one tab from another.
+    /// A secondary mark shown before the label when there is room, so it can
+    /// enrich the bar without being the only way to tell one tab from another.
     pub mark: Option<String>,
     /// Shown after the label, e.g. an item count.
     pub badge: Option<String>,
@@ -39,6 +38,8 @@ impl Segment {
         }
     }
 
+    // Builder for the in-progress tab work; not wired up yet.
+    #[allow(dead_code)]
     pub fn mark(mut self, mark: impl Into<String>) -> Self {
         self.mark = Some(mark.into());
         self
@@ -133,10 +134,7 @@ impl<'a> SegmentedControl<'a> {
         if area.width == 0 || area.height == 0 || self.segments.is_empty() {
             return;
         }
-        let row = Rect {
-            height: 1,
-            ..area
-        };
+        let row = Rect { height: 1, ..area };
         ui.fill(row, Style::default().bg(ui.surface()));
 
         let detail = self.detail_for(row.width);
@@ -180,9 +178,7 @@ impl<'a> SegmentedControl<'a> {
 
             let mut spans = vec![Span::styled(" ", base)];
             let mut used = 1u16;
-            if marks
-                && let Some(m) = &seg.mark
-            {
+            if marks && let Some(m) = &seg.mark {
                 let mc = col_width(m) as u16 + 1;
                 if used + mc < w {
                     spans.push(Span::styled(
@@ -201,9 +197,7 @@ impl<'a> SegmentedControl<'a> {
             used += col_width(&label) as u16;
             spans.push(Span::styled(label, base));
 
-            if badges
-                && let Some(b) = &seg.badge
-            {
+            if badges && let Some(b) = &seg.badge {
                 let bc = col_width(b) as u16 + 1;
                 if used + bc < w {
                     spans.push(Span::styled(
@@ -218,10 +212,7 @@ impl<'a> SegmentedControl<'a> {
                 }
             }
             if used < w {
-                spans.push(Span::styled(
-                    " ".repeat((w - used) as usize),
-                    base,
-                ));
+                spans.push(Span::styled(" ".repeat((w - used) as usize), base));
             }
 
             ui.line(rect, Line::from(spans), base);
@@ -349,21 +340,17 @@ mod tests {
             };
             let metrics = Metrics::new(area, false);
             let mut ui = Ui::new(f, &mut zones, &theme, metrics, &focus, Hover::default(), 0);
-            SegmentedControl::new(&segments, 0).render(
-                &mut ui,
-                Rect {
-                    height: 1,
-                    ..area
-                },
-            );
-            SegmentedControl::new(&segments, 1).ids(ZoneKind::Segment, 100).render(
-                &mut ui,
-                Rect {
-                    y: 1,
-                    height: 1,
-                    ..area
-                },
-            );
+            SegmentedControl::new(&segments, 0).render(&mut ui, Rect { height: 1, ..area });
+            SegmentedControl::new(&segments, 1)
+                .ids(ZoneKind::Segment, 100)
+                .render(
+                    &mut ui,
+                    Rect {
+                        y: 1,
+                        height: 1,
+                        ..area
+                    },
+                );
         })
         .unwrap();
         assert_eq!(zones.at(1, 0), Some(ZoneId::segment(0)));

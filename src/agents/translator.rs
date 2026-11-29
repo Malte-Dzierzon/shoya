@@ -1,13 +1,15 @@
 //! Run the Translator agent (Thai, json_schema `translation_result`) for one chunk.
 
-use crate::agents::continuity::build_translator_user_msg_for_language;
-use crate::agents::prompts::translator_system;
+use crate::agents::continuity::build_translator_user_msg_for_source;
+use crate::agents::prompts::{translator_system_for_source, with_style_block};
 use crate::llm::client::{LlmClient, LlmError};
 use crate::llm::structured::{
     StructuredStreamDelta, chat_structured_stream_fields, translator_schema,
 };
 use crate::llm::{ChatRequest, Message, Usage};
-use crate::model::{AgentModel, TargetLanguage, ThoughtProcessField, TranslatorOut};
+use crate::model::{
+    AgentModel, SourceLanguage, TargetLanguage, ThoughtProcessField, TranslatorOut,
+};
 
 /// Every value that can change a Translator request. Lookahead drafts are reusable
 /// only when this complete value still matches after the preceding metadata turn.
@@ -15,6 +17,10 @@ use crate::model::{AgentModel, TargetLanguage, ThoughtProcessField, TranslatorOu
 pub struct TranslatorInput {
     pub model: AgentModel,
     pub target_language: TargetLanguage,
+    /// Detected language of `raw_chunk` (Auto behaves like Japanese).
+    pub source_language: SourceLanguage,
+    /// Complete project STYLE.md for the system prompt (KV-Ordnung).
+    pub style_md: String,
     pub reference_ctx: String,
     pub previous_translation: Vec<String>,
     pub current_pov: Option<String>,
@@ -73,6 +79,8 @@ where
     let req = translator_request_for_language(
         &input.model,
         input.target_language,
+        input.source_language,
+        &input.style_md,
         &input.reference_ctx,
         &input.previous_translation,
         input.current_pov.as_deref(),
@@ -134,6 +142,8 @@ fn translator_request(
     translator_request_for_language(
         model,
         TargetLanguage::Thai,
+        SourceLanguage::Auto,
+        "",
         reference_ctx,
         previous_translation,
         current_pov,
@@ -147,6 +157,8 @@ fn translator_request(
 fn translator_request_for_language(
     model: &AgentModel,
     target_language: TargetLanguage,
+    source_language: SourceLanguage,
+    style_md: &str,
     reference_ctx: &str,
     previous_translation: &[String],
     current_pov: Option<&str>,
@@ -163,8 +175,9 @@ fn translator_request_for_language(
         user.push_str("\n\n");
     }
 
-    user.push_str(&build_translator_user_msg_for_language(
+    user.push_str(&build_translator_user_msg_for_source(
         target_language,
+        source_language,
         previous_translation,
         current_pov,
         raw_chunk,
@@ -173,7 +186,10 @@ fn translator_request_for_language(
     ));
 
     let mut messages = vec![
-        Message::system(translator_system(target_language)),
+        Message::system(with_style_block(
+            &translator_system_for_source(target_language, source_language),
+            style_md,
+        )),
         Message::user(user),
     ];
     if retry_feedback.is_some() {
@@ -208,7 +224,7 @@ fn format_retry_feedback_reminder(target: TargetLanguage, attempt: u32) -> Strin
              ทุกข้อที่ถูกตีกลับต้องถูกแก้จริง ห้ามปล่อยความผิดเดิมค้าง และห้ามเขียนคำอธิบายการแก้\n\
              <<END_RETRY_CONFIRMATION>>"
         ),
-        TargetLanguage::English => format!(
+        TargetLanguage::English | TargetLanguage::German => format!(
             "<<RETRY_CONFIRMATION: RETRY {attempt}>>\nBefore returning JSON, verify that translated_text actually fixes every item in REVIEWER_FEEDBACK. Leave no rejected error in place and add no explanation of your edits.\n<<END_RETRY_CONFIRMATION>>"
         ),
     }
@@ -271,6 +287,8 @@ mod tests {
         let req = translator_request_for_language(
             &AgentModel::openrouter("test/model"),
             TargetLanguage::English,
+            SourceLanguage::Japanese,
+            "",
             "",
             &[],
             None,
@@ -292,6 +310,8 @@ mod tests {
         TranslatorInput {
             model: AgentModel::openrouter("test/model"),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
+            style_md: String::new(),
             reference_ctx: "reference".into(),
             previous_translation: vec!["continuity".into()],
             current_pov: Some("POV".into()),
@@ -337,6 +357,10 @@ mod tests {
             },
             TranslatorInput {
                 attempt: 2,
+                ..base.clone()
+            },
+            TranslatorInput {
+                source_language: SourceLanguage::Japanese,
                 ..base.clone()
             },
         ];

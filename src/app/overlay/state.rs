@@ -11,18 +11,16 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::export::ExportFormat;
-use crate::model::{
-    AppConfig, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode,
-};
+use crate::model::{AppConfig, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode};
 use crate::theme::ALL_THEMES;
 use crate::ui::input::{self, EditOpts, Edited};
-use crate::ui::text::thai_display_safe;
 use crate::ui::kit::picker::{self, PickerState};
+use crate::ui::text::thai_display_safe;
 
+use super::{Overlay, prettify_stem};
 use crate::app::qa;
 use crate::app::settings_defs::{self, Group, SField};
 use crate::app::{Action, Screen, slugify};
-use super::{Overlay, prettify_stem};
 
 /// Zone indices for the choices every confirm dialog offers. Distinct from a
 /// modal's close button, which the kit owns.
@@ -747,7 +745,6 @@ impl SettingsTab {
     }
 }
 
-
 /// Step an index forward/backward through a wrapped cycle of `len` items.
 pub(super) fn step(i: usize, len: usize, forward: bool) -> usize {
     if forward {
@@ -778,6 +775,10 @@ pub struct SettingsState {
     pub tokenrouter_key: String,
     /// True when an env var supplies the Tokenrouter key (shown read-only).
     pub tokenrouter_key_env: bool,
+    /// The config-stored OpenCodeGo key, editable here (masked). Empty = none.
+    pub opencodego_key: String,
+    /// True when an env var supplies the OpenCodeGo key (shown read-only).
+    pub opencodego_key_env: bool,
     /// The config-stored Google key, editable here (masked). Empty = none.
     pub google_key: String,
     /// True when an env var supplies the Google key (shown read-only).
@@ -873,10 +874,18 @@ impl SettingsState {
             SField::TransProvider => self.models.translator.provider.label().to_string(),
             SField::ReviewProvider => self.models.reviewer.provider.label().to_string(),
             SField::RefineProvider => self.models.refine.provider.label().to_string(),
-            SField::OrchEffort => crate::model::Effort::label(self.models.orchestrator.effort).to_string(),
-            SField::TransEffort => crate::model::Effort::label(self.models.translator.effort).to_string(),
-            SField::ReviewEffort => crate::model::Effort::label(self.models.reviewer.effort).to_string(),
-            SField::RefineEffort => crate::model::Effort::label(self.models.refine.effort).to_string(),
+            SField::OrchEffort => {
+                crate::model::Effort::label(self.models.orchestrator.effort).to_string()
+            }
+            SField::TransEffort => {
+                crate::model::Effort::label(self.models.translator.effort).to_string()
+            }
+            SField::ReviewEffort => {
+                crate::model::Effort::label(self.models.reviewer.effort).to_string()
+            }
+            SField::RefineEffort => {
+                crate::model::Effort::label(self.models.refine.effort).to_string()
+            }
             SField::PreferredLanguageField => self.preferred_language.label().to_string(),
             SField::ServiceTierField => {
                 crate::model::ServiceTier::label(self.service_tier).to_string()
@@ -909,6 +918,7 @@ impl SettingsState {
         match f {
             SField::OpenRouterKey => (self.openrouter_key.clone(), self.api_key_env),
             SField::TokenrouterKey => (self.tokenrouter_key.clone(), self.tokenrouter_key_env),
+            SField::OpenCodeGoKey => (self.opencodego_key.clone(), self.opencodego_key_env),
             SField::GoogleKey => (self.google_key.clone(), self.google_key_env),
             SField::CloudflareToken => (
                 self.cloudflare_api_token.clone(),
@@ -969,6 +979,8 @@ impl SettingsState {
             api_key_env: crate::config::api_key_from_env().is_some(),
             tokenrouter_key: cfg.tokenrouter_api_key.clone().unwrap_or_default(),
             tokenrouter_key_env: crate::config::tokenrouter_key_from_env().is_some(),
+            opencodego_key: cfg.opencode_api_key.clone().unwrap_or_default(),
+            opencodego_key_env: crate::config::opencode_key_from_env().is_some(),
             google_key: cfg.google_api_key.clone().unwrap_or_default(),
             google_key_env: crate::config::google_key_from_env().is_some(),
             cloudflare_account_id: cfg.cloudflare_account_id.clone().unwrap_or_default(),
@@ -991,8 +1003,7 @@ impl SettingsState {
             loop_stall_secs: cfg.loop_stall_secs.to_string(),
             max_chapter_retranslates: cfg.max_chapter_retranslates.to_string(),
             system_one: Box::new(cfg.system_one.clone()),
-            system_one_confidence: ((cfg.system_one.confidence_threshold() * 100.0).round()
-                as u32)
+            system_one_confidence: ((cfg.system_one.confidence_threshold() * 100.0).round() as u32)
                 .to_string(),
             typesafe_key: cfg.typesafe_api_key.clone().unwrap_or_default(),
             typesafe_key_env: crate::config::typesafe_key_from_env().is_some(),
@@ -1043,6 +1054,7 @@ impl SettingsState {
             SField::RefineModel => &mut self.models.refine.model,
             SField::OpenRouterKey => &mut self.openrouter_key,
             SField::TokenrouterKey => &mut self.tokenrouter_key,
+            SField::OpenCodeGoKey => &mut self.opencodego_key,
             SField::GoogleKey => &mut self.google_key,
             SField::CloudflareAccount => &mut self.cloudflare_account_id,
             SField::CloudflareToken => &mut self.cloudflare_api_token,
@@ -1231,8 +1243,10 @@ impl SettingsState {
     /// providers, efforts, tiers and gate modes, which is the same list written
     /// a second time and nothing keeping it in step.
     pub(crate) fn select_domain(&self, f: SField) -> Vec<String> {
-        use crate::model::{Effort, Provider, ReleaseChannel, ReviewGateMode, ServiceTier,
-            TargetLanguage, UpdateMode};
+        use crate::model::{
+            Effort, Provider, ReleaseChannel, ReviewGateMode, ServiceTier, TargetLanguage,
+            UpdateMode,
+        };
 
         match f {
             // A Codex model row is a pick from the account's model list, not a
@@ -1275,7 +1289,9 @@ impl SettingsState {
                 }
                 out
             }
-            SField::OrchEffort | SField::TransEffort | SField::ReviewEffort
+            SField::OrchEffort
+            | SField::TransEffort
+            | SField::ReviewEffort
             | SField::RefineEffort => [
                 None,
                 Some(Effort::Minimal),
@@ -1287,10 +1303,12 @@ impl SettingsState {
             .iter()
             .map(|e| Effort::label(*e).to_string())
             .collect(),
-            SField::ServiceTierField => [None, Some(ServiceTier::Flex), Some(ServiceTier::Priority)]
-                .iter()
-                .map(|t| ServiceTier::label(*t).to_string())
-                .collect(),
+            SField::ServiceTierField => {
+                [None, Some(ServiceTier::Flex), Some(ServiceTier::Priority)]
+                    .iter()
+                    .map(|t| ServiceTier::label(*t).to_string())
+                    .collect()
+            }
             SField::PreferredLanguageField => {
                 let mut out = Vec::new();
                 let first = TargetLanguage::default();
@@ -1330,11 +1348,17 @@ impl SettingsState {
                 .collect(),
             SField::UpdateModeField => {
                 let first = UpdateMode::default();
-                vec![first.label().to_string(), first.toggled().label().to_string()]
+                vec![
+                    first.label().to_string(),
+                    first.toggled().label().to_string(),
+                ]
             }
             SField::ReleaseChannelField => {
                 let first = ReleaseChannel::default();
-                vec![first.label().to_string(), first.toggled().label().to_string()]
+                vec![
+                    first.label().to_string(),
+                    first.toggled().label().to_string(),
+                ]
             }
             _ => Vec::new(),
         }
@@ -1442,6 +1466,8 @@ impl SettingsState {
     /// The retries field parsed into a usable attempt count. Empty, non-numeric,
     /// or 0 falls back to 1; values are capped at 20 to keep the loop bounded.
     pub(super) fn max_attempts_value(&self) -> u32 {
+        // Translator↔Reviewer redrafts per chapter (AppConfig default 2; an
+        // emptied field falls back to 1, oversized clamps to 20).
         self.max_attempts
             .trim()
             .parse::<u32>()
@@ -1534,6 +1560,7 @@ impl SettingsState {
             models: Box::new(models),
             openrouter_key: (!self.api_key_env).then(|| self.openrouter_key.clone()),
             tokenrouter_key: (!self.tokenrouter_key_env).then(|| self.tokenrouter_key.clone()),
+            opencodego_key: (!self.opencodego_key_env).then(|| self.opencodego_key.clone()),
             google_key: (!self.google_key_env).then(|| self.google_key.clone()),
             cloudflare_account_id: (!self.cloudflare_account_id_env)
                 .then(|| self.cloudflare_account_id.clone()),
@@ -1573,7 +1600,6 @@ impl SettingsState {
             ..(*self.system_one).clone()
         }
     }
-
 }
 
 /// Theme picker; navigating live-previews via `PreviewTheme`, so the whole UI
@@ -1911,7 +1937,6 @@ impl ExportState {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2008,6 +2033,43 @@ mod tests {
             ExportState::new(1).selected_formats().len(),
             all.len(),
             "a fresh export opts in to everything"
+        );
+    }
+
+    /// The language and provider rows render from the enums' cycles, so a new
+    /// variant shows up everywhere without a second hand-written list — and the
+    /// cycle must not repeat a value, or Left/Right would land twice.
+    #[test]
+    fn settings_language_and_provider_domains_cover_new_variants_without_duplicates() {
+        use crate::app::settings_defs::SField;
+
+        let st = SettingsState::for_test(0);
+        let languages = st.select_domain(SField::PreferredLanguageField);
+        for wanted in ["German", "English"] {
+            assert!(
+                languages.iter().any(|l| l == wanted),
+                "language domain must offer {wanted}: {languages:?}"
+            );
+        }
+        assert!(
+            !languages.iter().any(|l| l == "Thai"),
+            "Thai stays parseable for legacy data but is not selectable: {languages:?}"
+        );
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            languages.iter().all(|l| seen.insert(l.clone())),
+            "language domain must not repeat: {languages:?}"
+        );
+
+        let providers = st.select_domain(SField::OrchProvider);
+        assert!(
+            providers.iter().any(|p| p == "OpenCodeGo"),
+            "provider domain must offer OpenCodeGo: {providers:?}"
+        );
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            providers.iter().all(|p| seen.insert(p.clone())),
+            "provider domain must not repeat: {providers:?}"
         );
     }
 }

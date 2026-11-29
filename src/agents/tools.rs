@@ -348,6 +348,8 @@ fn slugify(name: &str) -> String {
 pub struct ToolCtx<'a> {
     pub system_one: Option<&'a SystemOneHandle>,
     pub usage: Option<&'a std::sync::Mutex<crate::llm::Usage>>,
+    /// Shared recap-write budget (max 3 per volume run); `None` disables it.
+    pub recap_budget: Option<&'a std::sync::Mutex<u8>>,
 }
 
 impl ToolCtx<'_> {
@@ -561,14 +563,28 @@ pub async fn dispatch_tool(
                 Ok(a) => a,
                 Err(e) => return ToolResult::err(format!("invalid update_volume_recap args: {e}")),
             };
+            // Max 3 recap writes per executor lifetime (one volume run).
+            if let Some(budget) = ctx.recap_budget {
+                let mut used = budget.lock().unwrap();
+                if *used >= 3 {
+                    return ToolResult::ok(
+                        "recap budget exhausted (max 3 update_volume_recap calls)",
+                    );
+                }
+                *used += 1;
+            }
             let mut touched = false;
-            if let Some(summary) = a.chapter_summary.as_deref() {
+            if let Some(summary) = a
+                .chapter_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 if let Err(e) = volume::set_chapter_summary(ws, a.chapter, summary) {
                     return ToolResult::err(format!("failed to set chapter summary: {e}"));
                 }
                 touched = true;
             }
-            if let Some(recap) = a.running_recap.as_deref() {
+            if let Some(recap) = a.running_recap.as_deref().filter(|s| !s.trim().is_empty()) {
                 if let Err(e) = volume::set_recap(ws, recap) {
                     return ToolResult::err(format!("failed to set running recap: {e}"));
                 }
@@ -737,6 +753,9 @@ pub struct WorkspaceTools {
     /// [`Self::take_judgement_usage`] to fold in alongside the Orchestrator's
     /// own. Before this they were only ever printed in a log line.
     judgement_usage: std::sync::Mutex<crate::llm::Usage>,
+    /// Recap writes this turn (max 3 per volume run): the recap question is
+    /// asked once per turn, and a runaway model must not rewrite VOLUME.md.
+    recap_calls: std::sync::Mutex<u8>,
 }
 
 impl WorkspaceTools {
@@ -752,6 +771,7 @@ impl WorkspaceTools {
             vol_number,
             tx,
             chapter,
+            recap_calls: std::sync::Mutex::new(0),
             system_one,
             judgement_usage: std::sync::Mutex::new(crate::llm::Usage::default()),
         }
@@ -785,6 +805,7 @@ impl ToolExecutor for WorkspaceTools {
             &ToolCtx {
                 system_one: self.system_one.as_ref(),
                 usage: Some(&self.judgement_usage),
+                recap_budget: Some(&self.recap_calls),
             },
         )
         .await;
@@ -828,6 +849,49 @@ mod tests {
                 "legacy field leaked into tool schema: {legacy}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn recap_budget_stops_after_three_writes() {
+        let (base, ws) = temp_ws("recap_budget");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx = EventTx(tx);
+        let budget = std::sync::Mutex::new(0u8);
+        let ctx = ToolCtx {
+            system_one: None,
+            usage: None,
+            recap_budget: Some(&budget),
+        };
+        for i in 1..=3 {
+            let out = dispatch_tool(
+                &ws,
+                &tx,
+                1,
+                "update_volume_recap",
+                &format!("{{\"chapter\":1,\"running_recap\":\"v{i}\"}}"),
+                &ctx,
+            )
+            .await;
+            assert!(out.ok, "{i}: {}", out.message);
+        }
+        assert_eq!(crate::workspace::volume::load(&ws).running_recap, "v3");
+        let capped = dispatch_tool(
+            &ws,
+            &tx,
+            1,
+            "update_volume_recap",
+            r#"{"chapter":1,"running_recap":"v4"}"#,
+            &ctx,
+        )
+        .await;
+        assert!(capped.ok, "budget stop is a clean answer, not an error");
+        assert!(
+            capped.message.contains("budget exhausted"),
+            "{}",
+            capped.message
+        );
+        assert_eq!(crate::workspace::volume::load(&ws).running_recap, "v3");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -1109,8 +1173,15 @@ mod tests {
         characters::upsert(&ws, yuu).unwrap();
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let result =
-            dispatch_tool(&ws, &EventTx(tx), 3, "get_character", r#"{"query":"勇"}"#, &ToolCtx::default()).await;
+        let result = dispatch_tool(
+            &ws,
+            &EventTx(tx),
+            3,
+            "get_character",
+            r#"{"query":"勇"}"#,
+            &ToolCtx::default(),
+        )
+        .await;
         assert!(result.ok);
         let arr = result
             .data
@@ -1170,8 +1241,8 @@ mod tests {
                 3,
                 "get_glossary",
                 &format!(r#"{{"query":"{query}"}}"#),
-            &ToolCtx::default(),
-        )
+                &ToolCtx::default(),
+            )
             .await;
             assert!(result.ok);
             let n = result

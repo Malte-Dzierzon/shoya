@@ -7,12 +7,16 @@ use std::path::Path;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ModelSet, ProjectStatus, TargetLanguage};
+use crate::model::{GlossaryTerm, ModelSet, ProjectStatus, SourceLanguage, TargetLanguage};
 use crate::workspace::Workspace;
 use crate::workspace::data_block;
 use crate::workspace::{characters, glossary, volume};
 
 /// PROJECT.md machine payload (kept minimal; expanded by the app over time).
+fn legacy_thai_language() -> TargetLanguage {
+    TargetLanguage::Thai
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ProjectMeta {
     title: String,
@@ -24,8 +28,13 @@ struct ProjectMeta {
     /// One-line synopsis (free text, human-editable above the block too).
     #[serde(default)]
     synopsis: String,
-    #[serde(default)]
+    /// Legacy projects predate the field and were always Thai; new projects
+    /// are stamped with their language at creation.
+    #[serde(default = "legacy_thai_language")]
     target_language: TargetLanguage,
+    /// Legacy projects predate detection and were always Japanese imports.
+    #[serde(default)]
+    source_language: SourceLanguage,
 }
 
 /// STYLE.md machine payload — toggles the style-guide rendering reads.
@@ -55,7 +64,7 @@ pub fn set_title(ws: &Workspace, title: &str, translated_title: &str) -> std::io
     meta.translated_title = translated_title.to_string();
     let title_prefix = match meta.target_language {
         TargetLanguage::Thai => TITLE_TH_LINE_PREFIX,
-        TargetLanguage::English => TITLE_TARGET_LINE_PREFIX,
+        TargetLanguage::English | TargetLanguage::German => TITLE_TARGET_LINE_PREFIX,
     };
 
     let body = data_block::read_body(&path);
@@ -100,6 +109,28 @@ pub fn read_target_language(project_dir: &Path) -> TargetLanguage {
     meta.target_language
 }
 
+/// A missing/legacy PROJECT.md predates source detection and is Japanese.
+pub fn read_source_language(project_dir: &Path) -> SourceLanguage {
+    let meta: ProjectMeta = data_block::read_data_block(&project_dir.join("PROJECT.md"));
+    meta.source_language
+}
+
+/// Persist an auto-detected source language into PROJECT.md's data block,
+/// preserving the body and every other field.
+pub fn set_source_language(project_dir: &Path, source: SourceLanguage) -> std::io::Result<()> {
+    let path = project_dir.join("PROJECT.md");
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut meta: ProjectMeta = data_block::read_data_block(&path);
+    if meta.source_language == source {
+        return Ok(());
+    }
+    meta.source_language = source;
+    let body = data_block::read_body(&path);
+    data_block::write_with_data(&path, &body, &meta)
+}
+
 /// Replace the value of the "สถานะ / Status:" bullet, preserving every other line
 /// (appended style notes, the synopsis, etc.). Returns the body unchanged when no
 /// such line is present.
@@ -134,7 +165,7 @@ pub fn sync_status(ws: &Workspace, status: ProjectStatus) -> std::io::Result<()>
     let project_meta: ProjectMeta = data_block::read_data_block(&ws.project_md());
     let label = match project_meta.target_language {
         TargetLanguage::Thai => status.label_th(),
-        TargetLanguage::English => status.label_en(),
+        TargetLanguage::English | TargetLanguage::German => status.label_en(),
     };
     // STYLE.md: update both the human-readable line and the machine status field.
     let style_path = ws.style_md();
@@ -205,6 +236,7 @@ pub fn create_project_for_language(
             models: models.clone(),
             synopsis: String::new(),
             target_language: project_language,
+            source_language: SourceLanguage::default(),
         };
         data_block::write_with_data(
             &ws.project_md(),
@@ -222,10 +254,21 @@ pub fn create_project_for_language(
     }
 
     if !ws.glossary_md().exists() {
+        // The glossary always starts empty and grows per book through the
+        // prepass/Orchestrator loop. CHARACTERS.md always starts empty too.
+        let seed: Vec<GlossaryTerm> = if project_language == TargetLanguage::German {
+            german_starter_terms()
+        } else {
+            Vec::new()
+        };
+        let stored: Vec<serde_json::Value> = seed
+            .iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect();
         data_block::write_with_data(
             &ws.glossary_md(),
-            &glossary::render_table(&[]),
-            &EmptyTerms::default(),
+            &glossary::render_table(&seed),
+            &EmptyTerms { terms: stored },
         )?;
     }
 
@@ -298,12 +341,13 @@ fn render_project_body_for_language(
     if target_language == TargetLanguage::Thai {
         return render_project_body(title, date, models);
     }
+    let language = target_language.label();
     format!(
         "# {title}\n\
          \n\
          - **Created:** {date}\n\
          - **Status:** importing\n\
-         - **Translation language:** English\n\
+         - **Translation language:** {language}\n\
          \n\
          ## Synopsis\n\
          \n\
@@ -341,10 +385,9 @@ fn render_style_body(date: &str) -> String {
          \n\
          ## หลักการเรียบเรียง / Rendering Principles\n\
          \n\
-         1. รักษาอารมณ์ ความรู้สึก และบุคลิกของตัวละครต้นฉบับ\n\
-         2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ\n\
-         3. คงองค์ประกอบ Markdown (**ตัวหนา**, *ตัวเอียง*, “คำพูด”, ลิงก์ภาพ) ให้ครบถ้วน\n\
-         4. บังคับใช้คำศัพท์และสรรพนามตาม `GLOSSARY.md` และ `CHARACTERS.md`\n\
+         1. รักษาอารมณ์ ความรู้สึก และบุคลิกของตัวละครต้นฉบับ เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ ไม่แปลตรงตัว\n\
+         2. คงองค์ประกอบ Markdown และคำทับศัพท์ตาม GLOSSARY\n\
+         3. คงบุคลิกตัวละครและน้ำเสียงตามต้นฉบับ ไม่ตัดทอนหรือเพิ่มเติม\n\
          \n\
          ## ข้อตกลงเฉพาะเรื่อง / Series-specific Conventions\n\
          \n\
@@ -357,12 +400,16 @@ fn render_style_body_for_language(date: &str, target_language: TargetLanguage) -
     if target_language == TargetLanguage::Thai {
         return render_style_body(date);
     }
+    if target_language == TargetLanguage::German {
+        return render_style_body_german(date);
+    }
+    let language = target_language.label();
     format!(
         "# Translation Style Guide\n\
          \n\
          - **Created:** {date}\n\
          - **Status:** draft\n\
-         - **Target language:** English\n\
+         - **Target language:** {language}\n\
          \n\
          ## Overall Tone\n\
          \n\
@@ -370,15 +417,52 @@ fn render_style_body_for_language(date: &str, target_language: TargetLanguage) -
          \n\
          ## Rendering Principles\n\
          \n\
-         1. Preserve the source's emotion, characterization, POV, subtext, and information.\n\
-         2. Write fluent, publication-ready English for native light-novel readers; avoid literal Japanese syntax and stock translationese.\n\
-         3. Preserve Japanese culture without gratuitous Westernization or intrusive translator notes.\n\
-         4. Keep Markdown, scene breaks, emphasis, dialogue rhythm, and image links intact.\n\
-         5. Follow `GLOSSARY.md` and `CHARACTERS.md` for terminology, names, address forms, and voice.\n\
-         \n\
+         1. Preserve the source's emotion, characterization, POV, subtext, and information; write fluent, publication-ready {language} for native readers without literal Japanese syntax or transliteration.\n\
+         2. Keep Markdown, 
          ## Series-specific Conventions\n\
          \n\
          _Record romanization, honorific, naming-order, SFX, and dialogue conventions for this series._\n"
+    )
+}
+
+/// German starter STYLE.md: a neutral, editable template (tone placeholder,
+/// Sie/Du rule, terminology binding, German quotes). Adapt it to the book.
+/// Uses the English status line so [`sync_status`] keeps working.
+fn render_style_body_german(date: &str) -> String {
+    format!(
+        "# Übersetzungs-Stilguide\n\
+         \n\
+         - **Created:** {date}\n\
+         - **Status:** draft\n\
+         - **Target language:** German\n\
+         \n\
+         ## Ton\n\
+         \n\
+         - Erzählstimme und Register dieses Buchs hier festhalten (z. B. ruhig/lakonisch/üppig; modern/zeitlos/leicht archaisch).\n\
+         - Natürliches, flüssiges li
+         \n\
+         ## Anrede (Sie/Du)\n\
+         \n\
+         - Die Anrede folgt den `address forms` in CHARACTERS.md: Fremde, Vorgesetzte, Formelles → Sie; Vertraute je nach Epoche und Verhältnis → Du.\n\
+         - Pronomen/nominale Anrede aus CHARACTERS übernehmen, nicht normalisieren.\n\
+         \n\
+         ## Terminologie (GLOSSARY.md)\n\
+         \n\
+         - Alle GLOSSARY-Einträge erscheinen exakt in ihrer gesperrten deutschen Form, immer großgeschrieben.\n\
+         - Protected:yes-Einträge niemals abwandeln oder neu übersetzen; bei Konflikten einen Kontinuitätshinweis hinterlassen.\n\
+         - Keine neuen festen Begriffe ohne GLOSSARY-Eintrag einführen.\n\
+         \
+         \n\
+         ## Anführungszeichen und Rechtschreibung\n\
+         \n\
+         - Wörtliche Rede in „…“, Zitate im Zitat in ‚…‘; Gedanken kursiv oder in ‚…‘, einheitlich pro Projekt.\n\
+         - Korrektes ß/ä/ö/ü; Satzzeichen und Abstände nach Duden.\n\
+         - Keine englischen Anführungszeichen oder Einheiten.\n\
+         \
+         \n\
+         ## Konventionen dieser Reihe\n\
+         \n\
+         _Namen, Titel, Anredeformen, SFX und Dialogkonventionen dieser Reihe hier festhalten; Vorlage an das Buch anpassen._\n"
     )
 }
 
@@ -396,12 +480,20 @@ fn write_volume_md(
     {
         data.running_recap = match target_language {
             TargetLanguage::Thai => format!("เล่ม: {}", lbl.trim()),
-            TargetLanguage::English => format!("Volume: {}", lbl.trim()),
+            TargetLanguage::English | TargetLanguage::German => format!("Volume: {}", lbl.trim()),
         };
     }
 
     let body = volume::render_body(&data);
     data_block::write_with_data(&ws.volume_md(), &body, &data)
+}
+
+/// German starter glossary: empty on purpose. Terms are discovered per book
+/// through the prepass/Orchestrator loop, never pre-seeded. `render_table`
+/// still prints the table header, so GLOSSARY.md starts from a clean slate.
+/// Book-specific starter sets live as copy templates under `templates/lotm/`.
+fn german_starter_terms() -> Vec<GlossaryTerm> {
+    Vec::new()
 }
 
 // Empty-payload wrappers matching the characters.rs / glossary.rs block shapes.
@@ -419,6 +511,43 @@ struct EmptyTerms {
 mod status_tests {
     use super::*;
     use crate::workspace::style;
+
+    #[test]
+    fn style_templates_stay_within_line_cap() {
+        for (label, body) in [
+            ("th", render_style_body("2026-01-01")),
+            (
+                "en",
+                render_style_body_for_language("2026-01-01", TargetLanguage::English),
+            ),
+            (
+                "de",
+                render_style_body_for_language("2026-01-01", TargetLanguage::German),
+            ),
+        ] {
+            assert!(
+                body.lines().count() <= 45,
+                "{label}: {} lines",
+                body.lines().count()
+            );
+        }
+    }
+
+    #[test]
+    fn source_language_round_trips_through_project_meta() {
+        use crate::model::SourceLanguage;
+        let root = temp_root("srclang");
+        let _ = std::fs::remove_dir_all(&root);
+        // Fresh projects default to Auto (legacy data reads back as Japanese).
+        create_project(&root, "Test", &ModelSet::default(), 1).unwrap();
+        assert_eq!(read_source_language(&root), SourceLanguage::Auto);
+
+        // The importer stamps what it detected; a rescan keeps it.
+        set_source_language(&root, SourceLanguage::English).unwrap();
+        assert_eq!(read_source_language(&root), SourceLanguage::English);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("honya_status_{}_{}", tag, std::process::id()))
@@ -525,7 +654,7 @@ mod status_tests {
 
         let style = std::fs::read_to_string(ws.style_md()).unwrap();
         assert!(style.contains("publication-ready English"));
-        assert!(style.contains("avoid literal Japanese syntax"));
+        assert!(style.contains("without literal Japanese syntax"));
         assert!(!style.contains("เรียบเรียงให้เป็นภาษาไทย"));
 
         set_title(&ws, "夜の影", "Shadow of the Night").unwrap();
@@ -564,6 +693,67 @@ mod status_tests {
         assert_eq!(read_target_language(&root), TargetLanguage::English);
         let style = std::fs::read_to_string(root.join("STYLE.md")).unwrap();
         assert!(style.contains("publication-ready English"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn german_project_gets_neutral_german_style_and_empty_glossary() {
+        let root = temp_root("german");
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = Workspace::new(root.clone(), 1);
+        create_project_for_language(
+            &root,
+            "テストの港町",
+            &ModelSet::default(),
+            1,
+            TargetLanguage::German,
+        )
+        .unwrap();
+
+        let style = std::fs::read_to_string(ws.style_md()).unwrap();
+        assert!(style.contains("Übersetzungs-Stilguide"));
+        assert!(style.contains("an das Buch anpassen"));
+        assert!(style.contains("Sie/Du"));
+        assert!(style.contains("Terminologie (GLOSSARY.md)"));
+        assert!(style.contains("- **Status:** draft"));
+        assert!(!style.contains("เรียบเรียงให้เป็นภาษาไทย"));
+        for banned in [
+            "Seher-Pfad",
+            "Nachtfalken",
+            "Grauer Nebel",
+            "Lord of the Mysteries",
+            "viktorianisch",
+            "Steampunk",
+        ] {
+            assert!(!style.contains(banned), "neutral style leaks {banned}");
+        }
+
+        sync_status(&ws, ProjectStatus::InProgress).unwrap();
+        let project = std::fs::read_to_string(ws.project_md()).unwrap();
+        assert!(project.contains("Status:** in progress"));
+
+        let glossary = std::fs::read_to_string(ws.glossary_md()).unwrap();
+        // Empty starter: only the table header, no terms.
+        for banned in [
+            "Klein Moretti",
+            "Tingen",
+            "Backlund",
+            "Nachtfalken",
+            "Grauer Nebel",
+            "Seher-Pfad",
+        ] {
+            assert!(
+                !glossary.contains(banned),
+                "starter glossary leaks {banned}"
+            );
+        }
+        let meta: serde_json::Value = data_block::read_data_block(&ws.glossary_md());
+        let terms = meta.get("terms").and_then(|t| t.as_array()).unwrap();
+        assert!(terms.is_empty());
+
+        let characters = std::fs::read_to_string(ws.characters_md()).unwrap();
+        assert!(!characters.contains("| ID |"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

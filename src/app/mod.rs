@@ -226,16 +226,24 @@ pub enum Action {
     },
     /// Put one transcript block on the clipboard. OSC-52 gives no success
     /// signal, so the toast is the only confirmation there is.
-    RefineCopyBlock { text: String },
+    RefineCopyBlock {
+        text: String,
+    },
     /// Stop one running sub-agent. It stops at its next round boundary and
     /// keeps its checkpoint, so the work can be resumed.
-    RefineCancelSubagent { id: String },
+    RefineCancelSubagent {
+        id: String,
+    },
     /// Run one of the active screen's declared commands by id — what the
     /// palette carries, since a screen command is resolved, not precomputed.
-    RunScreenCommand { id: u16 },
+    RunScreenCommand {
+        id: u16,
+    },
     /// Show the Lexicon narrowed to one entry. What a palette row for a
     /// character or a term does, since finding it is the whole point.
-    OpenLexiconEntry { jp: String },
+    OpenLexiconEntry {
+        jp: String,
+    },
     ReaderCopy {
         text: String,
         lines: usize,
@@ -320,6 +328,8 @@ pub enum Action {
         openrouter_key: Option<String>,
         /// New Tokenrouter key (same `Some`/`None` semantics as `openrouter_key`).
         tokenrouter_key: Option<String>,
+        /// New OpenCodeGo key (same `Some`/`None` semantics as `openrouter_key`).
+        opencodego_key: Option<String>,
         /// New Google key (same `Some`/`None` semantics as `openrouter_key`).
         google_key: Option<String>,
         /// New Cloudflare account id (same `Some`/`None` semantics as `openrouter_key`).
@@ -773,10 +783,7 @@ impl App {
         self.foreign_runs = crate::workspace::session::load_live_foreign();
     }
 
-    fn foreign_owner(
-        &mut self,
-        project_dir: &std::path::Path,
-    ) -> Option<(String, u32)> {
+    fn foreign_owner(&mut self, project_dir: &std::path::Path) -> Option<(String, u32)> {
         self.refresh_foreign_run();
         crate::workspace::session::load_for(project_dir)
             .filter(|cp| cp.is_live_elsewhere())
@@ -1237,6 +1244,12 @@ impl App {
             AppEvent::RefineThreadUpdated { session, messages } => {
                 self.persist_refine_thread(session.clone(), messages.clone());
             }
+            AppEvent::RefineEditApplied { kind, summary } => {
+                self.push_log(LogLevel::Info, format!("refine {kind}: {summary}"));
+                if kind == "style" {
+                    self.toast = Some(Toast::info("STYLE.md updated"));
+                }
+            }
             AppEvent::RefineChapterEdited { vol, ch } => {
                 self.refine_last_edit = Some((*vol, *ch));
                 self.refine_dirty = true;
@@ -1627,7 +1640,12 @@ impl App {
                 self.refine_last_edit = None;
                 self.refresh_active_project();
                 if matches!(self.screen, Screen::Reader) {
-                    self.reader.load(&ws, ch);
+                    let __src = self
+                        .active
+                        .as_ref()
+                        .map(|a| a.project.source_language)
+                        .unwrap_or(crate::model::SourceLanguage::Auto);
+                    self.reader.load(&ws, ch, __src);
                 }
                 self.toast = Some(Toast::info(format!(
                     "restored the previous version of vol {vol} ch {ch}"
@@ -2741,7 +2759,9 @@ impl App {
                 .actions(self.active.as_ref().map(|a| &a.workspace)),
             // Refine is per-project: it offers nothing until one is open.
             Screen::Refine if self.active.is_none() => Vec::new(),
-            Screen::Refine => self.refine.actions(self.active.as_ref().map(|a| &a.project)),
+            Screen::Refine => self
+                .refine
+                .actions(self.active.as_ref().map(|a| &a.project)),
         };
         self.bindings.apply(self.screen, &mut acts);
         acts
@@ -2778,9 +2798,9 @@ impl App {
                     let title = ch.title.trim();
                     extra.push(PaletteItem::new(
                         if title.is_empty() {
-                            format!("読 v{}/c{}", vol.number, ch.number)
+                            format!("Reader v{}/c{}", vol.number, ch.number)
                         } else {
-                            format!("読 v{}/c{}  {title}", vol.number, ch.number)
+                            format!("Reader v{}/c{}  {title}", vol.number, ch.number)
                         },
                         Action::OpenChapter { chapter: ch.number },
                     ));
@@ -2792,18 +2812,20 @@ impl App {
             let ws = &active.workspace;
             for c in crate::workspace::characters::load(ws) {
                 extra.push(PaletteItem::new(
-                    format!("辞 {}  {}", c.jp_name, c.translated_name),
+                    format!("Lexicon {}  {}", c.jp_name, c.translated_name),
                     Action::OpenLexiconEntry { jp: c.jp_name },
                 ));
             }
             for t in crate::workspace::glossary::load(ws) {
                 extra.push(PaletteItem::new(
-                    format!("辞 {}  {}", t.jp_term, t.translated_term),
+                    format!("Lexicon {}  {}", t.jp_term, t.translated_term),
                     Action::OpenLexiconEntry { jp: t.jp_term },
                 ));
             }
             for issue in crate::app::qa::collect(active).issues {
-                let Some(chapter) = issue.chapter else { continue };
+                let Some(chapter) = issue.chapter else {
+                    continue;
+                };
                 let detail = if issue.detail.trim().is_empty() {
                     issue.title.trim()
                 } else {
@@ -2825,8 +2847,12 @@ impl App {
             let title = s.title.trim();
             extra.push(PaletteItem::new(
                 format!(
-                    "磨 {}",
-                    if title.is_empty() { s.id.as_str() } else { title }
+                    "Refine {}",
+                    if title.is_empty() {
+                        s.id.as_str()
+                    } else {
+                        title
+                    }
                 ),
                 Action::RefineSwitchSession { id: s.id.clone() },
             ));
@@ -2841,9 +2867,7 @@ impl App {
         let ran = match self.screen {
             Screen::Shelf => {
                 let projects = std::mem::take(&mut self.projects);
-                let out = self
-                    .shelf
-                    .run(id, &projects, self.cfg.preferred_language);
+                let out = self.shelf.run(id, &projects, self.cfg.preferred_language);
                 self.projects = projects;
                 out
             }
@@ -3469,6 +3493,7 @@ impl App {
                 models,
                 openrouter_key,
                 tokenrouter_key,
+                opencodego_key,
                 google_key,
                 cloudflare_account_id,
                 cloudflare_api_token,
@@ -3495,6 +3520,7 @@ impl App {
                     *models,
                     openrouter_key,
                     tokenrouter_key,
+                    opencodego_key,
                     google_key,
                     cloudflare_account_id,
                     cloudflare_api_token,
@@ -3899,8 +3925,7 @@ impl App {
         self.run_active = true;
         self.toast = Some(Toast::info(format!("updating Vol.{vol:02} images …")));
         tokio::spawn(async move {
-            match run_volume_image_refresh(source, project_dir, vol, &tx, system_one.as_ref())
-                .await
+            match run_volume_image_refresh(source, project_dir, vol, &tx, system_one.as_ref()).await
             {
                 Ok(report) => tx.send(AppEvent::VolumeImagesUpdated {
                     project_id,
@@ -4101,7 +4126,8 @@ impl App {
                 self.toast = Some(Toast::info("no more chapters"));
                 return;
             }
-            self.reader.load(&active.workspace, chapter);
+            let __src = active.project.source_language;
+            self.reader.load(&active.workspace, chapter, __src);
             self.screen = Screen::Reader;
         } else {
             self.toast = Some(Toast::warn("no project open"));
@@ -4406,17 +4432,25 @@ impl App {
             self.toast = Some(Toast::warn("a run is already in progress"));
             return;
         }
-        let Some((vol, project_dir, project_id, project_title, models, target_language)) =
-            self.active.as_ref().map(|active| {
-                (
-                    active.active_vol(),
-                    active.project.dir.clone(),
-                    active.project.id.clone(),
-                    active.project.title.clone(),
-                    active.models.clone(),
-                    active.project.target_language,
-                )
-            })
+        let Some((
+            vol,
+            project_dir,
+            project_id,
+            project_title,
+            models,
+            target_language,
+            source_language,
+        )) = self.active.as_ref().map(|active| {
+            (
+                active.active_vol(),
+                active.project.dir.clone(),
+                active.project.id.clone(),
+                active.project.title.clone(),
+                active.models.clone(),
+                active.project.target_language,
+                active.project.source_language,
+            )
+        })
         else {
             self.toast = Some(Toast::warn("no project open"));
             return;
@@ -4503,6 +4537,7 @@ impl App {
             models,
             cfg: self.cfg.clone(),
             target_language,
+            source_language,
             tx: self.tx.clone(),
             ctl: ctl.clone(),
             queue: queue.clone(),
@@ -4667,29 +4702,37 @@ impl App {
             self.toast = Some(Toast::info("project already fully translated"));
             return;
         }
-        let Some((project_dir, project_id, project_title, models, target_language, history_vol)) =
-            self.active.as_ref().map(|active| {
-                // Key the run-history row to the project's LOWEST volume number,
-                // which is stable across resumes (earlier volumes finishing never
-                // removes them). Keying to the first *plan* volume would strand a
-                // "Running" row when a resume's recomputed plan starts on a later
-                // volume.
-                let history_vol = active
-                    .project
-                    .volumes
-                    .iter()
-                    .map(|v| v.number)
-                    .min()
-                    .unwrap_or(active.vol);
-                (
-                    active.project.dir.clone(),
-                    active.project.id.clone(),
-                    active.project.title.clone(),
-                    active.models.clone(),
-                    active.project.target_language,
-                    history_vol,
-                )
-            })
+        let Some((
+            project_dir,
+            project_id,
+            project_title,
+            models,
+            target_language,
+            source_language,
+            history_vol,
+        )) = self.active.as_ref().map(|active| {
+            // Key the run-history row to the project's LOWEST volume number,
+            // which is stable across resumes (earlier volumes finishing never
+            // removes them). Keying to the first *plan* volume would strand a
+            // "Running" row when a resume's recomputed plan starts on a later
+            // volume.
+            let history_vol = active
+                .project
+                .volumes
+                .iter()
+                .map(|v| v.number)
+                .min()
+                .unwrap_or(active.vol);
+            (
+                active.project.dir.clone(),
+                active.project.id.clone(),
+                active.project.title.clone(),
+                active.models.clone(),
+                active.project.target_language,
+                active.project.source_language,
+                history_vol,
+            )
+        })
         else {
             self.toast = Some(Toast::warn("no project open"));
             return;
@@ -4760,6 +4803,7 @@ impl App {
             models,
             cfg: self.cfg.clone(),
             target_language,
+            source_language,
             tx: self.tx.clone(),
             ctl: ctl.clone(),
             queue: queue.clone(),
@@ -4833,18 +4877,26 @@ impl App {
             self.toast = Some(Toast::warn("nothing selected"));
             return;
         }
-        let Some((project_dir, project_id, project_title, models, target_language, history_vol)) =
-            self.active.as_ref().map(|active| {
-                let history_vol = ids.iter().map(|(v, _)| *v).min().unwrap_or(active.vol);
-                (
-                    active.project.dir.clone(),
-                    active.project.id.clone(),
-                    active.project.title.clone(),
-                    active.models.clone(),
-                    active.project.target_language,
-                    history_vol,
-                )
-            })
+        let Some((
+            project_dir,
+            project_id,
+            project_title,
+            models,
+            target_language,
+            source_language,
+            history_vol,
+        )) = self.active.as_ref().map(|active| {
+            let history_vol = ids.iter().map(|(v, _)| *v).min().unwrap_or(active.vol);
+            (
+                active.project.dir.clone(),
+                active.project.id.clone(),
+                active.project.title.clone(),
+                active.models.clone(),
+                active.project.target_language,
+                active.project.source_language,
+                history_vol,
+            )
+        })
         else {
             self.toast = Some(Toast::warn("no project open"));
             return;
@@ -4926,6 +4978,7 @@ impl App {
             models,
             cfg: self.cfg.clone(),
             target_language,
+            source_language,
             tx: self.tx.clone(),
             ctl: ctl.clone(),
             queue: queue.clone(),
@@ -5251,6 +5304,7 @@ impl App {
         models: crate::model::ModelSet,
         openrouter_key: Option<String>,
         tokenrouter_key: Option<String>,
+        opencodego_key: Option<String>,
         google_key: Option<String>,
         cloudflare_account_id: Option<String>,
         cloudflare_api_token: Option<String>,
@@ -5310,6 +5364,12 @@ impl App {
             let next = (!k.is_empty()).then(|| k.to_string());
             keys_changed |= next != self.cfg.tokenrouter_api_key;
             self.cfg.tokenrouter_api_key = next;
+        }
+        if let Some(k) = opencodego_key {
+            let k = k.trim();
+            let next = (!k.is_empty()).then(|| k.to_string());
+            keys_changed |= next != self.cfg.opencode_api_key;
+            self.cfg.opencode_api_key = next;
         }
         if let Some(k) = google_key {
             let k = k.trim();
@@ -5713,12 +5773,8 @@ impl App {
         let hints = self.footer_hints();
         let update = self.update_available.clone();
         let installed = self.update_installed.clone();
-        let footer_h = chrome::footer_height(
-            &hints,
-            area.width,
-            update.as_deref(),
-            installed.as_deref(),
-        );
+        let footer_h =
+            chrome::footer_height(&hints, area.width, update.as_deref(), installed.as_deref());
         let sk: Skeleton = layout::skeleton(area, show_toast, footer_h);
         // Stash this frame's geometry so the next mouse event can hit-test it.
         self.last_area = area;
@@ -5823,12 +5879,7 @@ impl App {
         }
     }
 
-    fn render_body(
-        &mut self,
-        f: &mut Frame,
-        body: Rect,
-        metrics: crate::ui::kit::Metrics,
-    ) {
+    fn render_body(&mut self, f: &mut Frame, body: Rect, metrics: crate::ui::kit::Metrics) {
         use crate::ui::kit::Ui;
 
         // Fields are borrowed disjointly: the registry mutably, the palette and
@@ -5850,18 +5901,15 @@ impl App {
             self.frame,
         );
         match self.screen {
-            Screen::Shelf => {
-                self.shelf
-                    .render(&mut ui, body, &self.projects, &foreign, &acts)
-            }
-            Screen::Project => {
-                self.project
-                    .render(&mut ui, body, self.active.as_ref(), &acts)
-            }
-            Screen::Translate => {
-                self.translate
-                    .render(&mut ui, body, self.cfg.service_tier, &acts)
-            }
+            Screen::Shelf => self
+                .shelf
+                .render(&mut ui, body, &self.projects, &foreign, &acts),
+            Screen::Project => self
+                .project
+                .render(&mut ui, body, self.active.as_ref(), &acts),
+            Screen::Translate => self
+                .translate
+                .render(&mut ui, body, self.cfg.service_tier, &acts),
             Screen::Reader => self.reader.render(&mut ui, body, &acts),
             Screen::Lexicon => self.lexicon.render(
                 &mut ui,
@@ -5869,10 +5917,9 @@ impl App {
                 self.active.as_ref().map(|a| &a.workspace),
                 &acts,
             ),
-            Screen::Refine => {
-                self.refine
-                    .render(&mut ui, body, self.active.is_some(), &acts)
-            }
+            Screen::Refine => self
+                .refine
+                .render(&mut ui, body, self.active.is_some(), &acts),
         }
     }
 
@@ -5885,7 +5932,7 @@ impl App {
     /// `crumb_segments`, which keeps the parts separate so each can be clicked.
     pub(crate) fn crumb(&self) -> String {
         match (&self.active, self.screen) {
-            (Some(active), Screen::Shelf) => format!("honya 本屋   {}", active.project.title),
+            (Some(active), Screen::Shelf) => format!("honya   {}", active.project.title),
             (Some(active), _) => {
                 let vol = active.active_vol();
                 if let Some(label) = active
@@ -5895,19 +5942,19 @@ impl App {
                     .find(|v| v.number == vol)
                     .and_then(|v| v.label.as_deref())
                 {
-                    format!("honya 本屋   {} · Vol.{vol} {label}", active.project.title)
+                    format!("honya   {} · Vol.{vol} {label}", active.project.title)
                 } else {
-                    format!("honya 本屋   {} · Vol.{vol}", active.project.title)
+                    format!("honya   {} · Vol.{vol}", active.project.title)
                 }
             }
-            (None, _) => "honya 本屋".to_string(),
+            (None, _) => "honya".to_string(),
         }
     }
 
     /// The breadcrumb as clickable segments, outermost first. Each names a
     /// place you can go back to, which a single formatted string could not.
     pub(crate) fn crumb_segments(&self) -> Vec<chrome::Crumb> {
-        let mut out = vec![chrome::Crumb::new("honya 本屋", Screen::Shelf)];
+        let mut out = vec![chrome::Crumb::new("honya", Screen::Shelf)];
         let Some(active) = self.active.as_ref() else {
             return out;
         };
@@ -6512,6 +6559,15 @@ async fn run_epub_import(
             chapter.image_only,
         )?;
     }
+    if !append {
+        // Store the detected source language for prompt/audit branching.
+        if let Err(e) = crate::workspace::scaffold::set_source_language(&dest, prepared.source) {
+            tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("could not store source language: {e}"),
+            });
+        }
+    }
 
     Ok(())
 }
@@ -6520,6 +6576,7 @@ struct PreparedEpubImport {
     metadata: crate::epub::Metadata,
     image_count: usize,
     chapters: Vec<PreparedImportChapter>,
+    source: crate::model::SourceLanguage,
 }
 
 struct PreparedImportChapter {
@@ -6607,7 +6664,11 @@ async fn prepare_epub_import(
             })
             .collect();
 
-        let md = crate::cleanse::xhtml_to_markdown(&html, &image_map);
+        let md = crate::cleanse::xhtml_to_markdown_for_source(
+            &html,
+            &image_map,
+            crate::model::SourceLanguage::detect(&html),
+        );
         docs.push(crate::epub::segment::DocInput {
             archive_path: archive_path.clone(),
             markdown: md,
@@ -6642,7 +6703,9 @@ async fn prepare_epub_import(
         }
         None => Vec::new(),
     };
-    let chapters = crate::epub::segment::segment_with_roles(&docs, &roles);
+    let sample: String = docs.iter().map(|d| d.markdown.as_str()).collect();
+    let source = crate::model::SourceLanguage::detect(&sample);
+    let chapters = crate::epub::segment::segment_with_roles_for_source(&docs, &roles, source);
     let chapters = chapters
         .iter()
         .map(|lc| match lc.kind {
@@ -6664,6 +6727,7 @@ async fn prepare_epub_import(
         metadata,
         image_count,
         chapters,
+        source: crate::model::SourceLanguage::detect(&sample),
     })
 }
 
@@ -6774,6 +6838,17 @@ async fn run_markitdown_import(
     let total = converted.chapters.len();
     if total == 0 {
         anyhow::bail!("MarkItDown produced no chapters");
+    }
+    if !append {
+        // Detect once over the converted text; same heuristic as the EPUB path.
+        let sample: String = converted.chapters.iter().map(|c| c.body.as_str()).collect();
+        let source = crate::model::SourceLanguage::detect(&sample);
+        if let Err(e) = crate::workspace::scaffold::set_source_language(&ws.root, source) {
+            tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("could not store source language: {e}"),
+            });
+        }
     }
     for (idx, chapter) in converted.chapters.iter().enumerate() {
         let ch_number = base + (idx + 1) as u32;
@@ -7156,7 +7231,10 @@ mod mouse_tests {
             motion(&mut app, shelf_rect.x + 1, shelf_rect.y),
             "entering a zone is a change"
         );
-        assert_eq!(app.hover.get(), Some(crate::ui::kit::ZoneId::tab(Screen::Shelf)));
+        assert_eq!(
+            app.hover.get(),
+            Some(crate::ui::kit::ZoneId::tab(Screen::Shelf))
+        );
 
         assert!(
             !motion(&mut app, shelf_rect.x + 2, shelf_rect.y),
@@ -7412,7 +7490,11 @@ mod mouse_tests {
             ))
             .expect("the modal frame should be registered");
         // The middle of the frame, well away from the title and button rows.
-        click(&mut app, frame.x + frame.width / 2, frame.y + frame.height / 2);
+        click(
+            &mut app,
+            frame.x + frame.width / 2,
+            frame.y + frame.height / 2,
+        );
         assert!(
             !matches!(app.overlay, Overlay::None),
             "dead space inside a modal must not close it"
@@ -7489,6 +7571,7 @@ mod image_refresh_tests {
             title: "Old Project".to_string(),
             translated_title: String::new(),
             target_language: crate::model::TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -7652,6 +7735,7 @@ mod remote_tests {
                 title: "Novel".to_string(),
                 translated_title: String::new(),
                 target_language: crate::model::TargetLanguage::Thai,
+                source_language: crate::model::SourceLanguage::Auto,
                 created: None,
                 touched: None,
                 volumes: vec![Volume {
@@ -7668,12 +7752,13 @@ mod remote_tests {
             vol: 1,
         });
 
-        app.refine.on_app_event(&crate::model::AppEvent::RefineToolInvoked {
-            id: "c1".to_string(),
-            tool: "read_chapter".to_string(),
-            summary: "v1/c1".to_string(),
-            args: r#"{"ch":1}"#.to_string(),
-        });
+        app.refine
+            .on_app_event(&crate::model::AppEvent::RefineToolInvoked {
+                id: "c1".to_string(),
+                tool: "read_chapter".to_string(),
+                summary: "v1/c1".to_string(),
+                args: r#"{"ch":1}"#.to_string(),
+            });
         assert!(!app.refine.blocks[0].open, "a tool call starts folded");
 
         assert!(matches!(app.route_key(ctrl_r()), Action::None));
@@ -7942,9 +8027,9 @@ mod action_table_tests {
             let drew_any = acts
                 .iter()
                 .any(|a| a.placement != Placement::Menu && app.zones.contains(a.zone()));
-            let dropped = acts.iter().any(|a| {
-                a.placement != Placement::Row && !app.zones.contains(a.zone())
-            });
+            let dropped = acts
+                .iter()
+                .any(|a| a.placement != Placement::Row && !app.zones.contains(a.zone()));
             // A screen that fits everything needs no `⋯`; one that dropped
             // something must still offer the way to it. Screens showing an
             // empty state legitimately draw nothing at all.
@@ -8171,10 +8256,12 @@ mod live_settings_tests {
         st.api_key_env = false;
         st.openrouter_key = "sk-something-new".into();
         app.apply(st.save_action());
-        assert!(app.refine_stale, "the agent holds a client built from the key");
+        assert!(
+            app.refine_stale,
+            "the agent holds a client built from the key"
+        );
     }
 }
-
 
 #[cfg(test)]
 mod clipboard_tests {
@@ -8265,10 +8352,8 @@ mod palette_context_tests {
         // ...and so is every command the screen declares right now.
         for act in app.screen_actions().into_iter().filter(|a| a.enabled) {
             assert!(
-                st.items
-                    .iter()
-                    .any(|i| i.label.ends_with(act.label)
-                        && matches!(i.action, Action::RunScreenCommand { id } if id == act.id)),
+                st.items.iter().any(|i| i.label.ends_with(act.label)
+                    && matches!(i.action, Action::RunScreenCommand { id } if id == act.id)),
                 "{} is declared but the palette cannot reach it",
                 act.label
             );
@@ -8328,7 +8413,10 @@ mod palette_context_tests {
         st.picker.query = "go".to_string();
         st.picker.on_query_changed();
         let matches = st.matches();
-        assert!(matches.len() > 1, "need more than one row to tell them apart");
+        assert!(
+            matches.len() > 1,
+            "need more than one row to tell them apart"
+        );
 
         for row in 0..matches.len().min(4) {
             st.select(row);

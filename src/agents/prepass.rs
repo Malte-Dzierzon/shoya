@@ -10,7 +10,7 @@
 
 use serde::Deserialize;
 
-use crate::agents::prompts::prepass_system;
+use crate::agents::prompts::{prepass_system_for_source, with_style_block};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, prepass_schema};
 use crate::llm::{ChatRequest, Message, Usage};
@@ -100,10 +100,11 @@ pub async fn run_prepass(
 
     let instruction = match target_language {
         TargetLanguage::Thai => "ตัวอย่างเนื้อหาต้นฉบับภาษาญี่ปุ่นจากหลายบทของเล่มนี้ ใช้สกัดข้อมูลอ้างอิงก่อนเริ่มแปล",
-        TargetLanguage::English => {
+        TargetLanguage::English | TargetLanguage::German => {
             "Japanese source samples from across this volume; extract reference data before English translation begins"
         }
     };
+    let source_language = crate::model::SourceLanguage::detect(&sample);
     let volume_data = volume::load(ws);
     let mut user = String::new();
     push_synopsis_section(
@@ -122,7 +123,10 @@ pub async fn run_prepass(
     let req = ChatRequest {
         model: model.model.clone(),
         messages: vec![
-            Message::system(prepass_system(target_language)),
+            Message::system(with_style_block(
+                &prepass_system_for_source(target_language, source_language),
+                &crate::workspace::data_block::read_body(&ws.style_md()),
+            )),
             Message::user(user),
         ],
         temperature: Some(0.2),
@@ -174,8 +178,8 @@ pub async fn run_prepass(
         }
         // The roster fills as this loop runs, so a nickname extracted from the
         // same sample as its full name can still be aligned onto it.
-        let aligning = system_one
-            .is_some_and(|s1| s1.is_on(crate::model::SystemOneFeature::EntityAlignment));
+        let aligning =
+            system_one.is_some_and(|s1| s1.is_on(crate::model::SystemOneFeature::EntityAlignment));
         let alignment = if aligning {
             let roster = characters::load(ws);
             let candidates = characters::alignment_candidates(&roster, &character);

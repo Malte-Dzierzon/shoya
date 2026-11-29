@@ -447,6 +447,7 @@ pub fn reviewer_schema() -> serde_json::Value {
             "status": { "type": "string", "enum": ["approve", "reject"] },
             "feedback": {
                 "type": "array",
+                "maxItems": 2,
                 "items": { "type": "string" }
             }
         }

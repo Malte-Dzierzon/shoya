@@ -30,6 +30,7 @@ pub enum SField {
     RefineEffort,
     OpenRouterKey,
     TokenrouterKey,
+    OpenCodeGoKey,
     GoogleKey,
     CloudflareAccount,
     CloudflareToken,
@@ -103,10 +104,7 @@ impl Group {
 
     /// The first row of this group, if it has any. Account is actions only.
     pub fn first_field(self) -> Option<u8> {
-        ORDER
-            .iter()
-            .position(|d| d.group == self)
-            .map(|i| i as u8)
+        ORDER.iter().position(|d| d.group == self).map(|i| i as u8)
     }
 
     pub fn of_field(field: u8) -> Group {
@@ -119,7 +117,11 @@ impl Group {
     pub fn cycled(self, forward: bool) -> Group {
         let i = Group::ALL.iter().position(|g| *g == self).unwrap_or(0);
         let n = Group::ALL.len();
-        Group::ALL[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+        Group::ALL[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }]
     }
 }
 
@@ -168,102 +170,331 @@ const fn def(
 /// Every setting, in the order it appears on screen.
 pub const ORDER: &[Def] = &[
     // --- Agents: each of the four picks its own provider, model and effort.
-    def(SField::OrchProvider, "Orchestrator provider", Group::Agents, Kind::Select,
-        "Who serves the metadata turn that records new characters and terms."),
-    def(SField::OrchModel, "Orchestrator model", Group::Agents, Kind::Text,
-        "Model id for the metadata turn. It calls tools, so it needs tool support."),
-    def(SField::OrchEffort, "Orchestrator effort", Group::Agents, Kind::Select,
-        "Reasoning effort, sent as the request's reasoning parameter."),
-    def(SField::TransProvider, "Translator provider", Group::Agents, Kind::Select,
-        "Who drafts each chunk. This is where most of the run's tokens go."),
-    def(SField::TransModel, "Translator model", Group::Agents, Kind::Text,
-        "Model id for drafting. Prose quality here sets the ceiling for the run."),
-    def(SField::TransEffort, "Translator effort", Group::Agents, Kind::Select,
-        "Higher effort costs more per chunk; the Reviewer can often make up for less."),
-    def(SField::ReviewProvider, "Reviewer provider", Group::Agents, Kind::Select,
-        "Who checks each draft and writes the feedback a retry gets."),
-    def(SField::ReviewModel, "Reviewer model", Group::Agents, Kind::Text,
-        "Model id for review. Also used for the coherence sweep."),
-    def(SField::ReviewEffort, "Reviewer effort", Group::Agents, Kind::Select,
-        "Reasoning effort for review."),
-    def(SField::RefineProvider, "Refine provider", Group::Agents, Kind::Select,
-        "Who answers on the Refine tab."),
-    def(SField::RefineModel, "Refine model", Group::Agents, Kind::Text,
-        "Model id for the Refine chat agent."),
-    def(SField::RefineEffort, "Refine effort", Group::Agents, Kind::Select,
-        "Reasoning effort for Refine."),
-
+    def(
+        SField::OrchProvider,
+        "Orchestrator provider",
+        Group::Agents,
+        Kind::Select,
+        "Who serves the metadata turn that records new characters and terms.",
+    ),
+    def(
+        SField::OrchModel,
+        "Orchestrator model",
+        Group::Agents,
+        Kind::Text,
+        "Model id for the metadata turn. It calls tools, so it needs tool support.",
+    ),
+    def(
+        SField::OrchEffort,
+        "Orchestrator effort",
+        Group::Agents,
+        Kind::Select,
+        "Reasoning effort, sent as the request's reasoning parameter.",
+    ),
+    def(
+        SField::TransProvider,
+        "Translator provider",
+        Group::Agents,
+        Kind::Select,
+        "Who drafts each chunk. This is where most of the run's tokens go.",
+    ),
+    def(
+        SField::TransModel,
+        "Translator model",
+        Group::Agents,
+        Kind::Text,
+        "Model id for drafting. Prose quality here sets the ceiling for the run.",
+    ),
+    def(
+        SField::TransEffort,
+        "Translator effort",
+        Group::Agents,
+        Kind::Select,
+        "Higher effort costs more per chunk; the Reviewer can often make up for less.",
+    ),
+    def(
+        SField::ReviewProvider,
+        "Reviewer provider",
+        Group::Agents,
+        Kind::Select,
+        "Who checks each draft and writes the feedback a retry gets.",
+    ),
+    def(
+        SField::ReviewModel,
+        "Reviewer model",
+        Group::Agents,
+        Kind::Text,
+        "Model id for review. Also used for the coherence sweep.",
+    ),
+    def(
+        SField::ReviewEffort,
+        "Reviewer effort",
+        Group::Agents,
+        Kind::Select,
+        "Reasoning effort for review.",
+    ),
+    def(
+        SField::RefineProvider,
+        "Refine provider",
+        Group::Agents,
+        Kind::Select,
+        "Who answers on the Refine tab.",
+    ),
+    def(
+        SField::RefineModel,
+        "Refine model",
+        Group::Agents,
+        Kind::Text,
+        "Model id for the Refine chat agent.",
+    ),
+    def(
+        SField::RefineEffort,
+        "Refine effort",
+        Group::Agents,
+        Kind::Select,
+        "Reasoning effort for Refine.",
+    ),
     // --- Providers: keys. Any set by the environment win and show read-only.
-    def(SField::OpenRouterKey, "OpenRouter key", Group::Providers, Kind::Secret,
-        "HONYA_API_KEY or OPENROUTER_API_KEY override this."),
-    def(SField::TokenrouterKey, "Tokenrouter key", Group::Providers, Kind::Secret,
-        "Same wire format as OpenRouter, different base URL and key."),
-    def(SField::GoogleKey, "Google key", Group::Providers, Kind::Secret,
-        "For Gemini models served directly rather than through a router."),
-    def(SField::CloudflareAccount, "Cloudflare account", Group::Providers, Kind::Text,
-        "Account id for Workers AI."),
-    def(SField::CloudflareToken, "Cloudflare token", Group::Providers, Kind::Secret,
-        "API token for Workers AI."),
-
+    def(
+        SField::OpenRouterKey,
+        "OpenRouter key",
+        Group::Providers,
+        Kind::Secret,
+        "HONYA_API_KEY or OPENROUTER_API_KEY override this.",
+    ),
+    def(
+        SField::TokenrouterKey,
+        "Tokenrouter key",
+        Group::Providers,
+        Kind::Secret,
+        "Same wire format as OpenRouter, different base URL and key.",
+    ),
+    def(
+        SField::OpenCodeGoKey,
+        "OpenCodeGo key",
+        Group::Providers,
+        Kind::Secret,
+        "HONYA_OPENCODE_API_KEY or OPENCODE_API_KEY override this.",
+    ),
+    def(
+        SField::GoogleKey,
+        "Google key",
+        Group::Providers,
+        Kind::Secret,
+        "For Gemini models served directly rather than through a router.",
+    ),
+    def(
+        SField::CloudflareAccount,
+        "Cloudflare account",
+        Group::Providers,
+        Kind::Text,
+        "Account id for Workers AI.",
+    ),
+    def(
+        SField::CloudflareToken,
+        "Cloudflare token",
+        Group::Providers,
+        Kind::Secret,
+        "API token for Workers AI.",
+    ),
     // --- Pipeline: how a run is shaped.
-    def(SField::PreferredLanguageField, "Preferred language", Group::Pipeline, Kind::Select,
-        "Seeds the first choice in the new-project wizard. Each project then owns its own."),
-    def(SField::MaxAttempts, "Retry attempts", Group::Pipeline, Kind::Number { min: 1, max: 9 },
-        "How many times a chunk is redrafted before it is flagged for review."),
-    def(SField::ContinuitySentences, "Continuity sentences", Group::Pipeline, Kind::Number { min: 0, max: 12 },
-        "How much of the previous chunk's translation the next one is shown."),
-    def(SField::LoopStall, "Loop watchdog (s)", Group::Pipeline, Kind::Number { min: 0, max: 3600 },
-        "Seconds of silence before a stuck chunk is retried. Zero disables it."),
-    def(SField::Retranslates, "Loop re-translates", Group::Pipeline, Kind::Number { min: 0, max: 9 },
-        "How many times a whole chapter may be redrafted before giving up."),
-    def(SField::ServiceTierField, "Service tier", Group::Pipeline, Kind::Select,
-        "Provider queue to request. Flex trades latency for cost."),
-    def(SField::RetryAttempts, "HTTP retry attempts", Group::Pipeline, Kind::Number { min: 1, max: 10 },
-        "Sends per call after a timeout, a dropped connection or a 5xx. 1 never retries; a rate limit gets a deeper budget."),
-    def(SField::RetryCooldown, "Retry cooldown (s)", Group::Pipeline, Kind::Number { min: 1, max: 120 },
-        "The longest one backoff waits. Caps the provider's own Retry-After hint too, so a run cannot stall for minutes."),
-    def(SField::ParallelLookahead, "Parallel lookahead", Group::Pipeline, Kind::Toggle,
-        "Start the next chunk's draft while the current one is still in review."),
-    def(SField::ChunkTargetTokens, "Chunk target tokens", Group::Pipeline, Kind::Number { min: 200, max: 8000 },
-        "The size a chunk aims for. Larger chunks hold more context but retry more expensively."),
-    def(SField::ChunkHardCapTokens, "Chunk hard cap", Group::Pipeline, Kind::Number { min: 200, max: 16000 },
-        "A chunk is never allowed past this, whatever the target says."),
-    def(SField::PrepassExtract, "Prepass extract", Group::Pipeline, Kind::Toggle,
-        "Seed characters and glossary terms from the raw text before translating."),
-    def(SField::CoherenceCheck, "Coherence sweep", Group::Pipeline, Kind::Toggle,
-        "Re-read each finished chapter end to end and flag drift."),
-
+    def(
+        SField::PreferredLanguageField,
+        "Preferred language",
+        Group::Pipeline,
+        Kind::Select,
+        "Seeds the first choice in the new-project wizard. Each project then owns its own.",
+    ),
+    def(
+        SField::MaxAttempts,
+        "Retry attempts",
+        Group::Pipeline,
+        Kind::Number { min: 1, max: 9 },
+        "How many times a chunk is redrafted before it is flagged for review (default 2).",
+    ),
+    def(
+        SField::ContinuitySentences,
+        "Continuity sentences",
+        Group::Pipeline,
+        Kind::Number { min: 0, max: 12 },
+        "How much of the previous chunk's translation the next one is shown.",
+    ),
+    def(
+        SField::LoopStall,
+        "Loop watchdog (s)",
+        Group::Pipeline,
+        Kind::Number { min: 0, max: 3600 },
+        "Seconds of silence before a stuck chunk is retried. Zero disables it.",
+    ),
+    def(
+        SField::Retranslates,
+        "Loop re-translates",
+        Group::Pipeline,
+        Kind::Number { min: 0, max: 9 },
+        "How many times a whole chapter may be redrafted before giving up.",
+    ),
+    def(
+        SField::ServiceTierField,
+        "Service tier",
+        Group::Pipeline,
+        Kind::Select,
+        "Provider queue to request. Flex trades latency for cost.",
+    ),
+    def(
+        SField::RetryAttempts,
+        "HTTP retry attempts",
+        Group::Pipeline,
+        Kind::Number { min: 1, max: 10 },
+        "Sends per call after a timeout, a dropped connection or a 5xx. 1 never retries; a rate limit gets a deeper budget (default 3).",
+    ),
+    def(
+        SField::RetryCooldown,
+        "Retry cooldown (s)",
+        Group::Pipeline,
+        Kind::Number { min: 1, max: 120 },
+        "The longest one backoff waits. Caps the provider's own Retry-After hint too, so a run cannot stall for minutes.",
+    ),
+    def(
+        SField::ParallelLookahead,
+        "Parallel lookahead",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Start the next chunk's draft while the current one is still in review.",
+    ),
+    def(
+        SField::ChunkTargetTokens,
+        "Chunk target tokens",
+        Group::Pipeline,
+        Kind::Number {
+            min: 200,
+            max: 8000,
+        },
+        "The size a chunk aims for. Larger chunks hold more context but retry more expensively.",
+    ),
+    def(
+        SField::ChunkHardCapTokens,
+        "Chunk hard cap",
+        Group::Pipeline,
+        Kind::Number {
+            min: 200,
+            max: 16000,
+        },
+        "A chunk is never allowed past this, whatever the target says.",
+    ),
+    def(
+        SField::PrepassExtract,
+        "Prepass extract",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Seed characters and glossary terms from the raw text before translating.",
+    ),
+    def(
+        SField::CoherenceCheck,
+        "Coherence sweep",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Re-read each finished chapter end to end and flag drift.",
+    ),
     // --- System One: one master switch, one transport, a toggle per judgement.
-    def(SField::SystemOneEnabled, "System One (Jev)", Group::Pipeline, Kind::Toggle,
-        "Master switch. Off restores the deterministic path everywhere at once."),
-    def(SField::GateMode, "Review gate", Group::Pipeline, Kind::Select,
-        "Off · advisory · standalone. The gate can only save a reviewer call, never block a chunk."),
-    def(SField::GateProvider, "Judgement provider", Group::Pipeline, Kind::Select,
-        "OpenRouter's decisions endpoint, or TypeSafe directly."),
-    def(SField::GateModel, "Judgement model", Group::Pipeline, Kind::Text,
-        "Decisions model id: typesafe/jev-1.13 via OpenRouter, jev-latest via TypeSafe."),
-    def(SField::GateKey, "TypeSafe key", Group::Pipeline, Kind::Secret,
-        "Only needed when talking to TypeSafe directly."),
-    def(SField::GateConfidence, "Min confidence", Group::Pipeline, Kind::Number { min: 50, max: 99 },
-        "Below this, a judgement defers to the deterministic answer."),
-    def(SField::FeatAudit, "· audit checks", Group::Pipeline, Kind::Toggle,
-        "Decide the audit's three judgement calls instead of matching word lists."),
-    def(SField::FeatContinuity, "· continuity echo", Group::Pipeline, Kind::Toggle,
-        "Catch reworded echoes of the previous chunk, not just verbatim ones."),
-    def(SField::FeatEntityAlignment, "· character alignment", Group::Pipeline, Kind::Toggle,
-        "Connect a character's names, titles and nicknames by judgement rather than by spelling."),
-    def(SField::FeatSegmentation, "· spine classification", Group::Pipeline, Kind::Toggle,
-        "Ask what each EPUB page is instead of matching per-publisher constants."),
-    def(SField::FeatReferenceScope, "· reference scope", Group::Pipeline, Kind::Toggle,
-        "Add what the substring test missed from a chunk's reference bundle."),
-
+    def(
+        SField::SystemOneEnabled,
+        "System One (Jev)",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Master switch. Off restores the deterministic path everywhere at once.",
+    ),
+    def(
+        SField::GateMode,
+        "Review gate",
+        Group::Pipeline,
+        Kind::Select,
+        "Off · advisory · standalone. The gate can only save a reviewer call, never block a chunk.",
+    ),
+    def(
+        SField::GateProvider,
+        "Judgement provider",
+        Group::Pipeline,
+        Kind::Select,
+        "OpenRouter's decisions endpoint, or TypeSafe directly.",
+    ),
+    def(
+        SField::GateModel,
+        "Judgement model",
+        Group::Pipeline,
+        Kind::Text,
+        "Decisions model id: typesafe/jev-1.13 via OpenRouter, jev-latest via TypeSafe.",
+    ),
+    def(
+        SField::GateKey,
+        "TypeSafe key",
+        Group::Pipeline,
+        Kind::Secret,
+        "Only needed when talking to TypeSafe directly.",
+    ),
+    def(
+        SField::GateConfidence,
+        "Min confidence",
+        Group::Pipeline,
+        Kind::Number { min: 50, max: 99 },
+        "Below this, a judgement defers to the deterministic answer.",
+    ),
+    def(
+        SField::FeatAudit,
+        "· audit checks",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Decide the audit's three judgement calls instead of matching word lists.",
+    ),
+    def(
+        SField::FeatContinuity,
+        "· continuity echo",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Catch reworded echoes of the previous chunk, not just verbatim ones.",
+    ),
+    def(
+        SField::FeatEntityAlignment,
+        "· character alignment",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Connect a character's names, titles and nicknames by judgement rather than by spelling.",
+    ),
+    def(
+        SField::FeatSegmentation,
+        "· spine classification",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Ask what each EPUB page is instead of matching per-publisher constants.",
+    ),
+    def(
+        SField::FeatReferenceScope,
+        "· reference scope",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Add what the substring test missed from a chunk's reference bundle.",
+    ),
     // --- Appearance.
-    def(SField::Theme, "Theme", Group::Appearance, Kind::Select,
-        "Recolours as you cycle. Esc puts the saved one back."),
-    def(SField::UpdateModeField, "Auto-update", Group::Appearance, Kind::Select,
-        "Whether a new release is fetched and staged automatically."),
-    def(SField::ReleaseChannelField, "Update channel", Group::Appearance, Kind::Select,
-        "Stable, or pre-release builds."),
+    def(
+        SField::Theme,
+        "Theme",
+        Group::Appearance,
+        Kind::Select,
+        "Recolours as you cycle. Esc puts the saved one back.",
+    ),
+    def(
+        SField::UpdateModeField,
+        "Auto-update",
+        Group::Appearance,
+        Kind::Select,
+        "Whether a new release is fetched and staged automatically.",
+    ),
+    def(
+        SField::ReleaseChannelField,
+        "Update channel",
+        Group::Appearance,
+        Kind::Select,
+        "Stable, or pre-release builds.",
+    ),
 ];
 
 /// Number of focusable rows.
@@ -309,7 +540,10 @@ impl SField {
     }
 
     pub fn is_numeric(self) -> bool {
-        matches!(at(index_of(self)).map(|d| d.kind), Some(Kind::Number { .. }))
+        matches!(
+            at(index_of(self)).map(|d| d.kind),
+            Some(Kind::Number { .. })
+        )
     }
 
     pub fn is_secret(self) -> bool {
@@ -329,7 +563,12 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), total, "a setting is declared twice");
         for (i, d) in ORDER.iter().enumerate() {
-            assert_eq!(index_of(d.field), i as u8, "{:?} is not at its own index", d.field);
+            assert_eq!(
+                index_of(d.field),
+                i as u8,
+                "{:?} is not at its own index",
+                d.field
+            );
         }
     }
 

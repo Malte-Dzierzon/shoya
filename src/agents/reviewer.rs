@@ -1,11 +1,12 @@
 //! Run the Reviewer agent (English, json_schema `review_result`) for one chunk:
 //! diff Japanese source against target-language output for a verdict and feedback.
 
-use crate::agents::prompts::{build_reviewer_user_for_language, reviewer_system};
+use crate::agents::prompts::with_style_block;
+use crate::agents::prompts::{build_reviewer_user_for_source, reviewer_system_for_source};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, reviewer_schema};
 use crate::llm::{ChatRequest, Message, Usage};
-use crate::model::{AgentModel, ReviewerOut, TargetLanguage};
+use crate::model::{AgentModel, ReviewerOut, SourceLanguage, TargetLanguage};
 
 /// Review one translated chunk against its source. `reference_ctx` matches the
 /// Translator context so glossary/pronoun/style checks are enforceable.
@@ -14,6 +15,8 @@ pub async fn review_chunk(
     client: &dyn LlmClient,
     model: &AgentModel,
     target_language: TargetLanguage,
+    source_language: SourceLanguage,
+    style_md: &str,
     source_jp: &str,
     translated: &str,
     reference_ctx: &str,
@@ -22,8 +25,9 @@ pub async fn review_chunk(
     previous_translation: &[String],
     attempt: u32,
 ) -> Result<(ReviewerOut, Usage)> {
-    let user = build_reviewer_user_for_language(
+    let user = build_reviewer_user_for_source(
         target_language,
+        source_language,
         source_jp,
         translated,
         reference_ctx,
@@ -33,7 +37,10 @@ pub async fn review_chunk(
     );
 
     let mut messages = vec![
-        Message::system(reviewer_system(target_language)),
+        Message::system(with_style_block(
+            &reviewer_system_for_source(target_language, source_language),
+            style_md,
+        )),
         Message::user(user),
     ];
     if attempt > 1 {
@@ -42,8 +49,8 @@ pub async fn review_chunk(
              fields or set status=\"reject\" without any correction in feedback. Respond with \
              ONLY a JSON object of the exact form \
              {\"status\":\"approve\"|\"reject\",\"feedback\":[...]} and nothing else. \
-             feedback MUST contain at least one concise correction when status is \"reject\", \
-             and MUST be empty when status is \"approve\".",
+             feedback MUST be exactly [\"PASS\"] when status is \"approve\", and at \
+             most two short bullets naming the blocking defects when \"reject\".",
         ));
     }
 
@@ -55,5 +62,15 @@ pub async fn review_chunk(
         ..ChatRequest::default()
     };
 
-    chat_structured::<ReviewerOut>(client, req, "review_result", reviewer_schema(), 0).await
+    let (mut out, usage) =
+        chat_structured::<ReviewerOut>(client, req, "review_result", reviewer_schema(), 0).await?;
+    // Slim verdict: approve means exactly PASS, a rejection carries at most
+    // two short bullets. Normalize here so pipeline parsing (Vec<String>)
+    // never breaks on a chatty model.
+    if out.approved() {
+        out.feedback = vec!["PASS".to_string()];
+    } else {
+        out.feedback.truncate(2);
+    }
+    Ok((out, usage))
 }

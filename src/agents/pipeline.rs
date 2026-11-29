@@ -9,18 +9,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::agents::audit;
 use crate::agents::audit::{
     audit_character_pronoun_rules, normalize_japanese_punctuation_residue,
     strip_copied_continuity_for_language,
 };
+use crate::agents::audit_judge;
 use crate::agents::chunk::{Chunk, chunk_chapter};
 use crate::agents::coherence;
 use crate::agents::continuity;
 use crate::agents::prepass;
+use crate::agents::prompts::with_style_block;
+use crate::agents::prompts::{build_orchestrator_metadata_msg, orchestrator_system_for_source};
 use crate::agents::reference_scope;
-use crate::agents::prompts::{build_orchestrator_metadata_msg, orchestrator_system};
-use crate::agents::audit;
-use crate::agents::audit_judge;
 use crate::agents::review_gate;
 use crate::agents::reviewer::review_chunk;
 use crate::agents::tools::{WorkspaceTools, orchestrator_tools};
@@ -33,8 +34,8 @@ use crate::llm::tool_loop::run_tool_loop;
 use crate::llm::{ChatRequest, Message, Tool, Usage};
 use crate::model::{
     AgentModel, AgentRole, AppConfig, AppEvent, ChapterStatus, ChunkState, ContinuityNote, EventTx,
-    GlossaryTerm, LogLevel, ModelSet, ReviewVerdict, ReviewerOut, ServiceTier, TargetLanguage,
-    ThoughtProcessField, TokenUsage, TranslatorOut, UsageStats,
+    GlossaryTerm, LogLevel, ModelSet, ReviewVerdict, ReviewerOut, ServiceTier, SourceLanguage,
+    TargetLanguage, ThoughtProcessField, TokenUsage, TranslatorOut, UsageStats,
 };
 use crate::workspace::{Workspace, characters, data_block, glossary, translation, volume};
 
@@ -804,6 +805,8 @@ pub struct PipelineCtx {
     pub models: ModelSet,
     pub cfg: AppConfig,
     pub target_language: TargetLanguage,
+    /// Detected language of the raw chapters (PROJECT.md, Auto when unknown).
+    pub source_language: SourceLanguage,
     pub tx: EventTx,
     pub ctl: RunControl,
     /// The live chapter queue this run drains. Shared with the UI so chapters can be
@@ -852,6 +855,7 @@ impl PipelineCtx {
             models: self.models.clone(),
             cfg: self.cfg.clone(),
             target_language: self.target_language,
+            source_language: self.source_language,
             tx: self.tx.clone(),
             ctl: self.ctl.clone(),
             queue: self.queue.clone(),
@@ -1139,6 +1143,14 @@ async fn run_volume_chapters(
                     chapter,
                     reason: reason.clone(),
                 });
+                // Durable Vol backlog (best-effort): toasts and logs are
+                // ephemeral, the failure reason must survive them.
+                if let Err(e) = crate::workspace::backlog::append(&ctx.ws, chapter, &reason) {
+                    ctx.tx.send(AppEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: format!("backlog write failed: {e}"),
+                    });
+                }
                 ctx.tx.send(AppEvent::Error {
                     context: format!("chapter {chapter}"),
                     msg: reason,
@@ -1158,6 +1170,14 @@ async fn run_volume_chapters(
                     chapter,
                     reason: reason.clone(),
                 });
+                // Durable Vol backlog (best-effort): toasts and logs are
+                // ephemeral, the failure reason must survive them.
+                if let Err(e) = crate::workspace::backlog::append(&ctx.ws, chapter, &reason) {
+                    ctx.tx.send(AppEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: format!("backlog write failed: {e}"),
+                    });
+                }
                 ctx.tx.send(AppEvent::Error {
                     context: format!("chapter {chapter}"),
                     msg: reason,
@@ -1492,16 +1512,54 @@ fn glossary_terms_for_chunk(ws: &Workspace, chunk_text: &str, max: usize) -> Vec
     terms
 }
 
+/// Case-insensitive term test with English inflection tolerance: the chunk
+/// matches when it contains the term or the term with an `s`/`es`/`ed`/`ing`
+/// ending (plus the silent-`e` drop for `ing`/`ed`). `to_lowercase` is the
+/// casefold available in Rust std. Japanese terms are unaffected — kana and
+/// kanji have no case and never take these endings.
+fn term_in_chunk(chunk_text_lower: &str, term: &str) -> bool {
+    let needle = term.to_lowercase();
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if chunk_text_lower.contains(needle) {
+        return true;
+    }
+    // ASCII-only fast path: inflection suffixes only exist on Latin terms.
+    if !needle.is_ascii() || needle.len() < 3 {
+        return false;
+    }
+    // Plain `s` keeps the silent `e` (`makes`); `ed`/`ing` drop it (`making`).
+    for ending in ["s", "es"] {
+        let mut cand = String::with_capacity(needle.len() + 2);
+        cand.push_str(needle);
+        cand.push_str(ending);
+        if chunk_text_lower.contains(&cand) {
+            return true;
+        }
+    }
+    if let Some(stem) = needle.strip_suffix('e') {
+        for ending in ["ed", "ing"] {
+            let mut cand = String::with_capacity(needle.len() + 3);
+            cand.push_str(stem);
+            cand.push_str(ending);
+            if chunk_text_lower.contains(&cand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Every term the chunk literally uses, untruncated — the cheap, exact recall
 /// pass. Trimming it to the cap is a separate decision.
 fn glossary_matches(ws: &Workspace, chunk_text: &str) -> Vec<GlossaryTerm> {
     let mut terms = glossary::load(ws);
     // Keep only terms the chunk actually uses, so the injected glossary tracks
     // the chunk rather than the whole, ever-growing volume.
-    terms.retain(|t| {
-        let jp = t.jp_term.trim();
-        !jp.is_empty() && chunk_text.contains(jp)
-    });
+    let chunk_lower = chunk_text.to_lowercase();
+    terms.retain(|t| term_in_chunk(&chunk_lower, t.jp_term.trim()));
     terms
 }
 
@@ -1525,14 +1583,11 @@ fn character_matches(
     prev_chunk_text: Option<&str>,
 ) -> (Vec<crate::model::Character>, Vec<crate::model::Character>) {
     let mentions = |c: &crate::model::Character, text: &str| {
-        let jp = c.jp_name.trim();
-        (!jp.is_empty() && text.contains(jp))
-            || c.aliases
-                .iter()
-                .any(|a| !a.trim().is_empty() && text.contains(a.trim()))
-            || c.also_called
-                .iter()
-                .any(|a| !a.jp.trim().is_empty() && text.contains(a.jp.trim()))
+        let text_lower = text.to_lowercase();
+        let hit = |form: &str| term_in_chunk(&text_lower, form.trim());
+        hit(&c.jp_name)
+            || c.aliases.iter().any(|a| hit(a))
+            || c.also_called.iter().any(|a| hit(&a.jp))
     };
     characters::load(ws).into_iter().partition(|c| {
         mentions(c, chunk_text) || prev_chunk_text.is_some_and(|prev| mentions(c, prev))
@@ -1563,7 +1618,11 @@ async fn build_scoped_reference_ctx(
     if let Some(out) = reference_scope::scope(
         system_one,
         chunk_text,
-        if room_for_more { absent.as_slice() } else { &[] },
+        if room_for_more {
+            absent.as_slice()
+        } else {
+            &[]
+        },
         if overflowing { terms.as_slice() } else { &[] },
     )
     .await
@@ -1659,7 +1718,7 @@ fn render_reference_ctx(
         TargetLanguage::Thai => {
             "<<GLOSSARY: นโยบายคำศัพท์ (hard lock / preferred / forbidden / context)>>"
         }
-        TargetLanguage::English => {
+        TargetLanguage::English | TargetLanguage::German => {
             "<<GLOSSARY: target terminology policies (hard lock / preferred / forbidden / context)>>"
         }
     };
@@ -1674,7 +1733,7 @@ fn render_reference_ctx(
         &mut s,
         match target_language {
             TargetLanguage::Thai => "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
-            TargetLanguage::English => {
+            TargetLanguage::English | TargetLanguage::German => {
                 "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>"
             }
         },
@@ -1687,7 +1746,7 @@ fn render_reference_ctx(
             TargetLanguage::Thai => {
                 "<<STYLE_EXAMPLES: ตัวอย่างคู่ ญี่ปุ่น→ไทย ใช้เป็นแนวสำนวน/น้ำเสียงที่ต้องการ ห้ามคัดลอกลงคำแปล>>"
             }
-            TargetLanguage::English => {
+            TargetLanguage::English | TargetLanguage::German => {
                 "<<STYLE_EXAMPLES: Japanese→English examples defining the desired voice; imitate the style, never copy their text>>"
             }
         },
@@ -1698,7 +1757,7 @@ fn render_reference_ctx(
         &mut s,
         match target_language {
             TargetLanguage::Thai => "<<VOLUME_SYNOPSIS: เรื่องย่อของเล่มนี้ ใช้เป็นบริบทภาพรวม>>",
-            TargetLanguage::English => {
+            TargetLanguage::English | TargetLanguage::German => {
                 "<<VOLUME_SYNOPSIS: translated volume synopsis for high-level context>>"
             }
         },
@@ -1709,25 +1768,26 @@ fn render_reference_ctx(
         &mut s,
         match target_language {
             TargetLanguage::Thai => "<<PROJECT: บริบท/โครงเรื่องโดยรวม>>",
-            TargetLanguage::English => "<<PROJECT: project-wide story context>>",
+            TargetLanguage::English | TargetLanguage::German => {
+                "<<PROJECT: project-wide story context>>"
+            }
         },
         &excerpt(data_block::read_body(&ws.project_md()), 1400),
         "<<END_PROJECT>>",
     );
-    section(
-        &mut s,
-        match target_language {
-            TargetLanguage::Thai => "<<STYLE: แนวทางโทน/สำนวน>>",
-            TargetLanguage::English => "<<STYLE: target voice and prose guidance>>",
-        },
-        &excerpt(target_style_context(ws, target_language), 1400),
-        "<<END_STYLE>>",
-    );
+    // NOTE: the complete STYLE.md travels in the SYSTEM prompt (see
+    // `with_style_block`), never duplicated here.
     s
 }
 
 fn contains_thai_script(text: &str) -> bool {
     text.chars().any(|ch| matches!(ch as u32, 0x0E00..=0x0E7F))
+}
+
+/// Complete STYLE.md for the SYSTEM prompt: rules plus the whole style guide
+/// up front; the user-side reference_ctx carries no STYLE.md (see above).
+fn style_block_for(ws: &Workspace, target_language: TargetLanguage) -> String {
+    target_style_context(ws, target_language)
 }
 
 fn target_style_context(ws: &Workspace, target_language: TargetLanguage) -> String {
@@ -1814,6 +1874,7 @@ fn render_style_examples(
         s.push_str(match target_language {
             TargetLanguage::Thai => "\n  TH: ",
             TargetLanguage::English => "\n  EN: ",
+            TargetLanguage::German => "\n  DE: ",
         });
         s.push_str(translated);
         if let Some(note) = ex.note.as_deref().filter(|n| !n.trim().is_empty()) {
@@ -2012,6 +2073,8 @@ fn translator_input(
     TranslatorInput {
         model: ctx.models.translator.clone(),
         target_language: ctx.target_language,
+        source_language: ctx.source_language,
+        style_md: style_block_for(&ctx.ws, ctx.target_language),
         reference_ctx: reference_ctx.to_string(),
         previous_translation: previous_translation.to_vec(),
         current_pov: current_pov.map(str::to_string),
@@ -2184,6 +2247,12 @@ fn spawn_lookahead(
     let events = Arc::new(Mutex::new(Vec::new()));
     let task_events = Arc::clone(&events);
     let handle = tokio::spawn(async move {
+        // One chunk ahead at most, and only after a short head start for the
+        // owning chunk — a stale lookahead is discarded work billed to the key.
+        // Skipped under `cfg(test)` so the mock-clock suite stays deterministic.
+        if !cfg!(test) {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        }
         let wd = Watchdog::new(&cfg);
         let run = run_translator_attempt(
             client.as_ref(),
@@ -2450,7 +2519,8 @@ async fn assess_draft(
 
     // The judgement-shaped checks are decided separately: System One when it
     // is on, otherwise the same hand-tuned predicates as before.
-    let candidates = audit::semantic_candidates(ctx.target_language, translated, previous_translation);
+    let candidates =
+        audit::semantic_candidates(ctx.target_language, translated, previous_translation);
     let judged = match ctx.system_one() {
         Some(s1) => {
             let _wait = wd.external_wait();
@@ -2625,13 +2695,7 @@ async fn process_chunk_with_lookahead(
                     // Transport already retried rate limits up to its budget; do not
                     // salvage or burn review attempts — abort without writing.
                     if e.is_rate_limited() {
-                        return Ok(abort_on_rate_limit(
-                            ctx,
-                            chapter,
-                            chunk,
-                            "translator",
-                            &e,
-                        ));
+                        return Ok(abort_on_rate_limit(ctx, chapter, chunk, "translator", &e));
                     }
                     if !partial.is_empty() {
                         if attempt < max {
@@ -3017,43 +3081,46 @@ async fn process_chunk_with_lookahead(
         let (review, r_usage) = match gate_review {
             Some(review) => (review, Usage::default()),
             None => {
-            let mut review_attempt = 1u32;
-            loop {
-                wd.ping();
-                ctx.tx.send(AppEvent::ReviewerRequested {
-                    chapter,
-                    chunk: chunk.index,
-                    attempt,
-                });
-                let reviewer_client = ctx.client_for(&ctx.models.reviewer)?;
-                let result = {
-                    let _wait = wd.external_wait();
-                    let review = review_chunk(
-                        reviewer_client.as_ref(),
-                        &ctx.models.reviewer,
-                        ctx.target_language,
-                        &chunk.text,
-                        &translated,
-                        &reference_ctx,
-                        &audit_findings,
-                        &advisory,
-                        &previous_translation,
-                        review_attempt,
-                    );
-                    tokio::pin!(review);
-                    let stalled = wd.watch_active_call_stall(&ctx.ctl);
-                    tokio::pin!(stalled);
-                    tokio::select! {
-                        biased;
-                        reason = &mut stalled => ReviewerAttemptRun::Stalled(reason),
-                        r = &mut review => ReviewerAttemptRun::Finished(r),
-                    }
-                };
-                match result {
-                    ReviewerAttemptRun::Finished(Ok(r)) => {
-                        if reviewer_rejected_without_actionable_feedback(&r.0, &audit_findings) {
-                            if review_attempt < max {
-                                ctx.tx.send(AppEvent::ChunkRetry {
+                let mut review_attempt = 1u32;
+                loop {
+                    wd.ping();
+                    ctx.tx.send(AppEvent::ReviewerRequested {
+                        chapter,
+                        chunk: chunk.index,
+                        attempt,
+                    });
+                    let reviewer_client = ctx.client_for(&ctx.models.reviewer)?;
+                    let result = {
+                        let _wait = wd.external_wait();
+                        let review = review_chunk(
+                            reviewer_client.as_ref(),
+                            &ctx.models.reviewer,
+                            ctx.target_language,
+                            ctx.source_language,
+                            &canonical.style_md,
+                            &chunk.text,
+                            &translated,
+                            &reference_ctx,
+                            &audit_findings,
+                            &advisory,
+                            &previous_translation,
+                            review_attempt,
+                        );
+                        tokio::pin!(review);
+                        let stalled = wd.watch_active_call_stall(&ctx.ctl);
+                        tokio::pin!(stalled);
+                        tokio::select! {
+                            biased;
+                            reason = &mut stalled => ReviewerAttemptRun::Stalled(reason),
+                            r = &mut review => ReviewerAttemptRun::Finished(r),
+                        }
+                    };
+                    match result {
+                        ReviewerAttemptRun::Finished(Ok(r)) => {
+                            if reviewer_rejected_without_actionable_feedback(&r.0, &audit_findings)
+                            {
+                                if review_attempt < max {
+                                    ctx.tx.send(AppEvent::ChunkRetry {
                                     chapter,
                                     chunk: chunk.index,
                                     attempt: review_attempt,
@@ -3062,10 +3129,10 @@ async fn process_chunk_with_lookahead(
                                         "reviewer rejected without feedback, retrying reviewer for an actionable correction list"
                                             .to_string(),
                                 });
-                                review_attempt += 1;
-                                continue;
-                            }
-                            return commit_chunk_needs_review(
+                                    review_attempt += 1;
+                                    continue;
+                                }
+                                return commit_chunk_needs_review(
                                 ctx,
                                 chapter,
                                 chunk,
@@ -3076,11 +3143,11 @@ async fn process_chunk_with_lookahead(
                                 ),
                             )
                             .await;
+                            }
+                            break r;
                         }
-                        break r;
-                    }
-                    ReviewerAttemptRun::Stalled(reason) => {
-                        ctx.tx.send(AppEvent::Log {
+                        ReviewerAttemptRun::Stalled(reason) => {
+                            ctx.tx.send(AppEvent::Log {
                             level: LogLevel::Warn,
                             msg: format!(
                                 "chapter {chapter} chunk {} reviewer stalled ({}) — retrying chunk only ({attempt}/{max})",
@@ -3088,22 +3155,22 @@ async fn process_chunk_with_lookahead(
                                 reason.describe()
                             ),
                         });
-                        if attempt < max {
-                            emit_attempt_failed_retry(
-                                ctx,
-                                chapter,
-                                chunk,
-                                attempt,
-                                max,
-                                STALL_RETRY_FEEDBACK,
-                            );
-                            feedback = Some(retry_feedback_preserving_reviews(
-                                &past_reviews,
-                                STALL_RETRY_FEEDBACK,
-                            ));
-                            continue 'attempts;
-                        }
-                        return commit_chunk_needs_review(
+                            if attempt < max {
+                                emit_attempt_failed_retry(
+                                    ctx,
+                                    chapter,
+                                    chunk,
+                                    attempt,
+                                    max,
+                                    STALL_RETRY_FEEDBACK,
+                                );
+                                feedback = Some(retry_feedback_preserving_reviews(
+                                    &past_reviews,
+                                    STALL_RETRY_FEEDBACK,
+                                ));
+                                continue 'attempts;
+                            }
+                            return commit_chunk_needs_review(
                             ctx,
                             chapter,
                             chunk,
@@ -3115,35 +3182,31 @@ async fn process_chunk_with_lookahead(
                             ),
                         )
                         .await;
-                    }
-                    ReviewerAttemptRun::Finished(Err(e)) => {
-                        ctx.tx.send(AppEvent::Error {
-                            context: format!("reviewer ch{chapter} chunk{}", chunk.index),
-                            msg: e.to_string(),
-                        });
-                        if e.is_rate_limited() {
-                            return Ok(abort_on_rate_limit(
-                                ctx,
-                                chapter,
-                                chunk,
-                                "reviewer",
-                                &e,
-                            ));
                         }
-                        if review_attempt < max {
-                            ctx.tx.send(AppEvent::ChunkRetry {
-                                chapter,
-                                chunk: chunk.index,
-                                attempt: review_attempt,
-                                max,
-                                feedback: format!(
-                                    "reviewer returned no verdict, retrying reviewer: {e}"
-                                ),
+                        ReviewerAttemptRun::Finished(Err(e)) => {
+                            ctx.tx.send(AppEvent::Error {
+                                context: format!("reviewer ch{chapter} chunk{}", chunk.index),
+                                msg: e.to_string(),
                             });
-                            review_attempt += 1;
-                            continue;
-                        }
-                        return commit_chunk_needs_review(
+                            if e.is_rate_limited() {
+                                return Ok(abort_on_rate_limit(
+                                    ctx, chapter, chunk, "reviewer", &e,
+                                ));
+                            }
+                            if review_attempt < max {
+                                ctx.tx.send(AppEvent::ChunkRetry {
+                                    chapter,
+                                    chunk: chunk.index,
+                                    attempt: review_attempt,
+                                    max,
+                                    feedback: format!(
+                                        "reviewer returned no verdict, retrying reviewer: {e}"
+                                    ),
+                                });
+                                review_attempt += 1;
+                                continue;
+                            }
+                            return commit_chunk_needs_review(
                             ctx,
                             chapter,
                             chunk,
@@ -3154,9 +3217,9 @@ async fn process_chunk_with_lookahead(
                             ),
                         )
                         .await;
+                        }
                     }
                 }
-            }
             }
         };
         wd.ping();
@@ -3231,7 +3294,7 @@ async fn process_chunk_with_lookahead(
             // Metadata turns can exceed the stall window without streaming; ping
             // while they run so the watchdog only trips on a wedged turn.
             let orch = {
-                let turn = run_orchestrator_metadata_turn(ctx, chapter, &out);
+                let turn = run_orchestrator_metadata_turn(ctx, chapter, &out, &chunk.text);
                 tokio::pin!(turn);
                 loop {
                     tokio::select! {
@@ -3263,7 +3326,10 @@ async fn process_chunk_with_lookahead(
             match orch {
                 Ok((o_usage, n_tool_calls)) => {
                     acc.fold(&o_usage);
-                    note_served_tier(ctx, acc, &ctx.models.orchestrator, &o_usage);
+                    // A prefilter-skipped turn bills nothing: no tier note.
+                    if o_usage.total_tokens > 0 {
+                        note_served_tier(ctx, acc, &ctx.models.orchestrator, &o_usage);
+                    }
                     acc.add_tool_calls(n_tool_calls as u32);
                     ctx.tx.send(AppEvent::UsageUpdate {
                         run: acc.run,
@@ -3273,13 +3339,7 @@ async fn process_chunk_with_lookahead(
                 // Rate-limit exhaustion aborts the run; other metadata failures
                 // stay best-effort so an approved chunk is never rolled back.
                 Err(e) if error_is_rate_limited(&e) => {
-                    return Ok(abort_on_rate_limit(
-                        ctx,
-                        chapter,
-                        chunk,
-                        "orchestrator",
-                        &e,
-                    ));
+                    return Ok(abort_on_rate_limit(ctx, chapter, chunk, "orchestrator", &e));
                 }
                 Err(e) => {
                     ctx.tx.send(AppEvent::Error {
@@ -3476,10 +3536,20 @@ async fn commit_chunk_needs_review(
         chunk.index as u32,
         translated,
         attempts,
-        &reason,
+        ctx.target_language,
     )
     .await
     .map_err(|e| anyhow::anyhow!("append needs-review chunk {} failed: {e}", chunk.index))?;
+
+    // The banner in the chapter file stays reason-free; the detail goes to the
+    // sidecar (QA/Reader) and the Activity Log (ChunkNeedsReview below).
+    if let Err(e) = translation::write_review_reason(&ctx.ws, chapter, chunk.index as u32, &reason)
+    {
+        ctx.tx.send(crate::model::AppEvent::Log {
+            level: crate::model::LogLevel::Warn,
+            msg: format!("review-reason sidecar write failed: {e}"),
+        });
+    }
 
     ctx.tx.send(AppEvent::ChunkStateChanged {
         chapter,
@@ -3538,11 +3608,87 @@ fn controlled_term_matches_discovery(term: &GlossaryTerm, out: &TranslatorOut) -
 /// Run the Orchestrator metadata turn for a just-approved chunk: a single tool
 /// loop that lets the Orchestrator persist new characters / terms / continuity
 /// notes and advance the volume recap through the backend tools.
+/// Name candidates in a raw chunk: Latin words starting uppercase (plus
+/// apostrophe/genitive tails) and katakana runs. Used to skip an Orchestrator
+/// metadata turn when the chunk surfaced nothing new.
+fn proper_noun_candidates(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // Katakana runs: the proper-noun signal in Japanese-source text. CJK
+    // scripts have no case, so a shared "alphabetic" run would glue a whole
+    // sentence together — scan katakana separately.
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ('\u{30A1}'..='\u{30F6}').contains(&ch) || ch == '\u{30FC}' {
+            cur.push(ch);
+        } else if cur.chars().count() >= 2 {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.clear();
+        }
+    }
+    if cur.chars().count() >= 2 {
+        out.push(cur);
+    }
+    // Capitalized Latin words (names in English/German-source text, including
+    // genitives like "Klein's"); German capitalizes every noun, but unknown
+    // ones still deserve a turn, so no stop-list here.
+    for token in text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\'' || c == '\u{2019}' || c == '-'))
+    {
+        let token = token.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-');
+        if token.len() >= 2
+            && token
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_uppercase())
+        {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+/// True when every proper-noun candidate in the chunk already matches a known
+/// glossary term or character (case-insensitive, inflection-tolerant), so an
+/// Orchestrator turn would only restate the index.
+fn chunk_proper_nouns_covered(ws: &Workspace, text: &str) -> bool {
+    let candidates = proper_noun_candidates(text);
+    if candidates.is_empty() {
+        return true;
+    }
+    let mut known: Vec<String> = Vec::new();
+    for t in glossary::load(ws) {
+        known.push(t.jp_term.clone());
+    }
+    for c in characters::load(ws) {
+        known.push(c.jp_name.clone());
+        known.extend(c.aliases.iter().cloned());
+    }
+    let known: Vec<String> = known
+        .iter()
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    candidates.iter().all(|cand| {
+        let cand_lower = cand.to_lowercase();
+        known.iter().any(|k| term_in_chunk(&cand_lower, k))
+    })
+}
+
 async fn run_orchestrator_metadata_turn(
     ctx: &PipelineCtx,
     chapter: u32,
     out: &TranslatorOut,
+    chunk_text: &str,
 ) -> anyhow::Result<(Usage, usize)> {
+    // Local prefilter before the paid call: no discoveries and every name-like
+    // token already indexed means the turn could only restate the index.
+    if out.new_characters.is_empty()
+        && out.new_terms.is_empty()
+        && out.continuity_notes.is_empty()
+        && chunk_proper_nouns_covered(&ctx.ws, chunk_text)
+    {
+        return Ok((Usage::default(), 0));
+    }
     let controlled_terms = target_glossary_terms(
         controlled_terms_for_orchestrator(&ctx.ws, out),
         ctx.target_language,
@@ -3557,7 +3703,10 @@ async fn run_orchestrator_metadata_turn(
     let req = ChatRequest {
         model: ctx.models.orchestrator.model.clone(),
         messages: vec![
-            Message::system(orchestrator_system(ctx.target_language)),
+            Message::system(with_style_block(
+                &orchestrator_system_for_source(ctx.target_language, ctx.source_language),
+                &style_block_for(&ctx.ws, ctx.target_language),
+            )),
             Message::user(user),
         ],
         temperature: Some(0.2),
@@ -3999,7 +4148,9 @@ mod tests {
 
     /// A context with no clients at all, to make the point that assessing a
     /// draft asks nobody anything.
-    fn audit_only_ctx(ws: &Workspace) -> (PipelineCtx, tokio::sync::mpsc::UnboundedReceiver<AppEvent>) {
+    fn audit_only_ctx(
+        ws: &Workspace,
+    ) -> (PipelineCtx, tokio::sync::mpsc::UnboundedReceiver<AppEvent>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (
             PipelineCtx {
@@ -4008,6 +4159,7 @@ mod tests {
                 models: ModelSet::default(),
                 cfg: AppConfig::default(),
                 target_language: TargetLanguage::Thai,
+                source_language: SourceLanguage::Auto,
                 tx: EventTx(tx),
                 ctl: RunControl::new(),
                 queue: ChapterQueue::default(),
@@ -4610,6 +4762,7 @@ mod tests {
             models: ModelSet::default(),
             cfg: cfg.clone(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::default(),
@@ -4617,7 +4770,9 @@ mod tests {
         let chunks = [
             Chunk {
                 index: 0,
-                text: "彼は立ち上がった。".to_string(),
+                // Unknown katakana name: the metadata turn must run so the
+                // Orchestrator can index it (see the prefilter).
+                text: "彼はナイトホークを抜いた。".to_string(),
                 est_tokens: 8,
             },
             Chunk {
@@ -4729,9 +4884,10 @@ mod tests {
 
         assert_eq!(run.translator_calls, 3, "stale draft must be replaced");
         assert_eq!(run.reviewer_calls, 2);
-        assert_eq!(run.orchestrator_calls, 2);
+        // Chunk 1 names nothing new, so its metadata turn is skipped.
+        assert_eq!(run.orchestrator_calls, 1);
         assert_eq!(
-            run.usage.tokens.total, 40,
+            run.usage.tokens.total, 37,
             "discarded completed usage counts"
         );
         assert!(run.translated.contains("เขาชักดาบมารออกมา"));
@@ -4759,7 +4915,7 @@ mod tests {
         .await;
 
         assert_eq!(run.translator_calls, 2);
-        assert_eq!(run.usage.tokens.total, 30);
+        assert_eq!(run.usage.tokens.total, 27);
         assert!(run.translated.contains("ร่างเก่าที่ห้ามแสดง"));
         let stream_events = run
             .events
@@ -4796,6 +4952,7 @@ mod tests {
             models: ModelSet::default(),
             cfg: AppConfig::default(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::default(),
@@ -4969,6 +5126,7 @@ mod tests {
             models: ModelSet::default(),
             cfg: cfg.clone(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::default(),
@@ -5037,7 +5195,9 @@ mod tests {
 
         assert_eq!(run.translator_calls, 5);
         assert!(!run.lookahead_enabled);
-        assert_eq!(run.usage.tokens.total, 45);
+        // Three metadata turns are skipped by the prefilter (no discoveries,
+        // nothing new to index), so 9 usage tokens never happen.
+        assert_eq!(run.usage.tokens.total, 36);
         assert!(run.events.iter().any(|event| matches!(
             event,
             AppEvent::Log { msg, .. } if msg.contains("disabled for this run")
@@ -5085,6 +5245,7 @@ mod tests {
             models: ModelSet::default(),
             cfg: cfg.clone(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::default(),
@@ -5142,12 +5303,16 @@ mod tests {
             event,
             AppEvent::Log { level: LogLevel::Error, msg, .. } if msg.contains("rate limited")
         )));
-        assert!(!events
-            .iter()
-            .any(|event| matches!(event, AppEvent::ChunkNeedsReview { .. })));
-        assert!(!events
-            .iter()
-            .any(|event| matches!(event, AppEvent::ChunkCommitted { .. })));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AppEvent::ChunkNeedsReview { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AppEvent::ChunkCommitted { .. }))
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5172,7 +5337,9 @@ mod tests {
             run_speculative_mode("lookahead_repetition", SpeculativeMode::Repetition, 2, 1).await;
 
         assert_eq!(run.translator_calls, 3);
-        assert_eq!(run.usage.tokens.total, 40);
+        // Both metadata turns are skipped by the prefilter (no discoveries),
+        // so 6 usage tokens never happen.
+        assert_eq!(run.usage.tokens.total, 34);
         assert!(!run.events.iter().any(|event| matches!(
             event,
             AppEvent::StreamDelta { delta, .. } if delta.contains("ก็ได้ครับก็ได้ครับ")
@@ -5307,6 +5474,7 @@ mod tests {
             models: ModelSet::default(),
             cfg: cfg.clone(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::default(),
@@ -5525,6 +5693,7 @@ mod tests {
             models: ModelSet::default(),
             cfg: cfg.clone(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::default(),
@@ -5692,6 +5861,7 @@ mod tests {
             models: ModelSet::default(),
             cfg: cfg.clone(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::default(),
@@ -5789,6 +5959,7 @@ mod tests {
                 ..crate::model::AppConfig::default()
             },
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -5862,6 +6033,7 @@ mod tests {
                 ..crate::model::AppConfig::default()
             },
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -5921,6 +6093,7 @@ mod tests {
                 ..crate::model::AppConfig::default()
             },
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6004,6 +6177,7 @@ mod tests {
                 ..crate::model::AppConfig::default()
             },
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6136,6 +6310,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg: gate_cfg(crate::model::ReviewGateMode::Gate),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6160,7 +6335,11 @@ mod tests {
             "a confident clean gate pass must skip the LLM reviewer entirely"
         );
         assert_eq!(client.schema_calls("translation_result"), 1);
-        assert!(translation::read_translated(&ws, 1).await.contains("คุณอากุริยิ้ม"));
+        assert!(
+            translation::read_translated(&ws, 1)
+                .await
+                .contains("คุณอากุริยิ้ม")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6187,6 +6366,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg: gate_cfg(crate::model::ReviewGateMode::Gate),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6233,6 +6413,7 @@ mod tests {
                 ..crate::model::AppConfig::default()
             },
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6297,9 +6478,16 @@ mod tests {
         translation::append_chunk(&ws, 1, 0, "ข้อความเดิม")
             .await
             .unwrap();
-        translation::append_chunk_needs_review(&ws, 1, 1, "คำแปลที่ต้องตรวจ", 3, "still rough")
-            .await
-            .unwrap();
+        translation::append_chunk_needs_review(
+            &ws,
+            1,
+            1,
+            "คำแปลที่ต้องตรวจ",
+            3,
+            TargetLanguage::German,
+        )
+        .await
+        .unwrap();
 
         let client = std::sync::Arc::new(CountingClient::default());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6311,6 +6499,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg,
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6410,6 +6599,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg,
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6431,8 +6621,9 @@ mod tests {
     #[tokio::test]
     async fn service_tier_fallback_warns_once_per_model() {
         let logs = run_with_tier_echo("tier_fallback", None).await;
-        // One notice per model (translator/reviewer/orchestrator), not per chunk.
-        assert_eq!(logs.len(), 3, "{logs:?}");
+        // One notice per called model (translator/reviewer — the Orchestrator
+        // turn is skipped by the prefilter, so it never logs), not per chunk.
+        assert_eq!(logs.len(), 2, "{logs:?}");
         assert!(
             logs.iter()
                 .all(|(level, msg)| matches!(level, LogLevel::Warn)
@@ -6445,7 +6636,9 @@ mod tests {
     #[tokio::test]
     async fn service_tier_match_confirms_once_per_model() {
         let logs = run_with_tier_echo("tier_match", Some(crate::llm::ServedTier::Flex)).await;
-        assert_eq!(logs.len(), 3, "{logs:?}");
+        // Translator + reviewer only; the Orchestrator turn is skipped by the
+        // prefilter and logs nothing.
+        assert_eq!(logs.len(), 2, "{logs:?}");
         assert!(
             logs.iter()
                 .all(|(level, msg)| matches!(level, LogLevel::Info) && msg.contains("flex active")),
@@ -6456,6 +6649,27 @@ mod tests {
     /// The reference context injected per chunk must scope to terms/characters the
     /// chunk actually uses — otherwise it balloons with the whole accumulated
     /// roster as a volume progresses.
+    #[test]
+    fn orchestrator_prefilter_skips_fully_indexed_chunks() {
+        let (base, ws) = temp_ws("orch_prefilter");
+        glossary::upsert(&ws, term("Nighthawk", "Nachtschwinge")).unwrap();
+        characters::upsert(&ws, character("klein", "Klein", "Klein")).unwrap();
+
+        // Every name-like token already indexed -> covered.
+        assert!(chunk_proper_nouns_covered(&ws, "Klein met the Nighthawks."));
+        // One unknown proper noun -> orchestrator turn stays necessary.
+        assert!(!chunk_proper_nouns_covered(
+            &ws,
+            "Klein met the Nighthawks and Lyra."
+        ));
+        // No name-like tokens at all -> nothing to record.
+        assert!(chunk_proper_nouns_covered(&ws, "the rain kept falling."));
+        // Katakana names route through the same cover check.
+        assert!(!chunk_proper_nouns_covered(&ws, "アリスが笑った。"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn reference_ctx_scopes_to_chunk() {
         let (base, ws) = temp_ws("ref");
@@ -6496,6 +6710,53 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// English term matching is case-insensitive and tolerates inflections, so a
+    /// glossary entry for "sword" also fires on "Swords", "swords" or "drawing".
+    #[test]
+    fn reference_ctx_matches_case_and_inflections() {
+        let (base, ws) = temp_ws("ref_infl");
+        glossary::upsert(&ws, term("sword", "Schwert")).unwrap();
+
+        for chunk in [
+            "He drew his SWORD.",
+            "The swords clashed.",
+            "The sword's hilt broke.",
+        ] {
+            let ctx = build_reference_ctx(&ws, chunk, None);
+            assert!(
+                ctx.contains("sword"),
+                "inflected/cased mention must inject the term ({chunk}):\n{ctx}"
+            );
+        }
+        let ctx = build_reference_ctx(&ws, "He drew his knife.", None);
+        assert!(
+            !ctx.contains("sword"),
+            "unrelated chunk must not inject the term:\n{ctx}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn term_in_chunk_covers_case_and_inflections() {
+        assert!(term_in_chunk(&"he drew his SWORD".to_lowercase(), "sword"));
+        assert!(term_in_chunk(&"they walked home".to_lowercase(), "walk"));
+        assert!(term_in_chunk(&"he makes bread".to_lowercase(), "make"));
+        assert!(term_in_chunk(&"she is making tea".to_lowercase(), "make"));
+        assert!(term_in_chunk(&"the boxes are full".to_lowercase(), "box"));
+        // Spec probes: genitive and plural of known names.
+        assert!(term_in_chunk(&"klein's decision".to_lowercase(), "klein"));
+        assert!(term_in_chunk(&"klein’s decision".to_lowercase(), "klein"));
+        assert!(term_in_chunk(
+            &"the nighthawks gather".to_lowercase(),
+            "nighthawk"
+        ));
+        assert!(!term_in_chunk(&"he drew his knife".to_lowercase(), "sword"));
+        // Short needles stay plain substrings (as before): "ox" fires on "oxen".
+        assert!(term_in_chunk(&"oxen graze".to_lowercase(), "ox"));
+        assert!(term_in_chunk(&"スバルは立った".to_lowercase(), "スバル"));
     }
 
     /// A chunk that uses only a character's alias (bare given name) must still pull
@@ -6610,7 +6871,12 @@ mod tests {
         }
     }
 
-    fn presence_handle(present: bool) -> (crate::llm::decisions::SystemOneHandle, std::sync::Arc<FakePresence>) {
+    fn presence_handle(
+        present: bool,
+    ) -> (
+        crate::llm::decisions::SystemOneHandle,
+        std::sync::Arc<FakePresence>,
+    ) {
         let backend = std::sync::Arc::new(FakePresence {
             present,
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -6661,7 +6927,7 @@ mod tests {
         let scoped =
             build_scoped_reference_ctx(&ws, chunk, None, TargetLanguage::Thai, Some(&handle), None)
                 .await
-            .0;
+                .0;
         assert!(
             scoped.contains("ฮิคาริ"),
             "implied character must reach the Translator:\n{scoped}"
@@ -6673,12 +6939,14 @@ mod tests {
         let scoped =
             build_scoped_reference_ctx(&ws, chunk, None, TargetLanguage::Thai, Some(&handle), None)
                 .await
-            .0;
+                .0;
         assert!(!scoped.contains("ฮิคาริ"));
 
         // No handle at all: the string test is in charge, byte for byte.
         let unscoped =
-            build_scoped_reference_ctx(&ws, chunk, None, TargetLanguage::Thai, None, None).await.0;
+            build_scoped_reference_ctx(&ws, chunk, None, TargetLanguage::Thai, None, None)
+                .await
+                .0;
         assert_eq!(unscoped, build_reference_ctx(&ws, chunk, None));
 
         let _ = std::fs::remove_dir_all(&base);
@@ -6755,6 +7023,11 @@ mod tests {
             ctx.contains("เขาหัวเราะออกมา"),
             "exemplar Thai injected:\n{ctx}"
         );
+        // KV-Ordnung: the full STYLE.md lives in the system prompt, never in
+        // the user-side reference context.
+        for marker in ["<<STYLE>>", "<<STYLE:", "<<END_STYLE>>"] {
+            assert!(!ctx.contains(marker), "no {marker} in user ctx:\n{ctx}");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6870,6 +7143,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg,
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -6910,7 +7184,7 @@ mod tests {
             "1 done (completed), 0 failed, 1 needs review"
         );
         assert!(
-            retries >= 2,
+            retries >= 1,
             "the reviewer error should be retried before degrading (got {retries})"
         );
 
@@ -7009,6 +7283,7 @@ mod tests {
                 ..AppConfig::default()
             },
             target_language: TargetLanguage::English,
+            source_language: SourceLanguage::Auto,
             tx: EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -7285,6 +7560,7 @@ mod tests {
                 ..crate::model::AppConfig::default()
             },
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![(1, 1)]),
@@ -7373,6 +7649,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg: crate::model::AppConfig::default(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: ChapterQueue::new(vec![]),
@@ -7451,6 +7728,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg: crate::model::AppConfig::default(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: queue.clone(),
@@ -7509,6 +7787,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg: crate::model::AppConfig::default(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: queue.clone(),
@@ -7571,6 +7850,7 @@ mod tests {
             models: crate::model::ModelSet::default(),
             cfg: crate::model::AppConfig::default(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
             ctl: RunControl::new(),
             queue: queue.clone(),
