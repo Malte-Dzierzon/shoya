@@ -126,20 +126,37 @@ pub fn log_head(provider: &str, url: &str, status: reqwest::StatusCode, headers:
     ));
 }
 
-/// Raw bytes received before a body/stream decode failure.
+/// Raw bytes received before a body/stream transfer failure. `total` counts
+/// every byte received (`partial` is only the still-undrained tail); `cause`
+/// is any displayable error, not just reqwest's (stalls have no reqwest error).
 pub fn log_body_fault(
     provider: &str,
     url: &str,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     partial: &[u8],
-    err: &reqwest::Error,
+    total: usize,
+    cause: &dyn std::fmt::Display,
 ) {
     append(&format!(
-        "✕ {provider} {url} status={status} body-decode failed after {} bytes: {err}; headers: {}; raw: {}",
-        partial.len(),
+        "✕ {provider} {url} status={status} body failed after {total} bytes: {cause}; headers: {}; raw tail: {}",
         headers_summary(headers),
         snippet(partial)
+    ));
+}
+
+/// A stream that went silent past the idle watchdog.
+pub fn log_stream_stall(
+    provider: &str,
+    url: &str,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    total: usize,
+    idle_secs: u64,
+) {
+    append(&format!(
+        "✕ {provider} {url} status={status} stream stalled: no chunk for {idle_secs}s after {total} bytes; headers: {}",
+        headers_summary(headers),
     ));
 }
 

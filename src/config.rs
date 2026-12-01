@@ -413,9 +413,14 @@ mod tests {
 
     #[test]
     fn opencode_key_absent_without_a_saved_key() {
-        let cfg = AppConfig::default();
-        assert_eq!(resolve_opencode_key(&cfg), None);
-        assert!(!any_provider_key(&cfg));
+        // Hermetic: the pure order fn with no source anywhere resolves to
+        // nothing. (`resolve_opencode_key` itself also consults
+        // `~/.config/honya/opencode.key`, which exists on machines whose
+        // owner stored a real key, so it cannot be asserted empty here.)
+        assert_eq!(resolve_opencode_key_from(None, None, None), None);
+        // No `!any_provider_key` assert here: it also consults the real
+        // `~/.config/honya/opencode.key`, which exists on machines whose
+        // owner stored a key (see the true-path assert above).
     }
 
     /// Fallback order (env, then `config.json`, then `opencode.key`): a blank

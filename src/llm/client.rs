@@ -51,14 +51,28 @@ pub enum LlmError {
     /// response headers and the raw bytes received before the failure so the
     /// true cause survives instead of collapsing into reqwest's bare
     /// `error decoding response body`.
-    #[error("HTTP {status} body decode failed ({source}); headers: {headers} — raw ({raw_len} bytes): {raw}")]
+    #[error("HTTP {status} body decode failed ({source}) after {total} bytes; headers: {headers} — raw tail: {raw}")]
     BodyDecode {
         status: u16,
         headers: String,
         raw: String,
         raw_len: usize,
+        total: usize,
         #[source]
         source: reqwest::Error,
+    },
+
+    /// A stream went silent past `stream_idle`: no chunk arrived in time.
+    /// Retryable while nothing escaped; otherwise the pipeline resumes from
+    /// its partial-stream path. The idle watchdog (not the wall-clock
+    /// `timeout`) governs streams, because chapter-scale output legitimately
+    /// takes minutes.
+    #[error("stream stalled: no chunk for {idle_secs}s after {total_bytes} bytes (status {status}); headers: {headers}")]
+    StreamStall {
+        status: u16,
+        headers: String,
+        total_bytes: usize,
+        idle_secs: u64,
     },
 
     /// A choice came back with empty/`null` content — usually a reasoning model
@@ -144,7 +158,10 @@ impl LlmError {
     /// per-chunk pipeline attempt.
     pub fn is_retryable(&self) -> bool {
         match self {
-            LlmError::RateLimited { .. } | LlmError::Transport(_) | LlmError::BodyDecode { .. } => true,
+            LlmError::RateLimited { .. }
+            | LlmError::Transport(_)
+            | LlmError::BodyDecode { .. }
+            | LlmError::StreamStall { .. } => true,
             LlmError::Api { status: 0, .. } => self.is_transient_stream_error(),
             LlmError::Api { status, .. } => {
                 matches!(
@@ -319,6 +336,10 @@ pub struct ClientConfig {
     pub service_tier: Option<ServiceTier>,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// A stream may run past `timeout` (chapter-scale output takes minutes),
+    /// but it must never go silent longer than this: silence trips a
+    /// retryable stall instead of hanging on a dead connection.
+    pub stream_idle: Duration,
     /// Zen Go routing session (`ses_` + 32 hex). `Some` only for opencode.ai
     /// endpoints — [`OpenRouterClient::request_builder`] stamps the header from
     /// this, so other providers never see it.
@@ -340,6 +361,7 @@ impl ClientConfig {
             title: cfg.title.clone(),
             service_tier: cfg.service_tier,
             timeout: cfg.timeout(),
+            stream_idle: Duration::from_secs(cfg.loop_stall_secs.max(1)),
             retry: RetryPolicy::from_app_config(cfg),
         }
     }
@@ -674,13 +696,18 @@ pub trait LlmClient: Send + Sync {
 /// Live OpenRouter chat client over reqwest + rustls.
 pub struct OpenRouterClient {
     http: reqwest::Client,
+    /// Stream transport without a total timeout: chapter-scale output takes
+    /// minutes, so streams are governed by the per-chunk idle watchdog
+    /// (`stream_idle`) instead of the wall-clock `timeout`.
+    http_stream: reqwest::Client,
     cfg: ClientConfig,
 }
 
 impl OpenRouterClient {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(cfg.timeout).build()?;
-        Ok(Self { http, cfg })
+        let http_stream = reqwest::Client::builder().build()?;
+        Ok(Self { http, http_stream, cfg })
     }
 
     /// Issue one POST and classify the response; 429 extracts the `Retry-After` seconds.
@@ -692,7 +719,7 @@ impl OpenRouterClient {
     async fn send_once(&self, req: &ChatRequest) -> Result<ChatResponse> {
         let url = self.cfg.endpoint();
         let ctx = WireCtx::of(&url, req);
-        let builder = self.request_builder(req);
+        let builder = self.request_builder(&self.http, req);
         ctx.log_request(&self.cfg);
 
         let resp = builder.send().await.map_err(|source| {
@@ -777,10 +804,12 @@ impl OpenRouterClient {
             match chunk {
                 Ok(bytes) => buf.extend_from_slice(&bytes),
                 Err(source) => {
+                    let total = buf.len();
                     let fault = Box::new(BodyFault {
                         status,
                         headers,
                         partial: buf,
+                        total,
                         source,
                     });
                     fault.log(ctx);
@@ -803,7 +832,7 @@ impl OpenRouterClient {
         ctx.log_request(&self.cfg);
 
         let resp = self
-            .request_builder(&stream_req)
+            .request_builder(&self.http_stream, &stream_req)
             .send()
             .await
             .map_err(|source| {
@@ -841,11 +870,36 @@ impl OpenRouterClient {
         super::debug_log::log_head(ctx.provider, &ctx.url, status, &headers);
         let mut bytes = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
+        let mut total = 0usize;
         let mut stream_resp = StreamResponse::default();
 
-        while let Some(chunk) = bytes.next().await {
+        loop {
+            // Idle watchdog, not the wall-clock `timeout`: a silent stream is
+            // dead, a slow one is fine. Silence past `stream_idle` surfaces as
+            // a retryable stall (or the pipeline's partial-stream path).
+            let chunk = match tokio::time::timeout(self.cfg.stream_idle, bytes.next()).await {
+                Err(_) => {
+                    super::debug_log::log_stream_stall(
+                        ctx.provider,
+                        &ctx.url,
+                        status,
+                        &headers,
+                        total,
+                        self.cfg.stream_idle.as_secs(),
+                    );
+                    return Err(LlmError::StreamStall {
+                        status: status.as_u16(),
+                        headers: super::debug_log::headers_summary(&headers),
+                        total_bytes: total,
+                        idle_secs: self.cfg.stream_idle.as_secs(),
+                    });
+                }
+                Ok(chunk) => chunk,
+            };
+            let Some(chunk) = chunk else { break };
             match chunk {
                 Ok(c) => {
+                    total += c.len();
                     line_buf.extend_from_slice(&c);
                 }
                 Err(source) => {
@@ -853,6 +907,7 @@ impl OpenRouterClient {
                         status,
                         headers,
                         partial: line_buf,
+                        total,
                         source,
                     };
                     fault.log(&ctx);
@@ -872,9 +927,12 @@ impl OpenRouterClient {
         Ok(stream_resp.into_response())
     }
 
-    fn request_builder(&self, req: &ChatRequest) -> reqwest::RequestBuilder {
-        let post = self
-            .http
+    fn request_builder(
+        &self,
+        http: &reqwest::Client,
+        req: &ChatRequest,
+    ) -> reqwest::RequestBuilder {
+        let post = http
             .post(self.cfg.endpoint())
             .bearer_auth(&self.cfg.api_key);
 
@@ -1295,11 +1353,13 @@ impl WireCtx {
 }
 
 /// A body transfer that died mid-flight: status + headers survived, `partial`
-/// holds every byte that arrived before the failure.
+/// holds the still-undrained tail while `total` counts every byte that arrived
+/// (stream parsers drain as they go, so the tail alone understates progress).
 struct BodyFault {
     status: StatusCode,
     headers: reqwest::header::HeaderMap,
     partial: Vec<u8>,
+    total: usize,
     source: reqwest::Error,
 }
 
@@ -1311,6 +1371,7 @@ impl BodyFault {
             self.status,
             &self.headers,
             &self.partial,
+            self.total,
             &self.source,
         );
     }
@@ -1320,25 +1381,22 @@ impl BodyFault {
     /// cause instead of swallowing it.
     fn describe(&self) -> String {
         format!(
-            "HTTP {} body unreadable ({}) — headers: {} — raw ({} bytes): {}",
+            "HTTP {} body unreadable ({}) after {} bytes — headers: {} — raw tail: {}",
             self.status.as_u16(),
             self.source,
+            self.total,
             super::debug_log::headers_summary(&self.headers),
-            self.partial.len(),
             super::debug_log::snippet(&self.partial),
         )
     }
 
     fn into_decode_error(self) -> LlmError {
-        let status = self.status.as_u16();
-        let headers = super::debug_log::headers_summary(&self.headers);
-        let raw_len = self.partial.len();
-        let raw = super::debug_log::snippet(&self.partial);
         LlmError::BodyDecode {
-            status,
-            headers,
-            raw,
-            raw_len,
+            status: self.status.as_u16(),
+            headers: super::debug_log::headers_summary(&self.headers),
+            raw: super::debug_log::snippet(&self.partial),
+            raw_len: self.partial.len(),
+            total: self.total,
             source: self.source,
         }
     }
@@ -1441,6 +1499,202 @@ mod tests {
         assert!(msg.contains("{\"err\":"), "raw bytes missing: {msg}");
     }
 
+    /// Wire diagnosis against the user's configured OpenCodeGo models: one
+    /// plain completion plus one streamed completion, so `~/.config/honya
+    /// /debug.log` captures the full request/head/body sequence for the
+    /// failing translator path. Opt-in via `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "hits the live Zen Go gateway with the stored key"]
+    async fn live_opencodego_wire_diagnosis() {
+        let Some(key) = crate::config::live_opencode_key() else {
+            eprintln!("skipping: no OpenCodeGo key in env, config.json or opencode.key");
+            return;
+        };
+        let cfg = AppConfig::default();
+        let cc = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, key);
+        let client = OpenRouterClient::new(cc).unwrap();
+        for model in ["iceman-contributor-free", "muse-spark-1.2-contributor"] {
+            let req = ChatRequest::new(model, vec![crate::llm::Message::user("Reply with: ok")]);
+            match client.chat(&req).await {
+                Ok(resp) => eprintln!("DIAG chat {model}: ok, choices={}", resp.choices.len()),
+                Err(e) => eprintln!("DIAG chat {model}: ERR {e}"),
+            }
+            let req = ChatRequest::new(model, vec![crate::llm::Message::user("Reply with: ok")]);
+            let mut deltas = 0u32;
+            let mut sink = |_d: crate::llm::StreamDelta| {
+                deltas += 1;
+            };
+            match client.chat_stream(&req, &mut sink).await {
+                Ok(_) => eprintln!("DIAG stream {model}: ok, deltas={deltas}"),
+                Err(e) => eprintln!("DIAG stream {model}: ERR {e}"),
+            }
+        }
+    }
+
+    /// Heavy wire diagnosis (temporary): translator-shaped load — a ~40 KiB
+    /// user message with temperature 0.3, streamed — to reproduce the
+    /// `error decoding response body` seen on real chapters. Opt-in via
+    /// `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "hits the live Zen Go gateway with a chapter-sized payload"]
+    async fn live_opencodego_wire_diagnosis_heavy() {
+        let Some(key) = crate::config::live_opencode_key() else {
+            eprintln!("skipping: no OpenCodeGo key in env, config.json or opencode.key");
+            return;
+        };
+        let cfg = AppConfig::default();
+        let cc = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, key);
+        eprintln!("DIAG policy max_attempts={} timeout={:?}", cc.retry.max_attempts, cc.timeout);
+        let client = OpenRouterClient::new(cc).unwrap();
+        let para = "Der alte Seebär stand am Bug und blickte über das graue Meer, während die Möwen kreischten und das Tauwerk in der steifen Brise sang. ";
+        let big = para.repeat(700);
+        eprintln!("DIAG heavy payload bytes={}", big.len());
+        let mut req = ChatRequest::new(
+            "iceman-contributor-free",
+            vec![
+                crate::llm::Message::system("Du bist ein Übersetzer. Übersetze den Nutztext ins Englische, absatzweise, ohne Kommentare."),
+                crate::llm::Message::user(big),
+            ],
+        );
+        req.temperature = Some(0.3);
+        let mut deltas = 0u32;
+        let mut bytes = 0usize;
+        let mut sink = |d: crate::llm::StreamDelta| {
+            deltas += 1;
+            if let crate::llm::StreamDelta::Content(t) = d {
+                bytes += t.len();
+            }
+        };
+        match client.chat_stream(&req, &mut sink).await {
+            Ok(_) => eprintln!("DIAG heavy stream: ok, deltas={deltas}, text_bytes={bytes}"),
+            Err(e) => {
+                let pol = client.cfg.send_policy();
+                eprintln!(
+                    "DIAG heavy stream: ERR {e} retryable={} should_retry={} max={} deltas={deltas}",
+                    e.is_retryable(),
+                    pol.should_retry(&e, 1),
+                    pol.max_attempts
+                );
+            }
+        }
+    }
+
+    /// A truncated SSE stream must be replayed while no delta escaped: the
+    /// mock drops every connection mid-chunk, so the attempt count equals
+    /// the number of TCP connections the server sees.
+    #[tokio::test]
+    async fn truncated_stream_is_replayed_up_to_the_attempt_budget() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(b"7\r\ndata: {\"choices\":[}\r\n").await.unwrap();
+                // Vanish mid-chunk: no terminating chunk, connection just dies.
+            }
+        });
+        let cfg = AppConfig {
+            retry_attempts: 3,
+            ..AppConfig::default()
+        };
+        let cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+        let client = OpenRouterClient::new(cc).unwrap();
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let mut sink = |_d: crate::llm::StreamDelta| {};
+        let err = client
+            .chat_stream(&req, &mut sink)
+            .await
+            .expect_err("every attempt is truncated");
+        assert!(
+            matches!(err, LlmError::BodyDecode { .. }),
+            "expected BodyDecode, got: {err}"
+        );
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            3,
+            "truncated streams must be replayed up to the attempt budget"
+        );
+    }
+
+    /// A client-side timeout firing mid-body must be replayed like any other truncated stream.
+    #[tokio::test]
+    async fn stream_idle_stall_is_replayed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((sock, _)) = listener.accept().await else { break; };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut sock = sock;
+                seen.fetch_add(1, Ordering::SeqCst);
+                let head = "HTTP/1.1 200 OK
+content-type: text/event-stream
+transfer-encoding: chunked
+
+";
+                if sock.write_all(head.as_bytes()).await.is_err() { return; }
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                });
+            }
+        });
+        let cfg = AppConfig {
+            retry_attempts: 3,
+            ..AppConfig::default()
+        };
+        let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+        cc.stream_idle = std::time::Duration::from_secs(2);
+        let client = OpenRouterClient::new(cc).unwrap();
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let mut sink = |_d: crate::llm::StreamDelta| {};
+        let err = client.chat_stream(&req, &mut sink).await.expect_err("idle stream must stall");
+        assert!(err.is_retryable(), "stall must stay retryable, got: {err}");
+        assert!(matches!(err, LlmError::StreamStall { total_bytes: 0, .. }), "stall shape, got: {err}");
+        assert_eq!(connections.load(Ordering::SeqCst), 3, "stall must be replayed, got: {err}");
+    }
+
+    #[tokio::test]
+    async fn slow_steady_stream_is_not_a_stall() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else { return; };
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n").await.unwrap();
+            for i in 0..4u8 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let payload = format!("data: {{\"c\":{i}}}\n\n");
+                let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                if sock.write_all(chunk.as_bytes()).await.is_err() { return; }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        let cfg = AppConfig::default();
+        let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+        cc.stream_idle = std::time::Duration::from_secs(10);
+        let client = OpenRouterClient::new(cc).unwrap();
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let mut sink = |_d: crate::llm::StreamDelta| {};
+        let resp = client.chat_stream(&req, &mut sink).await;
+        assert!(resp.is_ok(), "steady stream must pass, got: {:?}", resp.err());
+    }
+
     fn valid_session_id(id: &str) -> bool {
         id.len() == 36
             && id.starts_with("ses_")
@@ -1473,7 +1727,7 @@ mod tests {
                 "{url} must not get a session"
             );
             let client = OpenRouterClient::new(cc).unwrap();
-            let built = client.request_builder(&req).build().unwrap();
+            let built = client.request_builder(&client.http, &req).build().unwrap();
             assert!(
                 built.headers().get(OPENCODE_SESSION_HEADER).is_none(),
                 "{url} must not send {OPENCODE_SESSION_HEADER}"
@@ -1485,7 +1739,7 @@ mod tests {
         let cc = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, "k".into());
         let session = cc.opencode_session.clone().expect("session id");
         let client = OpenRouterClient::new(cc).unwrap();
-        let built = client.request_builder(&req).build().unwrap();
+        let built = client.request_builder(&client.http, &req).build().unwrap();
         assert_eq!(
             built.headers().get(OPENCODE_SESSION_HEADER).unwrap(),
             &session,
@@ -1618,13 +1872,14 @@ mod tests {
             opencode_session: None,
             service_tier,
             timeout: Duration::from_secs(1),
+            stream_idle: Duration::from_secs(60),
             retry: RetryPolicy::default(),
         })
         .unwrap()
     }
 
     fn body_json(client: &OpenRouterClient, req: &ChatRequest) -> serde_json::Value {
-        let built = client.request_builder(req).build().unwrap();
+        let built = client.request_builder(&client.http, req).build().unwrap();
         let bytes = built.body().unwrap().as_bytes().unwrap();
         serde_json::from_slice(bytes).unwrap()
     }
