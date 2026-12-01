@@ -8868,6 +8868,322 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    // Benchmark harness, not a product path: one sleep-per-call mock, a
+    // 4-chunk chapter, parallel wall-clock versus a serial loop over the same
+    // worker + guard path.
+    #[tokio::test]
+    async fn bench_parallel_chapter_pipeline() {
+        const C0: &str = "The fog over Greycastle had teeth that night. He counted the lamps along the embankment and found one dark where the nightraven perched, wings folded like a mourning coat. The watchman lifted his lantern toward the black water and waited for an answer that never came.";
+        const C1: &str = "He woke to the bell of the sunken chapel and followed the sound down the stair. The steps were slick with river water, and halfway down he met Alistair carrying a caged nightraven under his cloak. The stranger pressed a finger to his lips and pointed at the drowned door.";
+        const C2: &str = "The farlight on the altar burned bluer whenever the bells stopped. He shielded his eyes and read the names etched into the stone, each one a keeper who had vanished in Veyra. The flame leaned toward him as if it knew his name. He bowed his head and spoke the old vow under his breath.";
+        const C3: &str = "He crossed the courtyard with the caged bird hissing softly at his side. The nightraven stared at the moon through the bars and rattled them with its beak. The keeper of the gate stepped aside and let him pass without a word.";
+        const T0: &str = "Der Nebel über Greycastle hatte in jener Nacht Zähne. Er zählte die Lampen am Uferdamm und fand eine erloschen, dort wo der Nachtschwinge saß, die Flügel gefaltet wie ein Trauermantel. Der Wächter hob seine Laterne zum schwarzen Wasser und wartete auf eine Antwort, die niemals kam. Kommen Sie näher, flüsterte er, und sehen Sie selbst.";
+        const T1: &str = "Er wachte zur Glocke der versunkenen Kapelle auf und folgte dem Klang die Treppe hinab. Die Stufen waren glitschig vom Flusswasser, und auf halbem Weg traf er Alistair, der einen eingesperrten Nachtschwingen unter seinem Mantel trug. Der Fremde legte einen Finger an die Lippen und deutete auf die ertrunkene Tür. Folgen Sie mir, sagte er leise, und schweigen Sie.";
+        const T2_VARIANT: &str = "Das ferne Leuchten auf dem Altar brannte blauer, wann immer die Glocken schwiegen. Er schützte seine Augen und las die Namen, die in den Stein gemeißelt waren, jeder ein Hüter, der in Veyra verschwunden war. Die Flamme neigte sich ihm zu, als kennte sie seinen Namen. Bleiben Sie stehen, raunte der Priester, und rühren Sie sich nicht.";
+        const T2_FIXED: &str = "Das Fernlicht auf dem Altar brannte blauer, wann immer die Glocken schwiegen. Er schützte seine Augen und las die Namen, die in den Stein gemeißelt waren, jeder ein Hüter, der in Veyra verschwunden war. Die Flamme neigte sich ihm zu, als kennte sie seinen Namen. Bleiben Sie stehen, raunte der Priester, und rühren Sie sich nicht.";
+        const T3: &str = "Er durchquerte den Hof, den eingesperrten Vogel leise zischend an seiner Seite. Der Nachtschwinge starrte durch die Gitterstäbe zum Mond und rüttelte mit dem Schnabel daran. Der Torhüter trat beiseite und ließ ihn ohne ein Wort passieren. Beeilen Sie sich, sagte er, die Nacht wartet auf niemanden.";
+
+        struct BenchSleepClient {
+            schemas: std::sync::Mutex<Vec<Option<String>>>,
+            attempts: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        }
+        impl BenchSleepClient {
+            fn new() -> Self {
+                Self {
+                    schemas: std::sync::Mutex::new(Vec::new()),
+                    attempts: std::sync::Mutex::new(std::collections::HashMap::new()),
+                }
+            }
+            fn schema_calls(&self, name: &str) -> usize {
+                self.schemas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| s.as_deref() == Some(name))
+                    .count()
+            }
+            fn other_calls(&self) -> usize {
+                self.schemas.lock().unwrap().iter().filter(|s| s.is_none()).count()
+            }
+            fn translation_for(&self, body: &str) -> &'static str {
+                // Only the raw block is `<<SOURCE_JP>>` + newline; labels and
+                // notes use the bare marker, so anchor on that.
+                let raw = body
+                    .split("<<SOURCE_JP>>\n")
+                    .nth(1)
+                    .and_then(|tail| tail.split("\n<<END_SOURCE_JP>>").next())
+                    .unwrap_or("")
+                    .trim();
+                let key = if raw == C0 {
+                    "c0"
+                } else if raw == C1 {
+                    "c1"
+                } else if raw == C2 {
+                    "farlight"
+                } else if raw == C3 {
+                    "c3"
+                } else {
+                    panic!("bench: translator request for unknown chunk: {body:?}");
+                };
+                let mut attempts = self.attempts.lock().unwrap();
+                let n = attempts.entry(key.to_string()).or_insert(0);
+                *n += 1;
+                match (key, *n) {
+                    ("farlight", 1) => T2_VARIANT,
+                    ("farlight", _) => T2_FIXED,
+                    ("c0", _) => T0,
+                    ("c1", _) => T1,
+                    ("c3", _) => T3,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::llm::client::LlmClient for BenchSleepClient {
+            async fn chat(
+                &self,
+                req: &crate::llm::ChatRequest,
+            ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                let schema_name = match &req.response_format {
+                    Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                        Some(json_schema.name.clone())
+                    }
+                    _ => None,
+                };
+                self.schemas.lock().unwrap().push(schema_name.clone());
+                let content = match schema_name.as_deref() {
+                    Some("translation_result") => {
+                        let body = req
+                            .messages
+                            .iter()
+                            .filter_map(|m| m.content.as_deref())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let text = self.translation_for(&body);
+                        serde_json::json!({
+                            "thought_process": {
+                                "scene_analysis": "(bench)",
+                                "glossary_check": "(bench)"
+                            },
+                            "translated_text": text,
+                            "new_characters": [],
+                            "new_terms": [],
+                            "continuity_notes": []
+                        })
+                        .to_string()
+                    }
+                    Some("review_result") => {
+                        serde_json::json!({ "status": "approve", "feedback": [] }).to_string()
+                    }
+                    _ => "(test orchestrator: no tools)".to_string(),
+                };
+                Ok(crate::llm::ChatResponse {
+                    id: Some("bench-sleep-client".to_string()),
+                    model: Some("honya/test".to_string()),
+                    choices: vec![crate::llm::Choice {
+                        index: 0,
+                        message: crate::llm::ResponseMessage {
+                            role: Some("assistant".to_string()),
+                            content: Some(content),
+                            tool_calls: None,
+                        },
+                        finish_reason: Some("stop".to_string()),
+                    }],
+                    usage: Some(crate::llm::Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        total_tokens: 2,
+                        cost: 0.0,
+                        cost_details: None,
+                        ..Default::default()
+                    }),
+                    service_tier: None,
+                })
+            }
+        }
+
+        let (base, ws) = temp_ws("bench_parallel");
+        let mut locked = term("nightraven", "Nachtschwinge");
+        locked.policy = Some(crate::model::TermPolicy::HardLocked);
+        glossary::upsert(&ws, locked).unwrap();
+        let mut preferred = term("farlight", "Fernlicht");
+        preferred.policy = Some(crate::model::TermPolicy::Preferred);
+        glossary::upsert(&ws, preferred).unwrap();
+
+        let mut cfg = crate::model::AppConfig::default();
+        cfg.parallel_workers = 3;
+        cfg.review_mode = ReviewMode::GuardFallback;
+        cfg.orchestrator_mode = crate::model::OrchestratorMode::ChapterPreSync;
+        cfg.chunk_target_tokens = 1400;
+        cfg.chunk_hard_cap_tokens = 1900;
+        cfg.continuity_sentences = 3;
+        cfg.worker_stagger_ms = 0;
+        assert_eq!(cfg.parallel_workers_clamped(), 3);
+
+        let probe = format!("{C0}\n{C1}");
+        let naive_before = probe
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|w| w.chars().next().is_some_and(|c| c.is_uppercase()))
+            .count();
+        let candidates = proper_noun_candidates(&probe);
+        println!("prefilter: capitalized tokens before={naive_before} candidates after={} ({candidates:?})", candidates.len());
+        assert!(candidates.iter().any(|c| c == "Greycastle"), "mid-text name kept: {candidates:?}");
+        assert!(candidates.iter().any(|c| c == "Alistair"), "new proper noun kept: {candidates:?}");
+        assert!(
+            !candidates.iter().any(|c| c == "The" || c == "He"),
+            "sentence-initial stopwords dropped: {candidates:?}"
+        );
+
+        let client = std::sync::Arc::new(BenchSleepClient::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = PipelineCtx {
+            clients: ClientSet::single(
+                client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+            ),
+            ws: ws.clone(),
+            models: ModelSet::default(),
+            cfg: cfg.clone(),
+            target_language: TargetLanguage::German,
+            source_language: SourceLanguage::English,
+            tx: EventTx(tx),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::default(),
+        };
+
+        let texts = [C0, C1, C2, C3];
+        let chunks: Vec<Chunk> = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| Chunk {
+                index,
+                text: text.to_string(),
+                est_tokens: text.len() / 4,
+            })
+            .collect();
+        let raw = texts.join("\n\n");
+
+        let mut acc = Acc::default();
+        run_chapter_presync(&ctx, &mut acc, 1, &raw).await;
+        assert_eq!(
+            client.other_calls(),
+            1,
+            "chapter pre-sync fires exactly one orchestrator call (Alistair is uncovered)"
+        );
+
+        let wd = Watchdog::new(&ctx.cfg);
+        let start_parallel = std::time::Instant::now();
+        let ok = process_chapter_parallel(
+            &ctx,
+            1,
+            &chunks,
+            &mut acc,
+            &wd,
+            "",
+            &std::collections::BTreeSet::new(),
+            chunks.len(),
+        )
+        .await
+        .unwrap();
+        let wall_parallel = start_parallel.elapsed();
+        assert!(ok, "parallel chapter run completes");
+
+        let mut parallel_retries = 0;
+        let mut parallel_stem_repairs = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::ChunkRetry { feedback, .. } = ev {
+                parallel_retries += 1;
+                if feedback.contains("missing glossary stem") {
+                    parallel_stem_repairs += 1;
+                }
+            }
+        }
+        assert_eq!(parallel_retries, 1, "exactly one repair loop");
+        assert_eq!(parallel_stem_repairs, 1, "the repair is the targeted Preferred stem fix");
+        assert_eq!(client.schema_calls("translation_result"), 5, "4 chunks + 1 repair");
+        assert_eq!(client.schema_calls("review_result"), 0, "guard path never calls the reviewer");
+        assert_eq!(client.other_calls(), 1, "no metadata-commit turn on clean chunks");
+        let committed = std::fs::read_to_string(ctx.ws.translated(1)).unwrap();
+        assert!(committed.contains("Fernlicht"), "repaired rendering landed in the chapter");
+        assert!(committed.contains("Nachtschwingen"), "inflected Locked term landed as-is");
+
+        let _ = std::fs::remove_file(ctx.ws.translated(1));
+        let client2 = std::sync::Arc::new(BenchSleepClient::new());
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        let ctx2 = PipelineCtx {
+            clients: ClientSet::single(
+                client2.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+            ),
+            ws: ws.clone(),
+            models: ModelSet::default(),
+            cfg: cfg.clone(),
+            target_language: TargetLanguage::German,
+            source_language: SourceLanguage::English,
+            tx: EventTx(tx2),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::default(),
+        };
+        let mut acc2 = Acc::default();
+        let wd2 = Watchdog::new(&ctx2.cfg);
+        let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot {
+            previous_translation:
+                crate::agents::continuity::last_translated_sentences_from_text(
+                    "",
+                    ctx2.cfg.continuity_sentences,
+                ),
+        }));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let start_seq = std::time::Instant::now();
+        for (pos, chunk) in chunks.iter().enumerate() {
+            let prev = if pos > 0 {
+                Some(chunks[pos - 1].text.clone())
+            } else {
+                None
+            };
+            let next = chunks.get(pos + 1).map(|c| c.text.clone());
+            let res = translate_chunk_parallel_worker(
+                ctx2.clone(),
+                1,
+                chunk.clone(),
+                prev,
+                next,
+                snapshot.clone(),
+                0,
+                sem.clone(),
+            )
+            .await;
+            assert!(res.aborted.is_none(), "sequential worker must not abort");
+            let outcome = commit_parallel_chunk(&ctx2, &mut acc2, 1, &res, &wd2).await.unwrap();
+            assert!(matches!(outcome, ChunkOutcome::Committed), "sequential chunk commits");
+        }
+        let wall_seq = start_seq.elapsed();
+        let mut seq_retries = 0;
+        while let Ok(ev) = rx2.try_recv() {
+            if let AppEvent::ChunkRetry { .. } = ev {
+                seq_retries += 1;
+            }
+        }
+        assert_eq!(seq_retries, 1, "serial loop hits the same single repair");
+        assert_eq!(client2.schema_calls("translation_result"), 5, "same 4+1 translator calls");
+        assert_eq!(client2.schema_calls("review_result"), 0, "no reviewer on the serial path either");
+        assert_eq!(client2.other_calls(), 0, "no orchestrator calls on the serial path");
+
+        let par_ms = wall_parallel.as_millis();
+        let seq_ms = wall_seq.as_millis();
+        let speedup = seq_ms as f64 / par_ms.max(1) as f64;
+        println!("bench_parallel_chapter_pipeline: 4 chunks, 1000 ms/call, workers=3");
+        println!("wall_parallel_ms={par_ms} wall_sequential_ms={seq_ms} speedup={speedup:.2}x");
+        println!(
+            "calls parallel: translator=5 reviewer=0 orchestrator_pre_sync=1 metadata_commit=0"
+        );
+        println!("calls sequential: translator=5 reviewer=0 orchestrator=0 metadata_commit=0");
+        println!("prefilter: before={naive_before} after={} stem_guard_repairs={parallel_stem_repairs}", candidates.len());
+        assert!(wall_parallel < wall_seq, "parallel must beat the serial loop");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 // ---------------------------------------------------------------------------
