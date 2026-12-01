@@ -46,6 +46,8 @@ pub struct LogicalChapter {
     pub title: Option<String>,
     pub kind: LogicalKind,
     pub body: String,
+    /// Archive-relative spine hrefs absorbed into this chapter, in order.
+    pub spine_hrefs: Vec<String>,
 }
 
 /// Non-whitespace char count of `md` with `![alt](url)` spans removed.
@@ -143,12 +145,14 @@ fn open_prose(doc: &DocInput) -> LogicalChapter {
         title: doc.toc_title.clone(),
         kind: LogicalKind::Prose,
         body: doc.markdown.clone(),
+        spine_hrefs: vec![doc.archive_path.clone()],
     }
 }
 
 fn absorb(chapter: &mut LogicalChapter, doc: &DocInput) {
     chapter.body.push_str("\n\n");
     chapter.body.push_str(&doc.markdown);
+    chapter.spine_hrefs.push(doc.archive_path.clone());
 }
 
 /// Close the open chapter; a prose chapter holding only an image (header image,
@@ -173,6 +177,7 @@ fn combined_image_block(docs: &[&DocInput]) -> LogicalChapter {
         title: None,
         kind: LogicalKind::ImageOnly,
         body: body.trim().to_string(),
+        spine_hrefs: docs.iter().map(|d| d.archive_path.clone()).collect(),
     }
 }
 

@@ -388,6 +388,7 @@ mod tests {
             skipped_chunks: 0,
             last_run: None,
             usage: Default::default(),
+            spine_hrefs: Vec::new(),
         }
     }
 

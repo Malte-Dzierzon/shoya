@@ -38,6 +38,9 @@ pub struct ExportChapter {
     pub title: String,
     /// Cleaned Markdown body (markers + QA banner stripped, leading title removed).
     pub markdown: String,
+    /// Spine hrefs this chapter was segmented from (per-volume map).
+    /// Empty for old projects — export falls back to the template builder.
+    pub spine_hrefs: Vec<String>,
 }
 
 /// `# {project} — เล่ม {NN}` style book title.
@@ -139,6 +142,7 @@ pub async fn gather_for_language(
             number: ch.number,
             title,
             markdown: body,
+            spine_hrefs: ch.spine_hrefs.clone(),
         });
     }
 
@@ -173,6 +177,7 @@ mod tests {
             skipped_chunks: 0,
             last_run: None,
             usage: UsageStats::default(),
+            spine_hrefs: Vec::new(),
         }
     }
 

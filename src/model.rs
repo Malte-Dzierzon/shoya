@@ -92,6 +92,11 @@ pub struct Chapter {
     /// chapter across every run. Loaded from VOLUME.md's data block on scan.
     #[serde(default)]
     pub usage: UsageStats,
+    /// Archive-relative spine hrefs this chapter was segmented from
+    /// (e.g. `OEBPS/Text/ch01.xhtml`). Vec because one logical chapter can
+    /// absorb multiple spine docs. Empty for old projects / non-EPUB imports.
+    #[serde(default)]
+    pub spine_hrefs: Vec<String>,
 }
 
 impl Chapter {
@@ -1614,6 +1619,12 @@ pub struct VolumeData {
     /// total is the sum of these; the project total is the sum across volumes.
     #[serde(default)]
     pub chapter_usage: BTreeMap<String, UsageStats>,
+    /// chapter number (as string key) -> spine hrefs this chapter was segmented
+    /// from (archive-relative, e.g. `OEBPS/Text/ch01.xhtml`). Per-volume because
+    /// one project can hold multiple imported EPUBs. Empty/missing for old
+    /// projects without `Vol_NN/original.epub` — scan maps those to empty vecs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chapter_spine: BTreeMap<String, Vec<String>>,
     /// Append-only-ish audit trail of translation runs for this volume. Updated at
     /// run start/finish so crash recovery can leave a durable breadcrumb instead
     /// of only an ephemeral TUI log.
@@ -2347,6 +2358,7 @@ mod progress_tests {
             skipped_chunks: 0,
             last_run: None,
             usage: UsageStats::default(),
+            spine_hrefs: Vec::new(),
         }
     }
 

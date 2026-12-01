@@ -6584,6 +6584,33 @@ async fn run_epub_import(
             chapter.image_only,
         )?;
     }
+    // Per-volume faithful-export sources: byte-copy of the EPUB plus the
+    // chapter -> spine hrefs map. Best-effort; export falls back to the
+    // template builder when either is absent (old projects).
+    {
+        let vol_original = ws.vol_dir.join("original.epub");
+        if let Err(e) = std::fs::copy(&epub, &vol_original) {
+            tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("could not store original.epub: {e}"),
+            });
+        }
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (idx, chapter) in prepared.chapters.iter().enumerate() {
+            let ch = base + (idx + 1) as u32;
+            if !chapter.spine_hrefs.is_empty() {
+                map.insert(ch.to_string(), chapter.spine_hrefs.clone());
+            }
+        }
+        if let Err(e) =
+            crate::workspace::volume::set_chapter_spine(&ws, map)
+        {
+            tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("could not store spine map: {e}"),
+            });
+        }
+    }
     if !append {
         // Store the detected source language for prompt/audit branching.
         if let Err(e) = crate::workspace::scaffold::set_source_language(&dest, prepared.source) {
@@ -6607,6 +6634,7 @@ struct PreparedEpubImport {
 struct PreparedImportChapter {
     body: String,
     image_only: bool,
+    spine_hrefs: Vec<String>,
 }
 
 async fn prepare_epub_import(
@@ -6737,6 +6765,7 @@ async fn prepare_epub_import(
             crate::epub::segment::LogicalKind::ImageOnly => PreparedImportChapter {
                 body: lc.body.clone(),
                 image_only: true,
+                spine_hrefs: lc.spine_hrefs.clone(),
             },
             crate::epub::segment::LogicalKind::Prose => PreparedImportChapter {
                 body: match &lc.title {
@@ -6744,6 +6773,7 @@ async fn prepare_epub_import(
                     None => lc.body.clone(),
                 },
                 image_only: false,
+                spine_hrefs: lc.spine_hrefs.clone(),
             },
         })
         .collect();

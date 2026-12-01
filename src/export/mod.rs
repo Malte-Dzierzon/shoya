@@ -148,11 +148,13 @@ mod tests {
                     number: 1,
                     title: "บทที่ ๑".to_string(),
                     markdown: "เนื้อหาบทแรก\n\n![ภาพ](../../images/p.png)".to_string(),
+                    spine_hrefs: Vec::new(),
                 },
                 ExportChapter {
                     number: 2,
                     title: "บทที่ ๒".to_string(),
                     markdown: "เนื้อหาบทสอง".to_string(),
+                    spine_hrefs: Vec::new(),
                 },
             ],
             images_dir: images.clone(),

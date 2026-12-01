@@ -167,6 +167,12 @@ pub fn scan_chapters(vol_dir: &Path, vol_data: &VolumeData) -> Vec<Chapter> {
                     .get(&number.to_string())
                     .copied()
                     .unwrap_or_default(),
+                // Absent for old projects without Vol_NN/original.epub.
+                spine_hrefs: vol_data
+                    .chapter_spine
+                    .get(&number.to_string())
+                    .cloned()
+                    .unwrap_or_default(),
             }
         })
         .collect()
@@ -490,6 +496,51 @@ mod tests {
         // The recorded total also surfaces as the chapter's resting chunk progress.
         assert_eq!(recorded_total_chunks(&base, 1), 4);
         assert_eq!(recorded_total_chunks(&base, 99), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_volume_without_spine_map_scans_to_empty_hrefs() {
+        let base = std::env::temp_dir().join(format!("honya_scan_spine_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let vol_dir = base.join("Vol_01");
+        std::fs::create_dir_all(vol_dir.join("raw")).unwrap();
+        std::fs::write(vol_dir.join("raw").join("ch_001.md"), "# Title\n\nbody\n").unwrap();
+        // VOLUME.md without the chapter_spine field (old project layout).
+        std::fs::write(
+            vol_dir.join("VOLUME.md"),
+            "# Vol\n\n<!-- honya:data {\"synopsis_raw\":\"\"} honya:data -->",
+        )
+        .unwrap();
+
+        assert!(!vol_dir.join("original.epub").exists());
+        let vol_data = crate::workspace::volume::load(&crate::workspace::Workspace::new(base.clone(), 1));
+        let chapters = scan_chapters(&vol_dir, &vol_data);
+        assert_eq!(chapters.len(), 1);
+        assert!(chapters[0].spine_hrefs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spine_map_from_volume_data_reaches_chapters() {
+        let base =
+            std::env::temp_dir().join(format!("honya_scan_spine2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let vol_dir = base.join("Vol_01");
+        std::fs::create_dir_all(vol_dir.join("raw")).unwrap();
+        std::fs::write(vol_dir.join("raw").join("ch_001.md"), "# Title\n\nbody\n").unwrap();
+        std::fs::write(
+            vol_dir.join("VOLUME.md"),
+            "# Vol\n\n<!-- honya:data {\"synopsis_raw\":\"\",\"chapter_spine\":{\"1\":[\"OEBPS/Text/ch1.xhtml\"]}} honya:data -->",
+        )
+        .unwrap();
+
+        let vol_data = crate::workspace::volume::load(&crate::workspace::Workspace::new(base.clone(), 1));
+        let chapters = scan_chapters(&vol_dir, &vol_data);
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].spine_hrefs, vec!["OEBPS/Text/ch1.xhtml".to_string()]);
 
         let _ = std::fs::remove_dir_all(&base);
     }

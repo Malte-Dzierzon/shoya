@@ -84,6 +84,17 @@ pub fn set_chapter_summary(ws: &Workspace, chapter: u32, summary: &str) -> std::
     write(ws, &data)
 }
 
+/// Replace the per-chapter spine map (chapter number -> spine hrefs) and
+/// persist. Stored per volume because one project can hold several EPUBs.
+pub fn set_chapter_spine(
+    ws: &Workspace,
+    map: BTreeMap<String, Vec<String>>,
+) -> std::io::Result<()> {
+    let mut data = load(ws);
+    data.chapter_spine = map;
+    write(ws, &data)
+}
+
 /// Append a continuity note and persist.
 pub fn add_note(ws: &Workspace, note: ContinuityNote) -> std::io::Result<()> {
     let mut data = load(ws);

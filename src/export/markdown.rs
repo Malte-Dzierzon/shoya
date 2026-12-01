@@ -67,11 +67,13 @@ mod tests {
                     number: 1,
                     title: "บทที่ ๑".to_string(),
                     markdown: "เนื้อหา ![ภาพ](../../images/a.png)".to_string(),
+                    spine_hrefs: Vec::new(),
                 },
                 ExportChapter {
                     number: 2,
                     title: "บทที่ ๒".to_string(),
                     markdown: "อีกบท".to_string(),
+                    spine_hrefs: Vec::new(),
                 },
             ],
             images_dir: PathBuf::from("/nonexistent"),

@@ -433,6 +433,7 @@ mod tests {
                 number: 1,
                 title: "บท".to_string(),
                 markdown: "เนื้อหา **หนา**\n\n![x](../../images/p.png)".to_string(),
+                spine_hrefs: Vec::new(),
             }],
             images_dir: images.clone(),
             images: vec!["p.png".to_string()],

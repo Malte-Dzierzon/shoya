@@ -9012,14 +9012,16 @@ mod tests {
         preferred.policy = Some(crate::model::TermPolicy::Preferred);
         glossary::upsert(&ws, preferred).unwrap();
 
-        let mut cfg = crate::model::AppConfig::default();
-        cfg.parallel_workers = 3;
-        cfg.review_mode = ReviewMode::GuardFallback;
-        cfg.orchestrator_mode = crate::model::OrchestratorMode::ChapterPreSync;
-        cfg.chunk_target_tokens = 1400;
-        cfg.chunk_hard_cap_tokens = 1900;
-        cfg.continuity_sentences = 3;
-        cfg.worker_stagger_ms = 0;
+        let cfg = crate::model::AppConfig {
+            parallel_workers: 3,
+            review_mode: ReviewMode::GuardFallback,
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            chunk_target_tokens: 1400,
+            chunk_hard_cap_tokens: 1900,
+            continuity_sentences: 3,
+            worker_stagger_ms: 0,
+            ..Default::default()
+        };
         assert_eq!(cfg.parallel_workers_clamped(), 3);
 
         let probe = format!("{C0}\n{C1}");
