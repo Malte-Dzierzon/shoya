@@ -16,6 +16,11 @@ use crate::model::{AgentModel, AppConfig, DecisionsProvider, Provider, ServiceTi
 
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const TOKENROUTER_BASE_URL: &str = "https://api.tokenrouter.com/v1";
+/// OpenCodeGo (opencode.ai Zen Go) serves OpenAI-compatible chat completions.
+pub const OPENCODEGO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
+/// Routing header the Zen Go gateway requires on every request. Only ever sent
+/// to opencode.ai endpoints — never to OpenRouter, Gemini, Cloudflare, etc.
+pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 pub const GOOGLE_INTERACTIONS_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const CLOUDFLARE_WORKERS_AI_BASE_URL_PREFIX: &str =
     "https://api.cloudflare.com/client/v4/accounts";
@@ -280,6 +285,10 @@ pub struct ClientConfig {
     pub service_tier: Option<ServiceTier>,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// Zen Go routing session (`ses_` + 32 hex). `Some` only for opencode.ai
+    /// endpoints — [`OpenRouterClient::request_builder`] stamps the header from
+    /// this, so other providers never see it.
+    pub opencode_session: Option<String>,
     /// How this endpoint retries a transient fault.
     pub retry: RetryPolicy,
 }
@@ -288,8 +297,10 @@ impl ClientConfig {
     /// Build a config for an explicit endpoint + key, inheriting request settings
     /// from an [`AppConfig`].
     pub fn for_endpoint(cfg: &AppConfig, base_url: impl Into<String>, api_key: String) -> Self {
+        let base_url = base_url.into();
         Self {
-            base_url: base_url.into(),
+            opencode_session: opencode_session_for_url(&base_url),
+            base_url,
             api_key,
             referer: cfg.referer.clone(),
             title: cfg.title.clone(),
@@ -329,13 +340,54 @@ impl ClientConfig {
     }
 }
 
+/// Deterministic Zen Go session id (`ses_` + 32 lowercase hex) for `seed`.
+/// Same seed → same id, so every chunk of one book project reuses one warm
+/// session (KV/prompt caching) while different projects get different ids.
+pub fn opencode_session_id(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(seed.as_bytes());
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("ses_{}", &hex[..32])
+}
+
+/// The session id for an endpoint: `Some` only for opencode.ai URLs, derived
+/// from the working directory so it is stable per project. Falls back to a
+/// once-per-process id when the directory is unavailable — never a fresh
+/// random id per request, never one global hardcode shared by all projects.
+fn opencode_session_for_url(base_url: &str) -> Option<String> {
+    if !base_url.contains("opencode.ai") {
+        return None;
+    }
+    Some(match std::env::current_dir() {
+        Ok(dir) => opencode_session_id(&dir.to_string_lossy()),
+        Err(_) => process_fallback_session_id().clone(),
+    })
+}
+
+fn process_fallback_session_id() -> &'static String {
+    static FALLBACK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        opencode_session_id(&format!("honya-fallback-{}-{nanos}", std::process::id()))
+    })
+}
+
 /// The caller's stream callback, reachable from a shared capture.
 ///
 /// [`RetryPolicy::drive_while`] builds a fresh future per attempt, so the
 /// callback cannot live in the factory closure as a `&mut` — the future would
 /// borrow the closure's own captures. Parking it behind a lock lets each
 /// attempt make its own callback from a shared reference instead.
-pub(super) type DeltaSink<'a> = std::sync::Mutex<&'a mut (dyn for<'d> FnMut(StreamDelta<'d>) + Send)>;
+pub(super) type DeltaSink<'a> =
+    std::sync::Mutex<&'a mut (dyn for<'d> FnMut(StreamDelta<'d>) + Send)>;
 
 pub(super) fn delta_sink<'a>(
     on_delta: &'a mut (dyn for<'d> FnMut(StreamDelta<'d>) + Send),
@@ -374,6 +426,7 @@ fn retry_after_hint(err: &LlmError) -> Option<u64> {
 pub struct ClientSet {
     openrouter: Option<Arc<dyn LlmClient>>,
     tokenrouter: Option<Arc<dyn LlmClient>>,
+    opencodego: Option<Arc<dyn LlmClient>>,
     google: Option<Arc<dyn LlmClient>>,
     cloudflare: Option<Arc<dyn LlmClient>>,
     codex: Option<Arc<dyn LlmClient>>,
@@ -401,6 +454,14 @@ impl ClientSet {
             ))?) as Arc<dyn LlmClient>),
             None => None,
         };
+        let opencodego = match crate::config::resolve_opencode_key(cfg) {
+            Some(key) => Some(Arc::new(OpenRouterClient::new(ClientConfig::for_endpoint(
+                cfg,
+                OPENCODEGO_BASE_URL,
+                key,
+            ))?) as Arc<dyn LlmClient>),
+            None => None,
+        };
         let google = match crate::config::resolve_google_key(cfg) {
             Some(key) => Some(Arc::new(super::google::GoogleInteractionsClient::new(
                 ClientConfig::for_endpoint(cfg, GOOGLE_INTERACTIONS_BASE_URL, key),
@@ -414,9 +475,10 @@ impl ClientSet {
             None => None,
         };
         let codex = match &cfg.codex_auth {
-            Some(auth) => {
-                Some(Arc::new(super::codex::CodexClient::new(auth.clone(), RetryPolicy::from_app_config(cfg))?) as Arc<dyn LlmClient>)
-            }
+            Some(auth) => Some(Arc::new(super::codex::CodexClient::new(
+                auth.clone(),
+                RetryPolicy::from_app_config(cfg),
+            )?) as Arc<dyn LlmClient>),
             None => None,
         };
         Ok(Self {
@@ -425,6 +487,7 @@ impl ClientSet {
             google,
             cloudflare,
             codex,
+            opencodego,
             decisions: build_decisions(cfg)?,
         })
     }
@@ -435,6 +498,7 @@ impl ClientSet {
         match provider {
             Provider::OpenRouter => self.openrouter.clone(),
             Provider::Tokenrouter => self.tokenrouter.clone(),
+            Provider::OpenCodeGo => self.opencodego.clone(),
             Provider::Google => self.google.clone(),
             Provider::Cloudflare => self.cloudflare.clone(),
             Provider::Codex => self.codex.clone(),
@@ -458,6 +522,7 @@ impl ClientSet {
     pub fn is_empty(&self) -> bool {
         self.openrouter.is_none()
             && self.tokenrouter.is_none()
+            && self.opencodego.is_none()
             && self.google.is_none()
             && self.cloudflare.is_none()
             && self.codex.is_none()
@@ -469,6 +534,7 @@ impl ClientSet {
         Self {
             openrouter: Some(client),
             tokenrouter: None,
+            opencodego: None,
             google: None,
             cloudflare: None,
             codex: None,
@@ -479,10 +545,7 @@ impl ClientSet {
     /// Inject a review-gate backend (used by tests, and by the settings save
     /// path when only the gate configuration changed).
     #[cfg(test)]
-    pub fn with_decisions(
-        mut self,
-        backend: Arc<dyn super::decisions::DecisionsBackend>,
-    ) -> Self {
+    pub fn with_decisions(mut self, backend: Arc<dyn super::decisions::DecisionsBackend>) -> Self {
         self.decisions = Some(backend);
         self
     }
@@ -493,6 +556,7 @@ impl ClientSet {
         match provider {
             Provider::OpenRouter => self.openrouter = Some(client),
             Provider::Tokenrouter => self.tokenrouter = Some(client),
+            Provider::OpenCodeGo => self.opencodego = Some(client),
             Provider::Google => self.google = Some(client),
             Provider::Cloudflare => self.cloudflare = Some(client),
             Provider::Codex => self.codex = Some(client),
@@ -538,7 +602,9 @@ fn build_decisions(cfg: &AppConfig) -> Result<Option<Arc<dyn super::decisions::D
         DECISIONS_TIMEOUT,
         RetryPolicy::from_app_config(cfg),
     )?;
-    Ok(Some(Arc::new(client) as Arc<dyn super::decisions::DecisionsBackend>))
+    Ok(Some(
+        Arc::new(client) as Arc<dyn super::decisions::DecisionsBackend>
+    ))
 }
 
 /// A streamed fragment: visible answer text or provider-surfaced reasoning.
@@ -708,6 +774,10 @@ impl OpenRouterClient {
         }
         if let Some(title) = &self.cfg.title {
             builder = builder.header("X-Title", title);
+        }
+        // Zen Go routes on this header; only set for opencode.ai endpoints.
+        if let Some(session) = &self.cfg.opencode_session {
+            builder = builder.header(OPENCODE_SESSION_HEADER, session);
         }
 
         builder
@@ -1040,6 +1110,82 @@ mod tests {
     }
 
     #[test]
+    fn opencodego_points_at_the_zen_go_endpoint_with_its_key() {
+        let cfg = AppConfig {
+            opencode_api_key: Some("zen-key".into()),
+            ..AppConfig::default()
+        };
+        let key = crate::config::resolve_opencode_key(&cfg).expect("saved key");
+        let cc = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, key);
+        assert_eq!(cc.base_url, "https://opencode.ai/zen/go/v1");
+        assert_eq!(cc.api_key, "zen-key");
+        let via_serde: Provider = serde_json::from_str(r#""opencode-go""#).unwrap();
+        assert_eq!(via_serde, Provider::OpenCodeGo);
+    }
+
+    fn valid_session_id(id: &str) -> bool {
+        id.len() == 36
+            && id.starts_with("ses_")
+            && id[4..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }
+
+    #[test]
+    fn opencodego_config_carries_a_stable_wellformed_session_id() {
+        let cfg = AppConfig::default();
+        let a = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, "k".into());
+        let b = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, "k".into());
+        let (Some(id_a), Some(id_b)) = (a.opencode_session.clone(), b.opencode_session.clone())
+        else {
+            panic!("opencode.ai endpoint must carry a session id");
+        };
+        assert!(valid_session_id(&id_a), "malformed session id: {id_a}");
+        assert_eq!(id_a, id_b, "session id must be stable across requests");
+    }
+
+    #[test]
+    fn opencodego_requests_send_the_session_header_others_do_not() {
+        let cfg = AppConfig::default();
+        let req = ChatRequest::new("m", vec![]);
+        for url in [OPENROUTER_BASE_URL, TOKENROUTER_BASE_URL] {
+            let cc = ClientConfig::for_endpoint(&cfg, url, "k".into());
+            assert!(
+                cc.opencode_session.is_none(),
+                "{url} must not get a session"
+            );
+            let client = OpenRouterClient::new(cc).unwrap();
+            let built = client.request_builder(&req).build().unwrap();
+            assert!(
+                built.headers().get(OPENCODE_SESSION_HEADER).is_none(),
+                "{url} must not send {OPENCODE_SESSION_HEADER}"
+            );
+        }
+        let cloudflare = ClientConfig::for_cloudflare_workers_ai(&cfg, "acct", "tok".into());
+        assert!(cloudflare.opencode_session.is_none());
+
+        let cc = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, "k".into());
+        let session = cc.opencode_session.clone().expect("session id");
+        let client = OpenRouterClient::new(cc).unwrap();
+        let built = client.request_builder(&req).build().unwrap();
+        assert_eq!(
+            built.headers().get(OPENCODE_SESSION_HEADER).unwrap(),
+            &session,
+            "OpenCodeGo must send {OPENCODE_SESSION_HEADER}"
+        );
+    }
+
+    #[test]
+    fn client_set_routes_opencodego_like_other_chat_providers() {
+        let mock: Arc<dyn LlmClient> = Arc::new(crate::llm::mock::MockClient::default());
+        let set = ClientSet::default().with_provider(Provider::OpenCodeGo, mock);
+        assert!(set.for_provider(Provider::OpenCodeGo).is_some());
+        assert!(set.for_provider(Provider::OpenRouter).is_none());
+        let agent = AgentModel::new(Provider::OpenCodeGo, "m", None);
+        assert!(set.for_agent(&agent).is_some());
+    }
+
+    #[test]
     fn cloudflare_config_uses_account_scoped_endpoint_without_service_tier() {
         let cfg = AppConfig {
             service_tier: Some(ServiceTier::Flex),
@@ -1151,6 +1297,7 @@ mod tests {
             api_key: "k".into(),
             referer: None,
             title: None,
+            opencode_session: None,
             service_tier,
             timeout: Duration::from_secs(1),
             retry: RetryPolicy::default(),
@@ -1381,13 +1528,15 @@ mod tests {
             ClientConfig::from_app_config(&cfg, "k".into())
                 .send_policy()
                 .max_attempts,
-            5
+            // Tracks the sweet-spot default (2) plus the Flex headroom, not a fixed 5.
+            cfg.retry_attempts + FLEX_EXTRA_ATTEMPTS
         );
         assert_eq!(
             ClientConfig::for_cloudflare_workers_ai(&cfg, "acct", "t".into())
                 .send_policy()
                 .max_attempts,
-            3
+            // Tier cleared at use time: plain retry default, no Flex headroom.
+            cfg.retry_attempts
         );
     }
 

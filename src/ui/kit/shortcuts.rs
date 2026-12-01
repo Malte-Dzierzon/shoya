@@ -396,7 +396,11 @@ mod tests {
         assert_eq!(bar.height(200), 1);
         let (lines, _) = paint(200, &bar);
         for needle in ["read", "export", "synopsis", "QA", "help"] {
-            assert!(lines[0].contains(needle), "missing {needle}: {:?}", lines[0]);
+            assert!(
+                lines[0].contains(needle),
+                "missing {needle}: {:?}",
+                lines[0]
+            );
         }
     }
 
@@ -455,7 +459,8 @@ mod tests {
         let (lines, _) = paint(w, &bar);
         let rows_with_help = lines.iter().filter(|l| l.contains("help")).count();
         assert_eq!(
-            rows_with_help, 1,
+            rows_with_help,
+            1,
             "the help binding should appear once, not on every row:\n{}",
             lines.join("\n")
         );

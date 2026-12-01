@@ -478,7 +478,11 @@ mod tests {
         let b = Arc::new(FakeBackend::passing());
         let audit = vec!["Japanese punctuation residue".to_string()];
         assert!(run(&b, ReviewGateMode::Gate, &audit).await.is_none());
-        assert_eq!(b.calls(), 0, "a chunk the audit already rejected must not cost a gate call");
+        assert_eq!(
+            b.calls(),
+            0,
+            "a chunk the audit already rejected must not cost a gate call"
+        );
     }
 
     #[tokio::test]
@@ -534,7 +538,10 @@ mod tests {
         let out = run(&b, ReviewGateMode::Standalone, &[]).await.unwrap();
         let review = out.review.expect("standalone always reaches a verdict");
         assert!(!review.approved());
-        assert!(!review.feedback.is_empty(), "a reject must carry actionable feedback");
+        assert!(
+            !review.feedback.is_empty(),
+            "a reject must carry actionable feedback"
+        );
     }
 
     #[tokio::test]

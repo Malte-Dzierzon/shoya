@@ -802,6 +802,14 @@ pub struct SettingsState {
     pub service_tier: Option<ServiceTier>,
     /// Validate and reuse one speculative next-chunk Translator draft.
     pub parallel_lookahead: bool,
+    /// Parallel translator workers per chapter, as typed (digits only; 1..=8).
+    pub parallel_workers: String,
+    /// Delay between worker starts in ms, as typed (digits only).
+    pub worker_stagger_ms: String,
+    /// How much of the review step the deterministic Rust guard takes over.
+    pub review_mode: crate::model::ReviewMode,
+    /// When chapter terminology is synced into GLOSSARY/CHARACTERS.
+    pub orchestrator_mode: crate::model::OrchestratorMode,
     /// Default language initially selected when creating a project.
     pub preferred_language: TargetLanguage,
     /// Max Translator↔Reviewer retry attempts per chunk, as typed (digits only).
@@ -891,6 +899,8 @@ impl SettingsState {
                 crate::model::ServiceTier::label(self.service_tier).to_string()
             }
             SField::GateMode => self.system_one.review_gate.label().to_string(),
+            SField::ReviewModeField => self.review_mode.label().to_string(),
+            SField::OrchestratorModeField => self.orchestrator_mode.label().to_string(),
             SField::GateProvider => self.system_one.provider.label().to_string(),
             // "Terminal (adaptive) · adaptive" says it twice and overflows the
             // stepper's value column; the name alone already carries the tone.
@@ -945,6 +955,8 @@ impl SettingsState {
             SField::Retranslates => self.max_chapter_retranslates.clone(),
             SField::ChunkTargetTokens => self.chunk_target_tokens.clone(),
             SField::ChunkHardCapTokens => self.chunk_hard_cap_tokens.clone(),
+            SField::ParallelWorkers => self.parallel_workers.clone(),
+            SField::WorkerStaggerMs => self.worker_stagger_ms.clone(),
             SField::GateModel => self.system_one.model.clone(),
             SField::GateConfidence => self.system_one_confidence.clone(),
             _ => String::new(),
@@ -991,6 +1003,10 @@ impl SettingsState {
             release_channel: cfg.release_channel,
             service_tier: cfg.service_tier,
             parallel_lookahead: cfg.parallel_lookahead,
+            parallel_workers: cfg.parallel_workers_clamped().to_string(),
+            worker_stagger_ms: cfg.worker_stagger_ms.to_string(),
+            review_mode: cfg.review_mode,
+            orchestrator_mode: cfg.orchestrator_mode,
             chunk_target_tokens: cfg.chunk_target_tokens.to_string(),
             chunk_hard_cap_tokens: cfg.chunk_hard_cap_tokens.to_string(),
             prepass_extract: cfg.prepass_extract,
@@ -1066,6 +1082,8 @@ impl SettingsState {
             SField::Retranslates => &mut self.max_chapter_retranslates,
             SField::ChunkTargetTokens => &mut self.chunk_target_tokens,
             SField::ChunkHardCapTokens => &mut self.chunk_hard_cap_tokens,
+            SField::ParallelWorkers => &mut self.parallel_workers,
+            SField::WorkerStaggerMs => &mut self.worker_stagger_ms,
             SField::GateModel => &mut self.system_one.model,
             SField::GateKey => &mut self.typesafe_key,
             SField::GateConfidence => &mut self.system_one_confidence,
@@ -1216,6 +1234,10 @@ impl SettingsState {
             SField::GateMode => {
                 self.system_one.review_gate = self.system_one.review_gate.cycled(forward)
             }
+            SField::ReviewModeField => self.review_mode = self.review_mode.cycled(forward),
+            SField::OrchestratorModeField => {
+                self.orchestrator_mode = self.orchestrator_mode.cycled(forward)
+            }
             SField::GateProvider => {
                 let next = self.system_one.provider.cycled(forward);
                 self.system_one.switch_provider(next);
@@ -1334,6 +1356,22 @@ impl SettingsState {
                     }
                 }
                 out
+            }
+            SField::ReviewModeField => {
+                use crate::model::ReviewMode;
+                let first = ReviewMode::default();
+                vec![
+                    first.label().to_string(),
+                    first.cycled(true).label().to_string(),
+                ]
+            }
+            SField::OrchestratorModeField => {
+                use crate::model::OrchestratorMode;
+                let first = OrchestratorMode::default();
+                vec![
+                    first.label().to_string(),
+                    first.cycled(true).label().to_string(),
+                ]
             }
             SField::Theme => ALL_THEMES
                 .iter()
@@ -1550,6 +1588,20 @@ impl SettingsState {
             .min(10)
     }
 
+    /// Parallel workers per chapter (spec: 1..=8). Non-numeric falls back to 3.
+    pub(super) fn parallel_workers_value(&self) -> usize {
+        self.parallel_workers
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(3)
+            .clamp(1, 8)
+    }
+
+    /// Delay between worker starts in ms. Non-numeric falls back to 400.
+    pub(super) fn worker_stagger_ms_value(&self) -> u64 {
+        self.worker_stagger_ms.trim().parse::<u64>().unwrap_or(400)
+    }
+
     /// The `SaveSettings` action for the current working copy — shared by the
     /// TUI's Enter key and the GUI's Save button. Env-supplied keys stay `None`
     /// so they never overwrite saved config.
@@ -1578,6 +1630,10 @@ impl SettingsState {
             loop_stall_secs: self.loop_stall_secs_value(),
             max_chapter_retranslates: self.max_chapter_retranslates_value(),
             parallel_lookahead: self.parallel_lookahead,
+            parallel_workers: self.parallel_workers_value(),
+            worker_stagger_ms: self.worker_stagger_ms_value(),
+            review_mode: self.review_mode,
+            orchestrator_mode: self.orchestrator_mode,
             chunk_target_tokens: self.chunk_target_tokens_value(),
             chunk_hard_cap_tokens: self.chunk_hard_cap_tokens_value(),
             prepass_extract: self.prepass_extract,

@@ -75,6 +75,12 @@ pub struct TranslateScreen {
     pub(crate) chapter: UsageStats,
     pub(crate) retries: u32,
     pub(crate) last_note: String,
+    /// Pool progress: currently translating chunks, high-water mark (= pool
+    /// size), and committed chunks this chapter. Rendered as
+    /// `workers x/y · done n/m`.
+    pub(crate) pool_active: usize,
+    pub(crate) pool_max: usize,
+    pub(crate) pool_done: usize,
     /// Idle until a run starts; drives the header, border, and spinners.
     phase: RunPhase,
     /// Mouse hit-test rects, refreshed every frame: the 3-row agent block (click
@@ -126,6 +132,9 @@ impl TranslateScreen {
             chapter: UsageStats::default(),
             retries: 0,
             last_note: String::new(),
+            pool_active: 0,
+            pool_max: 0,
+            pool_done: 0,
             phase: RunPhase::Idle,
             agent_area: Rect::default(),
             preview_area: Rect::default(),
@@ -262,6 +271,9 @@ impl TranslateScreen {
                 self.clear_thought_process();
                 self.scroll = 0;
                 self.chunk = (0, 0);
+                self.pool_active = 0;
+                self.pool_max = 0;
+                self.pool_done = 0;
                 self.agent_lines = [
                     "queued".to_string(),
                     "queued".to_string(),
@@ -276,6 +288,8 @@ impl TranslateScreen {
             } => {
                 self.current_chapter = Some(*chapter);
                 self.chunk = (self.chunk.0, *total_chunks);
+                self.pool_active = 0;
+                self.pool_done = 0;
                 self.agent_lines[0] = format!("chunked into {total_chunks}");
                 self.active_agent = 0;
             }
@@ -287,6 +301,8 @@ impl TranslateScreen {
             } => {
                 self.current_chapter = Some(*chapter);
                 self.chunk = (chunk + 1, *total);
+                self.pool_active = self.pool_active.saturating_add(1);
+                self.pool_max = self.pool_max.max(self.pool_active);
             }
             AppEvent::TranslatorRequested { chunk, attempt, .. } => {
                 self.active_agent = 1;
@@ -356,6 +372,8 @@ impl TranslateScreen {
                 ..
             } => {
                 self.last_note = format!("chunk {} committed · {bytes_written} B", chunk + 1);
+                self.pool_active = self.pool_active.saturating_sub(1);
+                self.pool_done = self.pool_done.saturating_add(1);
             }
             AppEvent::ChunkNeedsReview {
                 chunk,
@@ -369,6 +387,8 @@ impl TranslateScreen {
                     truncate_one_line(reason, 36)
                 );
                 self.last_note = format!("chunk {} needs review", chunk + 1);
+                self.pool_active = self.pool_active.saturating_sub(1);
+                self.pool_done = self.pool_done.saturating_add(1);
             }
             AppEvent::ToolInvoked { tool, summary, .. } => {
                 self.active_agent = 0;
@@ -648,11 +668,7 @@ impl TranslateScreen {
     /// queue panel, walks the queue selection; clicking an agent line focuses that
     /// agent (its spinner moves there); double-clicking the preview opens the
     /// result in the Reader, matching Enter; right-click drops queue focus (Esc).
-    pub fn handle_mouse(
-        &mut self,
-        m: MouseInput,
-        zone: Option<crate::ui::kit::ZoneId>,
-    ) -> Action {
+    pub fn handle_mouse(&mut self, m: MouseInput, zone: Option<crate::ui::kit::ZoneId>) -> Action {
         match m.gesture {
             MouseGesture::ScrollUp => {
                 if m.in_rect(self.queue_area) {
@@ -767,7 +783,13 @@ impl TranslateScreen {
 
         let toolbar = crate::ui::kit::toolbar::Toolbar::new(acts)
             .has_menu(true)
-            .render(ui, Rect { x: band.x + 1, ..band });
+            .render(
+                ui,
+                Rect {
+                    x: band.x + 1,
+                    ..band
+                },
+            );
 
         // Hide the queue on narrow terminals so the preview stays usable.
         let (preview_col, queue_col) = if !self.queue.is_empty() && body.width >= 56 {
@@ -790,7 +812,9 @@ impl TranslateScreen {
         // The queue's selected row carries its own verbs, over the rectangle
         // the panel registered while drawing it.
         if queue_col.is_some()
-            && let Some(rect) = ui.zones.rect_of(crate::ui::kit::ZoneId::row(self.queue_sel))
+            && let Some(rect) = ui
+                .zones
+                .rect_of(crate::ui::kit::ZoneId::row(self.queue_sel))
         {
             crate::ui::kit::toolbar::RowActions::new(acts).render(ui, rect);
         }
@@ -854,7 +878,7 @@ impl TranslateScreen {
         use crate::ui::kit::list::{self, ListState, Row as KitRow};
 
         let pending = self.pending_count();
-        let inner = Card::new(" คิว · Queue ")
+        let inner = Card::new(" Queue ")
             .meta(format!("{pending}"))
             .accent(if self.queue_focused {
                 ui.theme.border_focus
@@ -898,12 +922,7 @@ impl TranslateScreen {
             return;
         }
 
-        let pend: Vec<QueueRow> = self
-            .queue
-            .iter()
-            .filter(|r| !r.running)
-            .cloned()
-            .collect();
+        let pend: Vec<QueueRow> = self.queue.iter().filter(|r| !r.running).cloned().collect();
         let theme = ui.theme;
         let lines: Vec<Line<'static>> = pend
             .iter()
@@ -956,7 +975,7 @@ impl TranslateScreen {
         let size = if matches!(row.kind, ChapterKind::ImageOnly) {
             "IMG".to_string()
         } else if row.source_segments > 0 {
-            format!("{}句", row.source_segments)
+            format!("{} segs", row.source_segments)
         } else {
             String::new()
         };
@@ -1034,7 +1053,7 @@ impl TranslateScreen {
             .border_set(theme::hairline_set())
             .border_style(Style::default().fg(border))
             .title(Span::styled(
-                " 翻訳者 · live reasoning ",
+                " Translator - live reasoning ",
                 Style::default().fg(theme.ink_soft),
             ))
             .style(Style::default().bg(theme.bg_panel));
@@ -1107,28 +1126,25 @@ impl TranslateScreen {
 
     fn render_pipeline(&mut self, f: &mut Frame, area: Rect, frame: u64, theme: &Theme) {
         let (title, accent) = match self.phase {
-            RunPhase::Preparing => (
-                " 下準備 — Preparing volume pre-scan ".to_string(),
-                theme.accent,
-            ),
+            RunPhase::Preparing => (" Preparing volume pre-scan ".to_string(), theme.accent),
             RunPhase::Running => (
                 match self.current_chapter {
-                    Some(ch) => format!(" いま訳しているところ — Now translating · ch {ch} "),
-                    None => " いま訳しているところ — Now translating ".to_string(),
+                    Some(ch) => format!(" Now translating · ch {ch} "),
+                    None => " Now translating ".to_string(),
                 },
                 theme.accent,
             ),
             RunPhase::Paused => (
                 match self.current_chapter {
-                    Some(ch) => format!(" 一時停止 — Paused · ch {ch} "),
-                    None => " 一時停止 — Paused ".to_string(),
+                    Some(ch) => format!(" Paused · ch {ch} "),
+                    None => " Paused ".to_string(),
                 },
                 theme.status_warn,
             ),
             RunPhase::Idle => (
                 match self.current_chapter {
-                    Some(ch) => format!(" 訳 Translate — idle · last ch {ch} "),
-                    None => " 訳 Translate — no active run ".to_string(),
+                    Some(ch) => format!(" Translate — idle · last ch {ch} "),
+                    None => " Translate - no active run ".to_string(),
                 },
                 theme.ink_faint,
             ),
@@ -1194,7 +1210,13 @@ impl TranslateScreen {
             ),
             Span::raw("  "),
             Span::styled(
-                format!("chunk {cur} / {total}   "),
+                format!(
+                    "chunk {cur} / {total} · workers {}/{} · done {}/{}   ",
+                    self.pool_active,
+                    self.pool_max.max(1),
+                    self.pool_done,
+                    total
+                ),
                 Style::default().fg(theme.ink_soft),
             ),
             Span::styled(working, Style::default().fg(theme.status_working)),
@@ -1204,13 +1226,20 @@ impl TranslateScreen {
             parts[0],
         );
 
-        // Chunk LineGauge.
+        // Chunk LineGauge: exactly the inner block width — the bar never
+        // touches the frame, whatever the surrounding layout hands down.
         let ratio = if total > 0 {
             cur as f64 / total as f64
         } else {
             0.0
         };
-        render_line_gauge(f, parts[1], ratio.clamp(0.0, 1.0), "", theme);
+        let gauge_area = Rect {
+            x: parts[1].x,
+            y: parts[1].y,
+            width: parts[1].width.min(area.width.saturating_sub(2)),
+            height: parts[1].height,
+        };
+        render_line_gauge(f, gauge_area, ratio.clamp(0.0, 1.0), "", theme);
 
         // Three agent lines.
         let roles = [
@@ -1333,9 +1362,7 @@ impl TranslateScreen {
         // changes the preview's length + tail and so rebuilds.
         let mut lines: Vec<Line> = if self.preview.is_empty() {
             let msg = match self.phase {
-                RunPhase::Idle => {
-                    "No active run — start one from 棚 Project (t: chapter · T: volume)."
-                }
+                RunPhase::Idle => "No active run - start one from Project (t: chapter, T: volume).",
                 RunPhase::Paused => "Paused.",
                 RunPhase::Preparing => "…pre-scanning this volume before the first chunk…",
                 RunPhase::Running => "…waiting for the first chunk…",
@@ -1646,6 +1673,88 @@ mod queue_panel_tests {
         }
     }
 
+    /// The chunk bar fills exactly the inner block width — the frame stays
+    /// intact on both sides and no bar cell ever overwrites it.
+    #[test]
+    fn run_gauge_fills_exactly_the_inner_block_width() {
+        for w in [40u16, 60, 100] {
+            let mut screen = TranslateScreen::new();
+            screen.phase = RunPhase::Running;
+            screen.current_chapter = Some(1);
+            screen.chunk = (1, 3);
+            screen.set_queue(rows());
+            let (lines, _) = crate::ui::kit::ctx::draw_test(w, 20, |ui, area| {
+                screen.render_pipeline(ui.frame, area, 0, ui.theme);
+            });
+            // Head row, then the gauge row, both inside the card's borders.
+            let gauge = &lines[2];
+            let cells: Vec<char> = gauge.chars().collect();
+            assert_eq!(cells.len() as u16, w, "gauge row width changed: {gauge:?}");
+            assert_eq!(cells[0], '│', "left frame overwritten: {gauge:?}");
+            assert_eq!(
+                cells[w as usize - 1],
+                '│',
+                "right frame overwritten: {gauge:?}"
+            );
+            let inner = &cells[1..w as usize - 1];
+            assert_eq!(
+                inner.len(),
+                w as usize - 2,
+                "bar is not exactly the inner block width: {gauge:?}"
+            );
+            assert!(!inner.contains(&'│'), "bar reached the frame: {gauge:?}");
+            assert!(
+                inner.iter().any(|&c| c == '▰' || c == '#'),
+                "bar never drawn: {gauge:?}"
+            );
+        }
+    }
+
+    /// The live-reasoning box keeps current/scene/glossary strictly inside its
+    /// inner height even with overflowing text — the bottom frame stays clean.
+    #[test]
+    fn live_reasoning_box_never_overlaps_its_frame() {
+        let mut screen = TranslateScreen::new();
+        screen.phase = RunPhase::Running;
+        screen.current_chapter = Some(1);
+        screen.chunk = (1, 3);
+        screen.thought_chunk = Some(2);
+        screen.thought_attempt = Some(7);
+        screen.thought_reasoning = "checking context ".repeat(10);
+        screen.thought_scene = "a very long scene analysis ".repeat(8);
+        screen.thought_glossary = "term candidates ".repeat(10);
+        let (lines, _) = crate::ui::kit::ctx::draw_test(70, 6, |ui, area| {
+            screen.render_thought_panel(ui.frame, area, ui.theme);
+        });
+        assert_eq!(lines.len(), 6);
+        assert!(
+            lines[0].contains("Translator - live reasoning"),
+            "thought panel title: {:?}",
+            lines[0]
+        );
+        for (i, line) in lines.iter().enumerate() {
+            let cells: Vec<char> = line.chars().collect();
+            assert_eq!(cells.len(), 70, "row {i} width changed: {line:?}");
+            if i == 0 {
+                assert_eq!(cells[0], '╭', "top-left corner: {line:?}");
+                assert_eq!(cells[69], '╮', "top-right corner: {line:?}");
+            } else if i == 5 {
+                assert_eq!(cells[0], '╰', "bottom-left corner: {line:?}");
+                assert_eq!(cells[69], '╯', "bottom-right corner: {line:?}");
+                assert!(
+                    cells[1..69].iter().all(|&c| c == '─'),
+                    "bottom frame overwritten: {line:?}"
+                );
+            } else {
+                assert_eq!(cells[0], '│', "left frame overwritten on row {i}: {line:?}");
+                assert_eq!(
+                    cells[69], '│',
+                    "right frame overwritten on row {i}: {line:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn prepass_events_show_preparation_and_preserve_run_usage() {
         let mut screen = TranslateScreen::new();
@@ -1838,7 +1947,10 @@ mod queue_panel_tests {
         }
         // Esc unfocuses; j then scrolls the preview rather than the queue.
         assert!(matches!(
-            press(&mut screen, KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())),
+            press(
+                &mut screen,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())
+            ),
             Action::None
         ));
         assert!(!screen.queue_focused);

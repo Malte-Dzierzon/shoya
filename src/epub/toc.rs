@@ -112,13 +112,11 @@ fn is_nav_list(node: &Node) -> bool {
 
 /// Prefer a direct-child list; some publishers wrap the toc `<ol>` in a `<div>`.
 fn first_nav_list<'a, 'input>(nav: &Node<'a, 'input>) -> Option<Node<'a, 'input>> {
-    nav.children()
-        .find(|n| is_nav_list(n))
-        .or_else(|| {
-            nav.children()
-                .filter(|n| n.is_element() && !is_nav_list(n))
-                .find_map(|child| child.children().find(|n| is_nav_list(n)))
-        })
+    nav.children().find(|n| is_nav_list(n)).or_else(|| {
+        nav.children()
+            .filter(|n| n.is_element() && !is_nav_list(n))
+            .find_map(|child| child.children().find(|n| is_nav_list(n)))
+    })
 }
 
 fn walk_list(list: &Node, base_dir: &str, depth: usize, out: &mut Vec<TocEntry>) {

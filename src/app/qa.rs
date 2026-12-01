@@ -76,6 +76,11 @@ impl QaReport {
 pub fn collect(active: &ActiveProject) -> QaReport {
     let vol = active.vol;
     let mut report = QaReport::default();
+    // Vol backlog reasons by chapter (durable failure record from runs).
+    let mut backlog_reasons = std::collections::BTreeMap::new();
+    for entry in crate::workspace::backlog::read(&active.workspace) {
+        backlog_reasons.entry(entry.chapter).or_insert(entry.reason);
+    }
 
     let volume = active.project.volumes.iter().find(|v| v.number == vol);
 
@@ -85,11 +90,14 @@ pub fn collect(active: &ActiveProject) -> QaReport {
                 ChapterStatus::Done | ChapterStatus::Appended => report.done += 1,
                 ChapterStatus::Failed => {
                     report.failed += 1;
+                    // The failure reason lives in the Vol backlog, not the
+                    // chapter file; surface it so the finding stays actionable.
+                    let detail = backlog_reasons.get(&ch.number).cloned().unwrap_or_default();
                     report.issues.push(QaIssue {
                         chapter: Some(ch.number),
                         title: ch.title.clone(),
                         kind: QaKind::ChapterFailed,
-                        detail: String::new(),
+                        detail,
                     });
                 }
                 ChapterStatus::NeedsReview => {
@@ -99,6 +107,17 @@ pub fn collect(active: &ActiveProject) -> QaReport {
                     for (chunk, reason) in
                         crate::workspace::translation::review_needed_details_in(&text)
                     {
+                        // New banners carry no reason in the file; the sidecar
+                        // keeps the QA detail.
+                        let reason = if reason.is_empty() {
+                            crate::workspace::translation::read_review_reason(
+                                &active.workspace,
+                                ch.number,
+                                chunk,
+                            )
+                        } else {
+                            reason
+                        };
                         report.issues.push(QaIssue {
                             chapter: Some(ch.number),
                             title: ch.title.clone(),
@@ -109,6 +128,24 @@ pub fn collect(active: &ActiveProject) -> QaReport {
                 }
                 _ => {}
             }
+        }
+    }
+
+    // Backlog chapters that are no longer marked Failed still surface once,
+    // with their durable reason, so a fixed status can't hide a failure.
+    for (chapter, reason) in &backlog_reasons {
+        let known = report
+            .issues
+            .iter()
+            .any(|i| i.chapter == Some(*chapter) && matches!(i.kind, QaKind::ChapterFailed));
+        if !known {
+            report.failed += 1;
+            report.issues.push(QaIssue {
+                chapter: Some(*chapter),
+                title: String::new(),
+                kind: QaKind::ChapterFailed,
+                detail: reason.clone(),
+            });
         }
     }
 

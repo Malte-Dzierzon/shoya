@@ -226,7 +226,10 @@ pub fn render_context_blurb_for_language(
     terms: &[GlossaryTerm],
     target_language: TargetLanguage,
 ) -> String {
-    if target_language == TargetLanguage::English {
+    if target_language == TargetLanguage::German {
+        return render_context_blurb_german(terms);
+    }
+    if target_language != TargetLanguage::Thai {
         return render_context_blurb_english(terms);
     }
     if terms.is_empty() {
@@ -339,6 +342,65 @@ fn render_context_blurb_english(terms: &[GlossaryTerm]) -> String {
         }
         if let Some(gloss) = t.gloss.as_deref().filter(|g| !g.trim().is_empty()) {
             s.push_str(&format!(" [note: {}]", gloss.trim()));
+        }
+        s.push('\n');
+    }
+    s
+}
+
+/// German twin of [`render_context_blurb_english`]: same row contract, German
+/// wording — locked rows are canonical, context-dependent rows follow their rule.
+fn render_context_blurb_german(terms: &[GlossaryTerm]) -> String {
+    if terms.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "Festgelegte Begriffe. Die Felder `translated_term`/`forbidden_translations` enthalten in diesem Durchgang deutsche Zielformen:\n\
+         - HARD_LOCKED: die gespeicherte Form exakt verwenden.\n\
+         - PREFERRED: die gespeicherte Form als Standard verwenden; nur anpassen, wenn die deutsche Grammatik es wirklich verlangt.\n\
+         - FORBIDDEN: die gelistete Wiedergabe für diesen japanischen Begriff nie verwenden.\n\
+         - CONTEXT_DEPENDENT: der gespeicherten Kontextregel folgen.\n",
+    );
+    for t in terms {
+        let jp = t.jp_term.trim();
+        if jp.is_empty() {
+            continue;
+        }
+        let policy = effective_policy(t);
+        s.push_str("- ");
+        s.push_str(policy_prompt_label(policy));
+        s.push_str(" | ");
+        s.push_str(jp);
+        if let Some(romaji) = t.romaji.as_deref().filter(|r| !r.trim().is_empty()) {
+            s.push_str(&format!(" ({})", romaji.trim()));
+        }
+        match policy {
+            TermPolicy::Forbidden => {
+                let forbidden = forbidden_renderings(t);
+                if forbidden.is_empty() {
+                    s.push_str(" | die in der Anmerkung beschriebene Wiedergabe meiden");
+                } else {
+                    s.push_str(" | verboten: ");
+                    s.push_str(&forbidden.join(", "));
+                }
+            }
+            _ => {
+                s.push_str(" → ");
+                let target = t.translated_term.trim();
+                s.push_str(if target.is_empty() { "—" } else { target });
+            }
+        }
+        if let Some(cat) = t.category.as_deref().filter(|c| !c.trim().is_empty()) {
+            s.push_str(&format!(" [{}]", cat.trim()));
+        }
+        if matches!(t.do_not_translate, Some(true)) {
+            s.push_str(" [exakt beibehalten]");
+        }
+        if let Some(rule) = t.context_rule.as_deref().filter(|r| !r.trim().is_empty()) {
+            s.push_str(&format!(" [Kontextregel: {}]", rule.trim()));
+        }
+        if let Some(gloss) = t.gloss.as_deref().filter(|g| !g.trim().is_empty()) {
+            s.push_str(&format!(" [Anmerkung: {}]", gloss.trim()));
         }
         s.push('\n');
     }
@@ -558,9 +620,36 @@ fn merge_opt(slot: &mut Option<String>, incoming: Option<String>) {
     }
 }
 
-/// Normalize a jp_term for keying: trim whitespace.
+/// Normalize a jp_term for keying: lowercase, U+2019 folding, separator
+/// folding, genitive + plural-`s` stripping. Guards the metadata loop where the
+/// Orchestrator writes the same term in slightly different surface forms
+/// ("Nighthawk" vs "nighthawks", "Klein's" vs "Klein", "night-hawk" vs
+/// "night hawk").
 fn normalize(s: &str) -> String {
-    s.trim().to_string()
+    let mut key = s.trim().to_lowercase().replace('’', "'");
+    for suffix in ["'s", "’s", "'"] {
+        if let Some(stem) = key.strip_suffix(suffix) {
+            key = stem.to_string();
+            break;
+        }
+    }
+    // Plural -s/-es (never the -ss of "glass"): "nighthawks" -> "nighthawk",
+    // "glasses" -> "glass", "churches" -> "church".
+    if key.ends_with("sses") {
+        key.truncate(key.len() - 2);
+    } else if key.ends_with("zzes") {
+        key.truncate(key.len() - 3);
+    } else if ["ches", "shes", "xes", "zes"]
+        .iter()
+        .any(|e| key.ends_with(e))
+    {
+        key.truncate(key.len() - 2);
+    } else if key.ends_with('s') && !key.ends_with("ss") && !key.ends_with("'") {
+        key.truncate(key.len() - 1);
+    }
+    key.chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '・' | '\'' | '’'))
+        .collect()
 }
 
 fn term_matches(t: &GlossaryTerm, needle: &str) -> bool {
@@ -668,6 +757,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The metadata-loop guard: the Orchestrator writing the same term three
+    /// times in slightly different surface forms must update one entry, not
+    /// insert three.
+    #[test]
+    fn upsert_dedupes_case_genitive_plural_and_separators() {
+        let (base, ws) = temp_ws("upsert_dedup");
+        let entry = |jp: &str| GlossaryTerm {
+            jp_term: jp.into(),
+            translated_term: "Nachtschwinge".into(),
+            ..GlossaryTerm::default()
+        };
+        for form in [
+            "Nighthawk",
+            "nighthawks",
+            "Night-Hawk",
+            "night hawk",
+            "NIGHTHAWK",
+        ] {
+            upsert(&ws, entry(form)).unwrap();
+        }
+        let terms = load(&ws);
+        assert_eq!(terms.len(), 1, "surface variants must merge: {terms:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     fn term(
         translated_term: &str,
         policy: Option<TermPolicy>,
@@ -742,5 +857,23 @@ honya:data -->
 
         assert_eq!(locked.translated_term, "อุตสึร็อก (Utsu-Rock)");
         assert!(render_context_blurb(&[locked]).contains("→ อุตสึร็อก (Utsu-Rock)"));
+    }
+
+    #[test]
+    fn german_blurb_uses_german_wording_with_hard_locked_row() {
+        let locked = term("Elena Marsh", Some(TermPolicy::HardLocked), Some(true));
+
+        let blurb = render_context_blurb_for_language(&[locked], TargetLanguage::German);
+
+        assert!(blurb.contains("Festgelegte Begriffe"));
+        assert!(blurb.contains("HARD_LOCKED | 鬱ロック"));
+        assert!(blurb.contains("→ Elena Marsh"));
+        assert!(!blurb.contains("Controlled terminology"));
+        assert!(!blurb.contains("use the saved form exactly"));
+    }
+
+    #[test]
+    fn german_blurb_empty_stays_empty() {
+        assert!(render_context_blurb_for_language(&[], TargetLanguage::German).is_empty());
     }
 }

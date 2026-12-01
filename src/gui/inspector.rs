@@ -180,7 +180,12 @@ impl ContextCache {
 fn context_panel(ui: &mut Ui, app: &App, cache: &mut ContextCache, pal: &GuiPalette) {
     let (characters, terms, has_style) = cache.get(app);
     ui.add_space(10.0);
-    ui.label(RichText::new("文脈  CONTEXT").color(pal.ink_faint).small().strong());
+    ui.label(
+        RichText::new("文脈  CONTEXT")
+            .color(pal.ink_faint)
+            .small()
+            .strong(),
+    );
     ui.add_space(4.0);
     for (label, state) in [
         ("CHARACTERS", format!("{characters} entries")),
@@ -213,7 +218,10 @@ fn context_panel(ui: &mut Ui, app: &App, cache: &mut ContextCache, pal: &GuiPale
             for c in &v.chapters {
                 cost += c.usage.cost_usd;
                 tokens = tokens.saturating_add(
-                    c.usage.tokens.total.max(c.usage.tokens.prompt + c.usage.tokens.completion),
+                    c.usage
+                        .tokens
+                        .total
+                        .max(c.usage.tokens.prompt + c.usage.tokens.completion),
                 );
             }
         }
@@ -366,20 +374,28 @@ fn status_label(s: ChapterStatus) -> &'static str {
 }
 
 /// A sub-agent, and its own conversation. The window could see neither.
-fn subagent_detail(
-    ui: &mut Ui,
-    app: &App,
-    id: &str,
-    pal: &GuiPalette,
-    actions: &mut Vec<Action>,
-) {
+fn subagent_detail(ui: &mut Ui, app: &App, id: &str, pal: &GuiPalette, actions: &mut Vec<Action>) {
     let Some(run) = app.refine.subagent_views().into_iter().find(|r| r.id == id) else {
         missing(ui, pal, "That sub-agent is no longer listed.");
         return;
     };
     heading(ui, pal, run.title);
-    row(ui, pal, "role", if run.role.is_empty() { "—" } else { run.role });
-    row(ui, pal, "model", if run.model.is_empty() { "—" } else { run.model });
+    row(
+        ui,
+        pal,
+        "role",
+        if run.role.is_empty() { "—" } else { run.role },
+    );
+    row(
+        ui,
+        pal,
+        "model",
+        if run.model.is_empty() {
+            "—"
+        } else {
+            run.model
+        },
+    );
     row(
         ui,
         pal,
@@ -427,7 +443,12 @@ fn subagent_detail(
         .map(|b| b.detail.clone())
         .unwrap_or_default();
     ui.add_space(8.0);
-    ui.label(RichText::new("ITS CONVERSATION").color(pal.ink_faint).small().strong());
+    ui.label(
+        RichText::new("ITS CONVERSATION")
+            .color(pal.ink_faint)
+            .small()
+            .strong(),
+    );
     ui.add_space(2.0);
     if transcript.trim().is_empty() {
         missing(ui, pal, "Nothing reported yet.");
@@ -470,7 +491,12 @@ fn entry_detail(ui: &mut Ui, app: &App, jp: &str, character: bool, pal: &GuiPale
         }
         if !c.also_called.is_empty() {
             ui.add_space(4.0);
-            ui.label(RichText::new("ALSO CALLED").color(pal.ink_faint).small().strong());
+            ui.label(
+                RichText::new("ALSO CALLED")
+                    .color(pal.ink_faint)
+                    .small()
+                    .strong(),
+            );
             for a in &c.also_called {
                 row(ui, pal, &a.jp, &a.translated_name);
             }
@@ -609,6 +635,9 @@ mod tests {
     fn with_nothing_picked_the_subject_is_the_project_itself() {
         // The inspector is never blank while a project is open: the fallback
         // is the project, not an empty pane.
-        assert_eq!(subject_label(&Selection::Project("novel".into())), "project");
+        assert_eq!(
+            subject_label(&Selection::Project("novel".into())),
+            "project"
+        );
     }
 }

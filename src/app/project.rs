@@ -15,8 +15,8 @@ use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{col_width, pad_to_cols, thai_display_safe, truncate_cols};
 use crate::ui::widgets::{render_line_gauge, status_cell};
 
-use super::overlay::Overlay;
 use super::action_table::{self, Act};
+use super::overlay::Overlay;
 use super::{Action, ActiveProject};
 
 /// A flattened tree row: either a volume header or a chapter.
@@ -212,9 +212,7 @@ impl ProjectScreen {
         // Commands come from the table; what is left here is navigation —
         // moving the cursor, stepping between the panels, folding volumes.
         let action = match action_table::hit(acts, &key) {
-            action_table::KeyHit::Run(id) => {
-                self.run(id, Some(active)).unwrap_or(Action::None)
-            }
+            action_table::KeyHit::Run(id) => self.run(id, Some(active)).unwrap_or(Action::None),
             action_table::KeyHit::Blocked => Action::None,
             action_table::KeyHit::Miss => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -303,14 +301,9 @@ impl ProjectScreen {
             Act::toolbar(P_TRANSLATE_VOL, "translate vol", Accel::key('T')).when(live),
             Act::toolbar(P_EXPORT, "export", Accel::key('x')).when(live),
             Act::toolbar(P_ADD_VOLUME, "add volume", Accel::key('V')).when(live),
-            Act::row(P_READ, "read", Accel::code(KeyCode::Enter))
-                .when(on_chapter || on_volume_row),
-            Act::row(
-                P_QUEUE,
-                "queue",
-                Accel::key('t').or(KeyCode::Char('a')),
-            )
-            .when(on_chapter || marked > 0),
+            Act::row(P_READ, "read", Accel::code(KeyCode::Enter)).when(on_chapter || on_volume_row),
+            Act::row(P_QUEUE, "queue", Accel::key('t').or(KeyCode::Char('a')))
+                .when(on_chapter || marked > 0),
             Act::row(P_MARK, "mark", Accel::key(' ')).when(on_chapter),
             Act::row(P_DELETE, "delete", Accel::key('d')).when(deletable),
             Act::menu(P_TRANSLATE_ALL, "translate whole project", Accel::key('A')).when(live),
@@ -471,8 +464,7 @@ impl ProjectScreen {
                 // The clicked row comes from the registry the tree wrote while
                 // drawing, rather than being worked back out of the pointer's
                 // row and the scroll offset.
-                let Some(idx) = zone.and_then(|z| z.row_index()).filter(|i| *i < rows.len())
-                else {
+                let Some(idx) = zone.and_then(|z| z.row_index()).filter(|i| *i < rows.len()) else {
                     return Action::None;
                 };
                 let activate = double || self.tree.selected() == Some(idx);
@@ -593,15 +585,17 @@ impl ProjectScreen {
             .split(panes[2]);
         self.side_area = cols[1];
 
-        crate::ui::kit::toolbar::Toolbar::new(acts).has_menu(true).render(
-            ui,
-            Rect {
-                x: panes[1].x + 1,
-                width: panes[1].width.saturating_sub(2),
-                height: 1,
-                ..panes[1]
-            },
-        );
+        crate::ui::kit::toolbar::Toolbar::new(acts)
+            .has_menu(true)
+            .render(
+                ui,
+                Rect {
+                    x: panes[1].x + 1,
+                    width: panes[1].width.saturating_sub(2),
+                    height: 1,
+                    ..panes[1]
+                },
+            );
 
         // The tree draws through the kit; the dashboard and side panel are
         // still on the old path and take the frame back out afterwards. The
@@ -633,8 +627,8 @@ impl ProjectScreen {
             .constraints([Constraint::Length(1), Constraint::Length(1)])
             .split(area);
 
-        // Title line: 棚 + project title (left), active volume + count (right).
-        let prefix = " 棚  ";
+        // Title line: project title (left), active volume + count (right).
+        let prefix = " Project  ";
         let title_src = if active.project.translated_title.trim().is_empty() {
             active.project.title.clone()
         } else {
@@ -704,12 +698,7 @@ impl ProjectScreen {
         render_line_gauge(f, rows[1], ratio, &label, theme);
     }
 
-    fn render_tree(
-        &mut self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        active: &ActiveProject,
-    ) {
+    fn render_tree(&mut self, ui: &mut crate::ui::kit::Ui, area: Rect, active: &ActiveProject) {
         use crate::ui::kit::ZoneKind;
         use crate::ui::kit::card::Card;
         use crate::ui::kit::list::{self, ListState, Row as KitRow};
@@ -731,16 +720,13 @@ impl ProjectScreen {
         }
 
         // Built before the list borrows `ui`.
-        let name_w = inner.width.saturating_sub(40).max(12) as usize;
+        let name_w = inner.width.saturating_sub(42).max(12) as usize;
         let lines: Vec<Line<'static>> = rows
             .iter()
             .map(|row| match row {
-                Row::Volume(v) => volume_row(
-                    v,
-                    self.collapsed.contains(&v.number),
-                    inner.width,
-                    ui.theme,
-                ),
+                Row::Volume(v) => {
+                    volume_row(v, self.collapsed.contains(&v.number), inner.width, ui.theme)
+                }
                 Row::Chapter { vol, ch } => chapter_row(
                     ch,
                     self.selected.contains(&(*vol, ch.number)),
@@ -838,7 +824,7 @@ impl ProjectScreen {
             .border_set(theme::hairline_set())
             .border_style(Style::default().fg(theme.rule))
             .title(Span::styled(
-                " Context 文脈 ",
+                " Context ",
                 Style::default().fg(theme.ink_soft),
             ))
             .style(Style::default().bg(theme.bg_panel));
@@ -978,7 +964,7 @@ impl ProjectScreen {
             ));
             lines.push(side_field_line(
                 "source",
-                &format!("{} 句", c.source_segments),
+                &format!("{} segs", c.source_segments),
                 inner_w,
                 faint,
                 soft,
@@ -1132,7 +1118,7 @@ fn chapter_row(ch: &Chapter, marked: bool, name_w: usize, theme: &Theme) -> Line
         ),
         Span::styled(name, Style::default().fg(theme.ink)),
         Span::styled(
-            format!("{:>5} 句 ", ch.source_segments),
+            format!("{:>5} segs ", ch.source_segments),
             Style::default().fg(theme.ink_faint),
         ),
         Span::styled(pad_to_cols(status, 10), Style::default().fg(theme.ink_soft)),
@@ -1406,6 +1392,7 @@ mod tests {
                 title: "Novel".to_string(),
                 translated_title: String::new(),
                 target_language: crate::model::TargetLanguage::Thai,
+                source_language: crate::model::SourceLanguage::Auto,
                 created: None,
                 touched: None,
                 volumes: vec![Volume {
@@ -1585,7 +1572,6 @@ mod tests {
     /// selected row) opens it in the Reader.
     #[test]
     fn clicking_a_chapter_selects_then_opens() {
-
         let active = active_project(); // Vol.01 with chapters 1 & 2
         let mut screen = ProjectScreen::new();
         let acts = screen.actions(Some(&active));
@@ -1615,7 +1601,6 @@ mod tests {
     /// auto-follow the keyboard does), rather than opening across volumes.
     #[test]
     fn clicking_into_another_volume_follows_it() {
-
         let active = two_vol_project(); // active.vol == 1
         let mut screen = ProjectScreen::new();
         let acts = screen.actions(Some(&active));
@@ -1635,7 +1620,6 @@ mod tests {
 
     #[test]
     fn chapter_tree_draws_a_scrollbar_when_overflowing() {
-
         let mut active = active_project();
         let vol = active.project.volumes.first_mut().unwrap();
         for i in 3..=40 {
@@ -1810,4 +1794,3 @@ mod mark_tests {
         assert_eq!(p.marked_count(), 0);
     }
 }
-

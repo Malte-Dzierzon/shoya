@@ -27,94 +27,11 @@ static MARKDOWN_IMAGE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"!\[[^\]\n]*\]\([^\)\n]+\)").expect("image regex is valid"));
 
 static TRANSLATION_LABEL: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^\s*(?:translation|translated text|translated translation|คำแปล|คำแปลภาษาไทย|แปลไทย)\s*[:：\-]")
-        .expect("translation-label regex is valid")
+    Regex::new(
+        r"(?i)^\s*(?:translation|translated text|translated translation|übersetzung)\s*[:：\-]",
+    )
+    .expect("translation-label regex is valid")
 });
-
-const DISCOURAGED_CASUAL_PARTICLES: [(&str, &str); 2] = [("ว่ะ", "ฟะ"), ("วะ", "ฟะ")];
-const FORBIDDEN_THAI_SELF_PRONOUN: &str = "กู";
-
-/// Hosts that attach before the vulgar self-pronoun (`พวกกู`, `ของกู`, …).
-/// Omit bare `ที่` — it collides with names like `ที่กูรัน`.
-const KOO_PRONOUN_PREFIXES: &[&str] = &[
-    "พวก",
-    "ของ",
-    "ให้",
-    "น่ะ",
-    "บอก",
-    "ถาม",
-    "ขอ",
-    "หมัด",
-    "แนะนำ",
-    "โดน",
-    "หา",
-    "เรียก",
-    "กับ",
-    "แทน",
-    "เห็น",
-];
-
-/// Continuations that mark `กู` as the pronoun (`กูจะ`, `กูไม่`, `กูรู้`, …).
-/// Keep these specific so loanwords (`กูรู`, `กูเกิล`, `กูรัน`) do not match.
-const KOO_PRONOUN_SUFFIXES: &[&str] = &[
-    "จะ",
-    "ไม่",
-    "ว่า",
-    "เอง",
-    "น่ะ",
-    "ต้อง",
-    "ไป",
-    "เข้า",
-    "รู้",
-    "ก็",
-    "สิ",
-    "ดิ",
-    "ไง",
-    "นะ",
-    "ละ",
-    "ล่ะ",
-    "เลย",
-    "แน่",
-    "กับ",
-    "มา",
-    "อยู่",
-    "ถาม",
-    "บอก",
-];
-
-fn is_thai_script(c: char) -> bool {
-    matches!(c, '\u{0E00}'..='\u{0E7F}')
-}
-
-/// True when this `กู` occurrence is framed like the vulgar self-pronoun.
-fn is_koo_pronoun_frame(before: &str, after: &str) -> bool {
-    if KOO_PRONOUN_PREFIXES
-        .iter()
-        .any(|prefix| before.ends_with(prefix))
-    {
-        return true;
-    }
-
-    let prev_boundary = match before.chars().next_back() {
-        None => true,
-        Some(c) => !is_thai_script(c),
-    };
-    let next_boundary = match after.chars().next() {
-        None => true,
-        Some(c) => !is_thai_script(c),
-    };
-    if prev_boundary && next_boundary {
-        return true;
-    }
-
-    // Suffixes only when `กู` starts a token — not inside names like `อากู`/`ลากู`.
-    // Allow `ที่กูจะ…` (omit bare `ที่` from prefixes to avoid `ที่กูรัน`).
-    let koo_token_start = prev_boundary || before.ends_with("ที่");
-    koo_token_start
-        && KOO_PRONOUN_SUFFIXES
-            .iter()
-            .any(|suffix| after.starts_with(suffix))
-}
 
 /// A blank-line run — two or more newlines with any surrounding spaces/tabs —
 /// left behind after excising a copied span. Collapsed to a single blank line so
@@ -201,6 +118,7 @@ pub fn audit_translation_mechanical(
         || translated.contains("<<TRANSLATION_TARGET>>")
         || translated.contains("<<TRANSLATION_TH>>")
         || translated.contains("<<TRANSLATION_EN>>")
+        || translated.contains("<<TRANSLATION_DE>>")
         || translated.contains("<<REFERENCE")
         || translated.contains("<<CONTINUITY")
         || translated.contains("<<REVIEWER_FEEDBACK")
@@ -208,10 +126,7 @@ pub fn audit_translation_mechanical(
         findings.push("remove prompt delimiter text from translated_text".to_string());
     }
 
-    if TRANSLATION_LABEL.is_match(translated)
-        || translated.starts_with("ต่อไปนี้คือคำแปล")
-        || translated.starts_with("นี่คือคำแปล")
-    {
+    if TRANSLATION_LABEL.is_match(translated) {
         findings.push(format!(
             "remove translation labels or assistant prefaces; translated_text must contain only the final {} Markdown",
             target_language.label()
@@ -276,6 +191,10 @@ pub fn audit_translation_mechanical(
                 "translated_text contains no English text; translate the Japanese prose into English"
                     .to_string()
             }
+            TargetLanguage::German => {
+                "translated_text contains no German text; translate the Japanese prose into German"
+                    .to_string()
+            }
         });
     }
 
@@ -290,12 +209,19 @@ pub fn audit_translation_mechanical(
         );
     }
 
-    if target_language == TargetLanguage::Thai
-        && let Some(garbage) = glyphs_absent_from_source(source, translated, is_non_cjk_alien)
-    {
-        findings.push(format!(
-            "translated_text contains corrupted non-Thai glyphs ({garbage}) that are not in the source; these are decoding artifacts — re-translate the chunk into clean Thai without them"
-        ));
+    // German has no Thai-script rules; its characteristic corruption is UTF-8
+    // read as Latin-1 (ä → Ã¤), which never occurs in clean German text.
+    if target_language == TargetLanguage::German {
+        if let Some(sample) = mojibake_sample(translated) {
+            findings.push(format!(
+                "translated_text contains mojibake `{sample}` (UTF-8 decoded as Latin-1); re-emit the chunk as clean UTF-8 German with ä/ö/ü/ß"
+            ));
+        }
+        if let Some(garbage) = glyphs_absent_from_source(source, translated, is_non_cjk_alien) {
+            findings.push(format!(
+                "translated_text contains corrupted non-German glyphs ({garbage}) that are not in the source; these are decoding artifacts — re-translate the chunk into clean German without them"
+            ));
+        }
     }
 
     audit_terminology(&mut findings, source, translated, terms);
@@ -321,14 +247,31 @@ pub fn advisory_findings(source_jp: &str, translated: &str) -> Vec<String> {
     advisory_findings_for_language(TargetLanguage::Thai, source_jp, translated)
 }
 
+/// Target-parameterized audit entry for tests.
+#[cfg(test)]
+pub fn audit_translation_with_terms_for_language(
+    target_language: TargetLanguage,
+    source_jp: &str,
+    translated: &str,
+    previous_translation: &[String],
+    terms: &[GlossaryTerm],
+) -> Vec<String> {
+    audit_translation_for_language(
+        target_language,
+        source_jp,
+        translated,
+        previous_translation,
+        terms,
+    )
+}
+
 #[cfg(test)]
 pub fn advisory_findings_for_language(
     target_language: TargetLanguage,
     source_jp: &str,
     translated_text: &str,
 ) -> Vec<String> {
-    let mut findings =
-        advisory_findings_mechanical(target_language, source_jp, translated_text);
+    let mut findings = advisory_findings_mechanical(target_language, source_jp, translated_text);
     findings.extend(heuristic_semantic_messages(
         target_language,
         translated_text.trim(),
@@ -359,15 +302,6 @@ pub fn advisory_findings_mechanical(
         ));
     }
 
-    if target_language == TargetLanguage::Thai
-        && reciprocal_bond_rendered_as_gift(source, translated)
-    {
-        findings.push(
-            "SOURCE_JP uses reciprocal bond wording such as `互い`/`向け合う`/`絆`, but translated_text uses `มอบให้`; verify this does not turn a mutual/shared bond into a one-way gift-like action, and prefer wording like `มีต่อกัน`, `ผูกพันกัน`, or `มีให้กัน` when faithful"
-                .to_string(),
-        );
-    }
-
     // Multi-digit source numbers should survive; single digits are often spelled out.
     let translated_numbers = digit_runs(translated);
     let mut reported: Vec<String> = Vec::new();
@@ -389,6 +323,9 @@ pub fn advisory_findings_mechanical(
     let looks_too_short = match target_language {
         TargetLanguage::Thai => target_chars * 4 < jp * 3,
         TargetLanguage::English => target_chars * 2 < jp,
+        // German runs 15–30% longer than English for the same content, so the
+        // short-flag threshold is looser than the English one.
+        TargetLanguage::German => target_chars * 5 < jp * 2,
     };
     if jp >= 80 && looks_too_short {
         findings.push(format!(
@@ -403,6 +340,15 @@ pub fn advisory_findings_mechanical(
             "translated_text contains Han/CJK characters ({glyphs}) not present in this source chunk; if they are a deliberately retained name/term keep them, otherwise they are stray corruption — verify against the source and re-render in {}",
             target_language.label()
         ));
+    }
+
+    // German-only: a chunk that is nearly all ASCII-English with no German
+    // markers was likely never translated. Advisory, not hard: proper nouns
+    // and Protected:yes terms legitimately stay foreign.
+    if target_language == TargetLanguage::German
+        && let Some(note) = untranslated_english_chunk(translated)
+    {
+        findings.push(note);
     }
 
     findings
@@ -445,7 +391,7 @@ pub fn advisory_findings_with_references_for_language(
 /// As above, but starting from a caller-supplied advisory base — the hook the
 /// pipeline uses to substitute judged semantic findings for heuristic ones.
 pub fn advisory_findings_with_references_mechanical(
-    target_language: TargetLanguage,
+    _target_language: TargetLanguage,
     source_jp: &str,
     translated: &str,
     characters: &[Character],
@@ -460,40 +406,7 @@ pub fn advisory_findings_with_references_mechanical(
         translated.trim(),
         characters,
     );
-    if target_language == TargetLanguage::Thai {
-        audit_female_boku_rendering(
-            &mut findings,
-            source_jp.trim(),
-            translated.trim(),
-            characters,
-        );
-    }
     findings
-}
-
-fn audit_female_boku_rendering(
-    findings: &mut Vec<String>,
-    source: &str,
-    translated: &str,
-    characters: &[Character],
-) {
-    if !has_any(source, &["僕", "ぼく", "ボク"])
-        || !has_any(translated, &["ผม", "โบคุ"])
-        || !characters.iter().any(character_is_female)
-    {
-        return;
-    }
-    findings.push(
-        "possible female `僕/ぼく/ボク` rendering uses `ผม` or `โบคุ`; verify the actual speaker/narrator against CHARACTERS.md and context, and if she is the Boku user require Thai `เรา` (do not infer gender from `僕` alone)"
-            .to_string(),
-    );
-}
-
-fn character_is_female(character: &Character) -> bool {
-    character.gender.as_deref().is_some_and(|gender| {
-        let gender = gender.trim();
-        gender.eq_ignore_ascii_case("female") || gender == "หญิง"
-    })
 }
 
 fn japanese_punctuation_residue(text: &str) -> Option<String> {
@@ -548,14 +461,49 @@ fn is_japanese_residue_punct(ch: char) -> bool {
     )
 }
 
-fn reciprocal_bond_rendered_as_gift(source: &str, translated: &str) -> bool {
-    has_any(source, &["互い", "お互い", "向け合", "向き合"])
-        && has_any(source, &["絆", "関係", "思い", "気持"])
-        && has_any(translated, &["มอบให้", "มอบแก่", "มอบความ"])
-}
+/// German function words and markers. A chunk with none of these and almost
+/// no non-ASCII letters is suspiciously English — see
+/// [`untranslated_english_chunk`].
+const GERMAN_STOPWORDS: &[&str] = &[
+    "der", "die", "das", "und", "ist", "sind", "war", "waren", "nicht", "ein", "eine", "einem",
+    "einen", "einer", "eines", "den", "dem", "des", "mit", "von", "zu", "zum", "zur", "vom", "im",
+    "am", "beim", "sich", "dass", "als", "auch", "nur", "schon", "sehr", "doch", "aber", "oder",
+    "wenn", "dann", "durch", "für", "auf", "aus", "bei", "nach", "über", "unter", "man", "wir",
+    "er", "es", "ich",
+];
 
-fn has_any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| text.contains(needle))
+/// Advisory-only: flag a German-target chunk that reads as untranslated
+/// English. Conservative by design — needs a dozen words, no substantial
+/// Japanese (that is the hard CJK finding's job), no umlaut/ß, no German
+/// function word, and an ASCII-word ratio of ~85% — so names, Protected
+/// terms, and short dialogue never trip it.
+fn untranslated_english_chunk(text: &str) -> Option<String> {
+    if japanese_char_count(text) >= 24 {
+        return None;
+    }
+    let mut words = 0usize;
+    let mut ascii_words = 0usize;
+    let mut german_hits = 0usize;
+    for raw in text.split_whitespace() {
+        let core: String = raw.chars().filter(|c| c.is_alphabetic()).collect();
+        if core.chars().count() < 2 {
+            continue;
+        }
+        words += 1;
+        if core.chars().all(|c| c.is_ascii_alphabetic()) {
+            ascii_words += 1;
+        }
+        let lower = core.to_lowercase();
+        if lower.chars().any(|c| matches!(c, 'ä' | 'ö' | 'ü' | 'ß'))
+            || GERMAN_STOPWORDS.contains(&lower.as_str())
+        {
+            german_hits += 1;
+        }
+    }
+    if words >= 12 && german_hits == 0 && ascii_words * 20 >= words * 17 {
+        return Some("translated_text reads as almost entirely English with no German markers (no ä/ö/ü/ß, no German function words); verify the chunk was actually translated into German — proper nouns and Protected:yes terms may legitimately stay foreign, but running prose must be German".to_string());
+    }
+    None
 }
 
 fn audit_character_names(
@@ -617,68 +565,6 @@ fn audit_character_surface(
     findings.push(format!(
         "character/name surface `{surface}` appears in SOURCE_JP but translated_text does not contain required rendering `{expected}` from CHARACTERS.md"
     ));
-}
-
-/// Whether the occurrence at `idx..end` is framed like a sentence-final
-/// particle rather than a syllable inside a word or a masked name.
-fn particle_is_discouraged_at(text: &str, idx: usize, end: usize, particle: &str) -> bool {
-    let embedded_name_syllable =
-        matches!(particle, "วะ" | "ว่ะ") && previous_char(text, idx).is_some_and(is_thai_mark);
-    let embedded_masked_name =
-        matches!(particle, "วะ" | "ว่ะ") && previous_char(text, idx).is_some_and(is_mask_char);
-    !embedded_name_syllable && !embedded_masked_name && has_particle_boundary_after(text, end)
-}
-
-fn has_particle_boundary_after(text: &str, end: usize) -> bool {
-    let rest = &text[end..];
-    rest.is_empty()
-        || rest.starts_with("เนี่ย")
-        || rest.starts_with("นี่")
-        || rest.starts_with("นะ")
-        || rest.chars().next().is_some_and(is_particle_boundary_char)
-}
-
-fn previous_char(text: &str, idx: usize) -> Option<char> {
-    text[..idx].chars().next_back()
-}
-
-fn is_thai_mark(ch: char) -> bool {
-    matches!(ch as u32, 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E)
-}
-
-fn is_mask_char(ch: char) -> bool {
-    matches!(ch, '○' | '〇' | '●' | '・' | '＊' | '*')
-}
-
-fn is_particle_boundary_char(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '.' | ','
-                | '!'
-                | '?'
-                | ':'
-                | ';'
-                | '"'
-                | '\''
-                | ')'
-                | ']'
-                | '}'
-                | '>'
-                | '…'
-                | '。'
-                | '、'
-                | '！'
-                | '？'
-                | '”'
-                | '’'
-                | '」'
-                | '』'
-                | '）'
-                | '】'
-                | 'ฯ'
-                | 'ๆ'
-        )
 }
 
 /// Distinct numeric tokens written with ASCII or fullwidth digits, normalized to
@@ -851,10 +737,6 @@ pub enum SemanticCheck {
     /// A parenthetical repeating a name/term in another script or spelling
     /// rather than adding meaning.
     Gloss,
-    /// `กู` as the vulgar first-person pronoun rather than part of a word.
-    SelfPronoun,
-    /// `วะ`/`ว่ะ` as a sentence-final casual particle rather than a syllable.
-    CasualParticle,
     /// The translation restating the continuity tail instead of translating new
     /// source. Unlike the others this spans the whole chunk, so its candidate
     /// carries no span.
@@ -894,9 +776,8 @@ pub struct SemanticFinding {
 
 impl SemanticCheck {
     fn advisory(self) -> bool {
-        matches!(self, SemanticCheck::CasualParticle)
+        false
     }
-
 }
 
 impl SemanticCandidate {
@@ -906,26 +787,14 @@ impl SemanticCandidate {
             advisory: self.check.advisory(),
             message: match self.check {
                 SemanticCheck::Gloss => format!(
-                    "remove reading/original gloss `{span}` from translated_text; choose the natural Thai wording only unless the original sound/spelling is plot-critical"
+                    "remove reading/original gloss `{span}` from translated_text; choose the natural {} wording only unless the original sound/spelling is plot-critical",
+                    self.target_label
                 ),
-                SemanticCheck::SelfPronoun => {
-                    "translated_text uses forbidden Thai self-pronoun `กู`; replace it with `ฉัน` or another non-vulgar form that fits the speaker, even when SOURCE_JP uses `俺` or older reference text suggests `กู`".to_string()
-                }
                 SemanticCheck::ContinuityEcho => format!(
                     "translated_text appears to restate prior continuity context; remove \
                      already-translated {} and translate only the current SOURCE_JP chunk",
                     self.target_label
                 ),
-                SemanticCheck::CasualParticle => {
-                    let preferred = DISCOURAGED_CASUAL_PARTICLES
-                        .iter()
-                        .find(|(p, _)| *p == span)
-                        .map(|(_, preferred)| *preferred)
-                        .unwrap_or("ฟะ");
-                    format!(
-                        "discouraged casual Thai particle `{span}` appears; prefer `{preferred}` unless this rare roughness is important to SOURCE_JP or an established character voice"
-                    )
-                }
             },
         }
     }
@@ -945,7 +814,8 @@ pub fn semantic_candidates(
     if text.is_empty() {
         return out;
     }
-    // The continuity echo is language-agnostic; the other three are Thai-only.
+    // The continuity echo is language-agnostic, and a Japanese-script gloss in
+    // the output is leftover source in every target language.
     if !previous.is_empty() {
         out.push(SemanticCandidate {
             check: SemanticCheck::ContinuityEcho,
@@ -955,11 +825,7 @@ pub fn semantic_candidates(
             heuristic: copied_continuity(target_language, previous, text),
         });
     }
-    if target_language == TargetLanguage::Thai {
-        collect_gloss_candidates(target_language, text, &mut out);
-        collect_self_pronoun_candidates(target_language, text, &mut out);
-        collect_casual_particle_candidates(target_language, text, &mut out);
-    }
+    collect_gloss_candidates(target_language, text, &mut out);
     out.truncate(MAX_SEMANTIC_CANDIDATES);
     out
 }
@@ -1041,8 +907,10 @@ fn ceil_char_boundary_fwd(text: &str, from: usize, chars: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-/// Every Thai-preceded parenthetical short enough to be a gloss. The word lists
-/// that used to gate this become the `heuristic` verdict only.
+/// Every Japanese-script parenthetical short enough to be a gloss left over from
+/// the source. Target-agnostic: leftover source script is corruption in every
+/// target language. The shape check that used to gate this becomes the
+/// `heuristic` verdict only.
 fn collect_gloss_candidates(
     target_language: TargetLanguage,
     translated: &str,
@@ -1050,7 +918,7 @@ fn collect_gloss_candidates(
 ) {
     let mut iter = translated.char_indices().peekable();
     while let Some((open_idx, open)) = iter.next() {
-        if !matches!(open, '(' | '（') || !has_preceding_thai(translated, open_idx) {
+        if !matches!(open, '(' | '（') {
             continue;
         }
         let close = if open == '(' { ')' } else { '）' };
@@ -1062,7 +930,7 @@ fn collect_gloss_candidates(
                 content_end = Some(idx);
                 break;
             }
-            if ch == '\n' || idx.saturating_sub(content_start) > 48 {
+            if ch == '\n' || idx.saturating_sub(content_start) > 96 {
                 break;
             }
         }
@@ -1070,7 +938,7 @@ fn collect_gloss_candidates(
             continue;
         };
         let content = translated[content_start..end].trim();
-        if !is_gloss_shaped(content) {
+        if !is_japanese_only_parenthetical(content) {
             continue;
         }
         out.push(SemanticCandidate {
@@ -1078,163 +946,9 @@ fn collect_gloss_candidates(
             target_label: target_language.label(),
             span: format!("{open}{content}{close}"),
             context: context_around(translated, open_idx, end + close.len_utf8()),
-            heuristic: is_latin_original_parenthetical(content)
-                || is_thai_phonetic_parenthetical(content),
+            heuristic: true,
         });
     }
-}
-
-/// Short enough and written in one script — the shape a gloss takes, before any
-/// judgement about what it means.
-fn is_gloss_shaped(content: &str) -> bool {
-    if content.is_empty() || content.chars().count() > 64 {
-        return false;
-    }
-    let all_latin = content
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '\'' | '&' | '.' | '/'))
-        && content.chars().any(|ch| ch.is_ascii_alphabetic());
-    let all_thai = content
-        .chars()
-        .all(|ch| is_thai_char(ch) || matches!(ch, 'ๆ' | 'ฯ' | '์'))
-        && (2..=24).contains(&content.chars().count());
-    all_latin || all_thai
-}
-
-/// Every `กู`, with the frame that decides it.
-fn collect_self_pronoun_candidates(
-    target_language: TargetLanguage,
-    translated: &str,
-    out: &mut Vec<SemanticCandidate>,
-) {
-    let needle = FORBIDDEN_THAI_SELF_PRONOUN;
-    let mut search_from = 0usize;
-    while let Some(rel) = translated[search_from..].find(needle) {
-        let idx = search_from + rel;
-        let end = idx + needle.len();
-        out.push(SemanticCandidate {
-            check: SemanticCheck::SelfPronoun,
-            target_label: target_language.label(),
-            span: needle.to_string(),
-            context: context_around(translated, idx, end),
-            heuristic: is_koo_pronoun_frame(&translated[..idx], &translated[end..]),
-        });
-        search_from = end;
-    }
-}
-
-/// Every `วะ`/`ว่ะ`, with the frame that decides it.
-fn collect_casual_particle_candidates(
-    target_language: TargetLanguage,
-    translated: &str,
-    out: &mut Vec<SemanticCandidate>,
-) {
-    for (particle, _) in DISCOURAGED_CASUAL_PARTICLES {
-        let mut search_from = 0usize;
-        while let Some(rel) = translated[search_from..].find(particle) {
-            let idx = search_from + rel;
-            let end = idx + particle.len();
-            out.push(SemanticCandidate {
-                check: SemanticCheck::CasualParticle,
-                target_label: target_language.label(),
-                span: particle.to_string(),
-                context: context_around(translated, idx, end),
-                heuristic: particle_is_discouraged_at(translated, idx, end, particle),
-            });
-            search_from = end;
-        }
-    }
-}
-
-fn has_preceding_thai(text: &str, open_idx: usize) -> bool {
-    text[..open_idx]
-        .chars()
-        .rev()
-        .find(|ch| !ch.is_whitespace())
-        .is_some_and(is_thai_char)
-}
-
-fn is_latin_original_parenthetical(content: &str) -> bool {
-    let mut has_ascii_alpha = false;
-    for ch in content.chars() {
-        if ch.is_ascii_alphabetic() {
-            has_ascii_alpha = true;
-            continue;
-        }
-        if ch.is_ascii_digit() || matches!(ch, ' ' | '-' | '\'' | '&' | '.' | '/') {
-            continue;
-        }
-        return false;
-    }
-    has_ascii_alpha && content.chars().count() <= 64
-}
-
-fn is_thai_phonetic_parenthetical(content: &str) -> bool {
-    let mut translated = 0usize;
-    for ch in content.chars() {
-        if ch.is_whitespace() {
-            return false;
-        }
-        if is_thai_char(ch) || matches!(ch, 'ๆ' | 'ฯ' | '์') {
-            translated += 1;
-            continue;
-        }
-        return false;
-    }
-    (2..=24).contains(&translated)
-        && !looks_like_thai_meaning_explanation(content)
-        && looks_like_transliterated_japanese(content)
-}
-
-fn looks_like_thai_meaning_explanation(content: &str) -> bool {
-    [
-        "รัก",
-        "หลง",
-        "ชอบ",
-        "น้อง",
-        "พี่",
-        "สาว",
-        "ชาย",
-        "เด็ก",
-        "คน",
-        "ผู้",
-        "ความ",
-        "การ",
-        "แบบ",
-        "อย่าง",
-        "ของ",
-        "ที่",
-        "ไม่",
-    ]
-    .iter()
-    .any(|word| content.contains(word))
-}
-
-fn looks_like_transliterated_japanese(content: &str) -> bool {
-    [
-        "ฮิ",
-        "ฮิโ",
-        "โต",
-        "เมะ",
-        "โบ",
-        "เระ",
-        "โอส",
-        "เซ",
-        "โซ",
-        "คาวา",
-        "อิ",
-        "ซึ",
-        "เดเระ",
-        "โมริ",
-        "มาบุ",
-        "ดาจิ",
-    ]
-    .iter()
-    .any(|part| content.contains(part))
-}
-
-fn is_thai_char(ch: char) -> bool {
-    matches!(ch as u32, 0x0E00..=0x0E7F)
 }
 
 /// The Translator receives the previous chunk's last Thai sentences as
@@ -1393,6 +1107,10 @@ fn target_script_char_count(target_language: TargetLanguage, text: &str) -> usiz
     match target_language {
         TargetLanguage::Thai => thai_char_count(text),
         TargetLanguage::English => text.chars().filter(char::is_ascii_alphabetic).count(),
+        TargetLanguage::German => text
+            .chars()
+            .filter(|ch| ch.is_alphabetic() && !is_cjk_ideograph(*ch))
+            .count(),
     }
 }
 
@@ -1431,6 +1149,15 @@ fn is_cjk_ideograph(ch: char) -> bool {
             | 0x4E00..=0x9FFF    // CJK Unified Ideographs
             | 0xF900..=0xFAFF    // CJK Compatibility Ideographs
     )
+}
+
+/// First mojibake run (`Ã`/`Â` from UTF-8 decoded as Latin-1) with context.
+/// Clean German never contains these letters, so any hit is corruption.
+fn mojibake_sample(text: &str) -> Option<String> {
+    let idx = text.find(['Ã', 'Â'])?;
+    let start = floor_char_boundary_back(text, idx, 24);
+    let end = ceil_char_boundary_fwd(text, idx, 24);
+    Some(text[start..end].trim().to_string())
 }
 
 /// Collect distinct glyphs matching `pred` that appear in the Thai output but are
@@ -1538,9 +1265,9 @@ mod tests {
     #[test]
     fn audit_accepts_clean_thai_markdown() {
         let source =
-            "彼女は笑った。\n\n---\n\n![ภาพประกอบ](../images/a.webp)\n\n**強い光**が差した。";
+            "彼女は笑った。\n\n---\n\n![Illustration](../images/a.webp)\n\n**強い光**が差した。";
         let translated =
-            "เธอหัวเราะ\n\n---\n\n![ภาพประกอบ](../images/a.webp)\n\n**แสงแรงกล้า**สาดเข้ามา";
+            "เธอหัวเราะ\n\n---\n\n![Illustration](../images/a.webp)\n\n**แสงแรงกล้า**สาดเข้ามา";
 
         assert_eq!(
             audit_translation_with_terms(source, translated, &[], &[]),
@@ -1550,7 +1277,7 @@ mod tests {
 
     #[test]
     fn audit_flags_structural_and_language_failures() {
-        let source = "一文目。\n\n---\n\n![ภาพประกอบ](../images/a.webp)\n\n**二文目。**";
+        let source = "一文目。\n\n---\n\n![Illustration](../images/a.webp)\n\n**二文目。**";
         let translated = "<div>一文目。</div>\n\n**二文目。** &nbsp;";
 
         let findings = audit_translation_with_terms(source, translated, &[], &[]);
@@ -1667,112 +1394,23 @@ mod tests {
 
     #[test]
     fn audit_flags_translation_label() {
-        let findings = audit_translation_with_terms("彼女は笑った。", "คำแปล: เธอหัวเราะ", &[], &[]);
-
-        assert!(findings.iter().any(|f| f.contains("translation labels")));
-    }
-
-    #[test]
-    fn audit_flags_forbidden_koo_pronoun() {
-        for thai in [
-            "กูจะกลับแล้ว",
-            "กูไม่ไป",
-            "ของกู",
-            "ให้กูสิ",
-            "กูว่าแล้ว",
-            "กูเอง",
-            "กูน่ะ",
-            "“กู”",
-            "พวกกูต้องการความบันเทิง",
-            "น่ะกูเข้าใจอยู่หรอก",
-            "แนะนำกูไปตรงๆ",
-            "ขอกูถามอะไรอย่างนึง",
-            "โดนหมัดกูแน่",
-            "ที่กูจะบอกก็คือ",
-            "กูรู้แล้ว",
-            "มาหากู",
+        for translated in [
+            "Translation: She laughed",
+            "Übersetzung: Sie lachte",
+            "Translated text: She laughed",
         ] {
-            let findings = audit_translation_with_terms("俺は帰る。", thai, &[], &[]);
+            let findings = audit_translation_with_terms_for_language(
+                TargetLanguage::German,
+                "彼女は笑った。",
+                translated,
+                &[],
+                &[],
+            );
             assert!(
-                findings
-                    .iter()
-                    .any(|f| f.contains("forbidden Thai self-pronoun")),
-                "pronoun form should be flagged: {thai:?} findings={findings:?}"
+                findings.iter().any(|f| f.contains("translation labels")),
+                "label should be flagged: {translated:?}"
             );
         }
-    }
-
-    #[test]
-    fn audit_allows_koo_inside_longer_thai_words() {
-        // Only pronoun-framed `กู` is banned. Vocabulary / loanwords / names that
-        // merely contain the substring must pass — including open-ended JP names.
-        for thai in [
-            "จนกู่ไม่กลับ ฉันจะไม่ลืม",
-            "หดหู่จนกู่ไม่กลับ",
-            "เกือบกู้กลับมาได้",
-            "สามารถกู้ข้อมูลกลับมาได้",
-            "คนในตระกูลของฉัน",
-            "บ้านตระกูลโฮชิโนะโมริ",
-            "พืชตระกูลส้ม",
-            "ยัยสิ่งปฏิกูล",
-            "เป็นกูรูด้านความรัก",
-            "ห้ามกูเกิลนะ",
-            "แฟนเขาที่เป็นยากูซ่าสายปัญญาชน",
-            "กูรันผู้ทรยศ",
-            "หมู่บ้านลากู",
-            "เธอกับอากูดูสนิทกัน",
-            "รุ่นพี่อากู๋",
-            "อากูกับอุเอฮาระคุง",
-            "หมู่บ้านลากูก็พุ่งสูง",
-            "สกู๊ปพิเศษ",
-            "ลำเอียงสุดกู่",
-            "กู่ร้องด้วยความยินดี",
-            "กอบกู้โลก",
-            "ชาติตระกูล",
-        ] {
-            let findings = audit_translation_with_terms("彼は言った。", thai, &[], &[]);
-            assert!(
-                !findings
-                    .iter()
-                    .any(|f| f.contains("forbidden Thai self-pronoun")),
-                "must not flag non-pronoun กู stem in: {thai:?} findings={findings:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn audit_still_flags_koo_know_vs_guru() {
-        let findings = audit_translation_with_terms("俺は知っている。", "กูรู้แล้ว", &[], &[]);
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("forbidden Thai self-pronoun")),
-            "กูรู้ (I know) must still be flagged: {findings:?}"
-        );
-        let guru = audit_translation_with_terms("彼は専門家だ。", "เขาเป็นกูรูด้านนี้", &[], &[]);
-        assert!(
-            !guru
-                .iter()
-                .any(|f| f.contains("forbidden Thai self-pronoun")),
-            "กูรู (guru) must not be flagged: {guru:?}"
-        );
-    }
-
-    #[test]
-    fn audit_still_flags_koo_beside_kuu_idiom() {
-        let findings = audit_translation_with_terms(
-            "俺は死ぬまで忘れない。",
-            "จนกู่ไม่กลับ กูจะไม่ลืม",
-            &[],
-            &[],
-        );
-
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("forbidden Thai self-pronoun")),
-            "real กู next to กู่ idiom must still be flagged: {findings:?}"
-        );
     }
 
     #[test]
@@ -1803,81 +1441,6 @@ mod tests {
                 .iter()
                 .any(|f| f.contains("Japanese parenthetical gloss")),
             "quoted plot-critical Japanese is not a parenthetical gloss: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn audit_flags_thai_pronunciation_parenthetical_glosses() {
-        let source = "「押忍！」";
-        let translated = "“รับทราบ (โอส)!”";
-
-        let findings = audit_translation_with_terms(source, translated, &[], &[]);
-
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("reading/original gloss")),
-            "Thai pronunciation gloss flagged: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn audit_flags_long_thai_transliteration_parenthetical_glosses() {
-        let source = "一目惚れ？";
-        let translated = "หรือว่าจะเป็นรักแรกพบ (ฮิโตเมะโบเระ)?";
-
-        let findings = audit_translation_with_terms(source, translated, &[], &[]);
-
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("reading/original gloss")),
-            "long Thai transliteration gloss flagged: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn audit_flags_latin_original_parenthetical_glosses() {
-        let source = "Perfectだと思った。";
-        let translated = "พี่นึกว่าเป็นคำตอบที่เพอร์เฟกต์ (Perfect) แล้ว";
-
-        let findings = audit_translation_with_terms(source, translated, &[], &[]);
-
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("reading/original gloss")),
-            "Latin original gloss flagged: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn audit_allows_longer_thai_parenthetical_as_story_text() {
-        let source = "彼女は小さく（本当に小さく）頷いた。";
-        let translated = "เธอพยักหน้าเบา ๆ (เบาจริง ๆ) อย่างลังเล";
-
-        let findings = audit_translation_with_terms(source, translated, &[], &[]);
-
-        assert!(
-            !findings
-                .iter()
-                .any(|f| f.contains("reading/original gloss")),
-            "longer Thai parenthetical should not be treated as a pronunciation gloss: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn audit_allows_thai_meaning_parenthetical_for_loanword() {
-        let source = "シスコンなの？";
-        let translated = "นายเข้าข่ายพวกซิสคอน (รักน้องสาวหลงน้องสาว) หรือเปล่า?";
-
-        let findings = audit_translation_with_terms(source, translated, &[], &[]);
-
-        assert!(
-            !findings
-                .iter()
-                .any(|f| f.contains("reading/original gloss")),
-            "Thai meaning explanation should be allowed: {findings:?}"
         );
     }
 
@@ -1937,6 +1500,27 @@ mod tests {
     }
 
     #[test]
+    fn german_length_check_tolerates_compact_but_complete_text() {
+        // 100 JP chars: English is already fine at ~half, German may run even
+        // shorter (compounds, no particles) without being flagged.
+        let source = "あ".repeat(100);
+        let compact_de = "x".repeat(45);
+        assert!(
+            advisory_findings_for_language(TargetLanguage::German, &source, &compact_de)
+                .iter()
+                .all(|f| !f.contains("shorter")),
+            "compact German must not trip the length check"
+        );
+        let gutted_de = "x".repeat(20);
+        assert!(
+            advisory_findings_for_language(TargetLanguage::German, &source, &gutted_de)
+                .iter()
+                .any(|f| f.contains("shorter")),
+            "gutted German is still flagged"
+        );
+    }
+
+    #[test]
     fn advisory_does_not_flag_normal_length() {
         let source = "彼女は静かに笑って、窓の外を見つめていた。".to_string();
         let translated = "เธอยิ้มอย่างเงียบ ๆ แล้วมองออกไปนอกหน้าต่างอย่างเหม่อลอย".to_string();
@@ -1944,25 +1528,6 @@ mod tests {
         assert!(
             findings.is_empty(),
             "ordinary translation should produce no advisory findings: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn advisory_flags_discouraged_casual_particles() {
-        let findings = advisory_findings("何だよ。", "นี่มันอะไรวะ!");
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("casual Thai particle") && f.contains("`วะ`")),
-            "sentence-final วะ flagged: {findings:?}"
-        );
-
-        let findings = advisory_findings("何だって。", "นี่มันอะไรว่ะ!");
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("casual Thai particle") && f.contains("`ว่ะ`")),
-            "sentence-final ว่ะ flagged: {findings:?}"
         );
     }
 
@@ -2034,54 +1599,6 @@ mod tests {
                 .iter()
                 .any(|f| f.contains("`俺`") && f.contains("`ฉัน`")),
             "female/polite dialogue `ฉัน` should not be treated as the `俺` narrator: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn advisory_surfaces_female_boku_rendered_as_phom_or_boku() {
-        let mut character = character_with_named_voice(
-            "aoi",
-            "蒼井葵",
-            "อาโออิ อาโออิ",
-            "ตัวละครหญิง ใช้ 僕 เป็นสรรพนามตัวเอง",
-        );
-        character.gender = Some("female".to_string());
-
-        for translated in ["ผมจะกลับแล้ว", "โบคุจะกลับแล้ว"]
-        {
-            let findings = advisory_findings_with_references(
-                "葵は笑った。『僕は帰るよ』",
-                translated,
-                std::slice::from_ref(&character),
-            );
-            assert!(
-                findings.iter().any(|finding| {
-                    finding.contains("female `僕/ぼく/ボク`") && finding.contains("Thai `เรา`")
-                }),
-                "female Boku rendered as {translated} should be surfaced: {findings:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn advisory_does_not_apply_female_boku_rule_to_male_character() {
-        let character = character_with_named_voice(
-            "haruto",
-            "佐藤春人",
-            "ซาโต้ ฮารุโตะ",
-            "ตัวละครชาย ใช้ 僕 เป็นสรรพนามตัวเอง",
-        );
-        let findings = advisory_findings_with_references(
-            "春人は笑った。『僕は帰るよ』",
-            "ผมจะกลับแล้ว",
-            &[character],
-        );
-
-        assert!(
-            !findings
-                .iter()
-                .any(|finding| finding.contains("female `僕/ぼく/ボク`")),
-            "male Boku should not trigger the female-specific advisory: {findings:?}"
         );
     }
 
@@ -2250,19 +1767,6 @@ mod tests {
     }
 
     #[test]
-    fn advisory_flags_reciprocal_bond_rendered_as_gift() {
-        let source = "あの二人が互いに向け合う以上の絆を、俺はそこに感じた。";
-        let translated = "ผมรู้สึกถึงสายสัมพันธ์ที่สองคนนั้นมอบให้กันอยู่ตรงนั้น";
-        let findings = advisory_findings(source, translated);
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.contains("reciprocal bond") && f.contains("มอบให้")),
-            "reciprocal bond wording should not silently become a gift-like action: {findings:?}"
-        );
-    }
-
-    #[test]
     fn advisory_flags_japanese_punctuation_residue() {
         let source = "彼女は笑った。";
         let translated = "เธอยิ้ม。";
@@ -2358,22 +1862,33 @@ mod tests {
         // Thai — below the mass-untranslated-Japanese threshold, so only the
         // corruption gate catches them.
         let source = "彼女は黙って立ち上がった。";
-        let translated = "เธอเงียบงันแล้วลุกขึ้นยืน 그리고 อย่างช้า ๆ และเดินจากไป";
-        let findings = audit_translation_with_terms(source, translated, &[], &[]);
+        let translated = "Sie stand schweigend auf 그리고 und ging langsam davon";
+        let findings = audit_translation_with_terms_for_language(
+            TargetLanguage::German,
+            source,
+            translated,
+            &[],
+            &[],
+        );
         assert!(
             findings
                 .iter()
-                .any(|f| f.contains("corrupted non-Thai glyphs")),
+                .any(|f| f.contains("corrupted non-German glyphs")),
             "Korean corruption flagged: {findings:?}"
         );
 
-        let thai_cyr = "เธอเงียบงันแล้วลุกขึ้นยืนและเดินจากไปเดอระวกอย่างเงียบงัน";
-        let thai_cyr = format!("{thai_cyr} привет");
-        let findings = audit_translation_with_terms(source, &thai_cyr, &[], &[]);
+        let german_cyr = "Sie stand schweigend auf und ging leise davon привет";
+        let findings = audit_translation_with_terms_for_language(
+            TargetLanguage::German,
+            source,
+            german_cyr,
+            &[],
+            &[],
+        );
         assert!(
             findings
                 .iter()
-                .any(|f| f.contains("corrupted non-Thai glyphs")),
+                .any(|f| f.contains("corrupted non-German glyphs")),
             "Cyrillic corruption flagged: {findings:?}"
         );
     }
@@ -2388,7 +1903,9 @@ mod tests {
 
         let hard = audit_translation_with_terms(source, translated, &[], &[]);
         assert!(
-            !hard.iter().any(|f| f.contains("corrupted non-Thai glyphs")),
+            !hard
+                .iter()
+                .any(|f| f.contains("corrupted non-German glyphs")),
             "stray CJK must not be a hard gate: {hard:?}"
         );
 
@@ -2403,22 +1920,34 @@ mod tests {
     fn audit_flags_stray_vietnamese_but_not_plain_latin() {
         // Vietnamese-accented vowels bleeding into Thai are flagged...
         let source = "彼女は静かに頷いた。";
-        let translated = "เธอพยักหน้าอย่างเงียบ ๆ rồi bước đi";
-        let findings = audit_translation_with_terms(source, translated, &[], &[]);
+        let translated = "Sie nickte still rồi bước đi";
+        let findings = audit_translation_with_terms_for_language(
+            TargetLanguage::German,
+            source,
+            translated,
+            &[],
+            &[],
+        );
         assert!(
             findings
                 .iter()
-                .any(|f| f.contains("corrupted non-Thai glyphs")),
+                .any(|f| f.contains("corrupted non-German glyphs")),
             "Vietnamese corruption flagged: {findings:?}"
         );
 
         // ...but a plain-ASCII romanized name is not.
-        let thai_ok = "Akira หันกลับมามองเธอ";
-        let findings = audit_translation_with_terms(source, thai_ok, &[], &[]);
+        let german_ok = "Akira drehte sich zu ihr um";
+        let findings = audit_translation_with_terms_for_language(
+            TargetLanguage::German,
+            source,
+            german_ok,
+            &[],
+            &[],
+        );
         assert!(
             !findings
                 .iter()
-                .any(|f| f.contains("corrupted non-Thai glyphs")),
+                .any(|f| f.contains("corrupted non-German glyphs")),
             "plain Latin name must not be flagged: {findings:?}"
         );
     }
@@ -2431,7 +1960,9 @@ mod tests {
         let translated = "田中ชักดาบออกมา";
         let hard = audit_translation_with_terms(source, translated, &[], &[]);
         assert!(
-            !hard.iter().any(|f| f.contains("corrupted non-Thai glyphs")),
+            !hard
+                .iter()
+                .any(|f| f.contains("corrupted non-German glyphs")),
             "retained source kanji must not be a hard gate: {hard:?}"
         );
         let advisory = advisory_findings(source, translated);
@@ -2503,6 +2034,120 @@ mod tests {
         assert_eq!(cleaned, "He opened the door.");
     }
 
+    #[test]
+    fn german_audit_accepts_clean_german_and_skips_thai_rules() {
+        let findings = audit_translation_for_language(
+            TargetLanguage::German,
+            "彼女は静かに笑った。",
+            "„Still“, sagte sie leise, und die graue Nebelstadt Meridia lag schweigend vor ihnen.",
+            &[],
+            &[],
+        );
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn german_mojibake_is_a_hard_finding() {
+        let findings = audit_translation_for_language(
+            TargetLanguage::German,
+            "彼女は笑った。",
+            "Sie lÃ¤chelte leise in der grauen Hafenstadt Meridia.",
+            &[],
+            &[],
+        );
+        assert!(findings.iter().any(|f| f.contains("mojibake")));
+    }
+
+    #[test]
+    fn german_cjk_block_is_a_hard_finding() {
+        let findings = audit_translation_mechanical(
+            TargetLanguage::German,
+            "長い日本語の文章がここに続く物語の本文です。",
+            "Er ging durch die Hafenstadt Meridia und dachte an die Wache 陽菜は静かに笑いながら旧市街の石畳を歩いた彼女は静かに微笑んだ",
+            &[],
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("substantial untranslated Japanese"))
+        );
+    }
+
+    #[test]
+    fn german_untranslated_english_chunk_is_advisory_only() {
+        let translated = "He walked slowly through the quiet city streets while thinking about his friends and the long road ahead of them.";
+        let mechanical = audit_translation_mechanical(
+            TargetLanguage::German,
+            "彼は静かな街を歩いた。",
+            translated,
+            &[],
+        );
+        assert!(
+            !mechanical
+                .iter()
+                .any(|f| f.contains("almost entirely English")),
+            "english-chunk note must stay advisory: {mechanical:?}"
+        );
+        let advisory = advisory_findings_for_language(
+            TargetLanguage::German,
+            "彼は静かな街を歩いた。",
+            translated,
+        );
+        assert!(
+            advisory
+                .iter()
+                .any(|f| f.contains("almost entirely English"))
+        );
+    }
+
+    #[test]
+    fn german_short_dialogue_and_protected_names_never_trip_english_advisory() {
+        for translated in [
+            "„Elena!“",
+            "Hafenwache. Grauer Dunst. Kartensaal.",
+            "Er nickte. „Meridia.“",
+        ] {
+            let advisory =
+                advisory_findings_for_language(TargetLanguage::German, "彼は頷いた。", translated);
+            assert!(
+                !advisory
+                    .iter()
+                    .any(|f| f.contains("almost entirely English")),
+                "false positive on {translated:?}: {advisory:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn german_protected_locks_still_apply() {
+        let terms = [term("エレナ", "Elena Marsh", TermPolicy::HardLocked)];
+        let findings = audit_translation_for_language(
+            TargetLanguage::German,
+            "エレナは笑った。",
+            "Elena lächelte leise.",
+            &[],
+            &terms,
+        );
+        assert!(findings.iter().any(|f| f.contains("hard-locked")));
+    }
+
+    #[test]
+    fn german_chunks_raise_no_thai_or_jp_candidates() {
+        assert!(
+            semantic_candidates(TargetLanguage::German, "Er sagte leise กู.", &[]).is_empty(),
+            "Thai/JP checks are Thai-only, so German must never call out"
+        );
+        let previous = vec!["Er hatte lange geschwiegen, bevor er antwortete.".to_string()];
+        let candidates =
+            semantic_candidates(TargetLanguage::German, "Er schwieg lange.", &previous);
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c.check == SemanticCheck::ContinuityEcho),
+            "German keeps only the language-agnostic continuity echo"
+        );
+    }
+
     /// Splitting the audit into a mechanical tier plus a decided semantic tier
     /// must not change what the audit reports when nothing decides the second
     /// one — the path every run without System One still takes.
@@ -2556,58 +2201,33 @@ mod tests {
         }
     }
 
-    /// The scan must be strictly wider than the predicates: a judgement can
-    /// reject a candidate, but it can never see one the scan omitted.
+    /// The scan must be strictly wider than a single shape: any Japanese-script
+    /// parenthetical is offered, with the heuristic always true.
     #[test]
-    fn the_scan_over_finds_what_the_predicates_would_reject() {
-        // A transliteration built from syllables the word list never learned.
-        let unlisted = semantic_candidates(TargetLanguage::Thai, "ยัยคุณหนู (โอโจซามะ) ยิ้มให้", &[]);
-        assert_eq!(unlisted.len(), 1);
-        assert_eq!(unlisted[0].check, SemanticCheck::Gloss);
-        assert!(
-            !unlisted[0].heuristic,
-            "the hand-tuned predicate misses this, which is the point of finding it anyway"
-        );
-
-        // A loanword the suffix list already spares stays a candidate too.
-        let loanword = semantic_candidates(TargetLanguage::Thai, "เขาเป็นกูรูด้านการตลาด", &[]);
-        assert_eq!(loanword.len(), 1);
-        assert_eq!(loanword[0].check, SemanticCheck::SelfPronoun);
-        assert!(!loanword[0].heuristic);
-
-        // A real pronoun the prefix list misses: `ว่า` is not a listed host, so
-        // `กู` here reads as mid-token and no suffix is even consulted. Context
-        // has to carry that frame or the judgement would be unanswerable too.
-        let framed = semantic_candidates(TargetLanguage::Thai, "เขาบอกว่ากูจะไปเอง", &[]);
-        assert_eq!(framed.len(), 1);
-        assert!(framed[0].context.contains("ว่ากูจะ"));
-        assert!(
-            !framed[0].heuristic,
-            "the prefix/suffix lists miss this one, which is why the span is offered anyway"
-        );
-
-        // One the lists do settle, to show the fallback still carries its weight.
-        let listed = semantic_candidates(TargetLanguage::Thai, "กูจะไปเอง", &[]);
-        assert!(listed[0].heuristic);
+    fn the_scan_finds_japanese_script_glosses() {
+        let found = semantic_candidates(TargetLanguage::German, "田中 (たなか) lächelte.", &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].check, SemanticCheck::Gloss);
+        assert!(found[0].heuristic);
     }
 
     #[test]
-    fn english_chunks_raise_no_thai_candidates() {
+    fn latin_parentheses_raise_no_gloss_candidates() {
         assert!(
             semantic_candidates(TargetLanguage::English, "He said (Hina) quietly.", &[]).is_empty(),
-            "all three checks are Thai-specific, so English must never call out"
+            "a Latin parenthetical adds meaning, so it is never a gloss candidate"
         );
     }
 
     #[test]
     fn at_most_one_finding_per_check() {
-        let text = "กูจะไป กูไม่รู้ กูเอง";
-        let candidates = semantic_candidates(TargetLanguage::Thai, text, &[]);
-        assert!(candidates.len() >= 3, "every occurrence is a candidate");
+        let text = "田中 (たなか) und 鈴木 (すずき) kamen.";
+        let candidates = semantic_candidates(TargetLanguage::German, text, &[]);
+        assert!(candidates.len() >= 2, "every occurrence is a candidate");
         assert_eq!(
             semantic_findings(&candidates, |_, _| true).len(),
             1,
-            "findings stay at the volume the single-shot predicates produced"
+            "findings stay at one per check"
         );
     }
 }

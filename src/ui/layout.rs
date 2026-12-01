@@ -44,4 +44,3 @@ pub fn skeleton(area: Rect, show_toast: bool, footer_h: u16) -> Skeleton {
         footer,
     }
 }
-

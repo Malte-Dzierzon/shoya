@@ -149,12 +149,7 @@ pub fn pane_header(
     trailing: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .color(pal.ink_faint)
-                .small()
-                .strong(),
-        );
+        ui.label(RichText::new(title).color(pal.ink_faint).small().strong());
         ui.with_layout(EguiLayout::right_to_left(Align::Center), trailing);
     });
     ui.add_space(4.0);
@@ -175,9 +170,11 @@ pub fn drawer_tabs(
                 _ => tab.label().to_string(),
             };
             let selected = tab == active;
-            let text = RichText::new(label)
-                .small()
-                .color(if selected { pal.accent } else { pal.ink_soft });
+            let text = RichText::new(label).small().color(if selected {
+                pal.accent
+            } else {
+                pal.ink_soft
+            });
             if ui.add(egui::Button::selectable(selected, text)).clicked() {
                 picked = Some(tab);
             }

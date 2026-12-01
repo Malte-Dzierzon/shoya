@@ -81,26 +81,21 @@ impl GuiPalette {
         // Snappier panel/tab transitions — less interpolated layout thrash.
         style.animation_time = 0.0;
         style.interaction.selectable_labels = false;
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            egui::FontId::proportional(22.0),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Body,
-            egui::FontId::proportional(14.5),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Button,
-            egui::FontId::proportional(14.0),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Small,
-            egui::FontId::proportional(12.0),
-        );
-        style.text_styles.insert(
-            egui::TextStyle::Monospace,
-            egui::FontId::monospace(13.0),
-        );
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(14.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
         ctx.set_global_style(style);
     }
 

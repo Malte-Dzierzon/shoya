@@ -122,6 +122,10 @@ pub const MOON_FULL: Glyph = Glyph::new("●", "#", 1);
 /// Partially complete.
 pub const MOON_HALF_DOWN: Glyph = Glyph::new("◒", "o", 1);
 
+/// The working/in-progress mark for the top-right tally: plain ASCII, so its
+/// width is one column on every terminal (◐ is East Asian Ambiguous and can
+/// render two columns wide on CJK-configured terminals).
+pub const TALLY_WORKING: Glyph = Glyph::new("~", "~", 1);
 /// An image-only page, which skips the agents entirely.
 pub const IMAGE_PAGE: Glyph = Glyph::new("▣", "I", 1);
 /// An empty page.
@@ -274,6 +278,7 @@ mod tests {
             ("MOON_FULL", MOON_FULL),
             ("MOON_HALF_DOWN", MOON_HALF_DOWN),
             ("IMAGE_PAGE", IMAGE_PAGE),
+            ("TALLY_WORKING", TALLY_WORKING),
             ("EMPTY_PAGE", EMPTY_PAGE),
             ("FLAG", FLAG),
             ("CROSS", CROSS),
@@ -386,6 +391,10 @@ mod tests {
             let _ = frame_of(&SPINNER_ORCHESTRATOR, f);
         }
         assert_eq!(frame_of(&SPINNER, 0), SPINNER[0]);
-        assert_eq!(frame_of(&SPINNER, 10), SPINNER[0], "wraps at the set length");
+        assert_eq!(
+            frame_of(&SPINNER, 10),
+            SPINNER[0],
+            "wraps at the set length"
+        );
     }
 }

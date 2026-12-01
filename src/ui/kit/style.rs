@@ -77,7 +77,6 @@ impl State {
         self.disabled = disabled;
         self
     }
-
 }
 
 /// The background a row or control sits on, given its state.
@@ -141,7 +140,10 @@ pub fn rail(state: State, theme: &Theme, base: Color) -> Option<(Glyph, Style)> 
         s if s.hovered => (glyphs::ACCENT_RAIL_STRONG, theme.accent_soft),
         _ => return None,
     };
-    Some((glyph, Style::default().fg(color).bg(surface(state, theme, base))))
+    Some((
+        glyph,
+        Style::default().fg(color).bg(surface(state, theme, base)),
+    ))
 }
 
 /// A filled control — the primary button, the active tab's pill.
@@ -239,11 +241,17 @@ mod tests {
         assert_eq!(surface(hovered, &t, t.bg), t.bg);
         // ...so the modifier carries it instead.
         assert!(
-            row(hovered, &t, t.bg).add_modifier.contains(Modifier::REVERSED),
+            row(hovered, &t, t.bg)
+                .add_modifier
+                .contains(Modifier::REVERSED),
             "hover would be invisible on a palette that paints no fills"
         );
         // And a palette that does paint fills must not also reverse.
-        assert!(!row(hovered, &washi(), washi().bg).add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            !row(hovered, &washi(), washi().bg)
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
     }
 
     #[test]
@@ -257,7 +265,10 @@ mod tests {
             focused.fg, selected.fg,
             "a focused row must be tellable from a merely selected one"
         );
-        assert!(rail(State::IDLE, &t, t.bg).is_none(), "idle rows carry no rail");
+        assert!(
+            rail(State::IDLE, &t, t.bg).is_none(),
+            "idle rows carry no rail"
+        );
     }
 
     #[test]

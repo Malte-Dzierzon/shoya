@@ -287,7 +287,9 @@ fn account_tab(
                     RemoteState::Disconnected => pal.ink_faint,
                     _ => pal.status_working,
                 };
-                ui.label(RichText::new(format!("relay: {}", st.remote_state.label())).color(state_color));
+                ui.label(
+                    RichText::new(format!("relay: {}", st.remote_state.label())).color(state_color),
+                );
                 if st.remote_watchers > 0 {
                     ui.label(
                         RichText::new(format!("⇄ {} watching", st.remote_watchers))

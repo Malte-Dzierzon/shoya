@@ -132,7 +132,9 @@ pub async fn scope(
         implied,
         term_order: ranked.into_iter().map(|(j, _)| j).collect(),
         usage: resp.usage,
-        summary: format!("reference scope: +{n_implied} implied character(s), {n_ranked} term(s) ranked"),
+        summary: format!(
+            "reference scope: +{n_implied} implied character(s), {n_ranked} term(s) ranked"
+        ),
     })
 }
 
@@ -193,7 +195,14 @@ mod tests {
                 answers: req
                     .questions
                     .keys()
-                    .filter_map(|k| Some((k.clone(), Answer::Noul { noul: *self.nouls.get(k)? })))
+                    .filter_map(|k| {
+                        Some((
+                            k.clone(),
+                            Answer::Noul {
+                                noul: *self.nouls.get(k)?,
+                            },
+                        ))
+                    })
                     .collect(),
                 usage: DecisionsUsage::default(),
             })
@@ -280,7 +289,9 @@ mod tests {
         let terms = vec![term("聖剣"), term("学園"), term("魔力")];
         let b = FakeBackend::new(&[("t0", 0.2), ("t1", 0.95), ("t2", 0.6)]);
         let (h, _fake) = handle(b, true);
-        let out = scope(Some(&h), "学園の門をくぐる。", &[], &terms).await.unwrap();
+        let out = scope(Some(&h), "学園の門をくぐる。", &[], &terms)
+            .await
+            .unwrap();
         assert_eq!(out.term_order, vec![1, 2, 0]);
     }
 
@@ -289,7 +300,9 @@ mod tests {
         let terms = vec![term("聖剣"), term("学園")];
         let b = FakeBackend::new(&[("t1", 0.9)]);
         let (h, _fake) = handle(b, true);
-        let out = scope(Some(&h), "学園の門をくぐる。", &[], &terms).await.unwrap();
+        let out = scope(Some(&h), "学園の門をくぐる。", &[], &terms)
+            .await
+            .unwrap();
         assert_eq!(out.term_order, vec![1, 0]);
     }
 
@@ -308,8 +321,11 @@ mod tests {
         assert_eq!(fake.calls(), 0);
 
         let (broken, _) = handle(FakeBackend::broken(), true);
-        assert!(scope(Some(&broken), "彼女は。", &absent, &[]).await.is_none());
+        assert!(
+            scope(Some(&broken), "彼女は。", &absent, &[])
+                .await
+                .is_none()
+        );
         assert!(scope(None, "彼女は。", &absent, &[]).await.is_none());
     }
-
 }

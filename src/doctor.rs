@@ -135,9 +135,7 @@ fn check_color() -> Check {
 
 fn check_size() -> Check {
     match ratatui::crossterm::terminal::size() {
-        Ok((w, h)) if w >= 80 && h >= 24 => {
-            Check::good("terminal size", format!("{w}x{h}"))
-        }
+        Ok((w, h)) if w >= 80 && h >= 24 => Check::good("terminal size", format!("{w}x{h}")),
         Ok((w, h)) if w >= 60 => Check::degraded(
             "terminal size",
             format!("{w}x{h}"),
@@ -187,8 +185,10 @@ fn check_mouse() -> Check {
         Some(name) => Check::degraded(
             "mouse",
             format!("reporting requested, via {name}"),
-            format!("{name} re-encodes mouse events; if clicks do nothing, enable \
-                     mouse support in its configuration."),
+            format!(
+                "{name} re-encodes mouse events; if clicks do nothing, enable \
+                     mouse support in its configuration."
+            ),
         ),
         None => Check::good("mouse", "reporting requested directly"),
     }
@@ -220,11 +220,11 @@ fn check_glyph_width() -> Check {
 }
 
 fn check_locale() -> Check {
-    let lang = env("LC_ALL").or_else(|| env("LC_CTYPE")).or_else(|| env("LANG"));
+    let lang = env("LC_ALL")
+        .or_else(|| env("LC_CTYPE"))
+        .or_else(|| env("LANG"));
     match lang {
-        Some(l) if l.to_ascii_lowercase().contains("utf") => {
-            Check::good("locale", l)
-        }
+        Some(l) if l.to_ascii_lowercase().contains("utf") => Check::good("locale", l),
         Some(l) => Check::degraded(
             "locale",
             l,

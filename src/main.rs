@@ -1,4 +1,4 @@
-//! honya 本屋 — a Ratatui TUI for AI-assisted Japanese→Thai/English light-novel translation.
+//! honya — a Ratatui TUI for AI-assisted Japanese→Thai/English/German light-novel translation.
 //! Owns config load, terminal lifecycle, and async event fan-in.
 
 // Needed for the refine agent's large `json!` tool schema.
@@ -66,8 +66,8 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    let want_gui = std::env::args().any(|a| a == "--gui" || a == "-g")
-        || config::env_truthy("HONYA_GUI");
+    let want_gui =
+        std::env::args().any(|a| a == "--gui" || a == "-g") || config::env_truthy("HONYA_GUI");
 
     // An unambiguously single-column glyph set, for a locale that widens the
     // geometric shapes. `honya doctor` recommends this when it detects one.
@@ -241,7 +241,7 @@ pub fn build_clients(cfg: &AppConfig) -> anyhow::Result<llm::ClientSet> {
 }
 
 fn print_help() {
-    println!("honya 本屋 — AI-assisted Japanese → Thai / English light-novel translation\n");
+    println!("honya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
     println!("USAGE:");
     println!("    honya             Launch the TUI in the current directory");
     println!("    honya --gui, -g   Launch the native desktop UI (themes, every OS)");
@@ -262,6 +262,9 @@ fn print_help() {
     println!(
         "    HONYA_TOKENROUTER_API_KEY / TOKENROUTER_API_KEY   Tokenrouter key (overrides saved config)"
     );
+    println!(
+        "    HONYA_OPENCODE_API_KEY / OPENCODE_API_KEY         OpenCodeGo key (overrides saved config)"
+    );
     println!("    HONYA_GOOGLE_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY   Google Gemini key");
     println!("    HONYA_CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_ACCOUNT_ID     Cloudflare account id");
     println!(
@@ -276,9 +279,7 @@ fn print_help() {
     println!(
         "    HONYA_REMOTE                         Enable web remote control for this session (= --remote)"
     );
-    println!(
-        "    HONYA_GUI                            Launch the native GUI window (= --gui)"
-    );
+    println!("    HONYA_GUI                            Launch the native GUI window (= --gui)");
     println!(
         "    HONYA_SESSION_DIR                    Override the crash-recovery checkpoint directory"
     );

@@ -18,11 +18,9 @@ use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{col_width, thai_display_safe, truncate_cols};
 use crate::workspace::Workspace;
 
-use super::action_table::{self, Act};
-use super::lexicon_defs::{
-    self, Def, DraftEntry, EntryKind, FieldValue, Kind, LexField,
-};
 use super::Action;
+use super::action_table::{self, Act};
+use super::lexicon_defs::{self, Def, DraftEntry, EntryKind, FieldValue, Kind, LexField};
 use super::overlay::Overlay;
 
 const SUB_GLOSSARY: u8 = 0;
@@ -168,13 +166,18 @@ impl EditForm {
         }
         let at = rows.iter().position(|f| *f == self.field).unwrap_or(0);
         let n = rows.len();
-        let next = if forward { (at + 1) % n } else { (at + n - 1) % n };
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
         self.focus_field(rows[next]);
     }
 
     /// Whether anything the form shows has moved since it opened.
     fn is_dirty(&self) -> bool {
-        if let (DraftEntry::StyleNote(now), DraftEntry::StyleNote(was)) = (&self.draft, &self.seed) {
+        if let (DraftEntry::StyleNote(now), DraftEntry::StyleNote(was)) = (&self.draft, &self.seed)
+        {
             return now != was;
         }
         self.rows().iter().any(|f| {
@@ -200,7 +203,9 @@ impl EditForm {
                 self.set_value(d.field, &FieldValue::List(items));
             }
             Kind::Alts => {
-                let Some(alt) = parse_alt_name(&text) else { return };
+                let Some(alt) = parse_alt_name(&text) else {
+                    return;
+                };
                 let FieldValue::Alts(mut alts) = self.value(d.field) else {
                     return;
                 };
@@ -251,7 +256,11 @@ impl EditForm {
                     return;
                 };
                 let n = lexicon_defs::POLICIES.len();
-                let next = if forward { (i + 1) % n } else { (i + n - 1) % n };
+                let next = if forward {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                };
                 self.set_value(d.field, &FieldValue::Choice(next));
             }
             Kind::Toggle => {
@@ -279,7 +288,6 @@ impl EditForm {
         }
     }
 }
-
 
 pub struct LexiconScreen {
     sub: u8,
@@ -366,9 +374,9 @@ impl LexiconScreen {
                             .unwrap_or("")
                             .to_lowercase()
                             .contains(&q)
-                        || lexicon_defs::policy_label(
-                            crate::workspace::glossary::effective_policy(t),
-                        )
+                        || lexicon_defs::policy_label(crate::workspace::glossary::effective_policy(
+                            t,
+                        ))
                         .contains(&q)
                         || t.forbidden_translations
                             .iter()
@@ -395,7 +403,11 @@ impl LexiconScreen {
                 .filter(|c| character_matches_filter(c, &q))
                 .collect()
         };
-        sort_rows(&mut rows, self.sort[SUB_CHARACTERS as usize], character_cells);
+        sort_rows(
+            &mut rows,
+            self.sort[SUB_CHARACTERS as usize],
+            character_cells,
+        );
         rows
     }
 
@@ -673,7 +685,12 @@ impl LexiconScreen {
         let cycles = matches!(kind, Some(Kind::Select | Kind::Toggle | Kind::Combo));
         let reserved = matches!(
             key.code,
-            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Esc
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Enter
+                | KeyCode::Esc
         ) || (cycles && matches!(key.code, KeyCode::Left | KeyCode::Right));
 
         if types && !reserved {
@@ -903,10 +920,7 @@ impl LexiconScreen {
         acts: &[Act],
     ) {
         self.screen_area = area;
-        let header = Rect {
-            height: 1,
-            ..area
-        };
+        let header = Rect { height: 1, ..area };
         let body = Rect {
             y: area.y + 1,
             height: area.height.saturating_sub(1),
@@ -992,8 +1006,7 @@ impl LexiconScreen {
         }
         let mut spans = vec![Span::styled("/ ", faint)];
         if self.searching {
-            let (before, after) =
-                input::caret_halves(&self.filter, self.filter_cursor, usize::MAX);
+            let (before, after) = input::caret_halves(&self.filter, self.filter_cursor, usize::MAX);
             spans.push(Span::styled(before, faint));
             spans.push(Span::styled(
                 crate::ui::glyphs::ACCENT_RAIL.as_str().to_string(),
@@ -1105,12 +1118,7 @@ impl LexiconScreen {
         );
     }
 
-    fn render_characters_table(
-        &mut self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        ws: &Workspace,
-    ) {
+    fn render_characters_table(&mut self, ui: &mut crate::ui::kit::Ui, area: Rect, ws: &Workspace) {
         let chars = self.characters(ws);
         if self.list.selected().is_none_or(|s| s >= chars.len()) {
             self.list.select(Some(chars.len().saturating_sub(1)));
@@ -1323,7 +1331,10 @@ impl LexiconScreen {
         let DraftEntry::StyleNote(text) = &form.draft else {
             return;
         };
-        let frame = Modal::new("New style note").sizing(Sizing::small()).footer(1).render(ui, area);
+        let frame = Modal::new("New style note")
+            .sizing(Sizing::small())
+            .footer(1)
+            .render(ui, area);
         let lines = editor::wrap(text, frame.body.width);
         editor::render(
             ui,
@@ -1479,7 +1490,6 @@ fn sort_rows<T>(rows: &mut [T], sort: table::Sort, cells: fn(&T) -> Vec<String>)
         if sort.descending { ord.reverse() } else { ord }
     });
 }
-
 
 fn character_matches_filter(c: &Character, q: &str) -> bool {
     let fields = [
@@ -1647,7 +1657,10 @@ mod tests {
             zones.at(col, row),
             None,
         );
-        assert_eq!(s.sub, SUB_CHARACTERS, "clicking a section must switch to it");
+        assert_eq!(
+            s.sub, SUB_CHARACTERS,
+            "clicking a section must switch to it"
+        );
     }
 
     fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
@@ -1696,8 +1709,8 @@ mod tests {
         let columns = character_table_columns(&theme);
         for w in [10u16, 30, 47, 67, 80, 200, 1900] {
             let cols = table::layout(&columns, w);
-            let used: u16 = cols.iter().map(|&(_, cw)| cw).sum::<u16>()
-                + cols.len().saturating_sub(1) as u16;
+            let used: u16 =
+                cols.iter().map(|&(_, cw)| cw).sum::<u16>() + cols.len().saturating_sub(1) as u16;
             assert_eq!(used, w, "columns should fill width {w} exactly");
         }
         // Wide panes spend their slack on Names/Notes, not on the name columns.
@@ -1790,7 +1803,10 @@ mod tests {
         let stored = characters::load(&ws);
         let stored = stored.first().expect("the character should still be there");
         assert_eq!(stored.notes, None, "a blanked note has to actually go");
-        assert_eq!(stored.honorific, None, "a blanked honorific has to actually go");
+        assert_eq!(
+            stored.honorific, None,
+            "a blanked honorific has to actually go"
+        );
         assert_eq!(
             stored.aliases,
             vec!["圭".to_string()],

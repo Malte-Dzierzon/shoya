@@ -65,7 +65,6 @@ impl Density {
     pub fn is_compact(self) -> bool {
         matches!(self, Density::Compact)
     }
-
 }
 
 /// Layout metrics for one frame: the width band, the density, and the padding
@@ -91,7 +90,6 @@ impl Metrics {
     pub fn is_narrow(self) -> bool {
         self.breakpoint.is_narrow()
     }
-
 }
 
 #[cfg(test)]
@@ -111,8 +109,10 @@ mod tests {
     #[test]
     fn short_terminals_compact_themselves_and_opt_in_still_wins() {
         assert!(Density::resolve(false, 24).is_compact(), "short: auto");
-        assert!(!Density::resolve(false, 50).is_compact(), "tall: comfortable");
+        assert!(
+            !Density::resolve(false, 50).is_compact(),
+            "tall: comfortable"
+        );
         assert!(Density::resolve(true, 50).is_compact(), "opt-in overrides");
     }
-
 }

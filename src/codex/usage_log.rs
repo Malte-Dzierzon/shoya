@@ -105,9 +105,8 @@ impl UsageLog {
     }
 
     fn open() -> std::io::Result<Self> {
-        let home = codex_home().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "no codex home")
-        })?;
+        let home = codex_home()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no codex home"))?;
         let now_local = Local::now();
         let dir = home.join("sessions").join(format!(
             "{:04}/{:02}/{:02}",
@@ -151,13 +150,7 @@ impl UsageLog {
             .unwrap_or_else(|_| PathBuf::from("."))
             .display()
             .to_string();
-        if write_line(
-            file,
-            "turn_context",
-            TurnContext { model, cwd: &cwd },
-        )
-        .is_err()
-        {
+        if write_line(file, "turn_context", TurnContext { model, cwd: &cwd }).is_err() {
             *guard = None;
             return;
         }
@@ -269,9 +262,18 @@ mod tests {
         assert_eq!(lines[1]["payload"]["model"], "gpt-5.5-codex");
         assert_eq!(lines[2]["type"], "event_msg");
         assert_eq!(lines[2]["payload"]["type"], "token_count");
-        assert_eq!(lines[2]["payload"]["info"]["last_token_usage"]["input_tokens"], 1000);
-        assert_eq!(lines[2]["payload"]["info"]["total_token_usage"]["input_tokens"], 1000);
-        assert_eq!(lines[4]["payload"]["info"]["total_token_usage"]["input_tokens"], 2500);
+        assert_eq!(
+            lines[2]["payload"]["info"]["last_token_usage"]["input_tokens"],
+            1000
+        );
+        assert_eq!(
+            lines[2]["payload"]["info"]["total_token_usage"]["input_tokens"],
+            1000
+        );
+        assert_eq!(
+            lines[4]["payload"]["info"]["total_token_usage"]["input_tokens"],
+            2500
+        );
         match prev {
             Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
             None => unsafe { std::env::remove_var("CODEX_HOME") },

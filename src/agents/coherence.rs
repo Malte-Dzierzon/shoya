@@ -71,7 +71,7 @@ pub async fn coherence_sweep(
             "\n<<END_CHAPTER_TRANSLATION>>\n\n",
             "Audit this chapter for cross-chunk inconsistencies and return coherence_result.",
         ),
-        TargetLanguage::English => (
+        TargetLanguage::English | TargetLanguage::German => (
             "<<CHAPTER_EN: the fully assembled English translation of this chapter>>\n",
             "\n<<END_CHAPTER_EN>>\n\n",
             "Audit only cross-chunk inconsistencies and return coherence_result.",

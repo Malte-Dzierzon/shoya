@@ -156,7 +156,14 @@ impl<'a> Menu<'a> {
             if let Some(p) = prev
                 && group(p) != group(act)
             {
-                draw_rule(ui, Rect { y, height: 1, ..inner });
+                draw_rule(
+                    ui,
+                    Rect {
+                        y,
+                        height: 1,
+                        ..inner
+                    },
+                );
                 y += 1;
                 if y >= bottom {
                     break;
@@ -183,10 +190,11 @@ impl<'a> Menu<'a> {
 
         let accel = act.accel.shown();
         let accel_cols = col_width(&accel) as u16;
-        let label_budget = row
-            .width
-            .saturating_sub(H_PAD * 2 + accel_cols + ACCEL_GAP) as usize;
-        let label = pad_to_cols(&truncate_cols(&act.menu_label(), label_budget), label_budget);
+        let label_budget = row.width.saturating_sub(H_PAD * 2 + accel_cols + ACCEL_GAP) as usize;
+        let label = pad_to_cols(
+            &truncate_cols(&act.menu_label(), label_budget),
+            label_budget,
+        );
 
         let gap = row
             .width
@@ -244,7 +252,11 @@ mod tests {
 
     fn items() -> Vec<Act> {
         vec![
-            Act::row(0, "read", Accel::code(ratatui::crossterm::event::KeyCode::Enter)),
+            Act::row(
+                0,
+                "read",
+                Accel::code(ratatui::crossterm::event::KeyCode::Enter),
+            ),
             Act::row(1, "delete", Accel::key('d')),
             Act::menu(2, "export", Accel::key('x')),
             Act::menu(3, "synopsis", Accel::key('y')).when(false),
@@ -267,7 +279,16 @@ mod tests {
         let items = items();
         let (_, zones) = draw_test(60, 20, |ui, area| {
             // A row behind the menu, as a screen would have drawn.
-            ui.interactive(Rect { x: 0, y: 0, width: 60, height: 1 }, ZoneId::row(0), false);
+            ui.interactive(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 60,
+                    height: 1,
+                },
+                ZoneId::row(0),
+                false,
+            );
             Menu::new(&items, (4, 4)).render(ui, area);
         });
         assert_eq!(
@@ -281,7 +302,16 @@ mod tests {
     fn tab_is_confined_to_the_menu() {
         let items = items();
         let (_, zones) = draw_test(60, 20, |ui, area| {
-            ui.interactive(Rect { x: 0, y: 0, width: 60, height: 1 }, ZoneId::row(0), false);
+            ui.interactive(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 60,
+                    height: 1,
+                },
+                ZoneId::row(0),
+                false,
+            );
             Menu::new(&items, (4, 4)).render(ui, area);
         });
         let ring: Vec<_> = zones.tab_order().collect();
@@ -296,7 +326,12 @@ mod tests {
     #[test]
     fn it_flips_above_an_anchor_near_the_bottom() {
         let items = items();
-        let area = Rect { x: 0, y: 0, width: 60, height: 20 };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 20,
+        };
         let menu = Menu::new(&items, (4, 19));
         let r = menu.rect(area);
         assert!(r.y + r.height <= 20, "clipped off the bottom: {r:?}");
@@ -310,7 +345,12 @@ mod tests {
     #[test]
     fn it_stays_inside_the_frame_when_anchored_at_the_right_edge() {
         let items = items();
-        let area = Rect { x: 0, y: 0, width: 60, height: 20 };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 20,
+        };
         let r = Menu::new(&items, (59, 2)).rect(area);
         assert!(r.x + r.width <= 60, "ran off the right: {r:?}");
     }

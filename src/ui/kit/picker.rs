@@ -5,9 +5,9 @@
 //! matches that run consecutively, because those are the ones a person meant.
 
 use ratatui::layout::Rect;
-use unicode_segmentation::UnicodeSegmentation;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::ctx::Ui;
 use super::list::{self, ListState};
@@ -48,7 +48,6 @@ impl Item {
         self.detail = Some(detail.into());
         self
     }
-
 }
 
 /// How well `query` matches `candidate`, and where it matched.
@@ -71,13 +70,8 @@ pub fn score(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
 
     for &want in &needle {
         let want_lower = want.to_lowercase().next().unwrap_or(want);
-        let found = (hay_i..hay.len()).find(|&i| {
-            hay[i]
-                .to_lowercase()
-                .next()
-                .unwrap_or(hay[i])
-                == want_lower
-        })?;
+        let found = (hay_i..hay.len())
+            .find(|&i| hay[i].to_lowercase().next().unwrap_or(hay[i]) == want_lower)?;
 
         let mut s = 1;
         if found == 0 {
@@ -183,10 +177,7 @@ pub fn render(
     }
 
     // Query line, a rule, then the list.
-    let query_rect = Rect {
-        height: 1,
-        ..area
-    };
+    let query_rect = Rect { height: 1, ..area };
     render_query(
         ui,
         query_rect,
@@ -413,12 +404,18 @@ mod tests {
         // a flat consecutive bonus would lose to four word-start bonuses.
         let run = score("open", "open chapter").unwrap().0;
         let scattered = score("open", "o p e n").unwrap().0;
-        assert!(run > scattered, "run {run} should beat scattered {scattered}");
+        assert!(
+            run > scattered,
+            "run {run} should beat scattered {scattered}"
+        );
 
         // And the ordinary case.
         let direct = score("vol", "volume").unwrap().0;
         let spread = score("vol", "very odd label").unwrap().0;
-        assert!(direct > spread, "direct {direct} should beat spread {spread}");
+        assert!(
+            direct > spread,
+            "direct {direct} should beat spread {spread}"
+        );
     }
 
     #[test]
@@ -435,7 +432,9 @@ mod tests {
     #[test]
     fn the_shorter_of_two_equal_matches_wins() {
         let short = score("vol", "volume").unwrap().0;
-        let long = score("vol", "volume of a very long chapter title here").unwrap().0;
+        let long = score("vol", "volume of a very long chapter title here")
+            .unwrap()
+            .0;
         assert!(short > long, "short {short} should beat long {long}");
     }
 

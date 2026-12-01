@@ -178,36 +178,60 @@ fn combined_image_block(docs: &[&DocInput]) -> LogicalChapter {
 
 /// TOC labels that name spine chrome (cover / title door / TOC / colophon), not
 /// chapters. Kadokawa nav lists these alongside real chapter entries; an
-/// image-only page targeting one of these must stay front/back matter.
+/// image-only page targeting one of these must stay front/back matter. The
+/// Japanese list covers the usual domestic imprints; Chinese and English lists
+/// cover Simplified-Chinese and Western EPUBs (segmentation otherwise falls
+/// back to the generic link-density/prose heuristics above).
+#[cfg(test)]
 fn is_structural_toc_title(title: &str) -> bool {
+    is_structural_toc_title_for_source(title, crate::model::SourceLanguage::Japanese)
+}
+
+/// TOC labels that name spine chrome (cover / title door / TOC / colophon), not
+/// chapters. Kadokawa nav lists these alongside real chapter entries; an
+/// image-only page targeting one of these must stay front/back matter. The
+/// Japanese list covers the usual domestic imprints; Chinese and English lists
+/// cover Simplified-Chinese and Western EPUBs (segmentation otherwise falls
+/// back to the generic link-density/prose heuristics above).
+///
+/// The Japanese chrome labels only apply to Japanese sources: an English book
+/// will never carry them, and skipping the comparison keeps the non-JP path
+/// free of JP-specific assumptions.
+fn is_structural_toc_title_for_source(title: &str, source: crate::model::SourceLanguage) -> bool {
     let t = title.trim();
     if t.is_empty() {
         return true;
     }
     let lower = t.to_ascii_lowercase();
-    matches!(
-        t,
-        "表紙"
-            | "カバー"
-            | "扉"
-            | "本扉"
-            | "目次"
-            | "奥付"
-            | "奥づけ"
-            | "コロフォン"
-            | "広告"
-    ) || matches!(
-        lower.as_str(),
-        "cover" | "contents" | "toc" | "colophon" | "titlepage" | "title page"
-    )
+    let jp = source.is_japanese()
+        && matches!(
+            t,
+            "表紙" | "カバー" | "扉" | "本扉" | "目次" | "奥付" | "奥づけ" | "コロフォン" | "広告"
+        );
+    jp || matches!(t, "封面" | "扉页" | "目录" | "版权" | "广告")
+        || matches!(
+            lower.as_str(),
+            "cover"
+                | "contents"
+                | "toc"
+                | "table of contents"
+                | "colophon"
+                | "titlepage"
+                | "title page"
+                | "copyright"
+                | "advertisement"
+        )
 }
 
 /// Chapter-start TOC label on a spine doc, if any (structural chrome excluded).
-fn chapter_toc_title(doc: &DocInput) -> Option<&str> {
+fn chapter_toc_title_for_source(
+    doc: &DocInput,
+    source: crate::model::SourceLanguage,
+) -> Option<&str> {
     doc.toc_title
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty() && !is_structural_toc_title(t))
+        .filter(|t| !t.is_empty() && !is_structural_toc_title_for_source(t, source))
 }
 
 /// Group spine docs (reading order) into logical chapters, heuristics only.
@@ -219,7 +243,19 @@ pub fn segment(docs: &[DocInput]) -> Vec<LogicalChapter> {
 /// [`segment`], with a per-document role supplied by the caller. `roles` is
 /// indexed alongside `docs`; a `None` entry (or a short slice) falls back to the
 /// heuristics for that document, so a partial answer is still useful.
+#[cfg(test)]
 pub fn segment_with_roles(docs: &[DocInput], roles: &[Option<DocRole>]) -> Vec<LogicalChapter> {
+    segment_with_roles_for_source(docs, roles, crate::model::SourceLanguage::Japanese)
+}
+
+/// [`segment_with_roles`], with the source language of the book. Only the
+/// Japanese chrome-label filter is source-gated (English books never carry
+/// Japanese chrome labels); link-density/prose heuristics are script-agnostic.
+pub fn segment_with_roles_for_source(
+    docs: &[DocInput],
+    roles: &[Option<DocRole>],
+    source: crate::model::SourceLanguage,
+) -> Vec<LogicalChapter> {
     let n = docs.len();
     let role_of = |i: usize| roles.get(i).copied().flatten();
     let classes: Vec<DocClass> = docs
@@ -235,7 +271,8 @@ pub fn segment_with_roles(docs: &[DocInput], roles: &[Option<DocRole>]) -> Vec<L
     // prose page gets absorbed into a single giant chapter.
     let has_any_start_signal = classes.contains(&DocClass::ChapterHeaderImage)
         || docs.iter().zip(&classes).any(|(d, c)| {
-            chapter_toc_title(d).is_some() && !matches!(c, DocClass::NavToc | DocClass::Empty)
+            chapter_toc_title_for_source(d, source).is_some()
+                && !matches!(c, DocClass::NavToc | DocClass::Empty)
         });
 
     let is_start = |i: usize| -> bool {
@@ -250,9 +287,11 @@ pub fn segment_with_roles(docs: &[DocInput], roles: &[Option<DocRole>]) -> Vec<L
             DocClass::NavToc | DocClass::Empty => false,
             // Image-only TOC targets (chapter title plates) open a chapter so
             // the following prose is absorbed under that title.
-            DocClass::ImageOnly => chapter_toc_title(&docs[i]).is_some(),
+            DocClass::ImageOnly => chapter_toc_title_for_source(&docs[i], source).is_some(),
             DocClass::ChapterHeaderImage => true,
-            DocClass::Prose => chapter_toc_title(&docs[i]).is_some() || !has_any_start_signal,
+            DocClass::Prose => {
+                chapter_toc_title_for_source(&docs[i], source).is_some() || !has_any_start_signal
+            }
         }
     };
 
@@ -274,7 +313,9 @@ pub fn segment_with_roles(docs: &[DocInput], roles: &[Option<DocRole>]) -> Vec<L
     // Back matter: maximal trailing run of image-only pages (colophon), but do
     // not steal a trailing image-only chapter title plate.
     let mut back_start = n;
-    while back_start > i && classes[back_start - 1] == DocClass::ImageOnly && !is_start(back_start - 1)
+    while back_start > i
+        && classes[back_start - 1] == DocClass::ImageOnly
+        && !is_start(back_start - 1)
     {
         back_start -= 1;
     }
@@ -319,7 +360,7 @@ pub fn segment_with_roles(docs: &[DocInput], roles: &[Option<DocRole>]) -> Vec<L
 mod tests {
     use super::*;
 
-    const IMG: &str = "![ภาพประกอบ](../../images/";
+    const IMG: &str = "![Illustration](../../images/";
 
     fn img(name: &str) -> String {
         format!("{IMG}{name})")
@@ -361,6 +402,39 @@ mod tests {
     fn classify_header_image() {
         let d = header_doc("p2", "m005.png", "ある日のこと。", "第一章");
         assert_eq!(classify(&d), DocClass::ChapterHeaderImage);
+    }
+
+    #[test]
+    fn structural_toc_title_covers_chinese_and_english_chrome() {
+        for title in ["封面", "扉页", "目录", "版权", "广告"] {
+            assert!(is_structural_toc_title(title), "{title} is spine chrome");
+        }
+        assert!(is_structural_toc_title("Table of Contents"));
+        assert!(is_structural_toc_title("copyright"));
+        assert!(!is_structural_toc_title("后记"));
+        assert!(!is_structural_toc_title("Prologue"));
+    }
+
+    #[test]
+    fn japanese_chrome_labels_only_apply_to_japanese_source() {
+        use crate::model::SourceLanguage;
+        // A Japanese contents label is chrome for a Japanese book, but an
+        // English book that happens to contain "目次" prose is not the ToC.
+        assert!(is_structural_toc_title_for_source(
+            "目次",
+            SourceLanguage::Japanese
+        ));
+        assert!(!is_structural_toc_title_for_source(
+            "目次",
+            SourceLanguage::English
+        ));
+        // Shared chrome still matches everywhere.
+        for title in ["Cover", "copyright"] {
+            assert!(is_structural_toc_title_for_source(
+                title,
+                SourceLanguage::English
+            ));
+        }
     }
 
     #[test]

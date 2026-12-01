@@ -18,8 +18,13 @@ use super::theme_map::GuiPalette;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
     Project(String),
-    Volume { vol: u32 },
-    Chapter { vol: u32, ch: u32 },
+    Volume {
+        vol: u32,
+    },
+    Chapter {
+        vol: u32,
+        ch: u32,
+    },
     Session(String),
     /// A running or finished sub-agent, picked in the tasks pane.
     Subagent(String),
@@ -404,6 +409,7 @@ mod tests {
             title: "銀の庭".into(),
             translated_title: String::new(),
             target_language: crate::model::TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: vec![crate::model::Volume {

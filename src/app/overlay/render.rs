@@ -20,12 +20,7 @@ use crate::ui::text::{col_width, pad_to_cols, thai_display_safe, truncate_cols};
 use super::*;
 
 impl Overlay {
-    pub fn render(
-        &mut self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        log: &[(LogLevel, String)],
-    ) {
+    pub fn render(&mut self, ui: &mut crate::ui::kit::Ui, area: Rect, log: &[(LogLevel, String)]) {
         // The two pickers own a selection and a scroll offset, so they take a
         // mutable borrow the rest of the match cannot share.
         match self {
@@ -36,12 +31,7 @@ impl Overlay {
         self.render_static(ui, area, log);
     }
 
-    fn render_static(
-        &self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        log: &[(LogLevel, String)],
-    ) {
+    fn render_static(&self, ui: &mut crate::ui::kit::Ui, area: Rect, log: &[(LogLevel, String)]) {
         // Overlays still on the old path draw straight to the frame. They are
         // converted a batch at a time; `is_kit_rendered` says which are done.
         match self {
@@ -141,7 +131,7 @@ impl Overlay {
         use unicode_segmentation::UnicodeSegmentation;
 
         let frame = ui.frame_count;
-        let title = thai_display_safe("About · เกี่ยวกับ");
+        let title = thai_display_safe("About");
         let f = Modal::new(&title)
             .sizing(Sizing::small())
             .subtitle(env!("CARGO_PKG_VERSION"))
@@ -177,13 +167,13 @@ impl Overlay {
             ui,
             Line::from(vec![
                 Span::styled(format!("{} ", moon.as_str()), accent),
-                Span::styled("honya 本屋", accent),
+                Span::styled("honya", accent),
             ]),
         );
         put(
             ui,
             Line::from(Span::styled(
-                "Japanese → Thai / English light-novel translation.",
+                "Japanese → Thai / English / German light-novel translation.",
                 soft,
             )),
         );
@@ -235,10 +225,16 @@ impl Overlay {
             let (mark, style) = if i == active {
                 (
                     spinner.as_str().to_string(),
-                    Style::default().fg(color).bg(bg).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
                 )
             } else {
-                (crate::ui::glyphs::BADGE_ORCHESTRATOR.as_str().to_string(), dim)
+                (
+                    crate::ui::glyphs::BADGE_ORCHESTRATOR.as_str().to_string(),
+                    dim,
+                )
             };
             pipeline.push(Span::styled(format!("{mark} {name}"), style));
         }
@@ -276,11 +272,7 @@ impl Overlay {
         let mut st = ListState::following();
         if off > 0 {
             st.set_follow(false);
-            st.scroll_by(
-                -(off as isize),
-                frame.body.height,
-                log.len(),
-            );
+            st.scroll_by(-(off as isize), frame.body.height, log.len());
         }
         let colors = [
             ui.theme.ink_faint,
@@ -308,14 +300,8 @@ impl Overlay {
                     LogLevel::Error => (crate::ui::glyphs::CROSS, colors[3]),
                 };
                 Row::header(Line::from(vec![
-                    Span::styled(
-                        format!("{} ", glyph.as_str()),
-                        Style::default().fg(color),
-                    ),
-                    Span::styled(
-                        thai_display_safe(msg),
-                        Style::default().fg(colors[1]),
-                    ),
+                    Span::styled(format!("{} ", glyph.as_str()), Style::default().fg(color)),
+                    Span::styled(thai_display_safe(msg), Style::default().fg(colors[1])),
                 ]))
             },
         );
@@ -393,7 +379,7 @@ impl Overlay {
         use crate::ui::kit::modal::{Modal, Sizing};
 
         // Five preamble rows, four menu rows, and the frame's own padding.
-        let frame = Modal::new("ようこそ · Welcome to honya 本屋")
+        let frame = Modal::new("Welcome to honya")
             .sizing(
                 Sizing::medium()
                     .fit_height(5 + WELCOME_ITEMS as u16 + 4)
@@ -406,7 +392,7 @@ impl Overlay {
         let soft = Style::default().fg(ui.theme.ink_soft).bg(bg);
         let dim = Style::default().fg(ui.theme.ink_faint).bg(bg);
         for (n, line) in [
-            "AI-assisted Japanese → Thai / English light-novel translation.",
+            "AI-assisted Japanese → Thai / English / German light-novel translation.",
             "",
             "Import an EPUB, then a three-agent pipeline works through it:",
             "Orchestrator ◆ plans · Translator ▲ drafts · Reviewer ■ checks.",
@@ -517,14 +503,30 @@ impl Overlay {
         // Summary band: how the run went, before the list of what went wrong.
         let mut summary: Vec<Span<'static>> = Vec::new();
         for (glyph, count, color) in [
-            (crate::ui::glyphs::MOON_FULL, st.report.done, ui.theme.status_done),
-            (crate::ui::glyphs::FLAG, st.report.review, ui.theme.status_warn),
-            (crate::ui::glyphs::CROSS, st.report.failed, ui.theme.status_failed),
+            (
+                crate::ui::glyphs::MOON_FULL,
+                st.report.done,
+                ui.theme.status_done,
+            ),
+            (
+                crate::ui::glyphs::FLAG,
+                st.report.review,
+                ui.theme.status_warn,
+            ),
+            (
+                crate::ui::glyphs::CROSS,
+                st.report.failed,
+                ui.theme.status_failed,
+            ),
         ] {
             summary.push(Span::styled(
                 format!("{}{count}", glyph.as_str()),
                 Style::default()
-                    .fg(if count == 0 { ui.theme.ink_faint } else { color })
+                    .fg(if count == 0 {
+                        ui.theme.ink_faint
+                    } else {
+                        color
+                    })
                     .bg(bg),
             ));
             summary.push(Span::styled("    ", dim));
@@ -538,7 +540,11 @@ impl Overlay {
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        ui.line(row_at(frame.body, 0), Line::from(summary), Style::default().bg(bg));
+        ui.line(
+            row_at(frame.body, 0),
+            Line::from(summary),
+            Style::default().bg(bg),
+        );
 
         let list_area = Rect {
             y: frame.body.y + 2,
@@ -618,7 +624,11 @@ impl Overlay {
                     Row::header(Line::from(vec![
                         Span::styled(t.clone(), head),
                         Span::styled(
-                            if n > 1 { format!("   {n} findings") } else { String::new() },
+                            if n > 1 {
+                                format!("   {n} findings")
+                            } else {
+                                String::new()
+                            },
                             Style::default().fg(ui.theme.ink_faint),
                         ),
                     ]))
@@ -671,7 +681,7 @@ impl Overlay {
         let half = frame.body.width / 2;
 
         for (n, (title, text)) in [
-            ("Source 日本語", &st.source_jp),
+            ("Japanese source", &st.source_jp),
             ("Translation", &st.translated_text),
         ]
         .into_iter()
@@ -773,8 +783,11 @@ impl Overlay {
         editor::render(
             ui,
             raw_body,
-            &editor::View::new(&syn.raw, &raw_wrapped)
-                .cursor(if syn.edit_translation { usize::MAX } else { syn.cursor }),
+            &editor::View::new(&syn.raw, &raw_wrapped).cursor(if syn.edit_translation {
+                usize::MAX
+            } else {
+                syn.cursor
+            }),
             0,
         );
 
@@ -804,12 +817,7 @@ impl Overlay {
     }
 
     /// Volume synopsis editor.
-    fn render_synopsis_kit(
-        &self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        st: &SynopsisEditState,
-    ) {
+    fn render_synopsis_kit(&self, ui: &mut crate::ui::kit::Ui, area: Rect, st: &SynopsisEditState) {
         use crate::ui::kit::modal::{Modal, Sizing};
 
         let frame = Modal::new("Synopsis")
@@ -821,7 +829,7 @@ impl Overlay {
             ))
             .footer(1)
             .render(ui, area);
-        self.render_syn_body(ui, frame.body, &st.syn, "Source 日本語");
+        self.render_syn_body(ui, frame.body, &st.syn, "Japanese source");
         self.render_syn_footer(ui, frame.footer, &st.syn);
     }
 
@@ -838,7 +846,7 @@ impl Overlay {
             .sizing(Sizing::medium())
             .footer(1)
             .render(ui, area);
-        self.render_syn_body(ui, frame.body, &st.syn, "Title 日本語");
+        self.render_syn_body(ui, frame.body, &st.syn, "Japanese title");
         self.render_syn_footer(ui, frame.footer, &st.syn);
     }
 
@@ -848,7 +856,11 @@ impl Overlay {
         use crate::ui::kit::modal;
 
         let working = matches!(syn.phase, SynPhase::Translating);
-        let label = if syn.attempt > 0 { "Reroll" } else { "Translate" };
+        let label = if syn.attempt > 0 {
+            "Reroll"
+        } else {
+            "Translate"
+        };
         modal::render_footer(
             ui,
             footer,
@@ -870,12 +882,7 @@ impl Overlay {
     /// Nothing here knows what any individual setting *is* — the rows come from
     /// [`settings_defs::ORDER`] and their live values from `field_kind`, which
     /// is the whole point of declaring them once.
-    fn render_settings_kit(
-        &self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        st: &SettingsState,
-    ) {
+    fn render_settings_kit(&self, ui: &mut crate::ui::kit::Ui, area: Rect, st: &SettingsState) {
         use crate::ui::kit::form;
         use crate::ui::kit::list::ListState;
         use crate::ui::kit::modal::{self, Modal, Sizing};
@@ -950,12 +957,7 @@ impl Overlay {
     }
 
     /// The category rail. Each entry is a zone, so a section is one click away.
-    fn render_settings_rail(
-        &self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        st: &SettingsState,
-    ) {
+    fn render_settings_rail(&self, ui: &mut crate::ui::kit::Ui, area: Rect, st: &SettingsState) {
         let narrow = area.width < 6;
         for (n, group) in Group::ALL.into_iter().enumerate() {
             let row = crate::ui::kit::ctx::row_at(area, n as u16);
@@ -996,12 +998,7 @@ impl Overlay {
     /// The Account section: the two sign-ins and the remote link. These are
     /// actions rather than settings, so they have no registry rows and carry
     /// their own controls.
-    fn render_settings_account(
-        &self,
-        ui: &mut crate::ui::kit::Ui,
-        area: Rect,
-        st: &SettingsState,
-    ) {
+    fn render_settings_account(&self, ui: &mut crate::ui::kit::Ui, area: Rect, st: &SettingsState) {
         use crate::app::overlay::state::{ACCOUNT_CODEX, ACCOUNT_GITHUB, ACCOUNT_REMOTE};
         use crate::remote::protocol::RemoteState;
         use crate::ui::kit::button::Button;
@@ -1023,8 +1020,16 @@ impl Overlay {
                     Some(_) => ui.theme.status_done,
                     None => ui.theme.ink_soft,
                 },
-                if st.account_login.is_some() { "sign out" } else { "sign in" },
-                if st.account_login.is_some() { "^O" } else { "^A" },
+                if st.account_login.is_some() {
+                    "sign out"
+                } else {
+                    "sign in"
+                },
+                if st.account_login.is_some() {
+                    "^O"
+                } else {
+                    "^A"
+                },
             ),
             (
                 ACCOUNT_CODEX,
@@ -1044,7 +1049,11 @@ impl Overlay {
                     Some(_) => ui.theme.status_done,
                     None => ui.theme.ink_soft,
                 },
-                if st.codex_account.is_some() { "sign out" } else { "sign in" },
+                if st.codex_account.is_some() {
+                    "sign out"
+                } else {
+                    "sign in"
+                },
                 "^X",
             ),
             (
@@ -1066,7 +1075,11 @@ impl Overlay {
                     RemoteState::Error => ui.theme.status_failed,
                     RemoteState::Disconnected => ui.theme.ink_soft,
                 },
-                if st.remote_enabled { "disable" } else { "enable" },
+                if st.remote_enabled {
+                    "disable"
+                } else {
+                    "enable"
+                },
                 "^R",
             ),
         ];
@@ -1186,7 +1199,6 @@ impl Overlay {
             .disabled(st.settings_disabled(d.field))
     }
 
-
     /// The import wizard.
     ///
     /// The frame is a fixed height across every step on purpose: a modal that
@@ -1199,9 +1211,9 @@ impl Overlay {
         use crate::ui::kit::progress::{self, Step, StepState};
 
         let title = thai_display_safe(if st.lock_name {
-            "Add volume · เพิ่มเล่ม"
+            "Add volume"
         } else {
-            "New project · นำเข้าไฟล์"
+            "New project"
         });
         // A fixed height, because the frame must not resize as the user
         // advances — but sized to the tallest step rather than to the terminal,
@@ -1246,12 +1258,7 @@ impl Overlay {
         self.render_import_footer(ui, frame.footer, st);
     }
 
-    fn render_import_body(
-        &self,
-        ui: &mut crate::ui::kit::Ui,
-        body: Rect,
-        st: &ImportState,
-    ) {
+    fn render_import_body(&self, ui: &mut crate::ui::kit::Ui, body: Rect, st: &ImportState) {
         use crate::ui::kit::ctx::row_at;
         use crate::ui::kit::list::{self, ListState, Row};
         use crate::ui::kit::progress;
@@ -1337,7 +1344,7 @@ impl Overlay {
                 }
             }
             ImportStep::Title => {
-                self.render_syn_body(ui, body, &st.title_syn, "Title 日本語");
+                self.render_syn_body(ui, body, &st.title_syn, "Japanese title");
             }
             ImportStep::Volume => {
                 ui.text(row_at(body, 0), "Which volume is this?", dim);
@@ -1367,11 +1374,10 @@ impl Overlay {
                 }
             }
             ImportStep::Synopsis => {
-                self.render_syn_body(ui, body, &st.syn, "Synopsis 日本語");
+                self.render_syn_body(ui, body, &st.syn, "Japanese synopsis");
             }
             ImportStep::Importing => {
-                let (done, total, what) =
-                    st.progress.clone().unwrap_or((0, 0, "starting".into()));
+                let (done, total, what) = st.progress.clone().unwrap_or((0, 0, "starting".into()));
                 ui.text(row_at(body, 0), format!("Importing · {what}"), ink);
                 progress::bar_with_label(ui, row_at(body, 2), done, total);
                 ui.text(
@@ -1384,12 +1390,7 @@ impl Overlay {
     }
 
     /// Back / Skip / Next, as real buttons.
-    fn render_import_footer(
-        &self,
-        ui: &mut crate::ui::kit::Ui,
-        footer: Rect,
-        st: &ImportState,
-    ) {
+    fn render_import_footer(&self, ui: &mut crate::ui::kit::Ui, footer: Rect, st: &ImportState) {
         use crate::ui::kit::button::{Button, ButtonRow};
         use crate::ui::kit::modal;
 
@@ -1399,9 +1400,7 @@ impl Overlay {
         }
         let mut buttons = vec![Button::new(ZoneId::button(DIALOG_CANCEL), "Back").accel("esc")];
         if matches!(st.step, ImportStep::Title | ImportStep::Synopsis) {
-            buttons.push(
-                Button::new(ZoneId::button(DIALOG_ALTERNATE), "Translate").accel("tab"),
-            );
+            buttons.push(Button::new(ZoneId::button(DIALOG_ALTERNATE), "Translate").accel("tab"));
         }
         // One forward button, labelled for what it will actually do. A separate
         // Skip would be a second button doing the same thing as Next, since an
@@ -1489,7 +1488,10 @@ impl Overlay {
                     .add_modifier(Modifier::BOLD),
             );
             n += 1;
-            for path in written.iter().take(frame.body.height.saturating_sub(2) as usize) {
+            for path in written
+                .iter()
+                .take(frame.body.height.saturating_sub(2) as usize)
+            {
                 ui.text(
                     crate::ui::kit::ctx::row_at(frame.body, n),
                     truncate_cols(&path.display().to_string(), frame.body.width as usize),

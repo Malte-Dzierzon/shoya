@@ -182,10 +182,7 @@ pub fn render_header(ui: &mut Ui, area: Rect, columns: &[Column], sort: Sort) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let row = Rect {
-        height: 1,
-        ..area
-    };
+    let row = Rect { height: 1, ..area };
     ui.fill(row, Style::default().bg(ui.surface()));
     let cols = layout(columns, row.width);
 
@@ -343,8 +340,8 @@ mod tests {
             if got.is_empty() {
                 continue;
             }
-            let used: u16 = got.iter().map(|&(_, cw)| cw).sum::<u16>()
-                + CELL_GAP * (got.len() as u16 - 1);
+            let used: u16 =
+                got.iter().map(|&(_, cw)| cw).sum::<u16>() + CELL_GAP * (got.len() as u16 - 1);
             assert_eq!(used, w, "at {w} the layout used {used}");
         }
     }
@@ -359,7 +356,10 @@ mod tests {
         // "Seen" (20) and "Role" (40) are the lowest priorities and go first.
         assert!(!narrow.contains(&4), "Seen should have been dropped");
         assert!(!narrow.contains(&3), "Role should have been dropped");
-        assert!(narrow.contains(&0), "JP is the identity column and must stay");
+        assert!(
+            narrow.contains(&0),
+            "JP is the identity column and must stay"
+        );
     }
 
     #[test]
@@ -433,15 +433,7 @@ mod tests {
         term.draw(|f| {
             let metrics = Metrics::new(area, false);
             let mut ui = Ui::new(f, &mut zones, &theme, metrics, &focus, Hover::default(), 0);
-            render_header(
-                &mut ui,
-                Rect {
-                    height: 1,
-                    ..area
-                },
-                &cols,
-                sort,
-            );
+            render_header(&mut ui, Rect { height: 1, ..area }, &cols, sort);
             render_body(
                 &mut ui,
                 Rect {

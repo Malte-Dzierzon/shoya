@@ -253,9 +253,16 @@ fn row(
                 FieldValue::List(v) => v,
                 _ => Vec::new(),
             };
-            chips(ui, form, index, field, &mut items, pal, |s| s.to_string(), |s| {
-                Some(s.to_string())
-            });
+            chips(
+                ui,
+                form,
+                index,
+                field,
+                &mut items,
+                pal,
+                |s| s.to_string(),
+                |s| Some(s.to_string()),
+            );
         }
         Kind::Alts => {
             let alts = match value {
@@ -263,7 +270,16 @@ fn row(
                 _ => Vec::new(),
             };
             let mut items: Vec<String> = alts.iter().map(format_alt).collect();
-            chips(ui, form, index, field, &mut items, pal, |s| s.to_string(), |_| None);
+            chips(
+                ui,
+                form,
+                index,
+                field,
+                &mut items,
+                pal,
+                |s| s.to_string(),
+                |_| None,
+            );
         }
     }
 }
@@ -314,7 +330,11 @@ fn chips(
         let resp = ui.add(
             egui::TextEdit::singleline(buffer)
                 .desired_width(240.0)
-                .hint_text(if is_alts { "日本語→target" } else { "add…" }),
+                .hint_text(if is_alts {
+                    "日本語→target"
+                } else {
+                    "add…"
+                }),
         );
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let text = buffer.trim().to_string();
@@ -383,10 +403,7 @@ mod tests {
 
     #[test]
     fn a_new_entry_says_what_it_still_needs() {
-        let form = LexiconForm::new(
-            DraftEntry::Character(Box::default()),
-            true,
-        );
+        let form = LexiconForm::new(DraftEntry::Character(Box::default()), true);
         assert_eq!(form.missing_key(), Some("a Japanese name"));
 
         let named = LexiconForm::new(character(), true);
@@ -416,10 +433,7 @@ mod tests {
             &FieldValue::Text(String::new()),
         );
         assert!(form.is_dirty());
-        assert_eq!(
-            defs::get(&form.draft, LexField::CTargetName).as_text(),
-            ""
-        );
+        assert_eq!(defs::get(&form.draft, LexField::CTargetName).as_text(), "");
     }
 
     #[test]

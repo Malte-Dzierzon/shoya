@@ -14,8 +14,8 @@
 //! `TranslateScreen` observes every event and has to stay resident, so it and
 //! the other flat views get one tab each.
 
-use crate::app::{App, Screen};
 use crate::app::reader::ReaderScreen;
+use crate::app::{App, Screen};
 
 /// What a tab is showing. Two tabs with the same `TabId` are the same tab.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23,7 +23,10 @@ use crate::app::reader::ReaderScreen;
 pub enum TabId {
     /// One of the views there is only ever one of.
     View(#[serde(with = "screen_name")] Screen),
-    Chapter { vol: u32, ch: u32 },
+    Chapter {
+        vol: u32,
+        ch: u32,
+    },
     Session(String),
 }
 

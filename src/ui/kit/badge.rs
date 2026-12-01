@@ -88,11 +88,7 @@ impl StatusDot {
 }
 
 fn count_cols(n: u32) -> u16 {
-    if n == 0 {
-        1
-    } else {
-        n.ilog10() as u16 + 1
-    }
+    if n == 0 { 1 } else { n.ilog10() as u16 + 1 }
 }
 
 /// A small labelled control that carries an on/off state — the Reader's wrap and

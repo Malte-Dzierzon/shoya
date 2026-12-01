@@ -138,11 +138,13 @@ fn tasks(
                         // Picking a run puts it in the inspector, which is
                         // where its plan and its own conversation are.
                         if ui
-                            .selectable_label(chosen, RichText::new(run.title).color(pal.ink).small())
+                            .selectable_label(
+                                chosen,
+                                RichText::new(run.title).color(pal.ink).small(),
+                            )
                             .clicked()
                         {
-                            *subject =
-                                Some(super::tree::Selection::Subagent(run.id.to_string()));
+                            *subject = Some(super::tree::Selection::Subagent(run.id.to_string()));
                         }
                         let mut tags = Vec::new();
                         if !run.role.is_empty() {
@@ -155,11 +157,7 @@ fn tasks(
                             tags.push("bg".into());
                         }
                         tags.push(fmt_elapsed(run.elapsed));
-                        ui.label(
-                            RichText::new(tags.join(" · "))
-                                .color(pal.ink_faint)
-                                .small(),
-                        );
+                        ui.label(RichText::new(tags.join(" · ")).color(pal.ink_faint).small());
                         if run.status == RefineSubagentStatus::Running {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -229,7 +227,13 @@ fn short_model(model: &str) -> String {
 
 /// The QA inbox as a pane you keep open beside the Reader, rather than a
 /// dialog that covers the chapter it is telling you about.
-fn qa_pane(ui: &mut Ui, app: &App, cache: &mut QaCache, pal: &GuiPalette, actions: &mut Vec<Action>) {
+fn qa_pane(
+    ui: &mut Ui,
+    app: &App,
+    cache: &mut QaCache,
+    pal: &GuiPalette,
+    actions: &mut Vec<Action>,
+) {
     if app.active.is_none() {
         empty(ui, pal, "Open a project to see its findings.");
         return;
@@ -245,7 +249,11 @@ fn qa_pane(ui: &mut Ui, app: &App, cache: &mut QaCache, pal: &GuiPalette, action
             .small(),
         );
         if let Some(pct) = report.clean_pct() {
-            ui.label(RichText::new(format!("· {pct}% clean")).color(pal.ink_faint).small());
+            ui.label(
+                RichText::new(format!("· {pct}% clean"))
+                    .color(pal.ink_faint)
+                    .small(),
+            );
         }
     });
     ui.separator();

@@ -6,6 +6,12 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Projects that predate the `target_language` field were always Thai; keeps
+/// old shelves and PROJECT.md files scanning exactly as before.
+fn legacy_thai_language() -> TargetLanguage {
+    TargetLanguage::Thai
+}
+
 /// One imported light-novel project = one directory under the working root.
 /// Mirrors: project/{PROJECT.md,CHARACTERS.md,GLOSSARY.md,STYLE.md,/images,/Vol_NN/...}
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,8 +26,11 @@ pub struct Project {
     #[serde(default, alias = "title_th")]
     pub translated_title: String,
     /// Language this project is translated into. Older projects default to Thai.
-    #[serde(default)]
+    #[serde(default = "legacy_thai_language")]
     pub target_language: TargetLanguage,
+    /// Language the raw chapters are written in. Older projects default to Japanese.
+    #[serde(default)]
+    pub source_language: SourceLanguage,
     #[serde(default)]
     pub created: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -269,9 +278,9 @@ pub enum ChunkState {
     NeedsReview, // committed unreviewed after exhausting attempts (flagged in-file)
 }
 
-/// LLM provider an agent routes to. OpenRouter, Tokenrouter, and Cloudflare
-/// Workers AI share the chat/completions client; Google uses the Gemini
-/// Interactions API; Codex uses ChatGPT's Responses API.
+/// LLM provider an agent routes to. OpenRouter, Tokenrouter, OpenCodeGo, and
+/// Cloudflare Workers AI share the chat/completions client; Google uses the
+/// Gemini Interactions API; Codex uses ChatGPT's Responses API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
@@ -281,6 +290,10 @@ pub enum Provider {
     Google,
     Cloudflare,
     Codex,
+    /// opencode.ai Zen Go (OpenAI-compatible). The serde name is pinned:
+    /// kebab-case would render `OpenCodeGo` as `open-code-go`.
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
 }
 
 impl Provider {
@@ -291,6 +304,7 @@ impl Provider {
             Provider::Google => "Google",
             Provider::Cloudflare => "Cloudflare",
             Provider::Codex => "Codex",
+            Provider::OpenCodeGo => "OpenCodeGo",
         }
     }
 
@@ -300,8 +314,10 @@ impl Provider {
             (Provider::Tokenrouter, true) => Provider::Google,
             (Provider::Google, true) => Provider::Cloudflare,
             (Provider::Cloudflare, true) => Provider::Codex,
-            (Provider::Codex, true) => Provider::OpenRouter,
-            (Provider::OpenRouter, false) => Provider::Codex,
+            (Provider::Codex, true) => Provider::OpenCodeGo,
+            (Provider::OpenCodeGo, true) => Provider::OpenRouter,
+            (Provider::OpenRouter, false) => Provider::OpenCodeGo,
+            (Provider::OpenCodeGo, false) => Provider::Codex,
             (Provider::Tokenrouter, false) => Provider::OpenRouter,
             (Provider::Google, false) => Provider::Tokenrouter,
             (Provider::Cloudflare, false) => Provider::Google,
@@ -312,6 +328,8 @@ impl Provider {
     pub fn default_model(self) -> &'static str {
         match self {
             Provider::OpenRouter | Provider::Tokenrouter => "google/gemini-3.5-flash",
+            // Zen Go marketplace id; `glm-5` is the fallback if unavailable.
+            Provider::OpenCodeGo => "deepseek-v3.2",
             Provider::Google => "gemini-3.5-flash",
             Provider::Cloudflare => "@cf/meta/llama-3.1-8b-instruct",
             Provider::Codex => "gpt-5.5",
@@ -479,12 +497,28 @@ impl<'de> Deserialize<'de> for AgentModel {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSet {
+    /// Each agent falls back to its fresh-install model so sparse configs load.
+    #[serde(default = "default_orchestrator_model")]
     pub orchestrator: AgentModel,
+    #[serde(default = "default_translator_model")]
     pub translator: AgentModel,
+    #[serde(default = "default_reviewer_model")]
     pub reviewer: AgentModel,
     /// Default keeps older configs loadable.
     #[serde(default = "default_refine_model")]
     pub refine: AgentModel,
+}
+
+fn default_orchestrator_model() -> AgentModel {
+    AgentModel::openrouter("google/gemini-3.5-flash")
+}
+
+fn default_translator_model() -> AgentModel {
+    AgentModel::openrouter("google/gemini-3-flash-preview")
+}
+
+fn default_reviewer_model() -> AgentModel {
+    AgentModel::openrouter("google/gemini-3.1-flash-lite")
 }
 
 fn default_refine_model() -> AgentModel {
@@ -494,9 +528,9 @@ fn default_refine_model() -> AgentModel {
 impl Default for ModelSet {
     fn default() -> Self {
         Self {
-            orchestrator: AgentModel::openrouter("google/gemini-3.5-flash"),
-            translator: AgentModel::openrouter("google/gemini-3-flash-preview"),
-            reviewer: AgentModel::openrouter("google/gemini-3.1-flash-lite"),
+            orchestrator: default_orchestrator_model(),
+            translator: default_translator_model(),
+            reviewer: default_reviewer_model(),
             refine: default_refine_model(),
         }
     }
@@ -576,6 +610,64 @@ impl ReviewGateMode {
 
     pub fn is_on(self) -> bool {
         !matches!(self, ReviewGateMode::Off)
+    }
+}
+
+/// How much of the review step the deterministic Rust guard takes over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewMode {
+    /// Guard screens every chunk; a PASS saves, a FAIL gets one repair call.
+    #[default]
+    GuardFallback,
+    /// Every chunk goes through the LLM reviewer (legacy serial path).
+    Always,
+}
+
+impl ReviewMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewMode::GuardFallback => "guard-fallback",
+            ReviewMode::Always => "always",
+        }
+    }
+
+    pub fn cycled(self, forward: bool) -> Self {
+        match (self, forward) {
+            (ReviewMode::GuardFallback, true) => ReviewMode::Always,
+            (ReviewMode::Always, true) => ReviewMode::GuardFallback,
+            (ReviewMode::GuardFallback, false) => ReviewMode::Always,
+            (ReviewMode::Always, false) => ReviewMode::GuardFallback,
+        }
+    }
+}
+
+/// When chapter terminology is synced into GLOSSARY/CHARACTERS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrchestratorMode {
+    /// One bundled pre-sync call per chapter before any chunk translates.
+    #[default]
+    ChapterPreSync,
+    /// Legacy per-chunk metadata turns.
+    PerChunk,
+}
+
+impl OrchestratorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            OrchestratorMode::ChapterPreSync => "chapter-pre-sync",
+            OrchestratorMode::PerChunk => "per-chunk",
+        }
+    }
+
+    pub fn cycled(self, forward: bool) -> Self {
+        match (self, forward) {
+            (OrchestratorMode::ChapterPreSync, true) => OrchestratorMode::PerChunk,
+            (OrchestratorMode::PerChunk, true) => OrchestratorMode::ChapterPreSync,
+            (OrchestratorMode::ChapterPreSync, false) => OrchestratorMode::PerChunk,
+            (OrchestratorMode::PerChunk, false) => OrchestratorMode::ChapterPreSync,
+        }
     }
 }
 
@@ -691,7 +783,9 @@ impl<'de> Deserialize<'de> for SystemOne {
                 .unwrap_or(if legacy { review_gate.is_on() } else { true }),
             provider: w.provider.unwrap_or_default(),
             model: w.model.unwrap_or_else(default_system_one_model),
-            min_confidence: w.min_confidence.unwrap_or_else(default_system_one_confidence),
+            min_confidence: w
+                .min_confidence
+                .unwrap_or_else(default_system_one_confidence),
             review_gate,
             audit: w.audit.unwrap_or(feature_default),
             continuity: w.continuity.unwrap_or(feature_default),
@@ -913,9 +1007,10 @@ impl ServiceTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetLanguage {
-    #[default]
     Thai,
     English,
+    #[default]
+    German,
 }
 
 impl TargetLanguage {
@@ -923,6 +1018,7 @@ impl TargetLanguage {
         match self {
             Self::Thai => "Thai",
             Self::English => "English",
+            Self::German => "German",
         }
     }
 
@@ -930,14 +1026,115 @@ impl TargetLanguage {
         match self {
             Self::Thai => "th",
             Self::English => "en",
+            Self::German => "de",
         }
     }
 
+    /// UI language cycle: German and English only. Thai stays a parseable
+    /// variant for legacy project/config data but is no longer selectable.
     pub fn cycled(self) -> Self {
         match self {
             Self::Thai => Self::English,
-            Self::English => Self::Thai,
+            Self::English => Self::German,
+            Self::German => Self::English,
         }
+    }
+}
+
+/// The language a project's raw chapters are written in. Stored per project
+/// (PROJECT.md data block); auto-detected at import, defaulting to Auto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceLanguage {
+    /// Unresolved (legacy data, or detection found nothing to hold on to).
+    #[default]
+    Auto,
+    English,
+    German,
+    Chinese,
+    Japanese,
+    Korean,
+}
+
+impl SourceLanguage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::English => "English",
+            Self::German => "German",
+            Self::Chinese => "Chinese",
+            Self::Japanese => "Japanese",
+            Self::Korean => "Korean",
+        }
+    }
+
+    /// Raw-pane header label in the Reader, e.g. `English (Source)`.
+    pub fn raw_label(self) -> String {
+        format!("{} (Source)", self.label())
+    }
+
+    /// Effective source for prompt/audit branching: Auto is legacy data and
+    /// behaves like Japanese (all legacy projects are JP imports).
+    pub fn effective(self) -> Self {
+        match self {
+            Self::Auto => Self::Japanese,
+            other => other,
+        }
+    }
+
+    /// True for Japanese and for unresolved Auto (legacy default).
+    pub fn is_japanese(self) -> bool {
+        matches!(self.effective(), Self::Japanese)
+    }
+
+    /// Local script-distribution heuristic over the raw text — no LLM.
+    /// Hiragana/Katakana decide Japanese, Hangul decides Korean, a Han
+    /// majority decides Chinese; otherwise a German/English word/umlaut
+    /// heuristic, falling back to Auto when there is nothing to hold on to.
+    pub fn detect(text: &str) -> Self {
+        let mut hiragana_katakana = 0u32;
+        let mut hangul = 0u32;
+        let mut han = 0u32;
+        let mut latin = 0u32;
+        let mut umlaut = 0u32;
+        for ch in text.chars() {
+            match ch {
+                '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => hiragana_katakana += 1,
+                '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' => hangul += 1,
+                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => han += 1,
+                'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü' | 'ß' => {
+                    umlaut += 1;
+                    latin += 1;
+                }
+                _ if ch.is_ascii_alphabetic() => latin += 1,
+                _ => {}
+            }
+        }
+        if hiragana_katakana > 0 {
+            return Self::Japanese;
+        }
+        if hangul > 0 {
+            return Self::Korean;
+        }
+        let script = hiragana_katakana + hangul + han + latin;
+        if han > 0 && u64::from(han) * 2 >= u64::from(script) {
+            return Self::Chinese;
+        }
+        if latin == 0 {
+            return Self::Auto;
+        }
+        if umlaut > 0 {
+            return Self::German;
+        }
+        // Common German function words disambiguate umlaut-free prose.
+        let lower = text.to_lowercase();
+        const GERMAN_MARKERS: [&str; 8] = [
+            " der ", " die ", " das ", " und ", " ist ", " ein ", " nicht ", " mit ",
+        ];
+        if GERMAN_MARKERS.iter().any(|m| lower.contains(m)) {
+            return Self::German;
+        }
+        Self::English
     }
 }
 
@@ -945,19 +1142,38 @@ impl TargetLanguage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Default models (per-project ModelSet overrides this).
+    #[serde(default)]
     pub models: ModelSet,
     /// Max Translator<->Reviewer retry attempts per chunk before Failed.
+    #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
     /// Target chunk size in tokens.
+    #[serde(default = "default_chunk_target_tokens")]
     pub chunk_target_tokens: usize,
     /// Hard ceiling for a single chunk.
+    #[serde(default = "default_chunk_hard_cap_tokens")]
     pub chunk_hard_cap_tokens: usize,
     /// Sentences of prior target-language text injected for continuity.
+    #[serde(default = "default_continuity_sentences")]
     pub continuity_sentences: usize,
     /// Prepare the next same-chapter Translator draft while approved-chunk metadata
     /// is persisted, reusing it only when the rebuilt request is exactly identical.
+    /// Only used by the legacy serial path (`ReviewMode::Always`); the parallel
+    /// path replaces it with a JoinSet worker pool.
     #[serde(default = "default_true")]
     pub parallel_lookahead: bool,
+    /// Parallel translator workers per chapter (JoinSet + Semaphore).
+    #[serde(default = "default_parallel_workers")]
+    pub parallel_workers: usize,
+    /// Stagger between worker starts, in milliseconds.
+    #[serde(default = "default_worker_stagger_ms")]
+    pub worker_stagger_ms: u64,
+    /// How much of the review step the deterministic Rust guard takes over.
+    #[serde(default)]
+    pub review_mode: ReviewMode,
+    /// When chapter terminology is synced into GLOSSARY/CHARACTERS.
+    #[serde(default)]
+    pub orchestrator_mode: OrchestratorMode,
     /// Initial language selected when creating a new project.
     #[serde(default, alias = "target_language")]
     pub preferred_language: TargetLanguage,
@@ -993,6 +1209,10 @@ pub struct AppConfig {
     /// TOKENROUTER_API_KEY override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenrouter_api_key: Option<String>,
+    /// Persisted OpenCodeGo API key. Env HONYA_OPENCODE_API_KEY /
+    /// OPENCODE_API_KEY override this when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode_api_key: Option<String>,
     /// Persisted Google Gemini API key. Env HONYA_GOOGLE_API_KEY / GEMINI_API_KEY
     /// / GOOGLE_API_KEY override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1039,12 +1259,12 @@ pub struct AppConfig {
     /// Run a one-time terminology/character pre-extraction pass over a volume's raw
     /// chapters before translating chunk 1, seeding CHARACTERS.md / GLOSSARY.md and a
     /// few style exemplars so early chapters get the same context as late ones.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub prepass_extract: bool,
     /// After a chapter's chunks are all written, run a whole-chapter coherence sweep
     /// (pronoun / term / name consistency across chunks) and record findings as
     /// continuity notes for the QA inbox.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub coherence_check: bool,
     /// Holds the relay `device_token` secret, so config.json's 0600 handling matters.
     /// Remote enablement is per-session, not persisted.
@@ -1076,15 +1296,45 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
+/// Missing numeric core fields fall back to the fresh-install values so older
+/// or hand-written configs keep loading instead of resetting everything.
+fn default_max_attempts() -> u32 {
+    2
+}
+
+fn default_chunk_target_tokens() -> usize {
+    1400
+}
+
+fn default_chunk_hard_cap_tokens() -> usize {
+    1900
+}
+
+fn default_continuity_sentences() -> usize {
+    3
+}
+
+fn default_parallel_workers() -> usize {
+    3
+}
+
+fn default_worker_stagger_ms() -> u64 {
+    400
+}
+
 /// Default loop-watchdog stall window (seconds). Sits above the 120 s per-request
 /// HTTP timeout so a single slow-but-legit call never trips it — only a genuine
 /// multi-call stall or a stream that never converges does.
 fn default_retry_attempts() -> u32 {
-    3
+    2
 }
 
 fn default_retry_cooldown_secs() -> u64 {
-    20
+    5
 }
 
 fn default_loop_stall_secs() -> u64 {
@@ -1101,11 +1351,15 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             models: ModelSet::default(),
-            max_attempts: 3,
-            chunk_target_tokens: 1000,
-            chunk_hard_cap_tokens: 1200,
-            continuity_sentences: 10,
+            max_attempts: 2,
+            chunk_target_tokens: 1400,
+            chunk_hard_cap_tokens: 1900,
+            continuity_sentences: 3,
             parallel_lookahead: true,
+            parallel_workers: default_parallel_workers(),
+            worker_stagger_ms: default_worker_stagger_ms(),
+            review_mode: ReviewMode::default(),
+            orchestrator_mode: OrchestratorMode::default(),
             preferred_language: TargetLanguage::default(),
             loop_stall_secs: default_loop_stall_secs(),
             retry_attempts: default_retry_attempts(),
@@ -1115,6 +1369,7 @@ impl Default for AppConfig {
             title: Some("honya".into()),
             api_key: None,
             tokenrouter_api_key: None,
+            opencode_api_key: None,
             google_api_key: None,
             cloudflare_account_id: None,
             cloudflare_api_token: None,
@@ -1125,11 +1380,18 @@ impl Default for AppConfig {
             update_mode: UpdateMode::default(),
             release_channel: ReleaseChannel::default(),
             service_tier: None,
-            prepass_extract: true,
-            coherence_check: true,
+            prepass_extract: false,
+            coherence_check: false,
             account: None,
             codex_auth: None,
         }
+    }
+}
+
+impl AppConfig {
+    /// Worker count clamped to the supported range (spec: 1..=8).
+    pub fn parallel_workers_clamped(&self) -> usize {
+        self.parallel_workers.clamp(1, 8)
     }
 }
 
@@ -1962,10 +2224,16 @@ pub enum AppEvent {
         background: bool,
     },
     /// What a running sub-agent is doing right now.
-    RefineSubagentActivity { id: String, activity: String },
+    RefineSubagentActivity {
+        id: String,
+        activity: String,
+    },
     /// A line from a sub-agent's own conversation, so its block can be opened
     /// and read rather than only counted.
-    RefineSubagentTurn { id: String, text: String },
+    RefineSubagentTurn {
+        id: String,
+        text: String,
+    },
     /// How a sub-agent ended.
     RefineSubagentFinished {
         id: String,
@@ -2089,6 +2357,7 @@ mod progress_tests {
             title: "p".into(),
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: volumes
@@ -2209,7 +2478,10 @@ mod provider_model_tests {
         assert_eq!(g.review_gate, ReviewGateMode::Off);
         assert_eq!(g.provider, DecisionsProvider::OpenRouter);
         assert_eq!(g.model, "typesafe/jev-1.13");
-        assert!(g.audit, "features are pre-armed so one switch turns the suite on");
+        assert!(
+            g.audit,
+            "features are pre-armed so one switch turns the suite on"
+        );
         assert!(
             !g.feature(SystemOneFeature::Audit),
             "a pre-armed feature stays inert while the master switch is off"
@@ -2265,7 +2537,10 @@ mod provider_model_tests {
         *s.feature_mut(SystemOneFeature::Segmentation) = false;
         assert!(!s.feature(SystemOneFeature::Segmentation));
         assert!(s.feature(SystemOneFeature::Audit));
-        assert!(s.any_feature_on(), "one feature off must not disarm the rest");
+        assert!(
+            s.any_feature_on(),
+            "one feature off must not disarm the rest"
+        );
     }
 
     /// A config written before System One existed must still load, with it off.
@@ -2337,6 +2612,7 @@ mod provider_model_tests {
 
     #[test]
     fn agent_model_remembers_model_per_provider() {
+        assert_eq!(Provider::OpenCodeGo.default_model(), "deepseek-v3.2");
         let mut a = AgentModel::openrouter("openrouter/model");
         a.switch_provider(Provider::Cloudflare, None);
         assert_eq!(a.model, Provider::Cloudflare.default_model());
@@ -2401,12 +2677,93 @@ mod provider_model_tests {
     }
 
     #[test]
-    fn app_config_defaults_missing_preferred_language_to_thai() {
+    fn legacy_upstream_config_parses_losslessly() {
+        // Old build: ModelSet without `refine`, agents as bare strings,
+        // `target_language` instead of `preferred_language`, no opencode keys,
+        // no `service_tier`, no `system_one`.
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"models":{"orchestrator":"a/o","translator":"a/t","reviewer":"a/r"},
+                "max_attempts":5,"chunk_target_tokens":1000,"chunk_hard_cap_tokens":1200,
+                "continuity_sentences":10,
+                "target_language":"thai",
+                "referer":"https://github.com/altqx/honya","title":"honya",
+                "api_key":"sk-test"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.models.orchestrator, AgentModel::openrouter("a/o"));
+        assert_eq!(cfg.models.translator, AgentModel::openrouter("a/t"));
+        assert_eq!(cfg.models.reviewer, AgentModel::openrouter("a/r"));
+        assert_eq!(cfg.models.refine, default_refine_model());
+        assert_eq!(cfg.max_attempts, 5);
+        assert_eq!(cfg.preferred_language, TargetLanguage::Thai);
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-test"));
+        assert!(cfg.opencode_api_key.is_none());
+        assert!(cfg.service_tier.is_none());
+        assert!(!cfg.system_one.enabled);
+    }
+
+    #[test]
+    fn app_config_defaults_missing_preferred_language_to_german() {
         let mut value = serde_json::to_value(AppConfig::default()).unwrap();
         value.as_object_mut().unwrap().remove("preferred_language");
 
         let cfg: AppConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(cfg.preferred_language, TargetLanguage::Thai);
+        assert_eq!(cfg.preferred_language, TargetLanguage::German);
+    }
+
+    #[test]
+    fn source_language_detect_label_and_serde() {
+        assert_eq!(SourceLanguage::Japanese.label(), "Japanese");
+        assert_eq!(SourceLanguage::English.raw_label(), "English (Source)");
+        assert_eq!(SourceLanguage::default(), SourceLanguage::Auto);
+        assert_eq!(
+            SourceLanguage::detect("彼女は笑った。強い光が差した。"),
+            SourceLanguage::Japanese
+        );
+        assert_eq!(
+            SourceLanguage::detect(" conjugated 한국어 text "),
+            SourceLanguage::Korean
+        );
+        assert_eq!(
+            SourceLanguage::detect("他说今天天气很好非常适合出门散步"),
+            SourceLanguage::Chinese
+        );
+        assert_eq!(
+            SourceLanguage::detect("Der Wind heulte und der Regen fiel."),
+            SourceLanguage::German
+        );
+        assert_eq!(
+            SourceLanguage::detect("The bright light fell across the quiet platform."),
+            SourceLanguage::English
+        );
+        // Empty/ambiguous input stays Auto.
+        assert_eq!(SourceLanguage::detect(""), SourceLanguage::Auto);
+        assert_eq!(SourceLanguage::detect("12345 … —"), SourceLanguage::Auto);
+        let ja: SourceLanguage = serde_json::from_str(r#""japanese""#).unwrap();
+        assert_eq!(ja, SourceLanguage::Japanese);
+        assert_eq!(
+            serde_json::to_value(SourceLanguage::English).unwrap(),
+            "english"
+        );
+    }
+
+    #[test]
+    fn german_target_language_label_code_cycle_and_serde() {
+        assert_eq!(TargetLanguage::German.label(), "German");
+        assert_eq!(TargetLanguage::German.code(), "de");
+        assert_eq!(TargetLanguage::Thai.cycled(), TargetLanguage::English);
+        assert_eq!(TargetLanguage::English.cycled(), TargetLanguage::German);
+        assert_eq!(TargetLanguage::German.cycled(), TargetLanguage::English);
+        // Legacy data still parses even though Thai is no longer selectable.
+        let th: TargetLanguage = serde_json::from_str(r#""thai""#).unwrap();
+        assert_eq!(th, TargetLanguage::Thai);
+        assert_eq!(TargetLanguage::default(), TargetLanguage::German);
+        let de: TargetLanguage = serde_json::from_str(r#""german""#).unwrap();
+        assert_eq!(de, TargetLanguage::German);
+        assert_eq!(
+            serde_json::to_value(TargetLanguage::German).unwrap(),
+            "german"
+        );
     }
 
     #[test]
@@ -2424,6 +2781,39 @@ mod provider_model_tests {
         let loaded: AppConfig =
             serde_json::from_value(serde_json::to_value(disabled).unwrap()).unwrap();
         assert!(!loaded.parallel_lookahead);
+    }
+
+    #[test]
+    fn app_config_defaults_parallel_pool_fields() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.parallel_workers, 3);
+        assert_eq!(cfg.worker_stagger_ms, 400);
+        assert_eq!(cfg.review_mode, ReviewMode::GuardFallback);
+        assert_eq!(cfg.orchestrator_mode, OrchestratorMode::ChapterPreSync);
+        assert_eq!(cfg.parallel_workers_clamped(), 3);
+
+        let over = AppConfig {
+            parallel_workers: 99,
+            ..AppConfig::default()
+        };
+        assert_eq!(over.parallel_workers_clamped(), 8);
+        let under = AppConfig {
+            parallel_workers: 0,
+            ..AppConfig::default()
+        };
+        assert_eq!(under.parallel_workers_clamped(), 1);
+
+        assert_eq!(ReviewMode::GuardFallback.label(), "guard-fallback");
+        assert_eq!(ReviewMode::Always.label(), "always");
+        assert_eq!(ReviewMode::GuardFallback.cycled(true), ReviewMode::Always);
+        assert_eq!(OrchestratorMode::ChapterPreSync.label(), "chapter-pre-sync");
+        assert_eq!(OrchestratorMode::PerChunk.label(), "per-chunk");
+        assert_eq!(
+            OrchestratorMode::ChapterPreSync.cycled(true),
+            OrchestratorMode::PerChunk
+        );
+        assert_eq!(ReviewMode::default(), ReviewMode::GuardFallback);
+        assert_eq!(OrchestratorMode::default(), OrchestratorMode::ChapterPreSync);
     }
 
     #[test]

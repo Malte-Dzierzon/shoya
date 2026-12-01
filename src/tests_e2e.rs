@@ -31,7 +31,8 @@ fn fresh_app() -> App {
 /// `unsafe` for exactly this reason). One global lock — held across each test's
 /// whole set/use/remove window — is the only sound guard. Poisoning is tolerated
 /// so one failing test doesn't cascade. Acquire this before touching env in tests.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Shared with the `live_settings_tests` whose save paths hit the same variable.
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn reader_note_overlay_saves_line_annotation() {
@@ -64,6 +65,7 @@ fn reader_note_overlay_saves_line_annotation() {
             title: "Novel".to_string(),
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -85,7 +87,7 @@ fn reader_note_overlay_saves_line_annotation() {
 
     let mut app = fresh_app();
     app.active = Some(active);
-    app.reader.load(&ws, 1);
+    app.reader.load(&ws, 1, crate::model::SourceLanguage::Auto);
     app.screen = Screen::Reader;
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
     app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty()));
@@ -185,6 +187,7 @@ fn project_l_key_is_not_shadowed_by_activity_log() {
         title: "Novel".to_string(),
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         created: None,
         touched: None,
         volumes: vec![Volume {
@@ -361,7 +364,9 @@ fn settings_api_key_field_edits_and_respects_env_override() {
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
 
     // Editable case: type into the OpenRouter key field, Enter → SaveSettings{openrouter_key}.
-    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(crate::app::settings_defs::SField::OpenRouterKey))));
+    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(
+        crate::app::settings_defs::SField::OpenRouterKey,
+    ))));
     for c in "sk-or-1".chars() {
         ov.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
     }
@@ -407,7 +412,9 @@ fn settings_ctrl_u_toggles_update_mode_and_saves_it() {
 
     // Focus the OpenRouter key field (a text field) to prove Ctrl-U is a toggle,
     // not a keystroke into the field.
-    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(crate::app::settings_defs::SField::OpenRouterKey))));
+    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(
+        crate::app::settings_defs::SField::OpenRouterKey,
+    ))));
 
     // Ctrl-U flips Auto → Notify without typing into the focused field.
     ov.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -434,7 +441,9 @@ fn settings_ctrl_g_toggles_release_channel_and_saves_it() {
     use crate::model::ReleaseChannel;
 
     // Focus the OpenRouter key field (a text field) to prove Ctrl-G is a toggle.
-    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(crate::app::settings_defs::SField::OpenRouterKey))));
+    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(
+        crate::app::settings_defs::SField::OpenRouterKey,
+    ))));
 
     ov.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
     match &ov {
@@ -454,22 +463,34 @@ fn settings_ctrl_g_toggles_release_channel_and_saves_it() {
 }
 
 #[test]
-fn settings_preferred_language_defaults_to_thai_and_saves_english() {
+fn settings_preferred_language_defaults_to_german_and_cycles() {
     use crate::app::Action;
     use crate::app::overlay::SettingsState;
     use crate::model::TargetLanguage;
 
-    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(crate::app::settings_defs::SField::PreferredLanguageField))));
+    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(
+        crate::app::settings_defs::SField::PreferredLanguageField,
+    ))));
     match &ov {
-        Overlay::Settings(st) => assert_eq!(st.preferred_language, TargetLanguage::Thai),
+        Overlay::Settings(st) => assert_eq!(st.preferred_language, TargetLanguage::German),
         _ => panic!("settings overlay"),
     }
 
-    ov.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::empty()));
+    let right = KeyEvent::new(KeyCode::Right, KeyModifiers::empty());
+    ov.handle_key(right);
+    match &ov {
+        Overlay::Settings(st) => assert_eq!(st.preferred_language, TargetLanguage::English),
+        _ => panic!("settings overlay"),
+    }
+    ov.handle_key(right);
+    match &ov {
+        Overlay::Settings(st) => assert_eq!(st.preferred_language, TargetLanguage::German),
+        _ => panic!("settings overlay"),
+    }
     match ov.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())) {
         Action::SaveSettings {
             preferred_language, ..
-        } => assert_eq!(preferred_language, TargetLanguage::English),
+        } => assert_eq!(preferred_language, TargetLanguage::German),
         other => panic!("expected SaveSettings, got {other:?}"),
     }
 }
@@ -479,7 +500,9 @@ fn settings_parallel_lookahead_defaults_on_and_saves_disabled() {
     use crate::app::Action;
     use crate::app::overlay::SettingsState;
 
-    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(crate::app::settings_defs::SField::ParallelLookahead))));
+    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(
+        crate::app::settings_defs::SField::ParallelLookahead,
+    ))));
     match &ov {
         Overlay::Settings(st) => assert!(st.parallel_lookahead),
         _ => panic!("settings overlay"),
@@ -548,8 +571,9 @@ fn settings_continuity_sentences_is_digit_only_and_clamped() {
     use crate::app::overlay::SettingsState;
 
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
-    let seeded = SettingsState::for_test(row(crate::app::settings_defs::SField::ContinuitySentences));
-    assert_eq!(seeded.continuity_sentences, "10");
+    let seeded =
+        SettingsState::for_test(row(crate::app::settings_defs::SField::ContinuitySentences));
+    assert_eq!(seeded.continuity_sentences, "3");
 
     let mk = || {
         Overlay::Settings(Box::new(SettingsState {
@@ -579,7 +603,7 @@ fn settings_continuity_sentences_is_digit_only_and_clamped() {
         Action::SaveSettings {
             continuity_sentences,
             ..
-        } => assert_eq!(continuity_sentences, 10, "empty → default"),
+        } => assert_eq!(continuity_sentences, 3, "empty → default"),
         other => panic!("expected SaveSettings, got {other:?}"),
     }
 
@@ -686,6 +710,7 @@ fn onboarding_shows_welcome_on_first_run_only() {
         title: "X".into(),
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         created: None,
         touched: None,
         volumes: vec![],
@@ -779,6 +804,7 @@ fn shelf_delete_confirm_removes_project() {
         title: "Re:Zero".into(),
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         created: None,
         touched: None,
         volumes: vec![],
@@ -1060,6 +1086,7 @@ fn all_done_checkpoint_is_cleared_without_prompting() {
         title: "Novel".to_string(),
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         created: None,
         touched: None,
         volumes: vec![Volume {
@@ -1476,6 +1503,58 @@ fn resume_with_missing_project_clears_and_reports() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Vol backlog entries surface in the QA inbox as failed chapters with their
+/// durable reason, even when the chapter status no longer says Failed.
+#[tokio::test]
+async fn vol_backlog_surfaces_failed_chapters_with_reason() {
+    use crate::app::qa::{self, QaKind};
+    use crate::model::{Project, Volume};
+    use crate::workspace::Workspace;
+
+    let dir = std::env::temp_dir().join(format!("honya_backlog_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = Workspace::new(dir.clone(), 1);
+    crate::workspace::backlog::append(&ws, 5, "mock blew up").unwrap();
+
+    let project = Project {
+        id: "novel".to_string(),
+        dir: dir.clone(),
+        title: "Novel".to_string(),
+        translated_title: String::new(),
+        target_language: TargetLanguage::German,
+        source_language: crate::model::SourceLanguage::Auto,
+        created: None,
+        touched: None,
+        volumes: vec![Volume {
+            number: 1,
+            dir: dir.join("Vol_01"),
+            label: None,
+            chapters: vec![],
+        }],
+        models: None,
+    };
+    let active = ActiveProject {
+        project,
+        workspace: Workspace::new(dir.clone(), 1),
+        clients: None,
+        models: ModelSet::default(),
+        vol: 1,
+    };
+    let report = qa::collect(&active);
+    assert_eq!(report.failed, 1);
+    let found = report
+        .issues
+        .iter()
+        .find(|i| matches!(i.kind, QaKind::ChapterFailed) && i.chapter == Some(5))
+        .expect("backlog chapter surfaced");
+    assert!(
+        found.detail.contains("mock blew up"),
+        "reason: {:?}",
+        found.detail
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The QA inbox gathers the active volume's flagged issues from disk — a
 /// review-needed chunk (with the reviewer's reason) and a failed chapter — and
 /// Enter on a finding closes the overlay and jumps to that chapter in the Reader.
@@ -1496,7 +1575,7 @@ async fn qa_overlay_gathers_and_navigates() {
         4,
         "คำแปลที่ยังไม่ผ่านการตรวจ",
         3,
-        "meaning drift on the final line",
+        crate::model::TargetLanguage::Thai,
     )
     .await
     .unwrap();
@@ -1519,6 +1598,7 @@ async fn qa_overlay_gathers_and_navigates() {
         title: "Novel".to_string(),
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         created: None,
         touched: None,
         volumes: vec![Volume {
@@ -1553,9 +1633,11 @@ async fn qa_overlay_gathers_and_navigates() {
         .find(|i| matches!(i.kind, QaKind::ReviewChunk { chunk: 4 }))
         .expect("review-needed chunk surfaced");
     assert_eq!(review.chapter, Some(3));
+    // The reviewer reason travels with the run event, never in the file, so
+    // the QA scan must not resurface it here.
     assert!(
-        review.detail.contains("meaning drift"),
-        "reviewer reason surfaced: {:?}",
+        !review.detail.contains("meaning drift"),
+        "reviewer reason stays out of the file: {:?}",
         review.detail
     );
     assert!(
@@ -1635,6 +1717,7 @@ fn qa_collect_continuity_and_key_edges() {
             title: "Novel".to_string(),
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -1853,7 +1936,7 @@ async fn end_to_end_import_and_mock_translate() {
         "JP quotes → Thai quotes: {md}"
     );
     assert!(
-        md.contains("![ภาพประกอบ](../../images/pic.png)"),
+        md.contains("![Illustration](../../images/pic.png)"),
         "image link: {md}"
     );
 
@@ -1868,6 +1951,7 @@ async fn end_to_end_import_and_mock_translate() {
         models: ModelSet::default(),
         cfg: AppConfig::default(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         tx: EventTx(tx),
         ctl: RunControl::new(),
         queue: ChapterQueue::new(vec![]),
@@ -2074,6 +2158,7 @@ async fn partial_translator_stream_is_salvaged_as_needs_review() {
         models: ModelSet::default(),
         cfg: AppConfig::default(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         tx: EventTx(tx),
         ctl: RunControl::new(),
         queue: ChapterQueue::new(vec![]),
@@ -2137,6 +2222,7 @@ fn pipeline_events_route_to_the_running_volume() {
         title: "Novel".to_string(),
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
+        source_language: crate::model::SourceLanguage::Auto,
         created: None,
         touched: None,
         volumes: vec![
@@ -2258,6 +2344,7 @@ fn whole_volume_translate_requeues_legacy_partial_chapter() {
             title: "Novel".to_string(),
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -2509,6 +2596,7 @@ fn refine_app_with_project(tag: &str) -> App {
             title: "Novel".to_string(),
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -2583,6 +2671,7 @@ fn refine_undo_restores_prior_chapter_text() {
             title: "Novel".to_string(),
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: vec![Volume {

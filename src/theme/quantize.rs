@@ -192,12 +192,12 @@ fn hue(r: u8, g: u8, b: u8) -> Option<f32> {
 
 /// The six chromatic ANSI hues, paired with their normal and bright slots.
 const ANSI_HUES: [(f32, u8, u8); 6] = [
-    (0.0, 1, 9),     // red
-    (60.0, 3, 11),   // yellow
-    (120.0, 2, 10),  // green
-    (180.0, 6, 14),  // cyan
-    (240.0, 4, 12),  // blue
-    (300.0, 5, 13),  // magenta
+    (0.0, 1, 9),    // red
+    (60.0, 3, 11),  // yellow
+    (120.0, 2, 10), // green
+    (180.0, 6, 14), // cyan
+    (240.0, 4, 12), // blue
+    (300.0, 5, 13), // magenta
 ];
 
 /// Shortest distance between two hue angles, accounting for the wrap at 360.
@@ -227,9 +227,7 @@ pub fn nearest_ansi16(r: u8, g: u8, b: u8) -> u8 {
         let (_, normal, bright) = ANSI_HUES
             .iter()
             .copied()
-            .min_by(|(a, _, _), (c, _, _)| {
-                hue_distance(h, *a).total_cmp(&hue_distance(h, *c))
-            })
+            .min_by(|(a, _, _), (c, _, _)| hue_distance(h, *a).total_cmp(&hue_distance(h, *c)))
             .unwrap_or((0.0, 1, 9));
         return if val >= BRIGHT_VALUE { bright } else { normal };
     }
@@ -295,12 +293,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        move |k: &str| {
-            owned
-                .iter()
-                .find(|(kk, _)| kk == k)
-                .map(|(_, v)| v.clone())
-        }
+        move |k: &str| owned.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())
     }
 
     #[test]
@@ -449,8 +442,14 @@ mod tests {
                 ColorDepth::Ansi16,
             );
             assert_ne!(done, failed, "{name}: success and failure merged");
-            assert!(matches!(done, Color::Indexed(2 | 10)), "{name}: want green, got {done:?}");
-            assert!(matches!(failed, Color::Indexed(1 | 9)), "{name}: want red, got {failed:?}");
+            assert!(
+                matches!(done, Color::Indexed(2 | 10)),
+                "{name}: want green, got {done:?}"
+            );
+            assert!(
+                matches!(failed, Color::Indexed(1 | 9)),
+                "{name}: want red, got {failed:?}"
+            );
         }
     }
 
@@ -490,11 +489,11 @@ mod tests {
     #[test]
     fn ansi16_keeps_the_broad_hue() {
         let cases = [
-            ((250, 40, 40), [1u8, 9]),    // red
-            ((40, 220, 40), [2, 10]),     // green
-            ((40, 40, 240), [4, 12]),     // blue
-            ((250, 250, 250), [7, 15]),   // white
-            ((5, 5, 5), [0, 0]),          // black
+            ((250, 40, 40), [1u8, 9]),  // red
+            ((40, 220, 40), [2, 10]),   // green
+            ((40, 40, 240), [4, 12]),   // blue
+            ((250, 250, 250), [7, 15]), // white
+            ((5, 5, 5), [0, 0]),        // black
         ];
         for ((r, g, b), allowed) in cases {
             let Color::Indexed(i) = quantize(Color::Rgb(r, g, b), ColorDepth::Ansi16) else {

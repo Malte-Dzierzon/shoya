@@ -320,7 +320,10 @@ mod tests {
         z.push(r(0, 9, 6, 1), ZoneId::button(0));
 
         let ring: Vec<_> = z.tab_order().collect();
-        assert_eq!(ring, vec![ZoneId::button(4), ZoneId::button(5), ZoneId::button(0)]);
+        assert_eq!(
+            ring,
+            vec![ZoneId::button(4), ZoneId::button(5), ZoneId::button(0)]
+        );
     }
 
     #[test]
@@ -352,7 +355,10 @@ mod tests {
         z.begin_trap();
         assert!(z.is_trapped());
         z.clear();
-        assert!(!z.is_trapped(), "a stale trap would strand focus next frame");
+        assert!(
+            !z.is_trapped(),
+            "a stale trap would strand focus next frame"
+        );
         z.push(r(0, 0, 4, 1), ZoneId::row(0));
         assert_eq!(z.tab_order().count(), 1);
     }

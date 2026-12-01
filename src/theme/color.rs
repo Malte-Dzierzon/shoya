@@ -61,7 +61,11 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
         return a;
     };
     let t = t.clamp(0.0, 1.0);
-    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let lerp = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color::Rgb(lerp(ar, br), lerp(ag, bg), lerp(ab, bb))
 }
 
@@ -112,7 +116,10 @@ mod tests {
     #[test]
     fn contrast_ratio_matches_the_wcag_extremes() {
         let r = contrast_ratio(BLACK, WHITE).unwrap();
-        assert!((r - 21.0).abs() < 0.05, "black on white should be 21:1, got {r}");
+        assert!(
+            (r - 21.0).abs() < 0.05,
+            "black on white should be 21:1, got {r}"
+        );
         let same = contrast_ratio(WHITE, WHITE).unwrap();
         assert!((same - 1.0).abs() < 0.001, "a color against itself is 1:1");
     }

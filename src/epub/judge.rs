@@ -141,7 +141,10 @@ pub async fn classify_spine(
     let mut decided = 0usize;
     let mut answered = false;
     let mut usage = crate::llm::Usage::default();
-    for batch in (0..docs.len()).collect::<Vec<_>>().chunks(QUESTIONS_PER_REQUEST) {
+    for batch in (0..docs.len())
+        .collect::<Vec<_>>()
+        .chunks(QUESTIONS_PER_REQUEST)
+    {
         let questions = batch
             .iter()
             .map(|&i| {
@@ -305,9 +308,17 @@ mod tests {
 
     fn spine() -> Vec<DocInput> {
         vec![
-            doc("xhtml/p-cover.xhtml", "![cover](../images/cover.jpg)", Some("表紙")),
+            doc(
+                "xhtml/p-cover.xhtml",
+                "![cover](../images/cover.jpg)",
+                Some("表紙"),
+            ),
             doc("xhtml/p-toc.xhtml", "- ch1\n- ch2", Some("目次")),
-            doc("xhtml/p-001.xhtml", "![m001](../images/m001.png)", Some("第一章")),
+            doc(
+                "xhtml/p-001.xhtml",
+                "![m001](../images/m001.png)",
+                Some("第一章"),
+            ),
             doc("xhtml/p-002.xhtml", "本文が続く。", None),
         ]
     }
@@ -392,7 +403,13 @@ mod tests {
     #[tokio::test]
     async fn a_long_spine_shrinks_excerpts_to_fit() {
         let docs: Vec<DocInput> = (0..MAX_DOCS)
-            .map(|i| doc(&format!("xhtml/p-{i:03}.xhtml"), &"本文。".repeat(200), None))
+            .map(|i| {
+                doc(
+                    &format!("xhtml/p-{i:03}.xhtml"),
+                    &"本文。".repeat(200),
+                    None,
+                )
+            })
             .collect();
         let state = build_state(&docs).expect("a full-length spine must still fit");
         assert_eq!(state["spine"].as_array().unwrap().len(), MAX_DOCS);

@@ -44,7 +44,9 @@ pub enum BlockKind {
         status: ToolStatus,
     },
     /// A delegated run; `run` is the sub-agent id the events carry.
-    Subagent { run: String },
+    Subagent {
+        run: String,
+    },
     /// Compaction, errors, an answered question — things that happened *to*
     /// the conversation rather than in it.
     Notice,
@@ -413,8 +415,7 @@ pub fn render(b: &Block, width: u16, theme: &Theme) -> Vec<Line<'static>> {
             } else {
                 first_line(&b.body, w.saturating_sub(4))
             };
-            let mut lines =
-                crate::ui::markdown::render(&shown, theme.translated_text, theme, w);
+            let mut lines = crate::ui::markdown::render(&shown, theme.translated_text, theme, w);
             if b.collapsible() && !b.open {
                 lines.insert(
                     0,
@@ -452,7 +453,12 @@ pub fn render(b: &Block, width: u16, theme: &Theme) -> Vec<Line<'static>> {
                 quoted.push_str(line);
                 quoted.push('\n');
             }
-            lines.extend(crate::ui::markdown::render(&quoted, theme.ink_faint, theme, w));
+            lines.extend(crate::ui::markdown::render(
+                &quoted,
+                theme.ink_faint,
+                theme,
+                w,
+            ));
             lines.push(Line::raw(""));
             lines
         }
@@ -537,10 +543,16 @@ mod tests {
         let messages = vec![
             Message::user("fix chapter 3"),
             assistant_with_call("read_chapter", r#"{"vol":1,"ch":3}"#, "c1"),
-            Message::tool_result("c1".to_string(), r#"{"ok":true,"message":"read"}"#.to_string()),
+            Message::tool_result(
+                "c1".to_string(),
+                r#"{"ok":true,"message":"read"}"#.to_string(),
+            ),
         ];
         let blocks = display_blocks(&messages, "[compacted]");
-        let tool = blocks.iter().find(|b| b.tool_name() == Some("read_chapter")).unwrap();
+        let tool = blocks
+            .iter()
+            .find(|b| b.tool_name() == Some("read_chapter"))
+            .unwrap();
         assert!(tool.detail.contains(r#""ch":3"#), "{}", tool.detail);
         assert!(tool.detail.contains("→"), "{}", tool.detail);
         assert!(matches!(
@@ -556,7 +568,10 @@ mod tests {
     fn a_failed_tool_says_so_without_being_expanded() {
         let messages = vec![
             assistant_with_call("edit_chapter", "{}", "c1"),
-            Message::tool_result("c1".to_string(), r#"{"ok":false,"message":"no match"}"#.to_string()),
+            Message::tool_result(
+                "c1".to_string(),
+                r#"{"ok":false,"message":"no match"}"#.to_string(),
+            ),
         ];
         let blocks = display_blocks(&messages, "[compacted]");
         assert!(matches!(

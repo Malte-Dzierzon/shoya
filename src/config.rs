@@ -55,10 +55,22 @@ pub fn config_path() -> PathBuf {
 }
 
 /// Load config from disk, falling back to defaults on any error.
+/// A file that exists but no longer parses is backed up to `config.json.bak`
+/// (overwriting any previous backup) before defaulting, so the next save
+/// cannot silently cement the data loss.
 pub fn load() -> AppConfig {
-    let path = config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+    load_from_path(&config_path())
+}
+
+fn load_from_path(path: &std::path::Path) -> AppConfig {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                let _ = std::fs::write(path.with_extension("json.bak"), &bytes);
+                AppConfig::default()
+            }
+        },
         Err(_) => AppConfig::default(),
     }
 }
@@ -129,6 +141,22 @@ pub fn resolve_tokenrouter_key(cfg: &AppConfig) -> Option<String> {
 
 pub fn tokenrouter_key_from_env() -> Option<String> {
     first_env(&["HONYA_TOKENROUTER_API_KEY", "TOKENROUTER_API_KEY"])
+}
+
+/// OpenCodeGo key: the environment (HONYA_OPENCODE_API_KEY, then
+/// OPENCODE_API_KEY) wins over the saved config key.
+pub fn resolve_opencode_key(cfg: &AppConfig) -> Option<String> {
+    opencode_key_from_env().or_else(|| {
+        cfg.opencode_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })
+}
+
+pub fn opencode_key_from_env() -> Option<String> {
+    first_env(&["HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY"])
 }
 
 /// TypeSafe key for the System One review gate. Only the TypeSafe transport
@@ -211,6 +239,7 @@ pub fn resolve_cloudflare_credentials(cfg: &AppConfig) -> Option<(String, String
 pub fn any_provider_key(cfg: &AppConfig) -> bool {
     resolve_api_key(cfg).is_some()
         || resolve_tokenrouter_key(cfg).is_some()
+        || resolve_opencode_key(cfg).is_some()
         || resolve_google_key(cfg).is_some()
         || resolve_cloudflare_credentials(cfg).is_some()
         || cfg.codex_auth.is_some()
@@ -230,7 +259,8 @@ pub fn env_truthy(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{api_key_from_env, env_truthy, first_env};
+    use super::{any_provider_key, api_key_from_env, env_truthy, first_env, resolve_opencode_key};
+    use crate::model::AppConfig;
 
     #[test]
     fn env_truthy_reads_common_forms() {
@@ -259,5 +289,131 @@ mod tests {
         assert!(std::env::var_os("PATH").is_some(), "PATH is the premise");
         assert_eq!(first_env(&["PATH"]), None);
         assert_eq!(api_key_from_env(), None);
+    }
+
+    #[test]
+    fn opencode_key_reads_the_saved_config_key() {
+        let cfg = AppConfig {
+            opencode_api_key: Some("  zen-key  ".into()),
+            ..AppConfig::default()
+        };
+        assert_eq!(resolve_opencode_key(&cfg).as_deref(), Some("zen-key"));
+        assert!(any_provider_key(&cfg));
+    }
+
+    #[test]
+    fn opencode_key_absent_without_a_saved_key() {
+        let cfg = AppConfig::default();
+        assert_eq!(resolve_opencode_key(&cfg), None);
+        assert!(!any_provider_key(&cfg));
+    }
+
+    mod load_tests {
+        use super::super::{config_path, load_from_path};
+        use crate::model::{AgentModel, AppConfig, TargetLanguage};
+        use std::path::PathBuf;
+
+        fn scratch(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "honya-load-test-{}-{}",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.join("config.json")
+        }
+
+        fn bak_of(path: &std::path::Path) -> PathBuf {
+            path.with_extension("json.bak")
+        }
+
+        #[test]
+        fn legacy_file_loads_without_backup() {
+            let path = scratch("legacy");
+            std::fs::write(
+                &path,
+                r#"{"models":{"orchestrator":"a/o","translator":"a/t","reviewer":"a/r"},
+                    "max_attempts":5,"chunk_target_tokens":1000,"chunk_hard_cap_tokens":1200,
+                    "continuity_sentences":10,"target_language":"thai",
+                    "referer":null,"title":null,"api_key":"sk-test"}"#,
+            )
+            .unwrap();
+            // Sanity: the suite-global path helper still points at config.json.
+            assert_eq!(config_path().file_name().unwrap(), "config.json");
+            let cfg = load_from_path(&path);
+            assert_eq!(cfg.models.translator, AgentModel::openrouter("a/t"));
+            assert_eq!(cfg.max_attempts, 5);
+            assert_eq!(cfg.preferred_language, TargetLanguage::Thai);
+            assert_eq!(cfg.api_key.as_deref(), Some("sk-test"));
+            assert!(!bak_of(&path).exists(), "a loadable file leaves no backup");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        #[test]
+        fn sparse_file_keeps_values_and_defaults_the_rest() {
+            // Once-required core fields were missing here entirely; they now
+            // fall back to fresh-install values instead of resetting the file.
+            let path = scratch("sparse");
+            std::fs::write(
+                &path,
+                r#"{"models":{"translator":{"provider":"opencode-go","model":"beam-free"}},
+                    "preferred_language":"german","theme":"terminal"}"#,
+            )
+            .unwrap();
+            let cfg = load_from_path(&path);
+            assert_eq!(cfg.models.translator.model, "beam-free");
+            assert_eq!(cfg.max_attempts, 2);
+            assert_eq!(cfg.chunk_target_tokens, 1400);
+            assert_eq!(cfg.chunk_hard_cap_tokens, 1900);
+            assert_eq!(cfg.continuity_sentences, 3);
+            assert_eq!(cfg.models.orchestrator.model, "google/gemini-3.5-flash");
+            assert!(!bak_of(&path).exists(), "a loadable file leaves no backup");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        #[test]
+        fn corrupt_file_defaults_and_keeps_original_bytes() {
+            let path = scratch("corrupt");
+            std::fs::write(bak_of(&path), b"stale backup").unwrap();
+            let raw = b"{this is not json,,,";
+            std::fs::write(&path, raw).unwrap();
+            let cfg = load_from_path(&path);
+            assert_eq!(
+                serde_json::to_value(&cfg).unwrap(),
+                serde_json::to_value(AppConfig::default()).unwrap()
+            );
+            assert_eq!(std::fs::read(bak_of(&path)).unwrap(), raw);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        #[test]
+        fn missing_file_defaults_without_backup() {
+            let path = scratch("missing");
+            assert!(!path.exists());
+            let cfg = load_from_path(&path);
+            assert_eq!(
+                serde_json::to_value(&cfg).unwrap(),
+                serde_json::to_value(AppConfig::default()).unwrap()
+            );
+            assert!(!bak_of(&path).exists());
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        #[test]
+        fn valid_new_file_keeps_values_without_backup() {
+            let path = scratch("valid");
+            let want = AppConfig {
+                max_attempts: 7,
+                onboarded: true,
+                ..AppConfig::default()
+            };
+            std::fs::write(&path, serde_json::to_string_pretty(&want).unwrap()).unwrap();
+            let cfg = load_from_path(&path);
+            assert_eq!(cfg.max_attempts, 7);
+            assert!(cfg.onboarded);
+            assert!(!bak_of(&path).exists(), "a valid file leaves no backup");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 }

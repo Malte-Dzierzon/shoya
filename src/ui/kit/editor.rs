@@ -400,7 +400,11 @@ mod tests {
         let a = area(20, 3);
         assert_eq!(offset_at(text, &lines, a, 0, 0, 0), 0, "before 'h'");
         assert_eq!(offset_at(text, &lines, a, 0, 1, 0), 1, "between h and e");
-        assert_eq!(offset_at(text, &lines, a, 0, 5, 0), 5, "after the last char");
+        assert_eq!(
+            offset_at(text, &lines, a, 0, 5, 0),
+            5,
+            "after the last char"
+        );
     }
 
     #[test]
@@ -494,14 +498,8 @@ mod tests {
 
     #[test]
     fn a_selection_normalises_whichever_way_it_was_dragged() {
-        let forward = Selection {
-            anchor: 2,
-            head: 8,
-        };
-        let backward = Selection {
-            anchor: 8,
-            head: 2,
-        };
+        let forward = Selection { anchor: 2, head: 8 };
+        let backward = Selection { anchor: 8, head: 2 };
         assert_eq!(forward.range(), 2..8);
         assert_eq!(
             backward.range(),

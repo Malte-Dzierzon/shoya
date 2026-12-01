@@ -29,12 +29,12 @@ impl Scope {
         match self {
             Scope::Global => "Global",
             Scope::Mouse => "Mouse",
-            Scope::On(Screen::Shelf) => "Shelf 書架",
-            Scope::On(Screen::Project) => "Project 棚",
-            Scope::On(Screen::Translate) => "Translate 訳",
-            Scope::On(Screen::Reader) => "Reader 読",
-            Scope::On(Screen::Lexicon) => "Lexicon 辞",
-            Scope::On(Screen::Refine) => "Refine 推",
+            Scope::On(Screen::Shelf) => "Shelf",
+            Scope::On(Screen::Project) => "Project",
+            Scope::On(Screen::Translate) => "Translate",
+            Scope::On(Screen::Reader) => "Reader",
+            Scope::On(Screen::Lexicon) => "Lexicon",
+            Scope::On(Screen::Refine) => "Refine",
         }
     }
 }
@@ -79,24 +79,48 @@ fn hand_written() -> Vec<Binding> {
         b("Tab / Shift-Tab", "next · previous control", Scope::Global),
         b("] / [", "next · previous screen", Scope::Global),
         b("1–6", "jump to a screen", Scope::Global),
-        b("Space / Enter", "activate the focused control", Scope::Global),
+        b(
+            "Space / Enter",
+            "activate the focused control",
+            Scope::Global,
+        ),
         b("Esc", "back one step", Scope::Global),
         b(": / Ctrl-P / Ctrl-K", "command bar", Scope::Global),
         b("?", "this help", Scope::Global),
         b("Ctrl-T", "theme picker", Scope::Global),
         b("` / l", "activity log (Project keeps l)", Scope::Global),
-        b("Ctrl-C", "cancel a run · press twice to quit", Scope::Global),
+        b(
+            "Ctrl-C",
+            "cancel a run · press twice to quit",
+            Scope::Global,
+        ),
         // --- Mouse.
-        b("click", "tabs, rows, buttons, breadcrumb, counts", Scope::Mouse),
-        b("double-click", "open the row under the pointer", Scope::Mouse),
+        b(
+            "click",
+            "tabs, rows, buttons, breadcrumb, counts",
+            Scope::Mouse,
+        ),
+        b(
+            "double-click",
+            "open the row under the pointer",
+            Scope::Mouse,
+        ),
         b("wheel", "scroll the pane under the pointer", Scope::Mouse),
-        b("right-click", "a row's menu · elsewhere, back", Scope::Mouse),
+        b(
+            "right-click",
+            "a row's menu · elsewhere, back",
+            Scope::Mouse,
+        ),
         // --- Per-screen navigation. Not commands: they have no button and no
         // menu entry, because the wheel and a click already do them.
         b("↑ ↓ / j k", "move the cursor", Scope::On(Shelf)),
         b("Home / End", "first · last row", Scope::On(Shelf)),
         b("↑ ↓ / j k", "move the cursor", Scope::On(Project)),
-        b("h / l", "collapse · expand, focus panel", Scope::On(Project)),
+        b(
+            "h / l",
+            "collapse · expand, focus panel",
+            Scope::On(Project),
+        ),
         b("z / Z", "collapse · expand all volumes", Scope::On(Project)),
         b("↑ ↓ / j k", "scroll the preview", Scope::On(Translate)),
         b("g", "focus the queue", Scope::On(Translate)),
@@ -107,13 +131,25 @@ fn hand_written() -> Vec<Binding> {
         b("type", "write a message", Scope::On(Refine)),
         b("↑ ↓", "move between transcript blocks", Scope::On(Refine)),
         b("← →", "fold · unfold the selected block", Scope::On(Refine)),
-        b("Shift-↑ ↓", "jump to your previous · next turn", Scope::On(Refine)),
-        b("Ctrl-R", "fold · unfold the whole transcript", Scope::On(Refine)),
+        b(
+            "Shift-↑ ↓",
+            "jump to your previous · next turn",
+            Scope::On(Refine),
+        ),
+        b(
+            "Ctrl-R",
+            "fold · unfold the whole transcript",
+            Scope::On(Refine),
+        ),
         b("Ctrl-B", "copy the selected block", Scope::On(Refine)),
         b("Ctrl-G", "sub-agent tasks", Scope::On(Refine)),
         b("↵", "open the selected sub-agent", Scope::On(Refine)),
         b("Ctrl-End", "jump to the bottom", Scope::On(Refine)),
-        b("@ · /", "mention a chapter · slash command", Scope::On(Refine)),
+        b(
+            "@ · /",
+            "mention a chapter · slash command",
+            Scope::On(Refine),
+        ),
     ]
 }
 

@@ -1,4 +1,4 @@
-//! Write/append/read translated chapters. Approved Thai is appended chunk-by-chunk
+//! Write/append/read translated chapters. Approved translation is appended chunk-by-chunk
 //! behind a `<!-- honya:chunk N -->` marker; a repeated `N` is a no-op, so retries
 //! and replays stay idempotent (risks.txt #11). Append/read are async (pipeline
 //! task); write_raw/write_image_only are sync (import path).
@@ -9,6 +9,7 @@ use std::path::Path;
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 
+use crate::model::TargetLanguage;
 use crate::workspace::Workspace;
 
 const CHUNK_MARKER_PREFIX: &str = "<!-- honya:chunk ";
@@ -136,6 +137,45 @@ pub fn review_needed_details_in(text: &str) -> Vec<(u32, String)> {
     out
 }
 
+/// Reviewer-reason sidecar: the chapter file keeps only the one-line
+/// `[REVIEW NEEDED]` banner; the full reviewer reason lives here so QA and the
+/// Reader keep the detail without re-polluting the chapter text. Chunks are
+/// 0-based, matching `review_needed_details_in`.
+fn review_reasons_path(ws: &Workspace, chapter: u32) -> std::path::PathBuf {
+    ws.vol_dir.join(format!("review-reasons-{chapter:02}.json"))
+}
+
+/// Persist a reviewer reason for a flagged chunk (best-effort; the banner in
+/// the chapter file is the durable flag, this is the detail).
+pub fn write_review_reason(
+    ws: &Workspace,
+    chapter: u32,
+    chunk_idx: u32,
+    reason: &str,
+) -> std::io::Result<()> {
+    let path = review_reasons_path(ws, chapter);
+    let mut map: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    map.insert(chunk_idx.to_string(), reason.to_string());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, serde_json::to_string(&map).unwrap_or_default())
+}
+
+/// Sidecar counterpart to `chunk_review_reason_in`: `""` when absent.
+pub fn read_review_reason(ws: &Workspace, chapter: u32, chunk_idx: u32) -> String {
+    std::fs::read_to_string(review_reasons_path(ws, chapter))
+        .ok()
+        .and_then(|text| {
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text).ok()
+        })
+        .and_then(|map| map.get(&chunk_idx.to_string()).cloned())
+        .unwrap_or_default()
+}
+
 /// 0-based line index of a chunk marker, in the Reader's Thai line space.
 pub fn chunk_marker_line_in(text: &str, chunk: u32) -> Option<u32> {
     text.lines()
@@ -224,7 +264,23 @@ pub fn skipped_chunk_indices_in(text: &str) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
     for (idx, start, end) in chunk_block_ranges(text) {
         let block = &text[start..end];
-        if block.contains(REVIEW_NEEDED_MARKER) && export_prose(block).trim().is_empty() {
+        if !block.contains(REVIEW_NEEDED_MARKER) {
+            continue;
+        }
+        // The visible banner is blockquote + markers, not prose: strip it before
+        // deciding whether the flagged commit salvaged any translation.
+        let prose = block
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with('>')
+                    || t.contains("honya:chunk")
+                    || t.contains("honya:review-needed")
+                    || t.contains("honya:chunks-total"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if prose.trim().is_empty() {
             out.insert(idx);
         }
     }
@@ -433,17 +489,35 @@ pub async fn append_chunk(
 /// Append the last (unapproved) attempt for a chunk that exhausted its review
 /// retries, flagged so the chapter still completes and a human can find and fix
 /// it later. Writes the chunk marker, the machine-readable `REVIEW_NEEDED_MARKER`,
-/// and a visible Markdown banner (with the reviewer's final objection) above the
-/// Thai. Idempotent on replay via the chunk marker, like `append_chunk`.
+/// and a visible Markdown banner in the project's target language above the
+/// translation. The reviewer's reason is deliberately NOT written into the file —
+/// it travels with the `ChunkNeedsReview` event instead. Idempotent on replay
+/// via the chunk marker, like `append_chunk`.
 pub async fn append_chunk_needs_review(
     ws: &Workspace,
     chapter: u32,
     chunk_index: u32,
     translated_text: &str,
     attempts: u32,
-    reason: &str,
+    target_language: TargetLanguage,
 ) -> std::io::Result<usize> {
     let marker = chunk_marker(chunk_index);
+
+    let (tag, detail) = match target_language {
+        TargetLanguage::German => (
+            "ÜBERPRÜFUNG ERFORDERLICH",
+            format!(
+                "automatische Übersetzung nach {attempts} Versuchen nicht freigegeben (manuell prüfen)"
+            ),
+        ),
+        // English, and legacy Thai projects that never picked a new target.
+        _ => (
+            "REVIEW NEEDED",
+            format!(
+                "automatic translation not approved after {attempts} attempts (needs manual review)"
+            ),
+        ),
+    };
 
     let mut block = String::new();
     block.push_str(&marker);
@@ -451,90 +525,14 @@ pub async fn append_chunk_needs_review(
     block.push_str(REVIEW_NEEDED_MARKER);
     block.push('\n');
     block.push_str(&format!(
-        "> ⚠️ **[REVIEW NEEDED]** chunk {n} — แปลอัตโนมัติไม่ผ่านการตรวจหลัง {attempts} ครั้ง (ต้องตรวจแก้ด้วยตนเอง)\n",
+        "> ⚠️ **[{tag}]** chunk {n} — {detail}\n",
         n = chunk_index + 1,
     ));
-    let reason = sanitize_reason(reason);
-    if !reason.is_empty() {
-        block.push_str(">\n");
-        let mut lines = review_reason_lines(&reason);
-        if let Some(first) = lines.next() {
-            block.push_str(&format!("> เหตุผลจากผู้ตรวจ: {first}\n"));
-            for line in lines {
-                block.push_str(&format!("> {line}\n"));
-            }
-        }
-    }
     block.push('\n');
     block.push_str(translated_text.trim_end_matches('\n'));
     block.push_str("\n\n");
 
     append_guarded(ws, chapter, &marker, &block).await
-}
-
-/// Collapse a reviewer feedback string into a single safe Markdown blockquote
-/// payload: newlines become spaces, whitespace runs are squeezed, and only
-/// runaway diagnostics are truncated.
-fn sanitize_reason(reason: &str) -> String {
-    let one_line: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= MAX_REVIEW_REASON_CHARS {
-        one_line
-    } else {
-        one_line
-            .chars()
-            .take(MAX_REVIEW_REASON_CHARS)
-            .collect::<String>()
-            + "…"
-    }
-}
-
-const MAX_REVIEW_REASON_CHARS: usize = 4096;
-const REVIEW_REASON_WRAP_CHARS: usize = 120;
-
-fn review_reason_lines(reason: &str) -> impl Iterator<Item = String> + '_ {
-    WrappedWords::new(reason, REVIEW_REASON_WRAP_CHARS)
-}
-
-struct WrappedWords<'a> {
-    words: std::str::SplitWhitespace<'a>,
-    pending: Option<&'a str>,
-    width: usize,
-}
-
-impl<'a> WrappedWords<'a> {
-    fn new(text: &'a str, width: usize) -> Self {
-        Self {
-            words: text.split_whitespace(),
-            pending: None,
-            width: width.max(1),
-        }
-    }
-}
-
-impl<'a> Iterator for WrappedWords<'a> {
-    type Item = String;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut line = String::new();
-        while let Some(word) = self.pending.take().or_else(|| self.words.next()) {
-            let word_len = word.chars().count();
-            let line_len = line.chars().count();
-            let sep = usize::from(!line.is_empty());
-            if line_len + sep + word_len <= self.width {
-                if !line.is_empty() {
-                    line.push(' ');
-                }
-                line.push_str(word);
-                continue;
-            }
-            if line.is_empty() {
-                return Some(word.to_string());
-            }
-            self.pending = Some(word);
-            break;
-        }
-        if line.is_empty() { None } else { Some(line) }
-    }
 }
 
 /// Delete the translated output for `chapter`, if any, so a user-requested
@@ -593,6 +591,11 @@ pub async fn read_translated(ws: &Workspace, chapter: u32) -> String {
         .unwrap_or_default()
 }
 
+/// Blocking twin for setup paths that already hold no async context.
+pub fn read_translated_blocking(ws: &Workspace, chapter: u32) -> String {
+    std::fs::read_to_string(ws.translated(chapter)).unwrap_or_default()
+}
+
 /// Overwrite the cleansed source Markdown for `chapter` to `raw/ch_NNN.md`.
 pub fn write_raw(ws: &Workspace, chapter: u32, markdown: &str) -> std::io::Result<()> {
     let path = ws.raw(chapter);
@@ -620,6 +623,21 @@ fn ensure_parent(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_reasons_round_trip_through_the_sidecar() {
+        let base = std::env::temp_dir().join(format!("honya_qa_{}", std::process::id()));
+        let ws = Workspace::new(base.clone(), 1);
+        std::fs::create_dir_all(ws.vol_dir.clone()).unwrap();
+        assert_eq!(read_review_reason(&ws, 3, 0), "");
+        write_review_reason(&ws, 3, 0, "meaning drift on さくら").unwrap();
+        write_review_reason(&ws, 3, 2, "second flag").unwrap();
+        assert_eq!(read_review_reason(&ws, 3, 0), "meaning drift on さくら");
+        assert_eq!(read_review_reason(&ws, 3, 2), "second flag");
+        assert_eq!(read_review_reason(&ws, 3, 1), "");
+        assert_eq!(read_review_reason(&ws, 4, 0), "");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn chunk_prose_and_review_reason_and_replace() {
@@ -715,7 +733,7 @@ mod tests {
 
     /// A chunk that exhausts its review attempts is committed (so the chapter can
     /// complete) but flagged in-file: machine marker for `scan`, a visible banner
-    /// with the reviewer's reason, and the last attempt's Thai. Replays are no-ops.
+    /// in the project language, and the last attempt's text. Replays are no-ops.
     #[tokio::test]
     async fn needs_review_chunk_is_flagged_and_idempotent() {
         let (base, ws) = temp_ws("needs_review");
@@ -724,9 +742,9 @@ mod tests {
             &ws,
             5,
             8, // 0-based index → "chunk 9" in the banner
-            "คำแปลที่ยังไม่ผ่านการตรวจ",
+            "Die Übersetzung steht noch aus",
             3,
-            "meaning drift on the final sentence",
+            TargetLanguage::German,
         )
         .await
         .unwrap();
@@ -741,16 +759,22 @@ mod tests {
             body.contains("<!-- honya:chunk 8 -->"),
             "chunk marker present"
         );
-        assert!(body.contains("[REVIEW NEEDED]"), "visible banner present");
+        assert!(
+            body.contains("[ÜBERPRÜFUNG ERFORDERLICH]"),
+            "visible banner present in the project language"
+        );
         assert!(
             body.contains("chunk 9"),
             "banner shows the 1-based chunk number"
         );
         assert!(
-            body.contains("คำแปลที่ยังไม่ผ่านการตรวจ"),
+            body.contains("Die Übersetzung steht noch aus"),
             "the last attempted translation is committed, not dropped"
         );
-        assert!(body.contains("meaning drift"), "reviewer's reason surfaced");
+        assert!(
+            !body.contains("meaning drift"),
+            "the reviewer reason stays out of the file"
+        );
 
         assert_eq!(
             review_needed_chunk_indices_in(&body),
@@ -758,28 +782,28 @@ mod tests {
             "review-needed chunk index is detectable"
         );
 
-        // The QA panel reads each flagged chunk's index plus the reviewer's reason.
+        // The QA panel reads each flagged chunk's index; the reviewer reason
+        // travels with the ChunkNeedsReview event, never in the file.
         let details = review_needed_details_in(&body);
         assert_eq!(details.len(), 1, "one flagged chunk: {details:?}");
         assert_eq!(details[0].0, 8, "chunk index surfaced");
-        assert_eq!(
-            details[0].1, "meaning drift on the final sentence",
-            "reviewer reason lifted from the banner"
-        );
+        assert_eq!(details[0].1, "", "no reviewer reason stored in the file");
 
         // Re-flagging the same chunk is idempotent in marker count.
-        let again = append_chunk_needs_review(&ws, 5, 8, "x", 3, "y")
+        let again = append_chunk_needs_review(&ws, 5, 8, "x", 3, TargetLanguage::German)
             .await
             .unwrap();
         assert_eq!(again, 0, "re-flagging the same chunk adds no new marker");
 
         // A later approved retranslation replaces the flagged block in-place,
         // removes the review marker, and still keeps exactly one chunk marker.
-        let plain = append_chunk(&ws, 5, 8, "คำแปลที่ผ่านแล้ว").await.unwrap();
+        let plain = append_chunk(&ws, 5, 8, "Die geprüfte Übersetzung")
+            .await
+            .unwrap();
         assert_eq!(plain, 0, "clean replacement adds no new marker");
         let cleaned = read_translated(&ws, 5).await;
         assert!(!cleaned.contains(REVIEW_NEEDED_MARKER));
-        assert!(cleaned.contains("คำแปลที่ผ่านแล้ว"));
+        assert!(cleaned.contains("Die geprüfte Übersetzung"));
         assert_eq!(committed_chunk_indices_in(&cleaned), BTreeSet::from([8]));
         assert!(review_needed_chunk_indices_in(&cleaned).is_empty());
 
@@ -787,39 +811,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn needs_review_reason_preserves_actionable_context() {
-        let (base, ws) = temp_ws("needs_review_reason_context");
-        let reason = format!(
-            "{} ท้ายเหตุผลที่เคยถูกตัด",
-            (0..45)
-                .map(|i| format!("ประเด็น{i}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        let expected = sanitize_reason(&reason);
+    async fn needs_review_banner_speaks_the_project_language() {
+        for (target, tag, detail) in [
+            (
+                TargetLanguage::German,
+                "ÜBERPRÜFUNG ERFORDERLICH",
+                "manuell prüfen",
+            ),
+            (TargetLanguage::English, "REVIEW NEEDED", "manual review"),
+            // Legacy Thai projects fall back to the English banner.
+            (TargetLanguage::Thai, "REVIEW NEEDED", "manual review"),
+        ] {
+            let (base, ws) = temp_ws("needs_review_banner");
+            append_chunk_needs_review(&ws, 2, 5, "draft text", 2, target)
+                .await
+                .unwrap();
 
-        append_chunk_needs_review(&ws, 2, 5, "คำแปลร่าง", 10, &reason)
-            .await
-            .unwrap();
+            let body = read_translated(&ws, 2).await;
+            assert!(
+                body.contains(&format!("[{tag}]")),
+                "banner tag for {target:?}: {body:?}"
+            );
+            assert!(
+                body.contains(detail),
+                "banner detail for {target:?}: {body:?}"
+            );
 
-        let body = read_translated(&ws, 2).await;
-        assert!(
-            body.contains("ท้ายเหตุผลที่เคยถูกตัด"),
-            "the banner must keep the actionable tail context"
-        );
-        assert!(
-            body.lines()
-                .any(|line| line.starts_with("> ประเด็น") || line.starts_with("> ท้ายเหตุผล")),
-            "long reasons are wrapped as blockquote continuation lines"
-        );
-
-        let details = review_needed_details_in(&body);
-        assert_eq!(details, vec![(5, expected)]);
-
-        let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
-    /// A review-needed chunk committed with no usable Thai counts as *skipped*
+    /// A review-needed chunk committed with no usable translation counts as *skipped*
     /// (the chapter is partially translated); one committed with a salvaged best
     /// attempt does not. Clean (approved) chunks never count.
     #[tokio::test]
@@ -827,13 +849,15 @@ mod tests {
         let (base, ws) = temp_ws("skipped");
 
         // Chunk 0: clean approved translation.
-        append_chunk(&ws, 1, 0, "บทแปลที่ผ่าน").await.unwrap();
-        // Chunk 1: flagged but salvaged (best attempt has content) → not skipped.
-        append_chunk_needs_review(&ws, 1, 1, "บทแปลร่าง", 3, "drift")
+        append_chunk(&ws, 1, 0, "Geprüfte Übersetzung")
             .await
             .unwrap();
-        // Chunk 2: flagged with NO usable Thai → skipped (only marker + banner).
-        append_chunk_needs_review(&ws, 1, 2, "", 3, "only refusals")
+        // Chunk 1: flagged but salvaged (best attempt has content) → not skipped.
+        append_chunk_needs_review(&ws, 1, 1, "Entwurf", 3, TargetLanguage::German)
+            .await
+            .unwrap();
+        // Chunk 2: flagged with NO usable translation → skipped (only marker + banner).
+        append_chunk_needs_review(&ws, 1, 2, "", 3, TargetLanguage::German)
             .await
             .unwrap();
 
@@ -846,7 +870,7 @@ mod tests {
         assert_eq!(skipped_chunk_count_in(&body), 1);
 
         // A later approved retranslation of the skipped chunk clears the skip.
-        append_chunk(&ws, 1, 2, "เติมเต็มแล้ว").await.unwrap();
+        append_chunk(&ws, 1, 2, "Nachgereicht").await.unwrap();
         let fixed = read_translated(&ws, 1).await;
         assert!(
             skipped_chunk_indices_in(&fixed).is_empty(),
@@ -887,22 +911,5 @@ mod tests {
         assert!(!prose_only(&body).contains("honya:chunks-total"));
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// Reviewer feedback is squeezed to one safe payload and only runaway
-    /// diagnostics are truncated.
-    #[test]
-    fn sanitize_reason_is_one_line_and_preserves_context() {
-        assert_eq!(sanitize_reason("  a\nb   c  "), "a b c");
-
-        let old_cutoff = format!("{}ท้ายสุด", "ก".repeat(260));
-        let kept = sanitize_reason(&old_cutoff);
-        assert!(kept.contains("ท้ายสุด"));
-        assert!(!kept.ends_with('…'));
-
-        let long = "ก".repeat(MAX_REVIEW_REASON_CHARS + 100);
-        let out = sanitize_reason(&long);
-        assert!(out.ends_with('…'));
-        assert_eq!(out.chars().count(), MAX_REVIEW_REASON_CHARS + 1);
     }
 }

@@ -10,7 +10,6 @@
 //! paging stay ordinary `handle_key` arms: the wheel and a click already do
 //! them, so they need no button, no menu entry and no footer hint.
 
-
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::ui::kit::{ZoneId, ZoneKind};
@@ -103,11 +102,7 @@ impl Accel {
             KeyCode::End => "End".to_string(),
             other => format!("{other:?}"),
         };
-        if self.ctrl {
-            format!("^{base}")
-        } else {
-            base
-        }
+        if self.ctrl { format!("^{base}") } else { base }
     }
 }
 
@@ -335,7 +330,9 @@ mod tests {
 
     #[test]
     fn a_value_overrides_the_label_on_the_control_only() {
-        let a = Act::toolbar(0, "mode", Accel::key('o')).cycle().value("split");
+        let a = Act::toolbar(0, "mode", Accel::key('o'))
+            .cycle()
+            .value("split");
         assert_eq!(a.control_label(), "split");
         assert_eq!(
             a.menu_label(),
@@ -351,7 +348,9 @@ mod tests {
     fn the_narrow_form_falls_back_to_the_accelerator() {
         assert_eq!(Act::toolbar(0, "import", Accel::key('i')).icon_label(), "i");
         assert_eq!(
-            Act::toolbar(0, "import", Accel::key('i')).icon("↧").icon_label(),
+            Act::toolbar(0, "import", Accel::key('i'))
+                .icon("↧")
+                .icon_label(),
             "↧"
         );
     }
@@ -399,10 +398,7 @@ impl OpenMenu {
     }
 
     pub fn selected(&self) -> Option<u16> {
-        self.items
-            .get(self.sel)
-            .filter(|a| a.enabled)
-            .map(|a| a.id)
+        self.items.get(self.sel).filter(|a| a.enabled).map(|a| a.id)
     }
 
     /// The action `k` runs inside the menu, if any.
@@ -463,10 +459,7 @@ mod menu_tests {
 
     #[test]
     fn a_menu_of_nothing_available_does_not_spin() {
-        let mut m = OpenMenu::new(
-            vec![Act::row(0, "a", Accel::key('a')).when(false)],
-            (0, 0),
-        );
+        let mut m = OpenMenu::new(vec![Act::row(0, "a", Accel::key('a')).when(false)], (0, 0));
         m.step(1);
         assert_eq!(m.selected(), None);
     }

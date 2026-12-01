@@ -68,7 +68,7 @@ pub fn rewrite_image_links(md: &str, prefix: &str) -> String {
 }
 
 /// If `md` opens with a top-level `# ` heading, return its text and the body with
-/// that line removed; else `(None, md)`. Lets export use the translated (Thai)
+/// that line removed; else `(None, md)`. Lets export use the translated
 /// chapter title and avoid rendering it twice.
 pub fn split_leading_title(md: &str) -> (Option<String>, String) {
     let mut lines = md.lines();

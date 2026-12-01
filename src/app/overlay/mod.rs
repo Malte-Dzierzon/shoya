@@ -11,19 +11,17 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::export::ExportFormat;
-use crate::model::{
-    AppConfig, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode,
-};
+use crate::model::{AppConfig, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode};
 use crate::theme::{ALL_THEMES, Theme};
 use crate::ui::input::{self, EditOpts, Edited};
 use crate::ui::kit::picker::PickerState;
-use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::kit::{ZoneId, ZoneKind};
+use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{thai_display_safe, truncate_cols};
 
+use super::Action;
 use super::qa;
 use super::settings_defs::{self, SField};
-use super::Action;
 
 mod render;
 mod state;
@@ -35,7 +33,7 @@ pub enum Overlay {
     None,
     /// First-run getting-started overlay (sample / import / key / dismiss).
     Welcome(WelcomeState),
-    Import(ImportState),
+    Import(Box<ImportState>),
     ImageSource(ImageSourceState),
     /// Boxed: much the largest variant, and `Overlay` is stored on `App` and
     /// matched on every frame.
@@ -49,7 +47,7 @@ pub enum Overlay {
     /// About card — version, credits, and a frame-driven moon/translation motif.
     About,
     Palette(PaletteState),
-    Modal(Dialog),
+    Modal(Box<Dialog>),
     /// Standalone volume-synopsis editor (re-opened from the Project screen).
     Synopsis(SynopsisEditState),
     ProjectTitle(TitleEditState),
@@ -77,7 +75,7 @@ impl Overlay {
         preferred_language: TargetLanguage,
     ) -> Self {
         let refs = projects.iter().map(ProjectRef::of).collect();
-        Overlay::Import(ImportState::new(files, refs, preferred_language))
+        Overlay::Import(Box::new(ImportState::new(files, refs, preferred_language)))
     }
 
     /// "Add volume" wizard, pre-targeted at an open project: the name is locked to
@@ -90,13 +88,13 @@ impl Overlay {
         target_language: TargetLanguage,
     ) -> Self {
         let refs = projects.iter().map(ProjectRef::of).collect();
-        Overlay::Import(ImportState::new_into(
+        Overlay::Import(Box::new(ImportState::new_into(
             files,
             refs,
             title,
             vol,
             target_language,
-        ))
+        )))
     }
 
     /// "Add chapters" wizard, pre-targeted at an open project's volume `vol`: the
@@ -110,13 +108,13 @@ impl Overlay {
         target_language: TargetLanguage,
     ) -> Self {
         let refs = projects.iter().map(ProjectRef::of).collect();
-        Overlay::Import(ImportState::new_append(
+        Overlay::Import(Box::new(ImportState::new_append(
             files,
             refs,
             title,
             vol,
             target_language,
-        ))
+        )))
     }
 
     pub fn image_source(files: Vec<(PathBuf, u64)>, vol: u32) -> Self {
@@ -271,13 +269,13 @@ impl Overlay {
     }
 
     pub fn confirm(title: impl Into<String>, body: impl Into<String>, confirm: Action) -> Self {
-        Overlay::Modal(Dialog {
+        Overlay::Modal(Box::new(Dialog {
             title: title.into(),
             body: body.into(),
             confirm_label: "confirm".to_string(),
             confirm,
             alternate: None,
-        })
+        }))
     }
 
     pub fn confirm_with_alternate(
@@ -289,7 +287,7 @@ impl Overlay {
         alternate_label: impl Into<String>,
         alternate_action: Action,
     ) -> Self {
-        Overlay::Modal(Dialog {
+        Overlay::Modal(Box::new(Dialog {
             title: title.into(),
             body: body.into(),
             confirm_label: confirm_label.into(),
@@ -299,7 +297,7 @@ impl Overlay {
                 label: alternate_label.into(),
                 action: alternate_action,
             }),
-        })
+        }))
     }
 
     /// A settings overlay placeholder — used by callers without an `&AppConfig`
@@ -315,6 +313,8 @@ impl Overlay {
             api_key_env: false,
             tokenrouter_key: String::new(),
             tokenrouter_key_env: false,
+            opencodego_key: String::new(),
+            opencodego_key_env: false,
             google_key: String::new(),
             google_key_env: false,
             cloudflare_account_id: String::new(),
@@ -329,6 +329,10 @@ impl Overlay {
             release_channel: ReleaseChannel::default(),
             service_tier: None,
             parallel_lookahead: true,
+            parallel_workers: "3".to_string(),
+            worker_stagger_ms: "400".to_string(),
+            review_mode: crate::model::ReviewMode::default(),
+            orchestrator_mode: crate::model::OrchestratorMode::default(),
             chunk_target_tokens: String::new(),
             chunk_hard_cap_tokens: String::new(),
             prepass_extract: true,
@@ -524,11 +528,7 @@ impl Overlay {
     ///
     /// The wheel and right-click still go through the keyboard handlers, since
     /// scrolling and stepping back mean the same thing however they arrive.
-    pub fn handle_mouse_zones(
-        &mut self,
-        m: MouseInput,
-        zones: &crate::ui::kit::Zones,
-    ) -> Action {
+    pub fn handle_mouse_zones(&mut self, m: MouseInput, zones: &crate::ui::kit::Zones) -> Action {
         match m.gesture {
             MouseGesture::ScrollUp => return self.handle_key(synth(KeyCode::Up)),
             MouseGesture::ScrollDown => return self.handle_key(synth(KeyCode::Down)),
@@ -600,9 +600,7 @@ impl Overlay {
             Overlay::Modal(dlg) => {
                 let alt_key = dlg.alternate.as_ref().map(|a| a.key);
                 match (id.kind, id.index) {
-                    (ZoneKind::Button, DIALOG_CONFIRM) => {
-                        self.handle_key(synth(KeyCode::Enter))
-                    }
+                    (ZoneKind::Button, DIALOG_CONFIRM) => self.handle_key(synth(KeyCode::Enter)),
                     (ZoneKind::Button, DIALOG_CANCEL) => self.handle_key(synth(KeyCode::Esc)),
                     (ZoneKind::Button, DIALOG_ALTERNATE) => match alt_key {
                         Some(k) => self.handle_key(synth(KeyCode::Char(k))),
@@ -772,7 +770,7 @@ impl Overlay {
                 (ZoneKind::Button, DIALOG_CANCEL) => self.handle_key(synth(KeyCode::Esc)),
                 _ => Action::None,
             },
-                        Overlay::Import(st) => match id.kind {
+            Overlay::Import(st) => match id.kind {
                 // Only completed steps register, so this can only ever go back.
                 ZoneKind::Step => {
                     let visible = st.visible_steps();
@@ -1018,7 +1016,11 @@ impl Overlay {
             }
             ImportStep::Volume => match key.code {
                 KeyCode::Esc => {
-                    st.step = if st.lock_name { ImportStep::Pick } else { ImportStep::Title };
+                    st.step = if st.lock_name {
+                        ImportStep::Pick
+                    } else {
+                        ImportStep::Title
+                    };
                     Action::None
                 }
                 KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('+') | KeyCode::Right => {
@@ -1711,7 +1713,6 @@ impl Overlay {
             Overlay::None => &[],
         }
     }
-
 }
 
 /// A key event with no modifiers — used to replay a gesture through the keyboard
@@ -1735,7 +1736,11 @@ pub(super) fn import_context_line(st: &ImportState, theme: &Theme) -> Line<'stat
         .unwrap_or("—");
     spans.push(Span::styled(
         truncate_cols(&thai_display_safe(file), 30),
-        if st.step == ImportStep::Pick { pending } else { confirmed },
+        if st.step == ImportStep::Pick {
+            pending
+        } else {
+            confirmed
+        },
     ));
     spans.push(sep.clone());
     spans.push(Span::styled(
@@ -1855,7 +1860,10 @@ fn title_hints(st: &SynopsisState) -> &'static [(&'static str, &'static str)] {
 }
 
 /// The glyph, color, and short tag for a QA finding row.
-pub(super) fn qa_visual(issue: &qa::QaIssue, theme: &Theme) -> (&'static str, ratatui::style::Color, String) {
+pub(super) fn qa_visual(
+    issue: &qa::QaIssue,
+    theme: &Theme,
+) -> (&'static str, ratatui::style::Color, String) {
     use qa::{QaKind, Severity};
     match &issue.kind {
         QaKind::ReviewChunk { chunk } => ("⚠", theme.status_warn, format!("chunk {}", chunk + 1)),
@@ -1936,11 +1944,7 @@ mod tests {
     /// Render `ov` at `w`x`h` and hand back the painted lines plus the zones it
     /// registered. Kit-rendered overlays declare their own geometry, so this is
     /// how a test asks what is on screen and what is clickable at once.
-    fn render_overlay(
-        ov: &mut Overlay,
-        w: u16,
-        h: u16,
-    ) -> (Vec<String>, crate::ui::kit::Zones) {
+    fn render_overlay(ov: &mut Overlay, w: u16, h: u16) -> (Vec<String>, crate::ui::kit::Zones) {
         render_overlay_at(ov, w, h, 0)
     }
 
@@ -1967,7 +1971,15 @@ mod tests {
         };
         term.draw(|f| {
             let metrics = Metrics::new(area, false);
-            let mut ui = Ui::new(f, &mut zones, &theme, metrics, &focus, Hover::default(), frame);
+            let mut ui = Ui::new(
+                f,
+                &mut zones,
+                &theme,
+                metrics,
+                &focus,
+                Hover::default(),
+                frame,
+            );
             ov.render(&mut ui, area, &[]);
         })
         .unwrap();
@@ -1995,10 +2007,7 @@ mod tests {
             Overlay::reader_search(),
             Overlay::reader_note(3, 12),
             Overlay::welcome(false, false),
-            Overlay::image_source(
-                vec![(std::path::PathBuf::from("book.epub"), 4_200_000)],
-                1,
-            ),
+            Overlay::image_source(vec![(std::path::PathBuf::from("book.epub"), 4_200_000)], 1),
             Overlay::qa_placeholder(),
             Overlay::synopsis_edit(
                 "夏の物語".into(),
@@ -2163,7 +2172,10 @@ mod tests {
             Overlay::Export(st) => st.formats,
             _ => unreachable!(),
         };
-        assert_ne!(before[0], after[0], "the clicked format should have flipped");
+        assert_ne!(
+            before[0], after[0],
+            "the clicked format should have flipped"
+        );
         assert_eq!(&before[1..], &after[1..], "no other format may change");
     }
 
@@ -2252,7 +2264,10 @@ mod tests {
         // An abbreviation no substring search could ever resolve.
         st.picker.query = "twp".into();
         let hits = st.matches();
-        assert!(!hits.is_empty(), "\"twp\" should reach the whole-project run");
+        assert!(
+            !hits.is_empty(),
+            "\"twp\" should reach the whole-project run"
+        );
         assert_eq!(st.items[hits[0]].label, "Translate whole project");
 
         // Every screen is reachable by name, including the sixth.
@@ -2323,7 +2338,10 @@ mod tests {
             col: rect.x + 2,
             row: rect.y,
         };
-        assert!(matches!(ov.handle_mouse_zones(m(false), &zones), Action::None));
+        assert!(matches!(
+            ov.handle_mouse_zones(m(false), &zones),
+            Action::None
+        ));
         let got = ov.handle_mouse_zones(m(false), &zones);
         assert_eq!(format!("{got:?}"), expected);
     }
@@ -2478,7 +2496,10 @@ mod tests {
             panic!("expected a save action")
         };
         assert_eq!(chunk_target_tokens, 2000);
-        assert_eq!(chunk_hard_cap_tokens, 2000, "the cap is raised to the target");
+        assert_eq!(
+            chunk_hard_cap_tokens, 2000,
+            "the cap is raised to the target"
+        );
     }
 
     #[test]
@@ -2492,9 +2513,17 @@ mod tests {
             (SField::CoherenceCheck, 1),
         ] {
             st.focus(settings_defs::index_of(field));
-            let before = if read == 0 { st.prepass_extract } else { st.coherence_check };
+            let before = if read == 0 {
+                st.prepass_extract
+            } else {
+                st.coherence_check
+            };
             st.cycle(true);
-            let after = if read == 0 { st.prepass_extract } else { st.coherence_check };
+            let after = if read == 0 {
+                st.prepass_extract
+            } else {
+                st.coherence_check
+            };
             assert_ne!(before, after, "{field:?} did not toggle");
         }
     }
@@ -2528,7 +2557,11 @@ mod tests {
         let Overlay::Settings(st) = &ov else {
             unreachable!()
         };
-        assert_eq!(st.tab, SettingsTab::Pipeline, "clicking the rail must switch section");
+        assert_eq!(
+            st.tab,
+            SettingsTab::Pipeline,
+            "clicking the rail must switch section"
+        );
 
         // And a field row focuses that field.
         let (_, zones) = render_overlay(&mut ov, 100, 34);
@@ -2554,8 +2587,8 @@ mod tests {
     #[test]
     fn clicking_a_stepper_arrow_changes_that_field() {
         let cfg = AppConfig::default();
-        let mut ov = Overlay::settings_with_field(&cfg, settings_defs::index_of(SField::MaxAttempts))
-            ;
+        let mut ov =
+            Overlay::settings_with_field(&cfg, settings_defs::index_of(SField::MaxAttempts));
         let (_, zones) = render_overlay(&mut ov, 100, 34);
         let before = match &ov {
             Overlay::Settings(st) => st.max_attempts.clone(),
@@ -2611,7 +2644,10 @@ mod tests {
             columns.push((id.label(), line[..at].chars().count()));
         }
 
-        assert!(columns.len() >= 4, "expected several theme rows, got {columns:?}");
+        assert!(
+            columns.len() >= 4,
+            "expected several theme rows, got {columns:?}"
+        );
         let first = columns[0].1;
         assert!(
             columns.iter().all(|(_, c)| *c == first),
@@ -2629,7 +2665,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for needle in ["Global", "Mouse", "Shelf", "Project", "Translate", "Reader", "Lexicon", "Refine"] {
+        for needle in [
+            "Global",
+            "Mouse",
+            "Shelf",
+            "Project",
+            "Translate",
+            "Reader",
+            "Lexicon",
+            "Refine",
+        ] {
             assert!(
                 sections.iter().any(|s| s.contains(needle)),
                 "help has no section for {needle}: {sections:?}"
@@ -2649,11 +2694,11 @@ mod tests {
         projects: Vec<ProjectRef>,
         preferred_language: TargetLanguage,
     ) -> Overlay {
-        Overlay::Import(ImportState::new(
+        Overlay::Import(Box::new(ImportState::new(
             vec![(PathBuf::from("cursed_blade_v03.epub"), 2_345_678)],
             projects,
             preferred_language,
-        ))
+        )))
     }
 
     #[test]
@@ -2679,7 +2724,7 @@ mod tests {
         let Overlay::Import(st) = &ov else {
             panic!("overlay changed variant")
         };
-        assert_eq!(st.target_language, TargetLanguage::Thai);
+        assert_eq!(st.target_language, TargetLanguage::German);
     }
 
     #[test]
@@ -2696,7 +2741,7 @@ mod tests {
             TargetLanguage::English,
         );
         st.step = ImportStep::Synopsis;
-        let mut ov = Overlay::Import(st);
+        let mut ov = Overlay::Import(Box::new(st));
 
         match ov.handle_key(key(KeyCode::Tab)) {
             Action::ImportFile {
@@ -2710,13 +2755,13 @@ mod tests {
     /// launches the import straight into the target volume.
     #[test]
     fn append_wizard_imports_into_target_volume_on_pick() {
-        let mut ov = Overlay::Import(ImportState::new_append(
+        let mut ov = Overlay::Import(Box::new(ImportState::new_append(
             vec![(PathBuf::from("bonus_short_story.epub"), 1_600_000)],
             vec![],
             "Party Got Sick III".into(),
             3,
             TargetLanguage::Thai,
-        ));
+        )));
         match ov.handle_key(key(KeyCode::Enter)) {
             Action::ImportFile {
                 vol,
@@ -3062,7 +3107,7 @@ mod tests {
         st.syn.raw = "คำสาปแห่งดาบ".to_string();
         for step in ImportStep::ALL {
             st.step = step;
-            let mut ov = Overlay::Import(st.clone());
+            let mut ov = Overlay::Import(Box::new(st.clone()));
             let glyphs: String = render_overlay(&mut ov, 80, 26).0.concat();
             assert!(
                 !glyphs.contains('\u{0E33}'),
@@ -3087,6 +3132,8 @@ mod tests {
         assert_eq!(st.field, 15);
         st.next_field();
         assert_eq!(st.field, 16);
+        st.next_field();
+        assert_eq!(st.field, 17);
         st.next_field();
         assert_eq!(st.field, 12, "field nav wraps within the tab");
 
@@ -3177,7 +3224,9 @@ mod tests {
         use crate::model::SystemOneFeature;
 
         for (offset, feature) in SystemOneFeature::ALL.into_iter().enumerate() {
-            let field = settings_defs::ORDER[settings_defs::index_of(SField::FeatAudit) as usize + offset].field;
+            let field = settings_defs::ORDER
+                [settings_defs::index_of(SField::FeatAudit) as usize + offset]
+                .field;
             assert_eq!(
                 settings_defs::feature_of(field),
                 Some(feature),
@@ -3187,7 +3236,9 @@ mod tests {
         }
         assert_eq!(
             settings_defs::index_of(SField::FeatAudit) as usize + SystemOneFeature::ALL.len(),
-            Group::Appearance.first_field().expect("Appearance has rows") as usize,
+            Group::Appearance
+                .first_field()
+                .expect("Appearance has rows") as usize,
             "the feature block must end where the Appearance tab begins"
         );
     }
@@ -3202,7 +3253,11 @@ mod tests {
         assert!(st.system_one.enabled);
 
         // Every feature starts armed, so the suite follows the master switch.
-        assert!(SystemOneFeature::ALL.iter().all(|f| st.system_one.feature(*f)));
+        assert!(
+            SystemOneFeature::ALL
+                .iter()
+                .all(|f| st.system_one.feature(*f))
+        );
 
         st.focus(settings_defs::index_of(SField::FeatAudit)); // Semantic audit
         st.cycle(true);
@@ -3255,7 +3310,10 @@ mod tests {
         st.models.orchestrator.set_model("@cf/custom/model");
 
         st.cycle(true); // Cloudflare → Codex
-        st.cycle(true); // Codex → OpenRouter
+        st.cycle(true); // Codex → OpenCodeGo
+        st.models.orchestrator.set_model("opencodego/custom");
+
+        st.cycle(true); // OpenCodeGo → OpenRouter
         assert_eq!(st.models.orchestrator.model, "openrouter/custom");
 
         st.cycle(true); // OpenRouter → Tokenrouter
@@ -3267,8 +3325,15 @@ mod tests {
         st.cycle(true); // Google → Cloudflare
         assert_eq!(st.models.orchestrator.model, "@cf/custom/model");
 
-        st.cycle(false); // Cloudflare → Google
-        assert_eq!(st.models.orchestrator.model, "google/custom");
+        st.cycle(true); // Cloudflare → Codex
+        st.cycle(true); // Codex → OpenCodeGo
+        assert_eq!(st.models.orchestrator.model, "opencodego/custom");
+
+        st.cycle(false); // OpenCodeGo → Codex
+        assert_eq!(
+            st.models.orchestrator.provider,
+            crate::model::Provider::Codex
+        );
     }
 
     /// The redesigned Settings overlay must render at every focus position
@@ -3367,7 +3432,7 @@ mod tests {
             ImportStep::Synopsis,
         ] {
             st.step = step;
-            let mut ov = Overlay::Import(st.clone());
+            let mut ov = Overlay::Import(Box::new(st.clone()));
             for w in [50u16, 66, 80, 120] {
                 let (_, zones) = render_overlay(&mut ov, w, 26);
                 assert!(
@@ -3405,5 +3470,3 @@ mod tests {
         );
     }
 }
-
-

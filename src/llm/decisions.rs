@@ -20,9 +20,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::Usage;
-use super::client::{
-    LlmError, Result, RetryPolicy, parse_error_envelope, parse_retry_after,
-};
+use super::client::{LlmError, Result, RetryPolicy, parse_error_envelope, parse_retry_after};
 
 pub const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
 pub const TYPESAFE_SYSTEMONE_URL: &str = "https://api.typesafe.ai/v1/systemone";
@@ -620,13 +618,9 @@ mod tests {
         let huge = serde_json::json!({ "passage": "猫".repeat(MAX_STATE_CHARS) });
         assert!(!SystemOneHandle::state_fits(&huge));
         assert!(
-            on.ask(
-                crate::model::SystemOneFeature::Audit,
-                huge,
-                one_question()
-            )
-            .await
-            .is_none(),
+            on.ask(crate::model::SystemOneFeature::Audit, huge, one_question())
+                .await
+                .is_none(),
             "state too large to send"
         );
         assert_eq!(b.calls(), 0, "an oversized state is never sent");
@@ -634,11 +628,7 @@ mod tests {
         let (broken, b) = handle(FakeBackend::broken(), true);
         assert!(
             broken
-                .ask(
-                    crate::model::SystemOneFeature::Audit,
-                    state,
-                    one_question()
-                )
+                .ask(crate::model::SystemOneFeature::Audit, state, one_question())
                 .await
                 .is_none(),
             "backend error"

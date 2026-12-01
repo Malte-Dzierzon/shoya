@@ -6,7 +6,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::model::TargetLanguage;
+use crate::model::{SourceLanguage, TargetLanguage};
 use crate::workspace::Workspace;
 use crate::workspace::translation::read_translated;
 
@@ -61,9 +61,76 @@ pub async fn last_translated_sentences(ws: &Workspace, chapter: u32, n: usize) -
     tail
 }
 
+/// Read-only source neighbourhood around one chunk: the previous chunk's tail
+/// sentences (pronoun/flow anchor) plus the next chunk's head sentence
+/// (direction cue). Neither is ever translated — both only disambiguate the
+/// chunk under `<<SOURCE_JP>>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceWindow {
+    pub prev_tail: String,
+    pub next_head: String,
+}
+
+impl SourceWindow {
+    pub fn new(prev_tail: String, next_head: String) -> Self {
+        Self { prev_tail, next_head }
+    }
+
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prev_tail.is_empty() && self.next_head.is_empty()
+    }
+}
+
+/// Build the [`SourceWindow`] from the neighbouring chunk texts: up to four
+/// trailing sentences of `prev_text`, one leading sentence of `next_text`.
+pub fn source_window(prev_text: Option<&str>, next_text: Option<&str>) -> SourceWindow {
+    let prev_tail = prev_text
+        .map(|t| {
+            let sentences = split_sentences(t);
+            let start = sentences.len().saturating_sub(4);
+            sentences[start..].join("\n")
+        })
+        .unwrap_or_default();
+    let next_head = next_text
+        .map(|t| split_sentences(t).into_iter().next().unwrap_or_default())
+        .unwrap_or_default();
+    SourceWindow {
+        prev_tail,
+        next_head,
+    }
+}
+
 /// Char count of the tail, counting one separator per sentence (the joining newline).
 fn joined_chars(tail: &[String]) -> usize {
     tail.iter().map(|s| s.chars().count() + 1).sum()
+}
+
+/// Synchronous tail of `last_translated_sentences` over one already-read file:
+/// the last `n` sentences of `raw`, markers stripped, bounded like the async
+/// original (at most `n` sentences AND `MAX_CONTINUITY_CHARS` total).
+pub fn last_translated_sentences_from_text(raw: &str, n: usize) -> Vec<String> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let cleaned = HONYA_MARKER.replace_all(raw, " ");
+    let sentences = split_sentences(&cleaned);
+    let start = sentences.len().saturating_sub(n);
+    let mut tail = sentences[start..].to_vec();
+    while tail.len() > 1 && joined_chars(&tail) > MAX_CONTINUITY_CHARS {
+        tail.remove(0);
+    }
+    if let Some(last) = tail.last_mut() {
+        let count = last.chars().count();
+        if count > MAX_CONTINUITY_CHARS {
+            *last = last.chars().skip(count - MAX_CONTINUITY_CHARS).collect();
+        }
+    }
+    tail
 }
 
 /// Split text into trimmed non-empty sentences on terminal punctuation and line breaks.
@@ -117,6 +184,7 @@ pub fn build_translator_user_msg(
         TargetLanguage::Thai,
         previous_translation,
         current_pov,
+        &SourceWindow::empty(),
         raw_chunk,
         retry_feedback,
         attempt,
@@ -127,6 +195,7 @@ pub fn build_translator_user_msg_for_language(
     target: TargetLanguage,
     previous: &[String],
     current_pov: Option<&str>,
+    window: &SourceWindow,
     raw_chunk: &str,
     retry_feedback: Option<&str>,
     attempt: u32,
@@ -135,13 +204,15 @@ pub fn build_translator_user_msg_for_language(
         TargetLanguage::Thai => build_translator_user_msg_thai(
             previous,
             current_pov,
+            window,
             raw_chunk,
             retry_feedback,
             attempt,
         ),
-        TargetLanguage::English => build_translator_user_msg_english(
+        TargetLanguage::English | TargetLanguage::German => build_translator_user_msg_english(
             previous,
             current_pov,
+            window,
             raw_chunk,
             retry_feedback,
             attempt,
@@ -149,9 +220,43 @@ pub fn build_translator_user_msg_for_language(
     }
 }
 
+/// Source-aware Translator user message: the target-language builder plus a
+/// source note for non-Japanese sources (see `orchestrator_system_for_source`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_translator_user_msg_for_source(
+    target: TargetLanguage,
+    source: SourceLanguage,
+    previous: &[String],
+    current_pov: Option<&str>,
+    window: &SourceWindow,
+    raw_chunk: &str,
+    retry_feedback: Option<&str>,
+    attempt: u32,
+) -> String {
+    let mut s = build_translator_user_msg_for_language(
+        target,
+        previous,
+        current_pov,
+        window,
+        raw_chunk,
+        retry_feedback,
+        attempt,
+    );
+    if !source.is_japanese() {
+        s.push_str(&format!(
+            "\nSOURCE LANGUAGE NOTE: the raw passage under <<SOURCE_JP>> is {label}, not Japanese. \
+             Ignore Japanese-specific checklist items (furigana, honorifics, kana); \
+             judge against the actual {label} source.",
+            label = source.label()
+        ));
+    }
+    s
+}
+
 fn build_translator_user_msg_thai(
     previous_translation: &[String],
     current_pov: Option<&str>,
+    window: &SourceWindow,
     raw_chunk: &str,
     retry_feedback: Option<&str>,
     attempt: u32,
@@ -180,7 +285,7 @@ fn build_translator_user_msg_thai(
 
     s.push_str(
         "<<TASK: แปลเฉพาะ SOURCE_JP เป็น Markdown ไทยฉบับสุดท้ายตาม system prompt>>\n\
-         - CONTINUITY / REFERENCE / REVIEWER_FEEDBACK เป็นบริบท — ห้ามคัดลอกลง translated_text\n\
+         - CONTINUITY / SOURCE_WINDOW / REFERENCE / REVIEWER_FEEDBACK เป็นบริบท — ห้ามคัดลอกลง translated_text\n\
          - ถ้ามี REVIEWER_FEEDBACK ให้ถือเป็นเงื่อนไขผ่าน/ตกของรอบนี้: แก้ทุกข้อที่ถูกตีกลับจริง ห้ามย้อนรูปที่เพิ่งถูกบอกว่าผิด\n\
          - ก่อนตอบ เทียบ SOURCE_JP กับ translated_text ครบทุกบรรทัด; บันทึกผู้เล่าท้ายชังก์ใน `pov`\n\
          <<END_TASK>>\n\n",
@@ -199,6 +304,8 @@ fn build_translator_user_msg_thai(
         ));
     }
 
+    s.push_str(&render_source_window_thai(window));
+
     s.push_str("<<SOURCE_JP>>\n");
     s.push_str(raw_chunk);
     if !raw_chunk.ends_with('\n') {
@@ -208,9 +315,31 @@ fn build_translator_user_msg_thai(
     s
 }
 
+fn render_source_window_thai(window: &SourceWindow) -> String {
+    if window.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "<<SOURCE_WINDOW: บริบทต้นฉบับรอบชังก์นี้ — อ่านเพื่อแก้สรรพนาม/ทิศเรื่องเท่านั้น ห้ามแปลหรือคัดลอก>>\n",
+    );
+    if !window.prev_tail.is_empty() {
+        s.push_str("PREV_TAIL (ท้ายชังก์ก่อน — ห้ามแปลซ้ำ):\n");
+        s.push_str(window.prev_tail.trim());
+        s.push('\n');
+    }
+    if !window.next_head.is_empty() {
+        s.push_str("NEXT_HEAD (ต้นชังก์ถัดไป — ห้ามแปลล่วงหน้า):\n");
+        s.push_str(window.next_head.trim());
+        s.push('\n');
+    }
+    s.push_str("<<END_SOURCE_WINDOW>>\n\n");
+    s
+}
+
 fn build_translator_user_msg_english(
     previous: &[String],
     current_pov: Option<&str>,
+    window: &SourceWindow,
     raw_chunk: &str,
     retry_feedback: Option<&str>,
     attempt: u32,
@@ -234,7 +363,7 @@ fn build_translator_user_msg_english(
     }
     s.push_str(
         "<<TASK: translate only SOURCE_JP into final English Markdown per the system prompt>>\n\
-         - Use REFERENCE, CONTINUITY, CURRENT_POV, and REVIEWER_FEEDBACK as constraints, never as text to copy.\n\
+         - Use REFERENCE, CONTINUITY, SOURCE_WINDOW, CURRENT_POV, and REVIEWER_FEEDBACK as constraints, never as text to copy.\n\
          - Before responding, compare SOURCE_JP and translated_text line by line; save the narrator at chunk end in `pov`.\n\
          <<END_TASK>>\n\n",
     );
@@ -246,12 +375,34 @@ fn build_translator_user_msg_english(
              <<END_REVIEWER_FEEDBACK>>\n\n"
         ));
     }
+    s.push_str(&render_source_window_english(window));
     s.push_str("<<SOURCE_JP>>\n");
     s.push_str(raw_chunk);
     if !raw_chunk.ends_with('\n') {
         s.push('\n');
     }
     s.push_str("<<END_SOURCE_JP>>");
+    s
+}
+
+fn render_source_window_english(window: &SourceWindow) -> String {
+    if window.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "<<SOURCE_WINDOW: read-only source neighbourhood — resolve pronouns and direction from it, translate ONLY <<SOURCE_JP>>, never this block>>\n",
+    );
+    if !window.prev_tail.is_empty() {
+        s.push_str("PREV_TAIL (previous chunk tail — do not re-translate):\n");
+        s.push_str(window.prev_tail.trim());
+        s.push('\n');
+    }
+    if !window.next_head.is_empty() {
+        s.push_str("NEXT_HEAD (next chunk head — do not translate ahead):\n");
+        s.push_str(window.next_head.trim());
+        s.push('\n');
+    }
+    s.push_str("<<END_SOURCE_WINDOW>>\n\n");
     s
 }
 
@@ -291,6 +442,7 @@ mod tests {
             TargetLanguage::English,
             &["She glanced away.".to_string()],
             Some("Keita / first-person"),
+            &SourceWindow::empty(),
             "俺は笑った。",
             Some("Make the dialogue less literal."),
             2,
@@ -328,5 +480,30 @@ mod tests {
 
         assert_eq!(tail, ["บรรทัดเก่าสุด", "บรรทัดก่อนหน้า", "บรรทัดล่าสุด"]);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn source_window_takes_tail_and_head() {
+        let w = source_window(
+            Some("一文。二文。三文。四文。五文。"),
+            Some("次の一文。後文。二文目。"),
+        );
+        assert!(w.prev_tail.contains("二文"));
+        assert!(!w.prev_tail.contains("一文"));
+        assert_eq!(w.next_head, "次の一文。");
+        assert!(!w.is_empty());
+        assert!(source_window(None, None).is_empty());
+        let msg = build_translator_user_msg_for_language(
+            TargetLanguage::Thai,
+            &[],
+            None,
+            &w,
+            "三文。",
+            None,
+            1,
+        );
+        assert!(msg.contains("<<SOURCE_WINDOW"), "window block missing");
+        assert!(msg.contains("PREV_TAIL") && msg.contains("NEXT_HEAD"));
+        assert!(msg.contains("<<SOURCE_JP>>\n三文。"));
     }
 }

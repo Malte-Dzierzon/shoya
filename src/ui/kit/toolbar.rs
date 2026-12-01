@@ -175,10 +175,7 @@ impl<'a> RowActions<'a> {
         if items.is_empty() {
             return 0;
         }
-        items
-            .iter()
-            .map(|a| control_width(a, narrow))
-            .sum::<u16>()
+        items.iter().map(|a| control_width(a, narrow)).sum::<u16>()
             + self.gap * (items.len() as u16 - 1)
     }
 
@@ -345,7 +342,10 @@ mod tests {
         let (lines, zones) = draw_test(24, 1, |ui, area| {
             Toolbar::new(&acts).render(ui, area);
         });
-        assert!(!lines[0].contains("import"), "labels should have gone first");
+        assert!(
+            !lines[0].contains("import"),
+            "labels should have gone first"
+        );
         for id in [0u16, 1, 2] {
             assert!(
                 zones.contains(ZoneId::action(id)),
@@ -430,13 +430,7 @@ mod tests {
     fn nothing_is_drawn_into_a_zero_row() {
         let acts = acts();
         let (_, zones) = draw_test(40, 1, |ui, area| {
-            let out = Toolbar::new(&acts).render(
-                ui,
-                Rect {
-                    width: 0,
-                    ..area
-                },
-            );
+            let out = Toolbar::new(&acts).render(ui, Rect { width: 0, ..area });
             assert_eq!(out.drawn, 0);
         });
         assert!(zones.is_empty());

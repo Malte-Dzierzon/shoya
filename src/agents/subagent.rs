@@ -113,7 +113,9 @@ impl SubagentRole {
             Self::Explore => false,
             Self::Editor => EDIT.contains(&tool),
             Self::Lexicon => LEXICON.contains(&tool),
-            Self::General => EDIT.contains(&tool) || LEXICON.contains(&tool) || SPAWN.contains(&tool),
+            Self::General => {
+                EDIT.contains(&tool) || LEXICON.contains(&tool) || SPAWN.contains(&tool)
+            }
         }
     }
 
@@ -136,17 +138,25 @@ impl SubagentRole {
     pub fn system_prompt(self, target: TargetLanguage) -> String {
         let base = match target {
             TargetLanguage::Thai => SUBAGENT_SYSTEM_THAI,
-            TargetLanguage::English => SUBAGENT_SYSTEM_ENGLISH,
+            TargetLanguage::English | TargetLanguage::German => SUBAGENT_SYSTEM_ENGLISH,
         };
         format!("{base}\n\n{}", self.charge())
     }
 
     fn charge(self) -> &'static str {
         match self {
-            Self::Explore => "Your role is `explore`: gather evidence and report it. You have no editing tools at all — not for chapters and not for reference data — so do not plan an edit, do not promise one, and do not ask for one. Read widely, quote what you find with chapter and line, and end with findings the parent can act on.",
-            Self::Editor => "Your role is `editor`: change chapter prose and nothing else. You cannot touch characters, glossary, style or recaps, so when an edit implies a reference-data change, make the prose edit and name the metadata change in your report for the parent to apply.",
-            Self::Lexicon => "Your role is `lexicon`: maintain characters, glossary, style notes, recaps and summaries. You cannot edit chapter text, so when the reference data you fix implies a prose change, record the reference change and name the affected chapters in your report.",
-            Self::General => "Your role is `general`: you hold the full tool set, including delegation. Spawn sub-agents only for large independent disjoint scopes; nesting is app-bounded.",
+            Self::Explore => {
+                "Your role is `explore`: gather evidence and report it. You have no editing tools at all — not for chapters and not for reference data — so do not plan an edit, do not promise one, and do not ask for one. Read widely, quote what you find with chapter and line, and end with findings the parent can act on."
+            }
+            Self::Editor => {
+                "Your role is `editor`: change chapter prose and nothing else. You cannot touch characters, glossary, style or recaps, so when an edit implies a reference-data change, make the prose edit and name the metadata change in your report for the parent to apply."
+            }
+            Self::Lexicon => {
+                "Your role is `lexicon`: maintain characters, glossary, style notes, recaps and summaries. You cannot edit chapter text, so when the reference data you fix implies a prose change, record the reference change and name the affected chapters in your report."
+            }
+            Self::General => {
+                "Your role is `general`: you hold the full tool set, including delegation. Spawn sub-agents only for large independent disjoint scopes; nesting is app-bounded."
+            }
         }
     }
 }
@@ -282,7 +292,9 @@ impl SubagentRegistry {
     }
 
     pub fn finish(&self, id: &str, status: RefineSubagentStatus, result: String) {
-        let Ok(mut reg) = self.inner.lock() else { return };
+        let Ok(mut reg) = self.inner.lock() else {
+            return;
+        };
         let Some(slot) = reg.slots.get_mut(id) else {
             return;
         };
@@ -372,7 +384,6 @@ impl SubagentRegistry {
         }
         slot.inbox.send(msg).is_ok()
     }
-
 }
 
 impl Registry {
@@ -381,9 +392,7 @@ impl Registry {
             let oldest = self
                 .slots
                 .iter()
-                .filter(|(id, s)| {
-                    s.status != RefineSubagentStatus::Running && id.as_str() != keep
-                })
+                .filter(|(id, s)| s.status != RefineSubagentStatus::Running && id.as_str() != keep)
                 .min_by_key(|(_, s)| s.seq)
                 .map(|(id, _)| id.clone());
             match oldest {
@@ -443,7 +452,12 @@ mod tests {
     fn every_advertised_tool_is_one_the_role_allows() {
         for r in SubagentRole::ALL {
             for t in r.tools() {
-                assert!(r.allows(&t.function.name), "{} advertised {}", r.label(), t.function.name);
+                assert!(
+                    r.allows(&t.function.name),
+                    "{} advertised {}",
+                    r.label(),
+                    t.function.name
+                );
             }
         }
     }
@@ -460,7 +474,11 @@ mod tests {
         for r in SubagentRole::ALL {
             let p = r.system_prompt(TargetLanguage::Thai);
             assert!(p.contains("sub-agent"));
-            assert!(p.contains(r.label()), "{} prompt omits its own role", r.label());
+            assert!(
+                p.contains(r.label()),
+                "{} prompt omits its own role",
+                r.label()
+            );
         }
     }
 }

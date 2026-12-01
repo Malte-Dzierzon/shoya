@@ -16,13 +16,13 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use chrono::{DateTime, Utc};
 
-use crate::model::{ChapterRun, ReaderAnnotation};
+use crate::model::{ChapterRun, ReaderAnnotation, SourceLanguage};
 use crate::theme::{self, Theme};
 use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::workspace::Workspace;
 
-use super::action_table::{self, Act};
 use super::Action;
+use super::action_table::{self, Act};
 use super::overlay::Overlay;
 
 /// Action ids for this screen's table. Stable within the screen: they are also
@@ -92,6 +92,8 @@ pub struct ReaderScreen {
     layout_mode: u8,
     pub(crate) ja: String,
     pub(crate) translated_text: String,
+    /// Detected language of the raw pane (PROJECT.md, Auto when unknown).
+    source: SourceLanguage,
     annotations: Vec<ReaderAnnotation>,
     show_annotations: bool,
     pub(crate) chapter: u32,
@@ -111,6 +113,9 @@ pub struct ReaderScreen {
     search: Option<ReaderSearch>,
     /// `[REVIEW NEEDED]` banner line anchors (0-based) in the translation pane, for `r`.
     review_lines: Vec<u16>,
+    /// Reviewer reasons for flagged chunks (sidecar; the chapter file banner
+    /// carries none), keyed by 0-based chunk index.
+    review_reasons: std::collections::HashMap<u32, String>,
     /// Bookmark line anchors (1-based) for the current chapter, for the status badge.
     bookmark_lines: Vec<u32>,
     /// Soft / hard chunk budgets used to align a translation chunk to its JA source (`s`).
@@ -152,6 +157,7 @@ impl ReaderScreen {
             layout_mode: MODE_SPLIT,
             ja: String::new(),
             translated_text: String::new(),
+            source: SourceLanguage::Auto,
             annotations: Vec::new(),
             show_annotations: true,
             chapter: 0,
@@ -162,6 +168,7 @@ impl ReaderScreen {
             highlight: true,
             search: None,
             review_lines: Vec::new(),
+            review_reasons: std::collections::HashMap::new(),
             bookmark_lines: Vec::new(),
             chunk_cfg: (DEFAULT_CHUNK_TARGET, DEFAULT_CHUNK_HARD_CAP),
             ja_area: Rect::default(),
@@ -187,13 +194,15 @@ impl ReaderScreen {
     /// Reload only if the Reader is already showing `chapter`.
     pub fn reload_if_showing(&mut self, ws: &Workspace, chapter: u32) {
         if self.chapter == chapter {
-            self.load(ws, chapter);
+            let source = self.source;
+            self.load(ws, chapter, source);
         }
     }
 
-    /// Load raw/ (JA) + translated/ (translation) for a chapter.
-    pub fn load(&mut self, ws: &Workspace, chapter: u32) {
+    /// Load raw/ (source) + translated/ (translation) for a chapter.
+    pub fn load(&mut self, ws: &Workspace, chapter: u32, source: SourceLanguage) {
         self.chapter = chapter;
+        self.source = source;
         self.scroll = 0;
         self.translation_scroll = 0;
         self.diff_mode = false;
@@ -207,10 +216,29 @@ impl ReaderScreen {
         self.search = None;
         self.content_rev = self.content_rev.wrapping_add(1);
         self.reload_annotations(ws);
+        self.reload_review_reasons(ws);
         self.reload_highlight_terms(ws);
         self.reload_bookmarks(ws);
         self.recompute_review_lines();
         self.load_compare(ws);
+    }
+
+    /// Sidecar reviewer reasons for this chapter (see
+    /// `translation::write_review_reason`); the file banner carries none.
+    fn reload_review_reasons(&mut self, ws: &Workspace) {
+        self.review_reasons.clear();
+        for (idx, reason) in
+            crate::workspace::translation::review_needed_details_in(&self.translated_text)
+        {
+            let reason = if reason.is_empty() {
+                crate::workspace::translation::read_review_reason(ws, self.chapter, idx)
+            } else {
+                reason
+            };
+            if !reason.is_empty() {
+                self.review_reasons.insert(idx, reason);
+            }
+        }
     }
 
     /// Load the project glossary + characters and keep only the source/target forms that
@@ -401,11 +429,7 @@ impl ReaderScreen {
     /// move together; when decoupled, only the pane under the pointer scrolls — so
     /// you can read JA and translation at independent positions with the wheel. A click on
     /// a status-bar cell fires its key binding (sync/wrap/mode/…).
-    pub fn handle_mouse(
-        &mut self,
-        m: MouseInput,
-        zone: Option<crate::ui::kit::ZoneId>,
-    ) -> Action {
+    pub fn handle_mouse(&mut self, m: MouseInput, zone: Option<crate::ui::kit::ZoneId>) -> Action {
         match m.gesture {
             MouseGesture::ScrollUp => self.scroll_targeted(m.col, -3),
             MouseGesture::ScrollDown => self.scroll_targeted(m.col, 3),
@@ -442,6 +466,10 @@ impl ReaderScreen {
         }
     }
 
+    fn source_header(&self) -> String {
+        self.source.raw_label()
+    }
+
     pub fn render(&mut self, ui: &mut crate::ui::kit::Ui, area: Rect, acts: &[Act]) {
         if self.diff_mode {
             if self.compare.is_some() {
@@ -468,7 +496,7 @@ impl ReaderScreen {
                     f,
                     body,
                     theme,
-                    "Japanese (raw)",
+                    &self.source_header(),
                     &self.ja,
                     theme.ja_text,
                     self.scroll,
@@ -502,7 +530,7 @@ impl ReaderScreen {
                     f,
                     cols[0],
                     theme,
-                    "Japanese (raw)",
+                    &self.source_header(),
                     &self.ja,
                     theme.ja_text,
                     self.scroll,
@@ -788,7 +816,8 @@ impl ReaderScreen {
             crate::workspace::translation::chunk_prose_in(&self.translated_text, chunk)
                 .unwrap_or_default();
         let review =
-            crate::workspace::translation::chunk_review_reason_in(&self.translated_text, chunk);
+            crate::workspace::translation::chunk_review_reason_in(&self.translated_text, chunk)
+                .or_else(|| self.review_reasons.get(&chunk).cloned());
         Action::show_overlay(Overlay::reader_inspect(
             self.chapter,
             chunk,
@@ -981,7 +1010,8 @@ impl ReaderScreen {
         );
         let exit_zone = self.render_compare_summary(f, rows[1], theme, cmp);
         // The one control the diff view offers, registered like any other.
-        ui.zones.push(exit_zone, crate::ui::kit::ZoneId::action(A_DIFF));
+        ui.zones
+            .push(exit_zone, crate::ui::kit::ZoneId::action(A_DIFF));
     }
 
     /// One pane of the diff: plain prose lines (no Markdown styling, so changed
@@ -1149,12 +1179,25 @@ impl ReaderScreen {
                     &crate::ui::text::thai_display_safe(&search.query),
                     16
                 ),
-                if search.hits.is_empty() { 0 } else { search.sel + 1 },
+                if search.hits.is_empty() {
+                    0
+                } else {
+                    search.sel + 1
+                },
                 search.hits.len()
             );
-            let chip = Chip::new(crate::ui::kit::ZoneId::action(A_SEARCH_NEXT), label, true).plain();
+            let chip =
+                Chip::new(crate::ui::kit::ZoneId::action(A_SEARCH_NEXT), label, true).plain();
             let w = chip.width().min(right.saturating_sub(x));
-            chip.render(ui, Rect { x, width: w, height: 1, ..area });
+            chip.render(
+                ui,
+                Rect {
+                    x,
+                    width: w,
+                    height: 1,
+                    ..area
+                },
+            );
             x += w + 1;
         }
 
@@ -1163,7 +1206,12 @@ impl ReaderScreen {
             let text = format!(" ★ {} ", self.bookmark_lines.len());
             let w = (crate::ui::text::col_width(&text) as u16).min(right - x);
             ui.text(
-                Rect { x, width: w, height: 1, ..area },
+                Rect {
+                    x,
+                    width: w,
+                    height: 1,
+                    ..area
+                },
                 text,
                 Style::default().fg(ui.theme.status_warn).bg(ui.theme.bg),
             );
@@ -1216,7 +1264,9 @@ impl ReaderScreen {
         vec![
             Act::toolbar(A_SYNC, "sync", Accel::key('z')).toggle(self.sync),
             Act::toolbar(A_WRAP, "wrap", Accel::key('w')).toggle(self.wrap),
-            Act::toolbar(A_MODE, "mode", Accel::key('o')).cycle().value(mode),
+            Act::toolbar(A_MODE, "mode", Accel::key('o'))
+                .cycle()
+                .value(mode),
             Act::toolbar(A_HILITE, "hl", Accel::key('G')).toggle(self.highlight),
             Act::toolbar(A_NOTES, "notes", Accel::key('N'))
                 .toggle(self.show_annotations)
@@ -1833,9 +1883,8 @@ mod tests {
 
         let mut r = screen_with("raw ja", "translated text");
         let acts = r.actions();
-        let (_, zones) = crate::ui::kit::ctx::draw_test(140, 24, |ui, area| {
-            r.render(ui, area, &acts)
-        });
+        let (_, zones) =
+            crate::ui::kit::ctx::draw_test(140, 24, |ui, area| r.render(ui, area, &acts));
 
         for act in r.actions() {
             if act.placement != action_table::Placement::Toolbar {
@@ -1881,11 +1930,23 @@ mod tests {
         let mut r = screen_with("raw ja", "translated text");
         r.chapter = 4;
         assert!(matches!(
-            press(&mut r, KeyEvent::new(KeyCode::Char(']'), ratatui::crossterm::event::KeyModifiers::NONE)),
+            press(
+                &mut r,
+                KeyEvent::new(
+                    KeyCode::Char(']'),
+                    ratatui::crossterm::event::KeyModifiers::NONE
+                )
+            ),
             Action::ReaderStepChapter { forward: true }
         ));
         assert!(matches!(
-            press(&mut r, KeyEvent::new(KeyCode::Char('['), ratatui::crossterm::event::KeyModifiers::NONE)),
+            press(
+                &mut r,
+                KeyEvent::new(
+                    KeyCode::Char('['),
+                    ratatui::crossterm::event::KeyModifiers::NONE
+                )
+            ),
             Action::ReaderStepChapter { forward: false }
         ));
 

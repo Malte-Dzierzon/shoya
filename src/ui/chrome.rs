@@ -109,7 +109,7 @@ impl Crumb {
 fn tally_look(slot: TallySlot, theme: &Theme) -> (glyphs::Glyph, ratatui::style::Color) {
     match slot {
         TallySlot::Done => (glyphs::MOON_FULL, theme.status_done),
-        TallySlot::Working => (glyphs::MOON_FIRST_QUARTER, theme.status_working),
+        TallySlot::Working => (glyphs::TALLY_WORKING, theme.status_working),
         TallySlot::Pending => (glyphs::MOON_NEW, theme.status_pending),
         TallySlot::Failed => (glyphs::CROSS, theme.status_failed),
     }
@@ -128,15 +128,19 @@ pub fn render_header(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let row = Rect {
-        height: 1,
-        ..area
-    };
+    let row = Rect { height: 1, ..area };
     ui.fill(row, Style::default().bg(ui.theme.bg));
 
     let right_cols = render_header_right(ui, row, tally, remote);
     let budget = row.width.saturating_sub(right_cols + 1);
-    render_crumbs(ui, Rect { width: budget, ..row }, crumbs);
+    render_crumbs(
+        ui,
+        Rect {
+            width: budget,
+            ..row
+        },
+        crumbs,
+    );
 }
 
 /// Draw the breadcrumb segments left to right, registering each. Segments are
@@ -318,9 +322,9 @@ fn digits(n: u32) -> u16 {
     if n == 0 { 1 } else { n.ilog10() as u16 + 1 }
 }
 
-/// Render the tab bar. When a run is live, the Translate tab's mark becomes the
-/// spinner of whichever agent is working, so the bar reports the run without
-/// needing a separate indicator.
+/// Render the tab bar. No marks: the English labels carry the tabs on their
+/// own. (When a run is live the Translate tab used to show the working
+/// agent's spinner; that indicator now lives only in the run panel.)
 pub fn render_tabbar(
     ui: &mut Ui,
     area: Rect,
@@ -328,24 +332,14 @@ pub fn render_tabbar(
     run_active: bool,
     active_agent: AgentRole,
 ) {
-    let translate_mark = if run_active {
-        let set = match active_agent {
-            AgentRole::Orchestrator => &glyphs::SPINNER_ORCHESTRATOR,
-            AgentRole::Translator => &glyphs::SPINNER_TRANSLATOR,
-            AgentRole::Reviewer => &glyphs::SPINNER_REVIEWER,
-        };
-        glyphs::frame_of(set, ui.frame_count).as_str().to_string()
-    } else {
-        "訳".to_string()
-    };
-
+    let _ = (run_active, active_agent);
     let segments = [
-        Segment::new("Shelf").mark("書"),
-        Segment::new("Project").mark("棚"),
-        Segment::new("Translate").mark(translate_mark),
-        Segment::new("Reader").mark("読"),
-        Segment::new("Lexicon").mark("辞"),
-        Segment::new("Refine").mark("推"),
+        Segment::new("Shelf"),
+        Segment::new("Project"),
+        Segment::new("Translate"),
+        Segment::new("Reader"),
+        Segment::new("Lexicon"),
+        Segment::new("Refine"),
     ];
     let active_index = TAB_SCREENS.iter().position(|&s| s == active).unwrap_or(0);
     SegmentedControl::new(&segments, active_index)
@@ -364,10 +358,7 @@ pub fn render_toast(ui: &mut Ui, area: Rect, level: LogLevel, msg: &str, closabl
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let row = Rect {
-        height: 1,
-        ..area
-    };
+    let row = Rect { height: 1, ..area };
     let (glyph, color) = match level {
         LogLevel::Trace => (glyphs::DOT, ui.theme.ink_faint),
         LogLevel::Info => (glyphs::CHECK, ui.theme.status_done),
@@ -393,7 +384,10 @@ pub fn render_toast(ui: &mut Ui, area: Rect, level: LogLevel, msg: &str, closabl
             Span::styled(" ", Style::default().bg(bg)),
             Span::styled(
                 glyph.as_str().to_string(),
-                Style::default().fg(color).bg(bg).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(color)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" ", Style::default().bg(bg)),
             Span::styled(body, Style::default().fg(ui.theme.ink_soft).bg(bg)),
@@ -474,11 +468,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn paint(
-        w: u16,
-        h: u16,
-        draw: impl FnOnce(&mut Ui, Rect),
-    ) -> (Vec<String>, Zones) {
+    fn paint(w: u16, h: u16, draw: impl FnOnce(&mut Ui, Rect)) -> (Vec<String>, Zones) {
         let theme = ThemeId::Washi.build();
         let mut zones = Zones::new();
         let focus = Focus::new();
@@ -587,6 +577,24 @@ mod tests {
     }
 
     #[test]
+    fn top_right_tally_uses_single_cell_ascii_for_working() {
+        let cs = crumbs();
+        let (lines, _) = paint(120, 1, |ui, area| {
+            render_header(ui, area, &cs, &tally(), (RemoteState::Disconnected, 0));
+        });
+        assert!(
+            lines[0].contains("~1"),
+            "working slot must be single-cell ASCII: {:?}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains('◐'),
+            "ambiguous-width moon must not reach the header: {:?}",
+            lines[0]
+        );
+    }
+
+    #[test]
     fn every_tally_badge_is_clickable_and_decodes_to_its_slot() {
         let cs = crumbs();
         let (_, zones) = paint(120, 1, |ui, area| {
@@ -633,7 +641,13 @@ mod tests {
     #[test]
     fn the_quit_prompt_has_no_close_button() {
         let (_, zones) = paint(60, 1, |ui, area| {
-            render_toast(ui, area, LogLevel::Warn, "press Ctrl-C again to quit", false);
+            render_toast(
+                ui,
+                area,
+                LogLevel::Warn,
+                "press Ctrl-C again to quit",
+                false,
+            );
         });
         assert!(!zones.contains(ZoneId::bare(ZoneKind::ToastClose)));
     }

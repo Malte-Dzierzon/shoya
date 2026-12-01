@@ -149,7 +149,7 @@ fn is_structural_break(unit: &str) -> bool {
 }
 
 /// True when the whole unit is a single Markdown image and nothing else (the cleanse
-/// emits illustration lines as `![ภาพประกอบ](…)`).
+/// emits illustration lines as `![Illustration](…)`).
 fn is_standalone_image(unit: &str) -> bool {
     IMAGE_ONLY_LINE.is_match(unit.trim())
 }
@@ -701,11 +701,11 @@ mod tests {
     /// prose-less chunk of its own.
     #[test]
     fn standalone_image_starts_a_new_chunk() {
-        let md = "前の場面。\n\n![ภาพประกอบ](../../images/i-021.jpg)\n\n次の場面。";
+        let md = "前の場面。\n\n![Illustration](../../images/i-021.jpg)\n\n次の場面。";
         let chunks = chunk_chapter(md, 1000, 2000);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].text, "前の場面。");
-        assert!(chunks[1].text.starts_with("![ภาพประกอบ]"));
+        assert!(chunks[1].text.starts_with("![Illustration]"));
         assert!(chunks[1].text.contains("次の場面。"));
         assert!(is_standalone_image("![x](a.jpg)"));
         assert!(!is_standalone_image("text ![x](a.jpg) more"));

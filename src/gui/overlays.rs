@@ -7,10 +7,10 @@
 use egui::{Align, Color32, Context, Layout, RichText, ScrollArea, TextEdit, Ui, Window};
 
 use crate::app::overlay::{
-    Dialog, ExportState, ImageSourceState, ImportState, JumpKind, Overlay, PaletteState, QaState,
-    ReaderEditState, ReaderInspectState, ReaderJumpState, ReaderNoteState, ReaderSearchState,
-    ImportStep, SETTINGS_KEY_FIELD, SynPhase, SynopsisEditState, SynopsisState, TitleEditState, WelcomeState,
-    prettify_stem,
+    Dialog, ExportState, ImageSourceState, ImportState, ImportStep, JumpKind, Overlay,
+    PaletteState, QaState, ReaderEditState, ReaderInspectState, ReaderJumpState, ReaderNoteState,
+    ReaderSearchState, SETTINGS_KEY_FIELD, SynPhase, SynopsisEditState, SynopsisState,
+    TitleEditState, WelcomeState, prettify_stem,
 };
 use crate::app::qa::QaKind;
 use crate::app::{Action, App};
@@ -129,8 +129,10 @@ fn welcome(
         .show(ctx, |ui| {
             ui.set_min_width(440.0);
             ui.label(
-                RichText::new("AI-assisted Japanese → Thai / English light-novel translation")
-                    .color(pal.ink_soft),
+                RichText::new(
+                    "AI-assisted Japanese → Thai / English / German light-novel translation",
+                )
+                .color(pal.ink_soft),
             );
             ui.add_space(12.0);
 
@@ -152,7 +154,10 @@ fn welcome(
                 "Create sample project"
             };
             if ui
-                .add_sized([ui.available_width(), 36.0], egui::Button::new(sample_label))
+                .add_sized(
+                    [ui.available_width(), 36.0],
+                    egui::Button::new(sample_label),
+                )
                 .clicked()
             {
                 actions.push(Action::CreateSample);
@@ -290,7 +295,11 @@ fn log_panel(
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     if log.is_empty() {
-                        ui.label(RichText::new("Log is empty.").color(pal.ink_faint).italics());
+                        ui.label(
+                            RichText::new("Log is empty.")
+                                .color(pal.ink_faint)
+                                .italics(),
+                        );
                     }
                     let tail = log.len().saturating_sub(400);
                     for (level, msg) in &log[tail..] {
@@ -326,56 +335,56 @@ fn help_panel(ctx: &Context, pal: &GuiPalette, frame: egui::Frame, actions: &mut
                 actions.push(Action::CloseOverlay);
             }
             ui.separator();
-            ScrollArea::vertical().id_salt("help_scroll").show(ui, |ui| {
-                // Generated from the binding table, like the TUI's. The seven
-                // hardcoded paragraphs this replaces listed five keys and were
-                // already wrong about what the window does.
-                for row in crate::app::overlay::help_rows() {
-                    match row {
-                        HelpRow::Section(title) => {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(title).color(pal.accent).strong());
-                            ui.add_space(2.0);
+            ScrollArea::vertical()
+                .id_salt("help_scroll")
+                .show(ui, |ui| {
+                    // Generated from the binding table, like the TUI's. The seven
+                    // hardcoded paragraphs this replaces listed five keys and were
+                    // already wrong about what the window does.
+                    for row in crate::app::overlay::help_rows() {
+                        match row {
+                            HelpRow::Section(title) => {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(title).color(pal.accent).strong());
+                                ui.add_space(2.0);
+                            }
+                            HelpRow::Binding(keys, what) => {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [110.0, 16.0],
+                                        egui::Label::new(
+                                            RichText::new(keys).color(pal.ink).monospace().small(),
+                                        ),
+                                    );
+                                    ui.label(RichText::new(what).color(pal.ink_soft).small());
+                                });
+                            }
+                            HelpRow::Blank => ui.add_space(4.0),
                         }
-                        HelpRow::Binding(keys, what) => {
-                            ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [110.0, 16.0],
-                                    egui::Label::new(
-                                        RichText::new(keys).color(pal.ink).monospace().small(),
-                                    ),
-                                );
-                                ui.label(RichText::new(what).color(pal.ink_soft).small());
-                            });
-                        }
-                        HelpRow::Blank => ui.add_space(4.0),
                     }
-                }
-            });
+                });
         });
 }
 
 fn about_panel(ctx: &Context, pal: &GuiPalette, frame: egui::Frame, actions: &mut Vec<Action>) {
-    modal_window("About honya")
-        .frame(frame)
-        .show(ctx, |ui| {
-            ui.label(
-                RichText::new(format!("honya 本屋  {}", crate::update::version_string()))
-                    .color(pal.ink)
-                    .strong()
-                    .size(18.0),
-            );
-            ui.label(
-                RichText::new("Japanese → Thai / English light-novel translation")
-                    .color(pal.ink_soft),
-            );
-            ui.add_space(8.0);
-            ui.hyperlink_to("honya.altqx.com", "https://honya.altqx.com");
-            ui.add_space(12.0);
-            if ui.button("Close").clicked() {
-                actions.push(Action::CloseOverlay);
-            }
-        });
+    modal_window("About honya").frame(frame).show(ctx, |ui| {
+        ui.label(
+            RichText::new(format!("honya 本屋  {}", crate::update::version_string()))
+                .color(pal.ink)
+                .strong()
+                .size(18.0),
+        );
+        ui.label(
+            RichText::new("Japanese → Thai / English / German light-novel translation")
+                .color(pal.ink_soft),
+        );
+        ui.add_space(8.0);
+        ui.hyperlink_to("honya.altqx.com", "https://honya.altqx.com");
+        ui.add_space(12.0);
+        if ui.button("Close").clicked() {
+            actions.push(Action::CloseOverlay);
+        }
+    });
 }
 
 // ─── Export ──────────────────────────────────────────────────────────────────
@@ -392,7 +401,11 @@ fn export_panel(
         .show(ctx, |ui| {
             ui.set_min_width(380.0);
             if let Some((files, warnings)) = &st.done {
-                ui.label(RichText::new("Export finished").color(pal.status_done).strong());
+                ui.label(
+                    RichText::new("Export finished")
+                        .color(pal.status_done)
+                        .strong(),
+                );
                 ui.add_space(6.0);
                 for f in files {
                     ui.label(
@@ -536,8 +549,14 @@ fn import_wizard(
             ImportStep::Synopsis => import_step_synopsis(ui, st, pal, actions),
             ImportStep::Importing => {
                 let (done, total, label) = st.progress.clone().unwrap_or((0, 0, "…".into()));
-                ui.label(RichText::new("Importing — chapters land as they're cleansed.").color(pal.ink));
-                let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                ui.label(
+                    RichText::new("Importing — chapters land as they're cleansed.").color(pal.ink),
+                );
+                let frac = if total > 0 {
+                    done as f32 / total as f32
+                } else {
+                    0.0
+                };
                 ui.add(egui::ProgressBar::new(frac).text(label.to_string()));
                 ui.add_space(8.0);
                 if ui.button("Hide").clicked() {
@@ -548,7 +567,12 @@ fn import_wizard(
     });
 }
 
-fn import_step_pick(ui: &mut Ui, st: &mut ImportState, pal: &GuiPalette, actions: &mut Vec<Action>) {
+fn import_step_pick(
+    ui: &mut Ui,
+    st: &mut ImportState,
+    pal: &GuiPalette,
+    actions: &mut Vec<Action>,
+) {
     if !st.lock_name {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Target language").color(pal.ink_soft));
@@ -556,7 +580,11 @@ fn import_step_pick(ui: &mut Ui, st: &mut ImportState, pal: &GuiPalette, actions
                 .selected_text(st.target_language.label())
                 .width(120.0)
                 .show_ui(ui, |ui| {
-                    for l in [TargetLanguage::Thai, TargetLanguage::English] {
+                    for l in [
+                        TargetLanguage::Thai,
+                        TargetLanguage::English,
+                        TargetLanguage::German,
+                    ] {
                         ui.selectable_value(&mut st.target_language, l, l.label());
                     }
                 });
@@ -602,7 +630,11 @@ fn import_step_pick(ui: &mut Ui, st: &mut ImportState, pal: &GuiPalette, actions
             actions.push(Action::RescanImports);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if st.append_to.is_some() { "Import" } else { "Continue" };
+            let label = if st.append_to.is_some() {
+                "Import"
+            } else {
+                "Continue"
+            };
             if !st.files.is_empty() && primary_button(ui, pal, label).clicked() {
                 if st.append_to.is_some() {
                     let a = import_action(st, false);
@@ -619,7 +651,11 @@ fn import_step_pick(ui: &mut Ui, st: &mut ImportState, pal: &GuiPalette, actions
                         }
                     }
                     st.name_cursor = st.name.len();
-                    st.step = if st.lock_name { ImportStep::Volume } else { ImportStep::Name };
+                    st.step = if st.lock_name {
+                        ImportStep::Volume
+                    } else {
+                        ImportStep::Name
+                    };
                 }
             }
         });
@@ -671,9 +707,18 @@ fn import_step_name(ui: &mut Ui, st: &mut ImportState, pal: &GuiPalette) {
     });
 }
 
-fn import_step_title(ui: &mut Ui, st: &mut ImportState, pal: &GuiPalette, actions: &mut Vec<Action>) {
+fn import_step_title(
+    ui: &mut Ui,
+    st: &mut ImportState,
+    pal: &GuiPalette,
+    actions: &mut Vec<Action>,
+) {
     ui.label(RichText::new("Translated title").color(pal.ink).strong());
-    hint(ui, pal, "Optional — shown next to the source title on the shelf.");
+    hint(
+        ui,
+        pal,
+        "Optional — shown next to the source title on the shelf.",
+    );
     ui.label(RichText::new(&st.title_syn.raw).color(pal.ja_text));
     let lang = st.effective_target_language();
     if let Some(a) = synopsis_fields(ui, &mut st.title_syn, pal, false) {
@@ -723,7 +768,11 @@ fn import_step_volume(ui: &mut Ui, st: &mut ImportState, pal: &GuiPalette) {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         if ui.button("Back").clicked() {
-            st.step = if st.lock_name { ImportStep::Pick } else { ImportStep::Title };
+            st.step = if st.lock_name {
+                ImportStep::Pick
+            } else {
+                ImportStep::Title
+            };
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if primary_button(ui, pal, "Continue").clicked() {
@@ -906,7 +955,11 @@ fn title_editor(
                 target_language: lang,
             });
         }
-        hint(ui, pal, "Renaming keeps the project folder (slug) unchanged.");
+        hint(
+            ui,
+            pal,
+            "Renaming keeps the project folder (slug) unchanged.",
+        );
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.button("Cancel").clicked() {
@@ -1111,8 +1164,11 @@ pub fn refine_sessions(
                             if ui
                                 .selectable_label(
                                     i == sel,
-                                    RichText::new(label)
-                                        .color(if live { pal.accent } else { pal.ink }),
+                                    RichText::new(label).color(if live {
+                                        pal.accent
+                                    } else {
+                                        pal.ink
+                                    }),
                                 )
                                 .clicked()
                             {
@@ -1122,9 +1178,8 @@ pub fn refine_sessions(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui.small_button("Delete").clicked() {
-                                        actions.push(Action::RefineDeleteSession {
-                                            id: s.id.clone(),
-                                        });
+                                        actions
+                                            .push(Action::RefineDeleteSession { id: s.id.clone() });
                                     }
                                 },
                             );
@@ -1271,7 +1326,11 @@ fn reader_note(
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(460.0);
-            hint(ui, pal, "A proofreading note anchored to this translated line.");
+            hint(
+                ui,
+                pal,
+                "A proofreading note anchored to this translated line.",
+            );
             ui.add(TextEdit::singleline(&mut st.text).desired_width(f32::INFINITY));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1456,9 +1515,7 @@ fn reader_jump(
                 st.select(next);
             }
             let sel = st.sel().min(matches.len().saturating_sub(1));
-            if submit
-                && let Some(item) = matches.get(sel).and_then(|&i| st.items.get(i))
-            {
+            if submit && let Some(item) = matches.get(sel).and_then(|&i| st.items.get(i)) {
                 actions.push(Action::CloseOverlay);
                 actions.push(Action::OpenChapterAt {
                     chapter: item.chapter,

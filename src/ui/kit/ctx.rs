@@ -137,7 +137,8 @@ impl<'a, 'f> Ui<'a, 'f> {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        self.frame.render_widget(Paragraph::new("").style(style), area);
+        self.frame
+            .render_widget(Paragraph::new("").style(style), area);
     }
 
     /// Draw one line of spans at `area`, clipped to it.

@@ -13,8 +13,8 @@ use crate::theme::{Theme, status_glyph};
 use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{col_width, pad_to_cols, thai_display_safe, truncate_cols};
 
-use super::action_table::{self, Act};
 use super::Action;
+use super::action_table::{self, Act};
 use super::overlay::Overlay;
 
 /// Selection covers `projects.len()` project rows plus the trailing import row.
@@ -261,12 +261,12 @@ impl ShelfScreen {
             row_at(area, 0),
             Line::from(vec![
                 Span::styled(
-                    "  書架 ",
+                    " Shelf ",
                     Style::default()
                         .fg(ui.theme.ink)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("— your shelf", Style::default().fg(ui.theme.ink_soft)),
+                Span::styled("- your projects", Style::default().fg(ui.theme.ink_soft)),
             ]),
             Style::default().bg(ui.theme.bg),
         );
@@ -535,7 +535,10 @@ fn project_cells(p: &Project, name_w: usize, foreign_busy: bool, theme: &Theme) 
     ProjectCells {
         glyph: glyph.to_string(),
         glyph_color,
-        name: pad_to_cols(&truncate_cols(&thai_display_safe(&name_src), name_w), name_w),
+        name: pad_to_cols(
+            &truncate_cols(&thai_display_safe(&name_src), name_w),
+            name_w,
+        ),
         vol: format!("Vol.{}  ", p.volumes.first().map(|v| v.number).unwrap_or(1)),
         tally: format!("●{} ◐{} ○{} ✗{}  ", tally.0, tally.1, tally.2, tally.3),
         touched: if foreign_busy {
@@ -668,6 +671,7 @@ mod tests {
             title: id.to_string(),
             translated_title: String::new(),
             target_language: crate::model::TargetLanguage::Thai,
+            source_language: crate::model::SourceLanguage::Auto,
             created: None,
             touched: None,
             volumes: Vec::new(),

@@ -121,15 +121,17 @@ impl Sizing {
         let outer = self.rect(area);
         let h = rows.min(area.height);
         let y = area.y + (area.height.saturating_sub(h)) / 2;
-        Rect { y, height: h, ..outer }
+        Rect {
+            y,
+            height: h,
+            ..outer
+        }
     }
 
     /// The outer rectangle this sizing occupies within `area`.
     pub fn rect(&self, area: Rect) -> Rect {
         let want = (area.width as f32 * self.width_pct).round() as u16;
-        let w = want
-            .clamp(self.min_width, self.max_width)
-            .min(area.width);
+        let w = want.clamp(self.min_width, self.max_width).min(area.width);
         let h = area
             .height
             .saturating_sub(self.v_margin.saturating_mul(2))
@@ -233,7 +235,11 @@ impl<'a> Modal<'a> {
         let border = Block::default()
             .borders(Borders::ALL)
             .border_set(theme::hairline_set())
-            .border_style(Style::default().fg(ui.theme.accent).bg(ui.theme.bg_elevated))
+            .border_style(
+                Style::default()
+                    .fg(ui.theme.accent)
+                    .bg(ui.theme.bg_elevated),
+            )
             .style(Style::default().bg(ui.theme.bg_elevated));
         let inner = border.inner(outer);
         ui.frame.render_widget(border, outer);
@@ -268,7 +274,11 @@ impl<'a> Modal<'a> {
         // the screen background while the spans on them carry the modal's, and
         // the mismatch reads as a box around every piece of text.
         ui.set_surface(ui.theme.bg_elevated);
-        Frame { outer, body, footer }
+        Frame {
+            outer,
+            body,
+            footer,
+        }
     }
 
     /// Dim the area around the modal so the backdrop recedes. Skipped on a
@@ -514,7 +524,10 @@ mod tests {
         let close = zones
             .rect_of(ZoneId::button(CLOSE_BUTTON))
             .expect("close button registered");
-        assert_eq!(zones.at(close.x + 1, close.y), Some(ZoneId::button(CLOSE_BUTTON)));
+        assert_eq!(
+            zones.at(close.x + 1, close.y),
+            Some(ZoneId::button(CLOSE_BUTTON))
+        );
 
         // A click well outside the modal hits the backdrop, never the row below.
         assert_eq!(
@@ -524,7 +537,10 @@ mod tests {
         );
         // A click inside but on nothing is inert, not a dismiss.
         let mid = (frame.body.x + 2, frame.body.y + 2);
-        assert_eq!(zones.at(mid.0, mid.1), Some(ZoneId::bare(ZoneKind::ModalFrame)));
+        assert_eq!(
+            zones.at(mid.0, mid.1),
+            Some(ZoneId::bare(ZoneKind::ModalFrame))
+        );
     }
 
     #[test]
@@ -579,7 +595,13 @@ mod tests {
         // The import wizard's requirement: the modal must not jump as the user
         // advances, even though each step's content is a different shape.
         let a = paint(80, 30, false, Modal::new("Import").fixed_height(20)).2;
-        let b = paint(80, 30, false, Modal::new("Import").fixed_height(20).footer(2)).2;
+        let b = paint(
+            80,
+            30,
+            false,
+            Modal::new("Import").fixed_height(20).footer(2),
+        )
+        .2;
         assert_eq!(a.outer.height, 20);
         assert_eq!(b.outer.height, 20);
         assert_eq!(a.outer.y, b.outer.y, "the frame moved between steps");
@@ -622,7 +644,9 @@ mod tests {
         })
         .unwrap();
         for id in [ZoneId::button(0), ZoneId::button(1)] {
-            let r = zones.rect_of(id).unwrap_or_else(|| panic!("{id:?} missing"));
+            let r = zones
+                .rect_of(id)
+                .unwrap_or_else(|| panic!("{id:?} missing"));
             assert!(r.x + r.width <= 80 && r.y < 24, "{id:?} at {r:?} escaped");
         }
     }

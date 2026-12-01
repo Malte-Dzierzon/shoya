@@ -107,10 +107,7 @@ impl Button {
         // covers the whole control rather than leaving a ragged tail.
         let pad = (label_budget as u16).saturating_sub(col_width(&label) as u16);
 
-        let mut spans = vec![
-            Span::styled(" ", base),
-            Span::styled(label, base),
-        ];
+        let mut spans = vec![Span::styled(" ", base), Span::styled(label, base)];
         if pad > 0 {
             spans.push(Span::styled(" ".repeat(pad as usize), base));
         }
@@ -181,10 +178,7 @@ pub struct ButtonRow {
 
 impl ButtonRow {
     pub fn new(buttons: Vec<Button>) -> Self {
-        Self {
-            buttons,
-            gap: 2,
-        }
+        Self { buttons, gap: 2 }
     }
 
     /// Which buttons fit in `cols`, as a slice of the tail.
@@ -206,16 +200,13 @@ impl ButtonRow {
         if area.width == 0 || area.height == 0 || self.buttons.is_empty() {
             return;
         }
-        let row = Rect {
-            height: 1,
-            ..area
-        };
+        let row = Rect { height: 1, ..area };
         let visible = self.visible(row.width).to_vec();
         if visible.is_empty() {
             return;
         }
-        let used: u16 = visible.iter().map(|b| b.width()).sum::<u16>()
-            + self.gap * (visible.len() as u16 - 1);
+        let used: u16 =
+            visible.iter().map(|b| b.width()).sum::<u16>() + self.gap * (visible.len() as u16 - 1);
         let slack = row.width.saturating_sub(used);
         // Right-aligned: the primary action sits rightmost, which is also the
         // end the row is measured from when it has to drop buttons.
@@ -296,7 +287,10 @@ mod tests {
             b.render(ui, area);
         });
         assert!(text.contains("Delete"), "got {text:?}");
-        assert!(text.contains('d'), "accelerator should be visible: {text:?}");
+        assert!(
+            text.contains('d'),
+            "accelerator should be visible: {text:?}"
+        );
     }
 
     #[test]

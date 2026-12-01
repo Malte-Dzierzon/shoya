@@ -30,18 +30,9 @@ fn question(check: SemanticCheck, index: usize) -> Question {
     let path = format!("candidates[{index}]");
     Question::noul(match check {
         SemanticCheck::Gloss => format!(
-            "In `{path}.context`, the parenthetical `{path}.span` merely repeats the preceding \
-             Thai word in another script or spelling — a reading, romanization or \
-             original-spelling gloss — rather than adding meaning the Thai does not already \
-             carry."
-        ),
-        SemanticCheck::SelfPronoun => format!(
-            "In `{path}.context`, `กู` is the speaker's first-person pronoun, rather than part \
-             of a name, place or loanword such as กูรู, กูเกิล or อากู."
-        ),
-        SemanticCheck::CasualParticle => format!(
-            "In `{path}.context`, `{path}.span` is a sentence-final casual Thai particle, \
-             rather than a syllable inside a word or a name."
+            "In `{path}.context`, the parenthetical `{path}.span` merely repeats a name or term \
+             in another script or spelling — a source-language leftover — rather than adding \
+             meaning the translation does not already carry."
         ),
         // Whole-chunk, so it reads the translation rather than a span. Worded
         // around restating rather than copying: a reworded echo is the common
@@ -108,11 +99,7 @@ pub async fn judge(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            match resp
-                .answers
-                .get(&format!("c{i}"))
-                .and_then(|a| a.as_noul())
-            {
+            match resp.answers.get(&format!("c{i}")).and_then(|a| a.as_noul()) {
                 Some(p) if p >= CONFIRM_AT => true,
                 Some(p) if p <= DISMISS_BELOW => false,
                 // Not asked, unanswered, mistyped, or too close to call.
@@ -231,44 +218,42 @@ mod tests {
         (handle, backend)
     }
 
-    /// A transliteration built from syllables the word list never learned. The
-    /// scan finds it; only the judgement can call it.
-    const UNLISTED_GLOSS: &str = "ยัยคุณหนู (โอโจซามะ) ยิ้มให้";
+    /// A Japanese-script gloss the deterministic check would also catch; only
+    /// the judgement can dismiss it.
+    const UNLISTED_GLOSS: &str = "Tanaka (たなか) lächelte";
 
     fn candidates(text: &str) -> Vec<SemanticCandidate> {
-        audit::semantic_candidates(TargetLanguage::Thai, text, &[])
+        audit::semantic_candidates(TargetLanguage::German, text, &[])
     }
 
     #[tokio::test]
-    async fn confirms_a_gloss_the_word_list_would_have_missed() {
+    async fn confirms_a_gloss_the_judge_accepts() {
         let c = candidates(UNLISTED_GLOSS);
         assert_eq!(c.len(), 1);
         assert!(
-            !c[0].heuristic,
-            "precondition: the hand-tuned predicate misses this one"
+            c[0].heuristic,
+            "precondition: the scan marks every gloss candidate true"
         );
 
         let (h, _b) = handle(FakeBackend::answering(&[("c0", 0.94)]), true);
-        let out = judge(Some(&h), "お嬢様は微笑んだ。", UNLISTED_GLOSS, &c)
+        let out = judge(Some(&h), "田中は微笑んだ。", UNLISTED_GLOSS, &c)
             .await
             .unwrap();
         assert_eq!(out.findings.len(), 1);
-        assert!(out.findings[0].message.contains("โอโจซามะ"));
+        assert!(out.findings[0].message.contains("たなか"));
         assert_eq!(out.usage.prompt_tokens, 300);
     }
 
     #[tokio::test]
     async fn dismisses_a_candidate_the_heuristic_would_have_flagged() {
-        // `กู` inside a loanword: the frame rules already try to spare it, but
-        // a confident "no" settles it without another suffix in the list.
-        let text = "เขาเป็นกูรูด้านการตลาด";
+        // A plot-critical reading gloss: a confident "no" drops the finding
+        // even though the heuristic marks every gloss candidate true.
+        let text = "Tanaka (たなか) lächelte";
         let c = candidates(text);
         assert_eq!(c.len(), 1);
 
         let (h, _b) = handle(FakeBackend::answering(&[("c0", 0.02)]), true);
-        let out = judge(Some(&h), "彼はマーケティングの達人だ。", text, &c)
-            .await
-            .unwrap();
+        let out = judge(Some(&h), "田中は微笑んだ。", text, &c).await.unwrap();
         assert!(
             out.findings.is_empty(),
             "a confident dismissal must drop the finding: {:?}",
@@ -278,35 +263,31 @@ mod tests {
 
     #[tokio::test]
     async fn an_unconfident_answer_falls_back_to_the_heuristic() {
-        let text = "กูจะไปเอง";
+        let text = "Tanaka (たなか) ging";
         let c = candidates(text);
         assert!(c[0].heuristic, "precondition: the heuristic flags this");
 
         let (h, _b) = handle(FakeBackend::answering(&[("c0", 0.5)]), true);
-        let out = judge(Some(&h), "俺が行く。", text, &c)
-            .await
-            .unwrap();
+        let out = judge(Some(&h), "田中が行った。", text, &c).await.unwrap();
         assert_eq!(out.findings.len(), 1, "a coin flip must not drop a finding");
         assert!(out.summary.unwrap().contains("1 deferred"));
     }
 
     #[tokio::test]
     async fn a_missing_or_mistyped_answer_falls_back_per_candidate() {
-        let text = "กูจะไปเอง";
+        let text = "Tanaka (たなか) ging";
         let c = candidates(text);
         let (h, _b) = handle(FakeBackend::answering(&[]), true);
-        let out = judge(Some(&h), "俺が行く。", text, &c)
-            .await
-            .unwrap();
+        let out = judge(Some(&h), "田中が行った。", text, &c).await.unwrap();
         assert_eq!(out.findings.len(), 1);
     }
 
     #[tokio::test]
     async fn backend_failure_defers_the_whole_set() {
-        let c = candidates("กูจะไปเอง");
+        let c = candidates("Tanaka (たなか) ging");
         let (h, _b) = handle(FakeBackend::broken(), true);
         assert!(
-            judge(Some(&h), "俺が行く。", "กูจะไปเอง", &c)
+            judge(Some(&h), "田中が行った。", "Tanaka (たなか) ging", &c)
                 .await
                 .is_none(),
             "a failed judgement must hand back to the heuristic, never fail the chunk"
@@ -315,11 +296,13 @@ mod tests {
 
     #[tokio::test]
     async fn feature_off_never_calls_the_backend() {
-        let c = candidates("กูจะไปเอง");
+        let c = candidates("Tanaka (たなか) ging");
         let (h, b) = handle(FakeBackend::answering(&[("c0", 0.99)]), false);
-        assert!(judge(Some(&h), "俺が行く。", "กูจะไปเอง", &c)
-            .await
-            .is_none());
+        assert!(
+            judge(Some(&h), "田中が行った。", "Tanaka (たなか) ging", &c)
+                .await
+                .is_none()
+        );
         assert_eq!(b.calls(), 0);
     }
 
@@ -327,11 +310,11 @@ mod tests {
     /// heuristics, which find nothing either — the scan is strictly wider.
     #[tokio::test]
     async fn a_clean_chunk_costs_no_call() {
-        let c = candidates("แมวกำลังนอนอยู่ริมหน้าต่าง");
+        let c = candidates("Die Katze schläft am Fenster");
         assert!(c.is_empty());
         let (h, b) = handle(FakeBackend::answering(&[]), true);
         assert!(
-            judge(Some(&h), "猫が眠っている。", "แมว", &c)
+            judge(Some(&h), "猫が眠っている。", "Die Katze", &c)
                 .await
                 .is_none()
         );
@@ -342,15 +325,18 @@ mod tests {
     /// what costs — but answers to its own toggle.
     #[tokio::test]
     async fn the_continuity_echo_follows_its_own_toggle() {
-        let previous = vec!["เขาเปิดประตูออกไปโดยไม่หันกลับมามองอีกเลย".to_string()];
-        let c = audit::semantic_candidates(TargetLanguage::Thai, "กูจะไปเอง", &previous);
+        let previous = vec!["Er ging hinaus, ohne sich noch einmal umzudrehen".to_string()];
+        let text = "Tanaka (たなか) ging hinaus";
+        let c = audit::semantic_candidates(TargetLanguage::German, text, &previous);
         assert_eq!(c.len(), 2, "one echo candidate plus one span candidate");
 
         // Continuity off, audit on: only the span question is sent.
         let mut cfg = system_one(true);
         cfg.continuity = false;
         let (h, _b) = handle_cfg(FakeBackend::answering(&[("c1", 0.99)]), cfg);
-        let out = judge(Some(&h), "俺が行く。", "กูจะไปเอง", &c).await.unwrap();
+        let out = judge(Some(&h), "田中が行った。", "Tanaka (たなか) ging", &c)
+            .await
+            .unwrap();
         assert!(out.summary.unwrap().contains("1 candidate"));
 
         // Audit off, continuity on: only the echo question is sent, and a
@@ -358,9 +344,13 @@ mod tests {
         let mut cfg = system_one(true);
         cfg.audit = false;
         let (h, _b) = handle_cfg(FakeBackend::answering(&[("c0", 0.96)]), cfg);
-        let out = judge(Some(&h), "俺が行く。", "กูจะไปเอง", &c).await.unwrap();
+        let out = judge(Some(&h), "田中が行った。", "Tanaka (たなか) ging", &c)
+            .await
+            .unwrap();
         assert!(
-            out.findings.iter().any(|f| f.message.contains("continuity")),
+            out.findings
+                .iter()
+                .any(|f| f.message.contains("continuity")),
             "{:?}",
             out.findings
         );
@@ -370,7 +360,11 @@ mod tests {
         cfg.audit = false;
         cfg.continuity = false;
         let (h, b) = handle_cfg(FakeBackend::answering(&[("c0", 0.96), ("c1", 0.99)]), cfg);
-        assert!(judge(Some(&h), "俺が行く。", "กูจะไปเอง", &c).await.is_none());
+        assert!(
+            judge(Some(&h), "田中が行った。", "Tanaka (たなか) ging", &c)
+                .await
+                .is_none()
+        );
         assert_eq!(b.calls(), 0);
     }
 
@@ -378,9 +372,9 @@ mod tests {
     /// thing that can.
     #[tokio::test]
     async fn a_reworded_echo_is_caught_where_exact_matching_cannot_be() {
-        let previous = vec!["เขาเปิดประตูออกไปโดยไม่หันกลับมามองอีกเลย".to_string()];
-        let reworded = "เขาก้าวผ่านประตูไปโดยไม่เหลียวหลังกลับมาแม้แต่ครั้งเดียว";
-        let c = audit::semantic_candidates(TargetLanguage::Thai, reworded, &previous);
+        let previous = vec!["Er ging hinaus, ohne sich noch einmal umzudrehen".to_string()];
+        let reworded = "Er trat hinaus, ohne ein einziges Mal zurückzublicken";
+        let c = audit::semantic_candidates(TargetLanguage::German, reworded, &previous);
         assert_eq!(c.len(), 1);
         assert!(
             !c[0].heuristic,
@@ -397,7 +391,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_state_defers_without_calling() {
-        let huge = format!("{}{}", "ก".repeat(MAX_STATE_CHARS), "กูจะไปเอง");
+        let huge = format!("{}{}", "あ".repeat(MAX_STATE_CHARS), "Tanaka (たなか) ging");
         let c = candidates(&huge);
         let (h, b) = handle(FakeBackend::answering(&[("c0", 0.99)]), true);
         assert!(judge(Some(&h), "俺", &huge, &c).await.is_none());

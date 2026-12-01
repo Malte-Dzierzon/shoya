@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+pub mod backlog;
 pub mod characters;
 pub mod consistency;
 pub mod data_block;

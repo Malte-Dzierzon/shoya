@@ -26,10 +26,7 @@ pub fn bar(ui: &mut Ui, area: Rect, ratio: f64) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let row = Rect {
-        height: 1,
-        ..area
-    };
+    let row = Rect { height: 1, ..area };
     let ratio = ratio.clamp(0.0, 1.0);
     let cells = row.width as usize;
     let total_eighths = (ratio * (cells * 8) as f64).round() as usize;
@@ -77,10 +74,7 @@ pub fn bar_with_label(ui: &mut Ui, area: Rect, done: usize, total: usize) {
     // Below this the bar would be a stub; the numbers are the more useful half.
     if area.width <= label_cols + 4 {
         ui.text(
-            Rect {
-                height: 1,
-                ..area
-            },
+            Rect { height: 1, ..area },
             truncate_cols(label.trim(), area.width as usize),
             Style::default().fg(ui.theme.ink_soft).bg(ui.surface()),
         );
@@ -139,10 +133,7 @@ pub fn stepper(ui: &mut Ui, area: Rect, steps: &[Step]) {
     if area.width == 0 || area.height == 0 || steps.is_empty() {
         return;
     }
-    let row = Rect {
-        height: 1,
-        ..area
-    };
+    let row = Rect { height: 1, ..area };
     ui.fill(row, Style::default().bg(ui.surface()));
 
     // Each step costs its mark, a space, its label, and a separator. The
@@ -200,7 +191,12 @@ pub fn stepper(ui: &mut Ui, area: Rect, steps: &[Step]) {
         let mark = mark.as_str().to_string();
 
         let label = if labels { step.label.as_str() } else { "" };
-        let want = col_width(&mark) as u16 + if labels { col_width(label) as u16 + 1 } else { 0 };
+        let want = col_width(&mark) as u16
+            + if labels {
+                col_width(label) as u16 + 1
+            } else {
+                0
+            };
         let w = want.min(right - x);
         let rect = Rect {
             x,
@@ -217,9 +213,7 @@ pub fn stepper(ui: &mut Ui, area: Rect, steps: &[Step]) {
             ui.state_of(ZoneId::step(i), step.state == StepState::Current)
         };
 
-        let mut sty = Style::default()
-            .fg(color)
-            .bg(ui.surface_of(st));
+        let mut sty = Style::default().fg(color).bg(ui.surface_of(st));
         if step.state == StepState::Current {
             sty = sty.add_modifier(Modifier::BOLD);
         }
@@ -326,7 +320,10 @@ mod tests {
     #[test]
     fn a_cramped_label_bar_keeps_the_numbers_and_drops_the_bar() {
         let (text, _) = paint(12, |ui, area| bar_with_label(ui, area, 7, 9));
-        assert!(text.contains("7/9"), "the numbers are the useful half: {text:?}");
+        assert!(
+            text.contains("7/9"),
+            "the numbers are the useful half: {text:?}"
+        );
         assert_eq!(text.chars().count(), 12);
     }
 

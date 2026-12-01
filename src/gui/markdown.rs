@@ -33,7 +33,11 @@ const NO_WRAP: usize = 100_000;
 fn key_for(md: &str, theme: &Theme, base: Color32, font: &FontId) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     md.len().hash(&mut h);
-    md.as_bytes().iter().rev().take(64).for_each(|b| b.hash(&mut h));
+    md.as_bytes()
+        .iter()
+        .rev()
+        .take(64)
+        .for_each(|b| b.hash(&mut h));
     crate::ui::markdown::theme_fingerprint(theme).hash(&mut h);
     base.to_array().hash(&mut h);
     font.size.to_bits().hash(&mut h);
@@ -167,7 +171,15 @@ fn to_job(lines: &[Line<'static>], base: Color32, font: FontId) -> LayoutJob {
     let mut job = LayoutJob::default();
     for (n, line) in lines.iter().enumerate() {
         if n > 0 {
-            job.append("\n", 0.0, TextFormat { font_id: font.clone(), color: base, ..Default::default() });
+            job.append(
+                "\n",
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: base,
+                    ..Default::default()
+                },
+            );
         }
         for span in &line.spans {
             job.append(&span.content, 0.0, format_of(&span.style, base, &font));
@@ -180,10 +192,7 @@ fn format_of(style: &ratatui::style::Style, base: Color32, font: &FontId) -> Tex
     let m = style.add_modifier;
     TextFormat {
         font_id: font.clone(),
-        color: style
-            .fg
-            .map(super::theme_map::color)
-            .unwrap_or(base),
+        color: style.fg.map(super::theme_map::color).unwrap_or(base),
         background: style
             .bg
             .map(super::theme_map::color)
@@ -230,10 +239,7 @@ mod tests {
         assert_eq!(job.sections.len(), 2);
         assert_eq!(job.sections[0].format.color, base, "unstyled falls to base");
         assert!(!job.sections[0].format.italics);
-        assert_eq!(
-            job.sections[1].format.color,
-            Color32::from_rgb(200, 30, 30)
-        );
+        assert_eq!(job.sections[1].format.color, Color32::from_rgb(200, 30, 30));
         assert!(job.sections[1].format.italics);
     }
 

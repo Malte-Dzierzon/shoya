@@ -408,7 +408,10 @@ pub fn render_context_blurb_for_language(
     chars: &[Character],
     target_language: TargetLanguage,
 ) -> String {
-    if target_language == TargetLanguage::English {
+    if target_language == TargetLanguage::German {
+        return render_context_blurb_german(chars);
+    }
+    if target_language != TargetLanguage::Thai {
         return render_context_blurb_english(chars);
     }
     if chars.is_empty() {
@@ -507,6 +510,57 @@ fn render_context_blurb_english(chars: &[Character]) -> String {
         } else {
             canonical
         });
+        if let Some(gender) = c.gender.as_deref().filter(|x| !x.trim().is_empty()) {
+            s.push_str(&format!(" [gender: {}]", gender.trim()));
+        }
+        if let Some(honorific) = c.honorific.as_deref().filter(|x| !x.trim().is_empty()) {
+            s.push_str(&format!(" [address/honorific: {}]", honorific.trim()));
+        }
+        if let Some(voice) = c.speech_style.as_deref().filter(|x| !x.trim().is_empty()) {
+            s.push_str(&format!(" [voice: {}]", voice.trim()));
+        }
+        let calls: Vec<String> = c
+            .also_called
+            .iter()
+            .filter(|a| !a.jp.trim().is_empty())
+            .map(|a| {
+                let target = if a.translated_name.trim().is_empty() {
+                    canonical
+                } else {
+                    a.translated_name.trim()
+                };
+                match a.by.as_deref().map(str::trim).filter(|by| !by.is_empty()) {
+                    Some(by) => format!("{}→{} (used by {by})", a.jp.trim(), target),
+                    None => format!("{}→{}", a.jp.trim(), target),
+                }
+            })
+            .collect();
+        if !calls.is_empty() {
+            s.push_str(&format!(" [alternate addresses: {}]", calls.join(", ")));
+        }
+        s.push('\n');
+    }
+    s
+}
+
+fn render_context_blurb_german(chars: &[Character]) -> String {
+    if chars.is_empty() {
+        return String::new();
+    }
+    let mut s = String::new();
+    s.push_str("Figuren — der deutsche Name nach → ist die kanonische Vollform mit fester Schreibung; keine abweichende Schreibung und keine neu erfundenen deutschen Namen. Kurze SOURCE_JP-Oberflächen aber nicht automatisch zur Vollform erweitern: Steht im Original nur Nachname/Vorname/Alias, die passende kurze deutsche Form natürlich verwenden; bei Einträgen unter „auch genannt“ gilt exakt dieses Mapping. Anrede (Sie/Du) folgt den address forms, nicht dem Namen:\n");
+    for c in chars {
+        let jp = c.jp_name.trim();
+        if jp.is_empty() {
+            continue;
+        }
+        s.push_str("- ");
+        s.push_str(jp);
+        let canonical = c.translated_name.trim();
+        if !canonical.is_empty() {
+            s.push('→');
+            s.push_str(canonical);
+        }
         if let Some(gender) = c.gender.as_deref().filter(|x| !x.trim().is_empty()) {
             s.push_str(&format!(" [gender: {}]", gender.trim()));
         }
@@ -1122,6 +1176,17 @@ honya:data -->
         );
     }
 
+    #[test]
+    fn german_character_blurb_uses_german_wording() {
+        let elena = ch("elena-marsh", "エレナ・マーシュ", "Elena Marsh", None);
+
+        let blurb = render_context_blurb_for_language(&[elena], TargetLanguage::German);
+
+        assert!(blurb.contains("Figuren —"));
+        assert!(blurb.contains("エレナ・マーシュ→Elena Marsh"));
+        assert!(!blurb.contains("รูปไทยสั้น"));
+    }
+
     /// Same written JP name under two different ids → one entry (always safe).
     #[test]
     fn upsert_exact_jp_dedup() {
@@ -1139,8 +1204,18 @@ honya:data -->
     #[test]
     fn keep_translation_preserves_established_name() {
         let (base, ws) = temp_ws("keep_translation");
-        upsert_keep_translation(&ws, ch("yuu", "勇", "ยู", Some("Yuu")), &Alignment::default()).unwrap();
-        upsert_keep_translation(&ws, ch("yuu", "勇", "ยูว์", Some("Yuu")), &Alignment::default()).unwrap();
+        upsert_keep_translation(
+            &ws,
+            ch("yuu", "勇", "ยู", Some("Yuu")),
+            &Alignment::default(),
+        )
+        .unwrap();
+        upsert_keep_translation(
+            &ws,
+            ch("yuu", "勇", "ยูว์", Some("Yuu")),
+            &Alignment::default(),
+        )
+        .unwrap();
 
         let chars = load(&ws);
         assert_eq!(chars.len(), 1);
@@ -1149,7 +1224,12 @@ honya:data -->
             "established Thai name must stick"
         );
 
-        upsert_keep_translation(&ws, ch("miya", "未夜", "มิยะ", Some("Miya")), &Alignment::default()).unwrap();
+        upsert_keep_translation(
+            &ws,
+            ch("miya", "未夜", "มิยะ", Some("Miya")),
+            &Alignment::default(),
+        )
+        .unwrap();
         assert_eq!(find(&load(&ws), "miya").unwrap().translated_name, "มิยะ");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1434,8 +1514,16 @@ honya:data -->
     #[test]
     fn a_judged_match_merges_a_nickname_onto_the_full_name() {
         let (_base, ws) = temp_ws("align_same_as");
-        upsert(&ws, ch("takahashi-hina", "高橋陽菜", "ทาคาฮาชิ ฮินะ", Some("Takahashi Hina")))
-            .unwrap();
+        upsert(
+            &ws,
+            ch(
+                "takahashi-hina",
+                "高橋陽菜",
+                "ทาคาฮาชิ ฮินะ",
+                Some("Takahashi Hina"),
+            ),
+        )
+        .unwrap();
 
         let unaligned = upsert(&ws, ch("haru", "ハル", "ฮารุ", None)).unwrap();
         assert_eq!(
@@ -1445,8 +1533,16 @@ honya:data -->
         );
 
         let (_base, ws) = temp_ws("align_same_as_judged");
-        upsert(&ws, ch("takahashi-hina", "高橋陽菜", "ทาคาฮาชิ ฮินะ", Some("Takahashi Hina")))
-            .unwrap();
+        upsert(
+            &ws,
+            ch(
+                "takahashi-hina",
+                "高橋陽菜",
+                "ทาคาฮาชิ ฮินะ",
+                Some("Takahashi Hina"),
+            ),
+        )
+        .unwrap();
         let outcome = upsert_aligned(
             &ws,
             ch("haru", "ハル", "ฮารุ", None),
@@ -1462,7 +1558,11 @@ honya:data -->
                 into_id: "takahashi-hina".to_string()
             }
         );
-        assert_eq!(load(&ws).len(), 1, "the duplicate must not reach the roster");
+        assert_eq!(
+            load(&ws).len(),
+            1,
+            "the duplicate must not reach the roster"
+        );
     }
 
     /// Merging the wrong pair corrupts every linked fact, so a confident "this
@@ -1494,7 +1594,11 @@ honya:data -->
         )
         .unwrap();
         assert_eq!(outcome, CharacterUpsertOutcome::Inserted);
-        assert_eq!(load(&ws).len(), 2, "a second Yuu is a duplicate, not a corruption");
+        assert_eq!(
+            load(&ws).len(),
+            2,
+            "a second Yuu is a duplicate, not a corruption"
+        );
     }
 
     #[test]

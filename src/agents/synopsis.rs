@@ -2,10 +2,11 @@
 //!
 //! No continuity/reference context; rerolls raise temperature for variety.
 
-use crate::agents::prompts::translator_system;
+use crate::agents::prompts::translator_system_for_source;
 use crate::llm::client::{LlmClient, LlmError, Result};
 use crate::llm::structured::{chat_structured, translator_schema};
 use crate::llm::{ChatRequest, Message, Usage};
+use crate::model::SourceLanguage;
 use crate::model::{TargetLanguage, TranslatorOut};
 
 /// Map a reroll attempt to a capped sampling temperature.
@@ -30,7 +31,7 @@ pub async fn translate_synopsis(
         TargetLanguage::Thai => {
             "นี่คือเรื่องย่อของทั้งเล่ม แปลเป็นภาษาไทยที่สละสลวยและเป็นธรรมชาติ คงสาระให้ครบถ้วน"
         }
-        TargetLanguage::English => {
+        TargetLanguage::English | TargetLanguage::German => {
             "Translate this volume synopsis into concise, polished, natural English for light-novel readers while preserving every material plot point"
         }
     };
@@ -44,7 +45,10 @@ pub async fn translate_synopsis(
     let req = ChatRequest {
         model: model.to_string(),
         messages: vec![
-            Message::system(translator_system(target_language)),
+            Message::system(translator_system_for_source(
+                target_language,
+                SourceLanguage::detect(raw),
+            )),
             Message::user(user),
         ],
         temperature: Some(temperature),
@@ -77,7 +81,7 @@ pub async fn translate_title(
         TargetLanguage::Thai => {
             "นี่คือชื่อเรื่องของไลท์โนเวล แปลเป็นชื่อภาษาไทยที่เป็นธรรมชาติและน่าสนใจ คงความหมายและอารมณ์ของต้นฉบับ ตอบเป็นชื่อเรื่องบรรทัดเดียว ไม่ต้องอธิบาย"
         }
-        TargetLanguage::English => {
+        TargetLanguage::English | TargetLanguage::German => {
             "Translate this light-novel title into one natural, appealing English title that preserves the meaning, hook, and tone; return the title only"
         }
     };
@@ -91,7 +95,10 @@ pub async fn translate_title(
     let req = ChatRequest {
         model: model.to_string(),
         messages: vec![
-            Message::system(translator_system(target_language)),
+            Message::system(translator_system_for_source(
+                target_language,
+                SourceLanguage::detect(raw),
+            )),
             Message::user(user),
         ],
         temperature: Some(temperature),

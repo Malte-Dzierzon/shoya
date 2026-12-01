@@ -367,7 +367,16 @@ pub enum Action {
         /// Re-read each finished chapter end to end and flag drift.
         coherence_check: bool,
         /// Validate and reuse one speculative next-chunk Translator draft.
+        /// Only used by the legacy serial path (`ReviewMode::Always`).
         parallel_lookahead: bool,
+        /// Parallel translator workers per chapter (already clamped 1..=8).
+        parallel_workers: usize,
+        /// Delay between worker starts in ms.
+        worker_stagger_ms: u64,
+        /// How much of the review step the deterministic Rust guard takes over.
+        review_mode: crate::model::ReviewMode,
+        /// When chapter terminology is synced into GLOSSARY/CHARACTERS.
+        orchestrator_mode: crate::model::OrchestratorMode,
         /// System One settings: master switch, transport, per-feature toggles
         /// (boxed: keeps `Action` small).
         system_one: Box<crate::model::SystemOne>,
@@ -3509,6 +3518,10 @@ impl App {
                 loop_stall_secs,
                 max_chapter_retranslates,
                 parallel_lookahead,
+                parallel_workers,
+                worker_stagger_ms,
+                review_mode,
+                orchestrator_mode,
                 chunk_target_tokens,
                 chunk_hard_cap_tokens,
                 prepass_extract,
@@ -3536,6 +3549,10 @@ impl App {
                     loop_stall_secs,
                     max_chapter_retranslates,
                     parallel_lookahead,
+                    parallel_workers,
+                    worker_stagger_ms,
+                    review_mode,
+                    orchestrator_mode,
                     chunk_target_tokens,
                     chunk_hard_cap_tokens,
                     prepass_extract,
@@ -5320,6 +5337,10 @@ impl App {
         loop_stall_secs: u64,
         max_chapter_retranslates: u32,
         parallel_lookahead: bool,
+        parallel_workers: usize,
+        worker_stagger_ms: u64,
+        review_mode: crate::model::ReviewMode,
+        orchestrator_mode: crate::model::OrchestratorMode,
         chunk_target_tokens: usize,
         chunk_hard_cap_tokens: usize,
         prepass_extract: bool,
@@ -5348,6 +5369,10 @@ impl App {
         self.cfg.loop_stall_secs = loop_stall_secs;
         self.cfg.max_chapter_retranslates = max_chapter_retranslates;
         self.cfg.parallel_lookahead = parallel_lookahead;
+        self.cfg.parallel_workers = parallel_workers.clamp(1, 8);
+        self.cfg.worker_stagger_ms = worker_stagger_ms;
+        self.cfg.review_mode = review_mode;
+        self.cfg.orchestrator_mode = orchestrator_mode;
         self.cfg.chunk_target_tokens = chunk_target_tokens;
         self.cfg.chunk_hard_cap_tokens = chunk_hard_cap_tokens;
         self.cfg.prepass_extract = prepass_extract;
@@ -8187,11 +8212,52 @@ mod live_settings_tests {
         }
     }
 
+    /// Pins global-config writes into a throwaway dir for the whole test.
+    /// `save_action`/`CodexSignedIn` persist via `config::save`, which resolves
+    /// the real user config unless `XDG_CONFIG_HOME` is redirected — without
+    /// this pin a green suite nukes `~/.config/honya/config.json`.
+    /// Shares the e2e env lock: env vars are process-global, so concurrent
+    /// redirections must not interleave. Restores the previous value on drop.
+    struct PinnedHome {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl PinnedHome {
+        fn pin() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let lock = crate::tests_e2e::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("XDG_CONFIG_HOME");
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = std::env::temp_dir().join(format!("honya-live-settings-{}-{n}", std::process::id()));
+            unsafe {
+                std::env::set_var("XDG_CONFIG_HOME", &tmp);
+            }
+            assert!(
+                crate::config::config_dir().starts_with(&tmp),
+                "config writes must be redirected into the throwaway dir"
+            );
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for PinnedHome {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => unsafe { std::env::set_var("XDG_CONFIG_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+            }
+        }
+    }
+
     /// The refine agent captures its model and client when it starts, so
     /// changing either in Settings has to mark it for a respawn. Without this
     /// the change only landed when the project was reopened.
     #[test]
     fn changing_a_model_outdates_the_running_refine_agent() {
+        let _home = PinnedHome::pin();
         let mut app = app();
         assert!(!app.refine_stale);
 
@@ -8210,6 +8276,7 @@ mod live_settings_tests {
     /// conversation that is going fine.
     #[test]
     fn saving_an_unchanged_form_leaves_the_agent_alone() {
+        let _home = PinnedHome::pin();
         let mut app = app();
         let st = form(&app);
         app.apply(st.save_action());
@@ -8222,6 +8289,7 @@ mod live_settings_tests {
     // The handler spawns a background model fetch, so this needs a runtime.
     #[tokio::test]
     async fn signing_in_to_codex_updates_an_open_settings_form() {
+        let _home = PinnedHome::pin();
         let mut app = app();
         app.apply(Action::show_overlay(Overlay::settings_with_field(
             &app.cfg, 0,
@@ -8251,6 +8319,7 @@ mod live_settings_tests {
     /// the model is untouched.
     #[test]
     fn a_new_key_outdates_it_too() {
+        let _home = PinnedHome::pin();
         let mut app = app();
         let mut st = form(&app);
         st.api_key_env = false;

@@ -27,7 +27,7 @@ use crate::theme::Theme;
 use crate::ui::text::thai_display_safe;
 
 /// Fallback alt text for an image whose `![]()` carried no alt (Thai: "illustration").
-const IMAGE_ALT_FALLBACK: &str = "ภาพประกอบ";
+const IMAGE_ALT_FALLBACK: &str = "Illustration";
 
 /// Private-use markers inserted before termimad parsing, then stripped while
 /// applying honya-only styles.  They must be single scalar values so they don't
@@ -1200,7 +1200,7 @@ mod tests {
 
     #[test]
     fn image_becomes_chip_not_raw_markdown() {
-        let line = first("![ภาพประกอบ](../../images/x.png)");
+        let line = first("![Illustration](../../images/x.png)");
         let text = line_text(&line);
         assert!(text.starts_with("▣ "), "got {text:?}");
         assert!(!text.contains("]("));

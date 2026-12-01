@@ -1,6 +1,8 @@
 //! Run the Translator agent (Thai, json_schema `translation_result`) for one chunk.
 
-use crate::agents::continuity::build_translator_user_msg_for_source;
+use crate::agents::continuity::{
+    SourceWindow, build_translator_user_msg_for_source,
+};
 use crate::agents::prompts::{translator_system_for_source, with_style_block};
 use crate::llm::client::{LlmClient, LlmError};
 use crate::llm::structured::{
@@ -24,6 +26,10 @@ pub struct TranslatorInput {
     pub reference_ctx: String,
     pub previous_translation: Vec<String>,
     pub current_pov: Option<String>,
+    /// Previous chunk's tail sentences (read-only pronoun/flow anchor).
+    pub prev_source_tail: String,
+    /// Next chunk's head sentence (read-only direction cue).
+    pub next_source_head: String,
     pub raw_chunk: String,
     pub feedback: Option<String>,
     pub attempt: u32,
@@ -84,6 +90,10 @@ where
         &input.reference_ctx,
         &input.previous_translation,
         input.current_pov.as_deref(),
+        &SourceWindow::new(
+            input.prev_source_tail.clone(),
+            input.next_source_head.clone(),
+        ),
         &input.raw_chunk,
         input.feedback.as_deref(),
         input.attempt,
@@ -130,11 +140,13 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn translator_request(
     model: &AgentModel,
     reference_ctx: &str,
     previous_translation: &[String],
     current_pov: Option<&str>,
+    window: &SourceWindow,
     raw_chunk: &str,
     feedback: Option<&str>,
     attempt: u32,
@@ -147,6 +159,7 @@ fn translator_request(
         reference_ctx,
         previous_translation,
         current_pov,
+        window,
         raw_chunk,
         feedback,
         attempt,
@@ -162,6 +175,7 @@ fn translator_request_for_language(
     reference_ctx: &str,
     previous_translation: &[String],
     current_pov: Option<&str>,
+    window: &SourceWindow,
     raw_chunk: &str,
     feedback: Option<&str>,
     attempt: u32,
@@ -180,6 +194,7 @@ fn translator_request_for_language(
         source_language,
         previous_translation,
         current_pov,
+        window,
         raw_chunk,
         retry_feedback,
         attempt,
@@ -242,6 +257,7 @@ mod tests {
             "",
             &[],
             None,
+            &SourceWindow::empty(),
             "俺は笑った。",
             Some("POV pronoun wrong"),
             3,
@@ -273,6 +289,7 @@ mod tests {
             "",
             &[],
             None,
+            &SourceWindow::empty(),
             "彼女は笑った。",
             None,
             1,
@@ -292,6 +309,7 @@ mod tests {
             "",
             &[],
             None,
+            &SourceWindow::empty(),
             "彼女は笑った。",
             Some("Use idiomatic dialogue."),
             2,
@@ -315,6 +333,8 @@ mod tests {
             reference_ctx: "reference".into(),
             previous_translation: vec!["continuity".into()],
             current_pov: Some("POV".into()),
+            prev_source_tail: String::new(),
+            next_source_head: String::new(),
             raw_chunk: "source".into(),
             feedback: None,
             attempt: 1,
@@ -345,6 +365,14 @@ mod tests {
             },
             TranslatorInput {
                 current_pov: Some("changed POV".into()),
+                ..base.clone()
+            },
+            TranslatorInput {
+                prev_source_tail: "前の文。".into(),
+                ..base.clone()
+            },
+            TranslatorInput {
+                next_source_head: "次の文。".into(),
                 ..base.clone()
             },
             TranslatorInput {

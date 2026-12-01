@@ -4,7 +4,7 @@
 //! scene-break spacer, or a stacked run of them, becomes a single divider — never a
 //! literal token); b/strong/span.b->`**..**`;
 //! i/em/span.em->`*..*`; 「」->“”, 『』->‘’; ruby->`Base (Furigana)`;
-//! `<img>`->`![ภาพประกอบ](../../images/FILE.png)`; other tags stripped; block elements
+//! `<img>`->`![Illustration](../../images/FILE.png)`; other tags stripped; block elements
 //! separated by a blank line; 3+ newlines collapsed to 2.
 //!
 //! Gaiji (外字): an inline `<img>`/SVG `<image>` that is a single external glyph
@@ -31,8 +31,8 @@ use scraper::node::Node;
 
 /// The fixed chapter-relative prefix for relocated images (hard spec).
 const IMAGE_PREFIX: &str = "../../images/";
-/// Default image alt text (Thai: "illustration").
-const IMAGE_ALT: &str = "ภาพประกอบ";
+/// Default image alt text for relocated images without a caption.
+const IMAGE_ALT: &str = "Illustration";
 
 // Sentinels keep the textual post-pass from changing image alt text or URLs.
 // Both live in the Private Use Area where gaiji codepoints also live, so source
@@ -75,10 +75,20 @@ fn is_block(tag: &str) -> bool {
 
 /// Convert an XHTML/HTML fragment into clean Markdown per the honya cleanse rules.
 pub fn xhtml_to_markdown(html: &str, image_map: &HashMap<String, String>) -> String {
+    xhtml_to_markdown_for_source(html, image_map, crate::model::SourceLanguage::Japanese)
+}
+
+/// [`xhtml_to_markdown`], with furigana expansion gated on the source language:
+/// `<ruby>` base text keeps its `(furigana)` reading only for Japanese sources.
+pub fn xhtml_to_markdown_for_source(
+    html: &str,
+    image_map: &HashMap<String, String>,
+    source: crate::model::SourceLanguage,
+) -> String {
     let doc = Html::parse_fragment(html);
 
     let mut out = String::with_capacity(html.len());
-    walk(doc.tree.root(), image_map, &mut out);
+    walk(doc.tree.root(), image_map, &mut out, source);
 
     post_process(&out)
 }
@@ -193,7 +203,12 @@ fn image_title(el: &scraper::node::Element) -> Option<String> {
 }
 
 /// Recursively render a node and its subtree into `out`.
-fn walk(node: NodeRef<'_, Node>, image_map: &HashMap<String, String>, out: &mut String) {
+fn walk(
+    node: NodeRef<'_, Node>,
+    image_map: &HashMap<String, String>,
+    out: &mut String,
+    source: crate::model::SourceLanguage,
+) {
     match node.value() {
         Node::Text(text) => {
             push_sanitized(out, text);
@@ -228,29 +243,29 @@ fn walk(node: NodeRef<'_, Node>, image_map: &HashMap<String, String>, out: &mut 
                 }
                 "b" | "strong" => {
                     out.push_str("**");
-                    walk_children(node, image_map, out);
+                    walk_children(node, image_map, out, source);
                     out.push_str("**");
                 }
                 "i" | "em" => {
                     out.push('*');
-                    walk_children(node, image_map, out);
+                    walk_children(node, image_map, out, source);
                     out.push('*');
                 }
                 "span" => match span_emphasis(el) {
                     SpanEmphasis::Bold => {
                         out.push_str("**");
-                        walk_children(node, image_map, out);
+                        walk_children(node, image_map, out, source);
                         out.push_str("**");
                     }
                     SpanEmphasis::Italic => {
                         out.push('*');
-                        walk_children(node, image_map, out);
+                        walk_children(node, image_map, out, source);
                         out.push('*');
                     }
-                    SpanEmphasis::None => walk_children(node, image_map, out),
+                    SpanEmphasis::None => walk_children(node, image_map, out, source),
                 },
                 "ruby" => {
-                    render_ruby(node, image_map, out);
+                    render_ruby(node, image_map, out, source);
                 }
                 // Loose rt/rp outside a <ruby>: ignore quietly.
                 "rt" | "rp" => {}
@@ -258,27 +273,37 @@ fn walk(node: NodeRef<'_, Node>, image_map: &HashMap<String, String>, out: &mut 
                     // Transparent; block elements still separate paragraphs.
                     if is_block(tag) {
                         ensure_block_break(out);
-                        walk_children(node, image_map, out);
+                        walk_children(node, image_map, out, source);
                         ensure_block_break(out);
                     } else {
-                        walk_children(node, image_map, out);
+                        walk_children(node, image_map, out, source);
                     }
                 }
             }
         }
-        _ => walk_children(node, image_map, out),
+        _ => walk_children(node, image_map, out, source),
     }
 }
 
-fn walk_children(node: NodeRef<'_, Node>, image_map: &HashMap<String, String>, out: &mut String) {
+fn walk_children(
+    node: NodeRef<'_, Node>,
+    image_map: &HashMap<String, String>,
+    out: &mut String,
+    source: crate::model::SourceLanguage,
+) {
     for child in node.children() {
-        walk(child, image_map, out);
+        walk(child, image_map, out, source);
     }
 }
 
 /// Render `<ruby>`: base text followed by " (furigana)". `<rb>` is transparent,
 /// `<rp>` (parenthesis fallbacks) are dropped, `<rt>` is the annotation.
-fn render_ruby(node: NodeRef<'_, Node>, image_map: &HashMap<String, String>, out: &mut String) {
+fn render_ruby(
+    node: NodeRef<'_, Node>,
+    image_map: &HashMap<String, String>,
+    out: &mut String,
+    source: crate::model::SourceLanguage,
+) {
     let mut base = String::new();
     let mut furigana = String::new();
 
@@ -287,7 +312,9 @@ fn render_ruby(node: NodeRef<'_, Node>, image_map: &HashMap<String, String>, out
     let base = base.trim();
     let furigana = furigana.trim();
     out.push_str(base);
-    if !furigana.is_empty() {
+    // Furigana readings are a Japanese-source convention; other sources keep
+    // the base text alone so no spurious `(reading)` leaks into the markdown.
+    if !furigana.is_empty() && source.is_japanese() {
         out.push_str(" (");
         out.push_str(furigana);
         out.push(')');
@@ -307,7 +334,13 @@ fn collect_ruby(
             Node::Element(el) => match el.name() {
                 "rt" => {
                     let mut sub = String::new();
-                    walk_children(child, image_map, &mut sub);
+                    // Collect-only: the keep/drop decision happens in `render_ruby`.
+                    walk_children(
+                        child,
+                        image_map,
+                        &mut sub,
+                        crate::model::SourceLanguage::Japanese,
+                    );
                     furigana.push_str(&sub);
                 }
                 // rp: parenthesis fallback for non-ruby readers, dropped entirely.
@@ -317,7 +350,13 @@ fn collect_ruby(
                     collect_ruby(child, image_map, base, furigana);
                 }
                 _ => {
-                    walk(child, image_map, base);
+                    // Collect-only (see above).
+                    walk(
+                        child,
+                        image_map,
+                        base,
+                        crate::model::SourceLanguage::Japanese,
+                    );
                 }
             },
             _ => {}
@@ -671,6 +710,23 @@ mod tests {
     }
 
     #[test]
+    fn ruby_reading_dropped_for_non_japanese_source() {
+        use crate::model::SourceLanguage;
+        let html = "<ruby>漢<rt>かん</rt></ruby>";
+        for source in [
+            SourceLanguage::English,
+            SourceLanguage::German,
+            SourceLanguage::Chinese,
+        ] {
+            assert_eq!(
+                xhtml_to_markdown_for_source(html, &HashMap::new(), source),
+                "漢",
+                "no furigana expansion for {source:?}"
+            );
+        }
+    }
+
+    #[test]
     fn ruby_with_rp_and_rb() {
         // rb transparent, rp stripped.
         let html = "<ruby><rb>漢字</rb><rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>";
@@ -681,7 +737,7 @@ mod tests {
     fn img_uses_fixed_prefix_and_alt() {
         assert_eq!(
             md(r#"<img src="i001.png"/>"#),
-            "![ภาพประกอบ](../../images/i001.png)"
+            "![Illustration](../../images/i001.png)"
         );
     }
 
@@ -690,7 +746,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("../Images/a.png".to_string(), "a_1.png".to_string());
         let out = xhtml_to_markdown(r#"<img src="../Images/a.png"/>"#, &map);
-        assert_eq!(out, "![ภาพประกอบ](../../images/a_1.png)");
+        assert_eq!(out, "![Illustration](../../images/a_1.png)");
     }
 
     #[test]
@@ -700,7 +756,7 @@ mod tests {
             r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="cover.png"/></svg>"#,
             &map,
         );
-        assert_eq!(out, "![ภาพประกอบ](../../images/cover.png)");
+        assert_eq!(out, "![Illustration](../../images/cover.png)");
         assert!(is_image_only(&out));
     }
 
@@ -709,14 +765,14 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("cover.png".to_string(), "cover_2.png".to_string());
         let out = xhtml_to_markdown(r#"<img src="OEBPS/Images/cover.png"/>"#, &map);
-        assert_eq!(out, "![ภาพประกอบ](../../images/cover_2.png)");
+        assert_eq!(out, "![Illustration](../../images/cover_2.png)");
     }
 
     #[test]
     fn img_alt_and_url_survive_quote_pass() {
         // A corner quote adjacent to an image must NOT bleed into the image md.
         let out = md(r#"「<img src="x.png"/>」"#);
-        assert_eq!(out, "\u{201C}![ภาพประกอบ](../../images/x.png)\u{201D}");
+        assert_eq!(out, "\u{201C}![Illustration](../../images/x.png)\u{201D}");
     }
 
     #[test]
@@ -744,13 +800,13 @@ mod tests {
 
     #[test]
     fn is_image_only_true_for_pure_image() {
-        let m = "![ภาพประกอบ](../../images/i.png)";
+        let m = "![Illustration](../../images/i.png)";
         assert!(is_image_only(m));
     }
 
     #[test]
     fn is_image_only_false_with_prose() {
-        let m = "![ภาพประกอบ](../../images/i.png)\n\nここに本文がある。";
+        let m = "![Illustration](../../images/i.png)\n\nここに本文がある。";
         assert!(!is_image_only(m));
     }
 
@@ -761,7 +817,7 @@ mod tests {
 
     #[test]
     fn is_image_only_threshold_allows_small_residual() {
-        let m = "![ภาพประกอบ](../../images/i.png)\n*"; // 1 stray char
+        let m = "![Illustration](../../images/i.png)\n*"; // 1 stray char
         assert!(!is_image_only(m)); // strict: 0 budget
         assert!(is_image_only_with_threshold(m, 2)); // tolerant
     }
@@ -840,7 +896,7 @@ mod tests {
         // Regression: a normal alt (caption, multi-char) is NOT mistaken for gaiji.
         assert_eq!(
             md(r#"<img src="i001.png" alt="挿絵1"/>"#),
-            "![ภาพประกอบ](../../images/i001.png)"
+            "![Illustration](../../images/i001.png)"
         );
     }
 
@@ -867,7 +923,7 @@ mod tests {
         // (alt is a multi-char caption, so the image stays an illustration link.)
         assert_eq!(
             md("あ\u{E000}<img src=\"i.png\" alt=\"挿絵の説明\"/>"),
-            "あ![ภาพประกอบ](../../images/i.png)"
+            "あ![Illustration](../../images/i.png)"
         );
     }
 

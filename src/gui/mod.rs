@@ -10,8 +10,8 @@ mod focus;
 mod fonts;
 mod inspector;
 mod keys;
-mod markdown;
 mod lexicon_form;
+mod markdown;
 mod overlays;
 mod screens;
 mod settings;
@@ -408,21 +408,10 @@ impl eframe::App for GuiApp {
             )
             .show_inside(ui, |ui| {
                 self.tab_strip(ui, &pal);
-                screens::render_body(
-                    ui,
-                    &mut self.app,
-                    &mut self.nav,
-                    &mut self.subject,
-                    &pal,
-                );
+                screens::render_body(ui, &mut self.app, &mut self.nav, &mut self.subject, &pal);
                 claim(ui, &mut self.focus, focus::Region::Main);
                 overlays::render(ui, &mut self.app, &pal);
-                overlays::refine_sessions(
-                    ui.ctx(),
-                    &mut self.app,
-                    &mut self.session_rename,
-                    &pal,
-                );
+                overlays::refine_sessions(ui.ctx(), &mut self.app, &mut self.session_rename, &pal);
             });
         // A caret in any field is the composer as far as key routing cares:
         // a screen command on a bare letter must not fire into what is being
@@ -720,8 +709,7 @@ impl GuiApp {
         if files.is_empty() {
             self.app.apply(Action::Notify {
                 level: crate::model::LogLevel::Warn,
-                msg: "nothing there honya can import — EPUB, PDF, HTML, Markdown, text"
-                    .to_string(),
+                msg: "nothing there honya can import — EPUB, PDF, HTML, Markdown, text".to_string(),
             });
             return;
         }
@@ -807,9 +795,11 @@ impl GuiApp {
                     if ui
                         .add(egui::Button::selectable(
                             selected,
-                            RichText::new(&tab.title)
-                                .small()
-                                .color(if selected { pal.ink } else { pal.ink_soft }),
+                            RichText::new(&tab.title).small().color(if selected {
+                                pal.ink
+                            } else {
+                                pal.ink_soft
+                            }),
                         ))
                         .clicked()
                     {
@@ -875,7 +865,8 @@ impl GuiApp {
                 self.app.apply(Action::OpenChapter { chapter: *ch });
             }
             tabs::TabId::Session(sid) => {
-                self.app.apply(Action::RefineSwitchSession { id: sid.clone() });
+                self.app
+                    .apply(Action::RefineSwitchSession { id: sid.clone() });
                 self.app.apply(Action::Goto(Screen::Refine));
             }
         }

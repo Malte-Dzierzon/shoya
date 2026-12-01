@@ -793,7 +793,11 @@ mod tests {
     fn every_theme_id_builds_and_is_listed_once() {
         for &id in ALL_THEMES {
             let _ = id.build();
-            assert_eq!(ALL_THEMES[id.index()], id, "index() disagrees with the list");
+            assert_eq!(
+                ALL_THEMES[id.index()],
+                id,
+                "index() disagrees with the list"
+            );
         }
         let mut seen = ALL_THEMES.to_vec();
         seen.sort_by_key(|t| format!("{t:?}"));

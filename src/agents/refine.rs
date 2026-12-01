@@ -26,8 +26,8 @@ use crate::llm::{
     Usage,
 };
 use crate::model::{
-    AppEvent, Character, ContinuityNote, EventTx, GlossaryTerm, LogLevel, PlanStep, RefineRequest,
-    RefineQuestion, RefineSubagentStatus, Relationship, StyleExample, TermPolicy, ToolResult,
+    AppEvent, Character, ContinuityNote, EventTx, GlossaryTerm, LogLevel, PlanStep, RefineQuestion,
+    RefineRequest, RefineSubagentStatus, Relationship, StyleExample, TermPolicy, ToolResult,
 };
 use crate::workspace::{Workspace, characters, glossary, style, translation, volume};
 
@@ -712,7 +712,7 @@ fn seed_messages(root: &Path, id: &str) -> Vec<Message> {
 }
 
 fn refine_system_prompt(target: crate::model::TargetLanguage) -> String {
-    if target == crate::model::TargetLanguage::English {
+    if target != crate::model::TargetLanguage::Thai {
         return r#"You are honya's Refine agent for a Japanese-to-English light-novel translation project. Work directly on the on-disk project through the provided tools and keep going until the user's request is resolved.
 
 Lead with results, stay concise, and match the user's language. Read the Japanese source, current English translation, CHARACTERS, GLOSSARY, STYLE, and relevant context before judging or editing. For multi-step work, maintain a plan; delegate only large independent scopes. Give every `task` the narrowest `role` that can finish it (`explore`, `editor`, `lexicon`, or `general`); set `background: true` only when you have useful work to do meanwhile and always collect the result with `subagent_output` before finishing the turn; redirect a sub-agent with `message_subagent` or stop it with `cancel_subagent` rather than letting wrong work run to completion. Prefer surgical exact edits, verify every changed passage afterward, preserve Markdown/images/scene breaks, and archive-safe tool workflows.
@@ -1205,7 +1205,9 @@ async fn subagent_chat_resuming_after_rate_limit(
                 emit_subagent_activity(tx, parent_path, task_depth, msg.clone());
                 tx.send(AppEvent::Log {
                     level: LogLevel::Warn,
-                    msg: format!("Refine sub-agent {msg} (retry {retry}/{SUBAGENT_RATE_LIMIT_MAX_RETRIES})"),
+                    msg: format!(
+                        "Refine sub-agent {msg} (retry {retry}/{SUBAGENT_RATE_LIMIT_MAX_RETRIES})"
+                    ),
                 });
                 tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
             }
@@ -1496,7 +1498,13 @@ async fn run_refine_turn(
                 {
                     Ok(results) => results,
                     Err(_) => {
-                        push_cancelled_tool_results(req, &tool_calls[start..], tx, runtime.registry, "");
+                        push_cancelled_tool_results(
+                            req,
+                            &tool_calls[start..],
+                            tx,
+                            runtime.registry,
+                            "",
+                        );
                         tx.send(AppEvent::RefineMessageDone);
                         return;
                     }
@@ -1522,15 +1530,16 @@ async fn run_refine_turn(
             if call.function.name != "update_plan" {
                 emit_tool_invoked(tx, call);
             }
-            let result =
-                match cancellable(runtime.cancel, execute_tool_call_result(tools, call)).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        push_cancelled_tool_results(req, &tool_calls[idx..], tx, runtime.registry, "");
-                        tx.send(AppEvent::RefineMessageDone);
-                        return;
-                    }
-                };
+            let result = match cancellable(runtime.cancel, execute_tool_call_result(tools, call))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    push_cancelled_tool_results(req, &tool_calls[idx..], tx, runtime.registry, "");
+                    tx.send(AppEvent::RefineMessageDone);
+                    return;
+                }
+            };
             emit_tool_returned(tx, call, &result);
             if let Some(summary) = tool_summary_for_final(&call.function.name, &result) {
                 turn_tool_summaries.push(summary);
@@ -1564,7 +1573,10 @@ struct Inbox {
 
 impl Inbox {
     fn new(rx: Option<tokio::sync::mpsc::UnboundedReceiver<ChildMessage>>) -> Self {
-        Self { rx, held: Vec::new() }
+        Self {
+            rx,
+            held: Vec::new(),
+        }
     }
 
     /// Messages to inject at this round boundary.
@@ -3121,7 +3133,16 @@ async fn dispatch_refine_tool_for_owner(
                     }
                     let items: Vec<_> = flagged
                         .iter()
-                        .map(|(idx, reason)| json!({"chunk": idx + 1, "reason": reason}))
+                        .map(|(idx, reason)| {
+                            // New banners carry no reason in the file; the
+                            // sidecar keeps the refine detail.
+                            let reason = if reason.is_empty() {
+                                translation::read_review_reason(&w, c.number, *idx)
+                            } else {
+                                reason.clone()
+                            };
+                            json!({"chunk": idx + 1, "reason": reason})
+                        })
                         .collect();
                     total += items.len();
                     out.push(json!({"vol": v.number, "ch": c.number, "flagged": items}));
@@ -3279,9 +3300,7 @@ impl RefineTools {
             tx: self.tx.clone(),
             client: self.client.clone(),
             model: self.model.clone(),
-            can_spawn: self.can_spawn
-                && self.depth + 1 < MAX_SUBAGENT_DEPTH
-                && role.allows("task"),
+            can_spawn: self.can_spawn && self.depth + 1 < MAX_SUBAGENT_DEPTH && role.allows("task"),
             depth: self.depth + 1,
             path,
             interact: self.interact.clone(),
@@ -3443,7 +3462,11 @@ impl RefineTools {
         if a.message.trim().is_empty() {
             return ToolResult::err("message_subagent needs a message");
         }
-        let delivery = a.delivery.as_deref().map(Delivery::parse).unwrap_or_default();
+        let delivery = a
+            .delivery
+            .as_deref()
+            .map(Delivery::parse)
+            .unwrap_or_default();
         let msg = ChildMessage {
             text: a.message,
             delivery,
@@ -3555,7 +3578,11 @@ impl RefineTools {
             Ok(a) => a,
             Err(e) => return ToolResult::err(format!("bad task args: {e}")),
         };
-        let role = a.role.as_deref().map(SubagentRole::parse).unwrap_or_default();
+        let role = a
+            .role
+            .as_deref()
+            .map(SubagentRole::parse)
+            .unwrap_or_default();
         let event_id = subagent_event_id(&self.path, call_id);
         let preview: String = a.description.chars().take(80).collect();
         self.tx.send(AppEvent::Log {
@@ -3731,10 +3758,14 @@ impl ToolExecutor for RefineTools {
             )?);
         }
         if name == "cancel_subagent" {
-            return Ok(serde_json::to_string(&self.cancel_subagent(arguments_json))?);
+            return Ok(serde_json::to_string(
+                &self.cancel_subagent(arguments_json),
+            )?);
         }
         if name == "message_subagent" {
-            return Ok(serde_json::to_string(&self.message_subagent(arguments_json))?);
+            return Ok(serde_json::to_string(
+                &self.message_subagent(arguments_json),
+            )?);
         }
         if name == "resume_subagent" {
             return Ok(serde_json::to_string(
@@ -3841,6 +3872,7 @@ mod tests {
     use super::*;
     use crate::llm::client::Result as LlmResult;
     use crate::llm::{Choice, FunctionCall, ResponseMessage, ToolCall};
+    use crate::model::TargetLanguage;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
@@ -4054,7 +4086,9 @@ mod tests {
     }
 
     impl GatedClient {
-        fn new(responses: Vec<crate::llm::ChatResponse>) -> (Arc<Self>, Arc<tokio::sync::Semaphore>) {
+        fn new(
+            responses: Vec<crate::llm::ChatResponse>,
+        ) -> (Arc<Self>, Arc<tokio::sync::Semaphore>) {
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             (
                 Arc::new(Self {
@@ -4069,11 +4103,7 @@ mod tests {
     #[async_trait]
     impl LlmClient for GatedClient {
         async fn chat(&self, _req: &ChatRequest) -> LlmResult<crate::llm::ChatResponse> {
-            let permit = self
-                .gate
-                .acquire()
-                .await
-                .map_err(|_| LlmError::Canceled)?;
+            let permit = self.gate.acquire().await.map_err(|_| LlmError::Canceled)?;
             permit.forget();
             let next = self.responses.lock().unwrap().pop_front();
             Ok(next.unwrap_or_else(|| stop_turn("done")))
@@ -4202,7 +4232,10 @@ mod tests {
         assert!(wait_until(|| tools.registry.live() == 0).await);
 
         let seen = client.seen.lock().unwrap().clone();
-        assert!(seen.len() >= 2, "the child should have had a second round: {seen:?}");
+        assert!(
+            seen.len() >= 2,
+            "the child should have had a second round: {seen:?}"
+        );
         assert!(
             !seen[0].iter().any(|m| m.contains("chapter 4")),
             "the first round was already in flight: {:?}",
@@ -4363,7 +4396,10 @@ mod tests {
         }
         settle().await;
         let out = tools
-            .execute("task", r#"{"description":"one too many","background":true}"#)
+            .execute(
+                "task",
+                r#"{"description":"one too many","background":true}"#,
+            )
             .await
             .unwrap();
         assert!(out.contains(r#""ok":false"#), "{out}");
@@ -4454,10 +4490,21 @@ mod tests {
 
         // Refused on the way in, not merely absent from the advertised list:
         // the gate has to hold for a name the model invented.
-        for tool in ["edit_chapter", "multi_edit_chapter", "upsert_character", "task"] {
+        for tool in [
+            "edit_chapter",
+            "multi_edit_chapter",
+            "upsert_character",
+            "task",
+        ] {
             let out = child.execute(tool, "{}").await.unwrap();
-            assert!(out.contains("\"ok\":false"), "{tool} was not refused: {out}");
-            assert!(out.contains("explore"), "{tool} refusal does not name the role: {out}");
+            assert!(
+                out.contains("\"ok\":false"),
+                "{tool} was not refused: {out}"
+            );
+            assert!(
+                out.contains("explore"),
+                "{tool} refusal does not name the role: {out}"
+            );
         }
         // And reading still works, or the role would be useless.
         let out = child.execute("list_volumes", "{}").await.unwrap();
@@ -4794,7 +4841,9 @@ mod tests {
         let mut req = ChatRequest::new(
             "subagent-test",
             vec![
-                Message::system(SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai)),
+                Message::system(
+                    SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai),
+                ),
                 Message::user("audit the volume"),
             ],
         );
@@ -4840,7 +4889,9 @@ mod tests {
         let mut req = ChatRequest::new(
             "subagent-test",
             vec![
-                Message::system(SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai)),
+                Message::system(
+                    SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai),
+                ),
                 Message::user("fix a long review-needed chapter"),
             ],
         );
@@ -4938,7 +4989,9 @@ mod tests {
         let mut req = ChatRequest::new(
             "subagent-test",
             vec![
-                Message::system(SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai)),
+                Message::system(
+                    SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai),
+                ),
                 Message::user("audit the volume"),
             ],
         );
@@ -5077,7 +5130,9 @@ mod tests {
         let mut req = ChatRequest::new(
             "subagent-test",
             vec![
-                Message::system(SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai)),
+                Message::system(
+                    SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai),
+                ),
                 Message::user("audit the volume"),
             ],
         );
@@ -5127,7 +5182,9 @@ mod tests {
         let mut req = ChatRequest::new(
             "subagent-test",
             vec![
-                Message::system(SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai)),
+                Message::system(
+                    SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai),
+                ),
                 Message::user("audit the volume"),
             ],
         );
@@ -5225,7 +5282,9 @@ mod tests {
         let mut req = ChatRequest::new(
             "subagent-test",
             vec![
-                Message::system(SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai)),
+                Message::system(
+                    SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai),
+                ),
                 Message::user("audit the volume"),
             ],
         );
@@ -5268,7 +5327,9 @@ mod tests {
         let mut req = ChatRequest::new(
             "subagent-test",
             vec![
-                Message::system(SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai)),
+                Message::system(
+                    SubagentRole::General.system_prompt(crate::model::TargetLanguage::Thai),
+                ),
                 Message::user("audit the volume"),
             ],
         );
@@ -5852,10 +5913,10 @@ mod tests {
         let root = temp_root("editflag");
         let ws = Workspace::new(root.clone(), 1);
         std::fs::create_dir_all(ws.translated(1).parent().unwrap()).unwrap();
-        translation::append_chunk_needs_review(&ws, 1, 0, "ร่างเก่า", 3, "tone drift")
+        translation::append_chunk_needs_review(&ws, 1, 0, "ร่างเก่า", 3, TargetLanguage::Thai)
             .await
             .unwrap();
-        translation::append_chunk_needs_review(&ws, 1, 1, "อีกจุด", 3, "missing line")
+        translation::append_chunk_needs_review(&ws, 1, 1, "อีกจุด", 3, TargetLanguage::Thai)
             .await
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -5980,7 +6041,8 @@ mod tests {
     async fn subagent_update_plan_does_not_replace_main_plan() {
         let root = temp_root("subagentplan");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let tools = RefineTools::new(root.clone(), 1, EventTx(tx)).child("call_1".to_string(), SubagentRole::General);
+        let tools = RefineTools::new(root.clone(), 1, EventTx(tx))
+            .child("call_1".to_string(), SubagentRole::General);
 
         let result = tools
             .execute(
@@ -6115,9 +6177,11 @@ mod tests {
     async fn list_flagged_chunks_reports_review_needed() {
         let (root, ws) = scannable_project("flagged");
         translation::append_chunk(&ws, 1, 0, "ผ่าน").await.unwrap();
-        translation::append_chunk_needs_review(&ws, 1, 1, "ร่าง", 3, "meaning drift")
+        translation::append_chunk_needs_review(&ws, 1, 1, "ร่าง", 3, TargetLanguage::Thai)
             .await
             .unwrap();
+        // The reviewer reason lives in the sidecar, never in the file.
+        translation::write_review_reason(&ws, 1, 1, "meaning drift").unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let tx = EventTx(tx);
 
@@ -6129,12 +6193,8 @@ mod tests {
         assert_eq!(chapters[0]["ch"], 1);
         let flagged = chapters[0]["flagged"].as_array().unwrap();
         assert_eq!(flagged[0]["chunk"], 2, "0-based idx 1 surfaces as chunk 2");
-        assert!(
-            flagged[0]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("meaning drift")
-        );
+        // The reviewer reason travels via the sidecar, never in the file.
+        assert_eq!(flagged[0]["reason"].as_str().unwrap(), "meaning drift");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6207,7 +6267,11 @@ mod tests {
     fn answers_decode_from_the_array_and_fall_back_to_one_string() {
         assert_eq!(decode_answers(r#"["a","b"]"#, 2), vec!["a", "b"]);
         assert_eq!(decode_answers("plain", 1), vec!["plain"]);
-        assert_eq!(decode_answers("", 2), vec!["", ""], "a dismissal stays empty");
+        assert_eq!(
+            decode_answers("", 2),
+            vec!["", ""],
+            "a dismissal stays empty"
+        );
         assert_eq!(
             decode_answers(r#"["only"]"#, 3),
             vec!["only", "", ""],

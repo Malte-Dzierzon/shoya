@@ -73,9 +73,11 @@ pub fn toolbar(ui: &mut Ui, app: &App, pal: &GuiPalette) -> Option<u16> {
     for act in surfaces(app.screen_actions()).toolbar {
         ui.push_id(("act", act.id), |ui| {
             let selected = matches!(act.kind, Kind::Toggle(true));
-            let text = RichText::new(label_of(&act))
-                .small()
-                .color(if act.enabled { pal.ink } else { pal.ink_faint });
+            let text = RichText::new(label_of(&act)).small().color(if act.enabled {
+                pal.ink
+            } else {
+                pal.ink_faint
+            });
             if ui
                 .add_enabled(act.enabled, egui::Button::selectable(selected, text))
                 .on_hover_text(format!("{}  ·  {}", act.label, accel_text(&act)))

@@ -67,7 +67,10 @@ pub type Result<T> = std::result::Result<T, EpubError>;
 
 /// Parse publisher XHTML/NCX/OPF XML. Kadokawa (and others) ship `<!DOCTYPE …>`
 /// in nav documents; roxmltree rejects those unless `allow_dtd` is set.
-pub(crate) fn parse_xml_document<'a>(xml: &'a str, context: &str) -> Result<roxmltree::Document<'a>> {
+pub(crate) fn parse_xml_document<'a>(
+    xml: &'a str,
+    context: &str,
+) -> Result<roxmltree::Document<'a>> {
     let opt = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()

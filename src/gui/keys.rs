@@ -166,7 +166,10 @@ mod tests {
 
     #[test]
     fn shift_tab_is_backtab_the_way_a_terminal_sends_it() {
-        assert_eq!(to_crossterm(Key::Tab, shift()).unwrap().code, KeyCode::BackTab);
+        assert_eq!(
+            to_crossterm(Key::Tab, shift()).unwrap().code,
+            KeyCode::BackTab
+        );
         assert_eq!(to_crossterm(Key::Tab, none()).unwrap().code, KeyCode::Tab);
     }
 
@@ -239,9 +242,10 @@ mod tests {
     /// Build the window event that would produce this accelerator.
     fn synthesize(accel: &Accel) -> Option<KeyEvent> {
         let (key, shifted) = match accel.code {
-            KeyCode::Char(c) if c.is_ascii_alphabetic() => {
-                (Key::from_name(&c.to_ascii_uppercase().to_string())?, c.is_uppercase())
-            }
+            KeyCode::Char(c) if c.is_ascii_alphabetic() => (
+                Key::from_name(&c.to_ascii_uppercase().to_string())?,
+                c.is_uppercase(),
+            ),
             KeyCode::Char(' ') => (Key::Space, false),
             KeyCode::Char(c) => key_for_punctuation(c)?,
             KeyCode::Enter => (Key::Enter, false),

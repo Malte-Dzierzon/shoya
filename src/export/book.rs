@@ -1,5 +1,5 @@
 //! Gather one volume's translated chapters and metadata for export renderers.
-//! `translation::export_prose` strips chunk markers/review banners; leading Thai
+//! `translation::export_prose` strips chunk markers/review banners; leading
 //! headings become chapter titles, and non-fatal gaps become warnings.
 
 use std::collections::BTreeSet;

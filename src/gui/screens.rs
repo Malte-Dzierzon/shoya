@@ -86,15 +86,16 @@ pub struct GuiNav {
 #[derive(Default)]
 struct LexiconCache {
     root: std::path::PathBuf,
-    glossary: Option<(Option<std::time::SystemTime>, Vec<crate::model::GlossaryTerm>)>,
+    glossary: Option<(
+        Option<std::time::SystemTime>,
+        Vec<crate::model::GlossaryTerm>,
+    )>,
     characters: Option<(Option<std::time::SystemTime>, Vec<crate::model::Character>)>,
     style: Option<(Option<std::time::SystemTime>, String)>,
 }
 
 fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 impl GuiNav {
@@ -214,7 +215,11 @@ fn shelf(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
 
     if projects.is_empty() {
         card_frame(pal).show(ui, |ui| {
-            ui.label(RichText::new("No projects yet").color(pal.ink_soft).strong());
+            ui.label(
+                RichText::new("No projects yet")
+                    .color(pal.ink_soft)
+                    .strong(),
+            );
             ui.label(
                 RichText::new("Drop a light-novel source into this folder, then Import.")
                     .color(pal.ink_faint),
@@ -268,11 +273,7 @@ fn shelf(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("＋").color(pal.ink_faint).small());
                             ui.label(RichText::new(&name).color(pal.ink).small());
-                            ui.label(
-                                RichText::new(fmt_bytes(*size))
-                                    .color(pal.ink_faint)
-                                    .small(),
-                            );
+                            ui.label(RichText::new(fmt_bytes(*size)).color(pal.ink_faint).small());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Import").clicked() {
                                     let projects = app.projects.clone();
@@ -311,7 +312,11 @@ fn project_card(
     pal: &GuiPalette,
     mut select: impl FnMut(Option<usize>),
 ) {
-    let fill = if selected { pal.accent_bg } else { pal.bg_panel };
+    let fill = if selected {
+        pal.accent_bg
+    } else {
+        pal.bg_panel
+    };
     let stroke = if selected { pal.accent } else { pal.rule };
     // Fixed 1px stroke always — thicker selection stroke changes outer size and jiggles.
     let response = egui::Frame::NONE
@@ -493,7 +498,11 @@ fn project(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
         }
 
         card_fill(&mut cols[0], pal, |ui| {
-            ui.label(RichText::new("Volumes & chapters").color(pal.ink_soft).strong());
+            ui.label(
+                RichText::new("Volumes & chapters")
+                    .color(pal.ink_soft)
+                    .strong(),
+            );
             ui.add_space(6.0);
             scroll_y("project_tree").show(ui, |ui| {
                 for vol in &project.volumes {
@@ -547,8 +556,7 @@ fn project(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                             // and egui red-boxes a widget whose id changed
                             // under it.
                             ui.push_id(("chapter", vol.number, ch.number), |ui| {
-                                let selected =
-                                    nav.project_sel == Some((vol.number, ch.number));
+                                let selected = nav.project_sel == Some((vol.number, ch.number));
                                 let (glyph, color) = status_chip(ch, pal);
                                 ui.horizontal(|ui| {
                                     // The mark set is `ProjectScreen`'s, the same
@@ -556,8 +564,7 @@ fn project(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                                     // and batch delete act on. The GUI had no way
                                     // to mark anything, so those were
                                     // single-chapter only.
-                                    let mut marked =
-                                        app.project.is_marked(vol.number, ch.number);
+                                    let mut marked = app.project.is_marked(vol.number, ch.number);
                                     if ui
                                         .checkbox(&mut marked, "")
                                         .on_hover_text("mark for queue or delete")
@@ -569,12 +576,19 @@ fn project(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                                         "{}  ch {:03}  {}",
                                         glyph,
                                         ch.number,
-                                        if ch.title.is_empty() { "—" } else { &ch.title }
+                                        if ch.title.is_empty() {
+                                            "—"
+                                        } else {
+                                            &ch.title
+                                        }
                                     );
                                     let response = ui.selectable_label(
                                         selected,
-                                        RichText::new(label)
-                                            .color(if selected { pal.ink } else { color }),
+                                        RichText::new(label).color(if selected {
+                                            pal.ink
+                                        } else {
+                                            color
+                                        }),
                                     );
                                     if response.clicked() {
                                         nav.project_sel = Some((vol.number, ch.number));
@@ -688,8 +702,18 @@ fn reader_diff(ui: &mut Ui, app: &App, pal: &GuiPalette) {
             c.set_max_height(body_h);
         }
         for (n, (label, text, changed, tint)) in [
-            (d.old_label, d.old_translation, d.old_changed, pal.status_failed),
-            (d.new_label, d.new_translation, d.new_changed, pal.status_done),
+            (
+                d.old_label,
+                d.old_translation,
+                d.old_changed,
+                pal.status_failed,
+            ),
+            (
+                d.new_label,
+                d.new_translation,
+                d.new_changed,
+                pal.status_done,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -697,19 +721,21 @@ fn reader_diff(ui: &mut Ui, app: &App, pal: &GuiPalette) {
             card_fill(&mut cols[n], pal, |ui| {
                 ui.label(RichText::new(label).color(pal.ink_soft).strong());
                 ui.add_space(4.0);
-                scroll_y(if n == 0 { "reader_diff_old" } else { "reader_diff_new" }).show(
-                    ui,
-                    |ui| {
-                        for (i, line) in text.lines().enumerate() {
-                            let hot = changed.get(i).copied().unwrap_or(false);
-                            ui.label(
-                                RichText::new(line)
-                                    .color(if hot { tint } else { pal.ink_soft })
-                                    .size(15.0),
-                            );
-                        }
-                    },
-                );
+                scroll_y(if n == 0 {
+                    "reader_diff_old"
+                } else {
+                    "reader_diff_new"
+                })
+                .show(ui, |ui| {
+                    for (i, line) in text.lines().enumerate() {
+                        let hot = changed.get(i).copied().unwrap_or(false);
+                        ui.label(
+                            RichText::new(line)
+                                .color(if hot { tint } else { pal.ink_soft })
+                                .size(15.0),
+                        );
+                    }
+                });
             });
         }
     });
@@ -758,7 +784,12 @@ fn vol_label(vol: &Volume) -> String {
 }
 
 fn detail_volume(ui: &mut Ui, vol: &Volume, pal: &GuiPalette) {
-    ui.label(RichText::new(vol_label(vol)).color(pal.ink).strong().size(16.0));
+    ui.label(
+        RichText::new(vol_label(vol))
+            .color(pal.ink)
+            .strong()
+            .size(16.0),
+    );
     let total = vol.chapters.len();
     let done = vol
         .chapters
@@ -773,7 +804,9 @@ fn detail_volume(ui: &mut Ui, vol: &Volume, pal: &GuiPalette) {
     ui.label(RichText::new(format!("{done} / {total} chapters done")).color(pal.ink_soft));
     if total > 0 {
         let frac = done as f32 / total as f32;
-        let progress = egui::ProgressBar::new(frac).show_percentage().desired_width(220.0);
+        let progress = egui::ProgressBar::new(frac)
+            .show_percentage()
+            .desired_width(220.0);
         ui.add(progress);
     }
 }
@@ -862,7 +895,12 @@ fn translate(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
     let th = app.theme.clone();
     let mut ran = None;
     if app.active.is_none() {
-        empty_state(ui, pal, "No project open", "Open a project to start translating.");
+        empty_state(
+            ui,
+            pal,
+            "No project open",
+            "Open a project to start translating.",
+        );
         return;
     }
 
@@ -918,7 +956,12 @@ fn translate(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
             crate::model::ServiceTier::Priority => ("Priority", pal.accent),
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("⚑ {label} tier")).color(color).small().strong());
+            ui.label(
+                RichText::new(format!("⚑ {label} tier"))
+                    .color(color)
+                    .small()
+                    .strong(),
+            );
             ui.label(
                 RichText::new(crate::model::ServiceTier::desc(Some(tier)))
                     .color(pal.ink_faint)
@@ -1091,53 +1134,57 @@ fn translate(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                     // Keyed by the chapter: the queue reorders under the
                     // pointer as ▲▼ move rows and as chapters finish.
                     let _row = ui.push_id(("queue", row.vol, row.number), |ui| {
-                    ui.horizontal(|ui| {
-                        let mark = if row.running { "▶" } else { "·" };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{mark} V{} ch {:03}  {}",
-                                    row.vol, row.number, row.title
-                                ))
-                                .color(if row.running {
-                                    pal.status_working
-                                } else {
-                                    pal.ink_soft
-                                })
-                                .small(),
-                            )
-                            .truncate(),
-                        );
-                        if !row.running {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("✕").clicked() {
-                                    app.apply(Action::DequeueChapter {
-                                        vol: row.vol,
-                                        ch: row.number,
-                                    });
-                                }
-                                if ui.small_button("▼").clicked() {
-                                    app.apply(Action::QueueMoveDown {
-                                        vol: row.vol,
-                                        ch: row.number,
-                                    });
-                                }
-                                if ui.small_button("▲").clicked() {
-                                    app.apply(Action::QueueMoveUp {
-                                        vol: row.vol,
-                                        ch: row.number,
-                                    });
-                                }
-                            });
-                        }
-                    });
+                        ui.horizontal(|ui| {
+                            let mark = if row.running { "▶" } else { "·" };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{mark} V{} ch {:03}  {}",
+                                        row.vol, row.number, row.title
+                                    ))
+                                    .color(if row.running {
+                                        pal.status_working
+                                    } else {
+                                        pal.ink_soft
+                                    })
+                                    .small(),
+                                )
+                                .truncate(),
+                            );
+                            if !row.running {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("✕").clicked() {
+                                        app.apply(Action::DequeueChapter {
+                                            vol: row.vol,
+                                            ch: row.number,
+                                        });
+                                    }
+                                    if ui.small_button("▼").clicked() {
+                                        app.apply(Action::QueueMoveDown {
+                                            vol: row.vol,
+                                            ch: row.number,
+                                        });
+                                    }
+                                    if ui.small_button("▲").clicked() {
+                                        app.apply(Action::QueueMoveUp {
+                                            vol: row.vol,
+                                            ch: row.number,
+                                        });
+                                    }
+                                });
+                            }
+                        });
                     });
                 }
             });
         });
 
         card_fill(&mut cols[1], pal, |ui| {
-            ui.label(RichText::new("Live translation").color(pal.ink_soft).strong());
+            ui.label(
+                RichText::new("Live translation")
+                    .color(pal.ink_soft)
+                    .strong(),
+            );
             ui.add_space(4.0);
             scroll_y("preview").stick_to_bottom(true).show(ui, |ui| {
                 if preview.is_empty() {
@@ -1165,7 +1212,12 @@ fn translate(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
 fn reader(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
     let mut ran = None;
     let Some(active) = app.active.as_ref() else {
-        empty_state(ui, pal, "No project open", "Open a project to read translations.");
+        empty_state(
+            ui,
+            pal,
+            "No project open",
+            "Open a project to read translations.",
+        );
         return;
     };
     let chapter = app.reader.chapter;
@@ -1312,7 +1364,11 @@ fn reader(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
             return;
         }
         card_fill(&mut cols[next], pal, |ui| {
-            ui.label(RichText::new("翻訳  Translation").color(pal.ink_soft).strong());
+            ui.label(
+                RichText::new("翻訳  Translation")
+                    .color(pal.ink_soft)
+                    .strong(),
+            );
             ui.add_space(4.0);
             let mut tr = reader_scroll("reader_tr", wrap);
             // Synced panes share one offset, which is what the sync toggle is
@@ -1357,7 +1413,12 @@ fn lexicon(
 ) {
     let th = &app.theme;
     let Some(active) = app.active.as_ref() else {
-        empty_state(ui, pal, "No project open", "Open a project to browse the lexicon.");
+        empty_state(
+            ui,
+            pal,
+            "No project open",
+            "Open a project to browse the lexicon.",
+        );
         return;
     };
     let ws = active.workspace.clone();
@@ -1450,9 +1511,8 @@ fn lexicon(
                                     )
                                     .clicked()
                                 {
-                                    *subject = Some(super::tree::Selection::Term(
-                                        t.jp_term.clone(),
-                                    ));
+                                    *subject =
+                                        Some(super::tree::Selection::Term(t.jp_term.clone()));
                                 }
                                 ui.label(
                                     RichText::new(&t.translated_term).color(pal.translated_text),
@@ -1462,18 +1522,20 @@ fn lexicon(
                                         .color(pal.ink_faint),
                                 );
                                 if ui.small_button("✎").on_hover_text("edit").clicked() {
-                                    nav.lexicon_form =
-                                        Some(super::lexicon_form::LexiconForm::new(
-                                            crate::app::lexicon_defs::DraftEntry::Glossary(
-                                                Box::new(t.clone()),
-                                            ),
-                                            false,
-                                        ));
+                                    nav.lexicon_form = Some(super::lexicon_form::LexiconForm::new(
+                                        crate::app::lexicon_defs::DraftEntry::Glossary(Box::new(
+                                            t.clone(),
+                                        )),
+                                        false,
+                                    ));
                                 }
                                 if ui.small_button("✕").clicked() {
                                     app.apply(Action::show_overlay(Overlay::confirm(
                                         "Delete glossary term",
-                                        format!("Delete “{}” → “{}”?", t.jp_term, t.translated_term),
+                                        format!(
+                                            "Delete “{}” → “{}”?",
+                                            t.jp_term, t.translated_term
+                                        ),
                                         Action::DeleteGlossary {
                                             jp_term: t.jp_term.clone(),
                                         },
@@ -1519,9 +1581,8 @@ fn lexicon(
                                     )
                                     .clicked()
                                 {
-                                    *subject = Some(super::tree::Selection::Character(
-                                        c.jp_name.clone(),
-                                    ));
+                                    *subject =
+                                        Some(super::tree::Selection::Character(c.jp_name.clone()));
                                 }
                                 ui.label(RichText::new("→").color(pal.ink_faint));
                                 ui.label(
@@ -1547,10 +1608,7 @@ fn lexicon(
                                     if ui.small_button("✕").clicked() {
                                         app.apply(Action::show_overlay(Overlay::confirm(
                                             "Delete character",
-                                            format!(
-                                                "Delete “{}” ({})?",
-                                                c.translated_name, c.id
-                                            ),
+                                            format!("Delete “{}” ({})?", c.translated_name, c.id),
                                             Action::DeleteCharacter { id: c.id.clone() },
                                         )));
                                     }
@@ -1576,13 +1634,7 @@ fn lexicon(
                                 .italics(),
                         );
                     } else {
-                        super::markdown::show(
-                            ui,
-                            &mut nav.md_style,
-                            &style_md,
-                            th,
-                            pal.ink,
-                        );
+                        super::markdown::show(ui, &mut nav.md_style, &style_md, th, pal.ink);
                     }
                 });
             });
@@ -1596,7 +1648,12 @@ fn lexicon(
 
 fn refine(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
     if app.active.is_none() {
-        empty_state(ui, pal, "No project open", "Open a project to refine translations.");
+        empty_state(
+            ui,
+            pal,
+            "No project open",
+            "Open a project to refine translations.",
+        );
         return;
     }
 
@@ -1666,8 +1723,7 @@ fn refine(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                         // Keyed by the conversation: renaming or deleting one
                         // shifts the rest into rects they did not draw.
                         ui.push_id(("session", s.id.as_str()), |ui| {
-                            let label =
-                                format!("{}  ·  {} msgs", s.title, s.message_count);
+                            let label = format!("{}  ·  {} msgs", s.title, s.message_count);
                             if ui.selectable_label(s.id == active_id, label).clicked() {
                                 nav.refine_input.clear();
                                 app.apply(Action::RefineSwitchSession { id: s.id.clone() });
@@ -1960,40 +2016,42 @@ fn refine(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                     });
                     return;
                 }
-                scroll_y("refine_questions").max_height(220.0).show(ui, |ui| {
-                    for (i, q) in prompt.questions.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(6.0);
-                        }
-                        let counter = if prompt.questions.len() > 1 {
-                            format!("{}/{}  ", i + 1, prompt.questions.len())
-                        } else {
-                            String::new()
-                        };
-                        ui.label(
-                            RichText::new(format!("{counter}{}", q.question))
-                                .color(pal.ink)
-                                .strong(),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            for opt in &q.options {
-                                let picked = nav.refine_answers.1.get(i) == Some(opt);
-                                if ui.selectable_label(picked, opt).clicked()
-                                    && let Some(slot) = nav.refine_answers.1.get_mut(i)
-                                {
-                                    *slot = opt.clone();
-                                }
+                scroll_y("refine_questions")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (i, q) in prompt.questions.iter().enumerate() {
+                            if i > 0 {
+                                ui.add_space(6.0);
                             }
-                        });
-                        if let Some(slot) = nav.refine_answers.1.get_mut(i) {
-                            ui.add(
-                                TextEdit::singleline(slot)
-                                    .hint_text("or type your own answer")
-                                    .desired_width(f32::INFINITY),
+                            let counter = if prompt.questions.len() > 1 {
+                                format!("{}/{}  ", i + 1, prompt.questions.len())
+                            } else {
+                                String::new()
+                            };
+                            ui.label(
+                                RichText::new(format!("{counter}{}", q.question))
+                                    .color(pal.ink)
+                                    .strong(),
                             );
+                            ui.horizontal_wrapped(|ui| {
+                                for opt in &q.options {
+                                    let picked = nav.refine_answers.1.get(i) == Some(opt);
+                                    if ui.selectable_label(picked, opt).clicked()
+                                        && let Some(slot) = nav.refine_answers.1.get_mut(i)
+                                    {
+                                        *slot = opt.clone();
+                                    }
+                                }
+                            });
+                            if let Some(slot) = nav.refine_answers.1.get_mut(i) {
+                                ui.add(
+                                    TextEdit::singleline(slot)
+                                        .hint_text("or type your own answer")
+                                        .desired_width(f32::INFINITY),
+                                );
+                            }
                         }
-                    }
-                });
+                    });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let any = nav.refine_answers.1.iter().any(|a| !a.trim().is_empty());
@@ -2074,8 +2132,7 @@ fn refine(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                 nav.refine_completion =
                     (nav.refine_completion as isize + step).clamp(0, last as isize) as usize;
             }
-            let mut accepted = (enter || tab)
-                .then(|| offers[nav.refine_completion].insert.clone());
+            let mut accepted = (enter || tab).then(|| offers[nav.refine_completion].insert.clone());
             completion_popup(ui, &offers, nav.refine_completion, pal, &mut accepted);
             if let Some(insert) = accepted {
                 crate::app::refine::accept_completion(
@@ -2090,7 +2147,10 @@ fn refine(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
         ui.vertical(|ui| {
             let can_send = !nav.refine_input.trim().is_empty();
             if in_flight {
-                if ui.add_sized([send_w, 38.0], egui::Button::new("Cancel")).clicked() {
+                if ui
+                    .add_sized([send_w, 38.0], egui::Button::new("Cancel"))
+                    .clicked()
+                {
                     app.apply(Action::RefineCancel);
                 }
                 send = false;

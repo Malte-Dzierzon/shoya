@@ -71,7 +71,6 @@ impl EntryKind {
     pub fn first_field(self) -> Option<u8> {
         ORDER.iter().position(|d| d.entry == self).map(|i| i as u8)
     }
-
 }
 
 /// How a row is edited.
@@ -121,48 +120,147 @@ const fn def(
 /// Every row, in the order it appears on screen.
 pub const ORDER: &[Def] = &[
     // --- Glossary.
-    def(LexField::GJpTerm, "JP term", EntryKind::Glossary, Kind::Text,
-        "The Japanese surface this entry controls. It is the key."),
-    def(LexField::GTargetTerm, "Target term", EntryKind::Glossary, Kind::Text,
-        "The rendering the translator should use."),
-    def(LexField::GRomaji, "Romaji", EntryKind::Glossary, Kind::Text,
-        "Optional reading, for terms whose pronunciation is not obvious."),
-    def(LexField::GCategory, "Category", EntryKind::Glossary, Kind::Combo,
-        "A loose grouping — place, item, title. Cycles what this project already uses."),
-    def(LexField::GPolicy, "Policy", EntryKind::Glossary, Kind::Select,
-        "How hard the rendering is held: locked, preferred, forbidden, or context-dependent."),
-    def(LexField::GDoNotTranslate, "Do not translate", EntryKind::Glossary, Kind::Toggle,
-        "Leave the Japanese as it stands rather than rendering it."),
-    def(LexField::GForbidden, "Forbidden", EntryKind::Glossary, Kind::Chips,
-        "Renderings that must not appear for this term."),
-    def(LexField::GContextRule, "Context rule", EntryKind::Glossary, Kind::Text,
-        "When the rendering depends on context, what decides it."),
-    def(LexField::GGloss, "Gloss", EntryKind::Glossary, Kind::Text,
-        "A note for the translator about what the term means."),
-    def(LexField::GFirstSeen, "First seen", EntryKind::Glossary, Kind::Numeric,
-        "Chapter this first appeared in. Empty when unknown."),
-
+    def(
+        LexField::GJpTerm,
+        "JP term",
+        EntryKind::Glossary,
+        Kind::Text,
+        "The Japanese surface this entry controls. It is the key.",
+    ),
+    def(
+        LexField::GTargetTerm,
+        "Target term",
+        EntryKind::Glossary,
+        Kind::Text,
+        "The rendering the translator should use.",
+    ),
+    def(
+        LexField::GRomaji,
+        "Romaji",
+        EntryKind::Glossary,
+        Kind::Text,
+        "Optional reading, for terms whose pronunciation is not obvious.",
+    ),
+    def(
+        LexField::GCategory,
+        "Category",
+        EntryKind::Glossary,
+        Kind::Combo,
+        "A loose grouping — place, item, title. Cycles what this project already uses.",
+    ),
+    def(
+        LexField::GPolicy,
+        "Policy",
+        EntryKind::Glossary,
+        Kind::Select,
+        "How hard the rendering is held: locked, preferred, forbidden, or context-dependent.",
+    ),
+    def(
+        LexField::GDoNotTranslate,
+        "Do not translate",
+        EntryKind::Glossary,
+        Kind::Toggle,
+        "Leave the Japanese as it stands rather than rendering it.",
+    ),
+    def(
+        LexField::GForbidden,
+        "Forbidden",
+        EntryKind::Glossary,
+        Kind::Chips,
+        "Renderings that must not appear for this term.",
+    ),
+    def(
+        LexField::GContextRule,
+        "Context rule",
+        EntryKind::Glossary,
+        Kind::Text,
+        "When the rendering depends on context, what decides it.",
+    ),
+    def(
+        LexField::GGloss,
+        "Gloss",
+        EntryKind::Glossary,
+        Kind::Text,
+        "A note for the translator about what the term means.",
+    ),
+    def(
+        LexField::GFirstSeen,
+        "First seen",
+        EntryKind::Glossary,
+        Kind::Numeric,
+        "Chapter this first appeared in. Empty when unknown.",
+    ),
     // --- Character.
-    def(LexField::CJpName, "JP name", EntryKind::Character, Kind::Text,
-        "The fullest known Japanese name. It seeds the id for a new character."),
-    def(LexField::CTargetName, "Target name", EntryKind::Character, Kind::Text,
-        "The canonical rendering of this character's name."),
-    def(LexField::CRomaji, "Romaji", EntryKind::Character, Kind::Text,
-        "Optional reading of the Japanese name."),
-    def(LexField::CAliases, "Aliases", EntryKind::Character, Kind::Chips,
-        "Other Japanese surfaces that mean this same character."),
-    def(LexField::CAlsoCalled, "Also called", EntryKind::Character, Kind::Alts,
-        "Address forms, each with its own rendering and who uses it."),
-    def(LexField::CGender, "Gender", EntryKind::Character, Kind::Combo,
-        "Cycles what this project already uses; type anything else."),
-    def(LexField::CHonorific, "Honorific", EntryKind::Character, Kind::Text,
-        "The suffix this character is usually addressed with."),
-    def(LexField::CSpeechStyle, "Speech style", EntryKind::Character, Kind::Text,
-        "How they speak — register, self-pronoun, verbal tics."),
-    def(LexField::CNotes, "Notes", EntryKind::Character, Kind::Text,
-        "Anything else the translator should know."),
-    def(LexField::CFirstSeen, "First seen", EntryKind::Character, Kind::Numeric,
-        "Chapter this character first appeared in. Empty when unknown."),
+    def(
+        LexField::CJpName,
+        "JP name",
+        EntryKind::Character,
+        Kind::Text,
+        "The fullest known Japanese name. It seeds the id for a new character.",
+    ),
+    def(
+        LexField::CTargetName,
+        "Target name",
+        EntryKind::Character,
+        Kind::Text,
+        "The canonical rendering of this character's name.",
+    ),
+    def(
+        LexField::CRomaji,
+        "Romaji",
+        EntryKind::Character,
+        Kind::Text,
+        "Optional reading of the Japanese name.",
+    ),
+    def(
+        LexField::CAliases,
+        "Aliases",
+        EntryKind::Character,
+        Kind::Chips,
+        "Other Japanese surfaces that mean this same character.",
+    ),
+    def(
+        LexField::CAlsoCalled,
+        "Also called",
+        EntryKind::Character,
+        Kind::Alts,
+        "Address forms, each with its own rendering and who uses it.",
+    ),
+    def(
+        LexField::CGender,
+        "Gender",
+        EntryKind::Character,
+        Kind::Combo,
+        "Cycles what this project already uses; type anything else.",
+    ),
+    def(
+        LexField::CHonorific,
+        "Honorific",
+        EntryKind::Character,
+        Kind::Text,
+        "The suffix this character is usually addressed with.",
+    ),
+    def(
+        LexField::CSpeechStyle,
+        "Speech style",
+        EntryKind::Character,
+        Kind::Text,
+        "How they speak — register, self-pronoun, verbal tics.",
+    ),
+    def(
+        LexField::CNotes,
+        "Notes",
+        EntryKind::Character,
+        Kind::Text,
+        "Anything else the translator should know.",
+    ),
+    def(
+        LexField::CFirstSeen,
+        "First seen",
+        EntryKind::Character,
+        Kind::Numeric,
+        "Chapter this character first appeared in. Empty when unknown.",
+    ),
 ];
 
 /// Model fields deliberately given no row, so that an omission has to be a
@@ -439,7 +537,11 @@ mod tests {
                 assert_eq!(*f, first + n as u8, "{entry:?} rows are not contiguous");
             }
         }
-        assert_eq!(EntryKind::StyleNote.first_field(), None, "prose has no rows");
+        assert_eq!(
+            EntryKind::StyleNote.first_field(),
+            None,
+            "prose has no rows"
+        );
     }
 
     #[test]
@@ -487,14 +589,28 @@ mod tests {
     #[test]
     fn a_controlling_policy_sets_protected() {
         let mut entry = DraftEntry::Glossary(Box::default());
-        let locked = POLICIES.iter().position(|p| *p == TermPolicy::HardLocked).unwrap();
+        let locked = POLICIES
+            .iter()
+            .position(|p| *p == TermPolicy::HardLocked)
+            .unwrap();
         set(&mut entry, LexField::GPolicy, &FieldValue::Choice(locked));
-        let DraftEntry::Glossary(g) = &entry else { unreachable!() };
+        let DraftEntry::Glossary(g) = &entry else {
+            unreachable!()
+        };
         assert_eq!(g.protected, Some(true));
 
-        let preferred = POLICIES.iter().position(|p| *p == TermPolicy::Preferred).unwrap();
-        set(&mut entry, LexField::GPolicy, &FieldValue::Choice(preferred));
-        let DraftEntry::Glossary(g) = &entry else { unreachable!() };
+        let preferred = POLICIES
+            .iter()
+            .position(|p| *p == TermPolicy::Preferred)
+            .unwrap();
+        set(
+            &mut entry,
+            LexField::GPolicy,
+            &FieldValue::Choice(preferred),
+        );
+        let DraftEntry::Glossary(g) = &entry else {
+            unreachable!()
+        };
         assert_eq!(g.protected, None, "a preferred term is not a human control");
     }
 }

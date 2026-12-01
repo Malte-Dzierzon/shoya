@@ -7,9 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    LineGauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-};
+use ratatui::widgets::{LineGauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use crate::model::{ChapterKind, ChapterStatus};
 use crate::theme::{self, Theme};

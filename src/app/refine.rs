@@ -17,12 +17,14 @@ use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::truncate_cols;
 use crate::workspace::refine_session::SessionMeta;
 
-use super::action_table::{self, Act};
 use super::Action;
+use super::action_table::{self, Act};
 use super::overlay::Overlay;
 // `Block` here is ratatui's panel; the transcript's is `blocks::Block`.
 use super::refine_blocks::{self as blocks, ToolStatus};
-pub use super::refine_blocks::{BlockKind, ToolStatus as BlockToolStatus, TurnRole, display_blocks};
+pub use super::refine_blocks::{
+    BlockKind, ToolStatus as BlockToolStatus, TurnRole, display_blocks,
+};
 
 /// Structured `@` mention used as both context and default tool scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +122,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
 /// what it did; not enough for a long run to grow without bound.
 const CHILD_TRANSCRIPT_CAP: usize = 400;
 
-pub const COMPACT_SUMMARY_PREFIX: &str = "[Earlier conversation, compacted to fit the context window]";
+pub const COMPACT_SUMMARY_PREFIX: &str =
+    "[Earlier conversation, compacted to fit the context window]";
 
 const FIX_REVIEW_NEEDED_PROMPT: &str = r#"Investigate and fix `honya:review-needed` chunks across the requested scope.
 
@@ -174,7 +177,11 @@ fn ask_record(s: &AskSession, answer: &str) -> String {
     }
     let mut out = String::from("ask_user — answered");
     for (item, value) in s.items.iter().zip(s.values()) {
-        let value = if value.is_empty() { "(skipped)" } else { &value };
+        let value = if value.is_empty() {
+            "(skipped)"
+        } else {
+            &value
+        };
         out.push_str(&format!("\n· {} → {}", item.question.trim(), value));
     }
     out
@@ -842,7 +849,9 @@ impl RefineScreen {
         let id = front.id();
         if matches!(front, RefinePending::Approval { .. }) {
             return match key.code {
-                KeyCode::Enter | KeyCode::Char('y') => self.resolve_front(id, "approve".to_string()),
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    self.resolve_front(id, "approve".to_string())
+                }
                 KeyCode::Esc | KeyCode::Char('r') | KeyCode::Char('n') => {
                     self.resolve_front(id, String::new())
                 }
@@ -954,12 +963,7 @@ impl RefineScreen {
         None
     }
 
-    pub fn handle_key(
-        &mut self,
-        key: KeyEvent,
-        project: Option<&Project>,
-        acts: &[Act],
-    ) -> Action {
+    pub fn handle_key(&mut self, key: KeyEvent, project: Option<&Project>, acts: &[Act]) -> Action {
         if self.in_flight
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && key.code == KeyCode::Char('c')
@@ -1178,19 +1182,11 @@ impl RefineScreen {
     /// the list, click selects / opens, right-click closes); while a slash/mention
     /// popup is open the wheel moves its selection and a click on a row accepts
     /// it. Otherwise the wheel scrolls the transcript and a click focuses input.
-    pub fn handle_mouse(
-        &mut self,
-        m: MouseInput,
-        zone: Option<crate::ui::kit::ZoneId>,
-    ) -> Action {
+    pub fn handle_mouse(&mut self, m: MouseInput, zone: Option<crate::ui::kit::ZoneId>) -> Action {
         if self.child.is_some() {
             match m.gesture {
-                MouseGesture::ScrollUp => {
-                    self.child_scroll = self.child_scroll.saturating_sub(3)
-                }
-                MouseGesture::ScrollDown => {
-                    self.child_scroll = self.child_scroll.saturating_add(3)
-                }
+                MouseGesture::ScrollUp => self.child_scroll = self.child_scroll.saturating_sub(3),
+                MouseGesture::ScrollDown => self.child_scroll = self.child_scroll.saturating_add(3),
                 MouseGesture::RightClick => self.child = None,
                 _ => {}
             }
@@ -1557,12 +1553,8 @@ impl RefineScreen {
             } => {
                 self.settle_reasoning();
                 let block_id = self.block_id();
-                let mut block = blocks::Block::tool(
-                    block_id,
-                    tool.clone(),
-                    id.clone(),
-                    summary.clone(),
-                );
+                let mut block =
+                    blocks::Block::tool(block_id, tool.clone(), id.clone(), summary.clone());
                 block.set_detail(blocks::tool_detail(args, None));
                 self.push_block(block);
                 self.follow = true;
@@ -1574,7 +1566,11 @@ impl RefineScreen {
                     .rev()
                     .find(|b| b.tool_call() == Some(id.as_str()))
                 {
-                    b.set_tool_status(if *ok { ToolStatus::Ok } else { ToolStatus::Failed });
+                    b.set_tool_status(if *ok {
+                        ToolStatus::Ok
+                    } else {
+                        ToolStatus::Failed
+                    });
                     let args = b.detail.clone();
                     let args = args.split_once("\n→ ").map_or(args.as_str(), |(a, _)| a);
                     b.set_detail(blocks::tool_detail(args, Some(detail)));
@@ -1601,7 +1597,11 @@ impl RefineScreen {
                 run.ran_for = None;
                 // ...and a row in the conversation, because a delegated run is
                 // something that happened in it, not beside it.
-                if !self.blocks.iter().any(|b| b.subagent_id() == Some(id.as_str())) {
+                if !self
+                    .blocks
+                    .iter()
+                    .any(|b| b.subagent_id() == Some(id.as_str()))
+                {
                     let block_id = self.block_id();
                     let head = format!("{title} · {role}");
                     self.push_block(blocks::Block::subagent(block_id, id.clone(), head));
@@ -1618,7 +1618,10 @@ impl RefineScreen {
                 }
             }
             AppEvent::RefineSubagentTurn { id, text } => {
-                if let Some(b) = self.blocks.iter_mut().find(|b| b.subagent_id() == Some(id.as_str()))
+                if let Some(b) = self
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.subagent_id() == Some(id.as_str()))
                 {
                     let mut detail = b.detail.clone();
                     if !detail.is_empty() {
@@ -1639,7 +1642,10 @@ impl RefineScreen {
                     run.activity.clear();
                     run.ran_for = Some(run.started.elapsed());
                 }
-                if let Some(b) = self.blocks.iter_mut().find(|b| b.subagent_id() == Some(id.as_str()))
+                if let Some(b) = self
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.subagent_id() == Some(id.as_str()))
                 {
                     let mut detail = b.detail.clone();
                     if !detail.is_empty() {
@@ -1781,10 +1787,7 @@ impl RefineScreen {
 
     /// Open everything, or — when everything already is — close it.
     fn fold_all(&mut self) {
-        let any_closed = self
-            .blocks
-            .iter()
-            .any(|b| b.collapsible() && !b.open);
+        let any_closed = self.blocks.iter().any(|b| b.collapsible() && !b.open);
         for b in &mut self.blocks {
             b.set_open(any_closed);
         }
@@ -1874,8 +1877,8 @@ impl RefineScreen {
     /// The table, from the one thing its availability turns on. `render` knows
     /// only whether a project is open, not which one.
     fn acts(&self, has_project: bool) -> Vec<Act> {
-        use action_table::Accel;
         use crate::agents::refine::ApprovalMode;
+        use action_table::Accel;
 
         // While the session picker or an approval prompt is up, the keyboard
         // belongs to it. The controls grey out rather than vanishing.
@@ -1934,11 +1937,7 @@ impl RefineScreen {
 
     pub fn hints(&self) -> &'static [(&'static str, &'static str)] {
         if self.child.is_some() {
-            &[
-                ("↑↓", "scroll"),
-                ("⌃C", "stop it"),
-                ("q", "close"),
-            ]
+            &[("↑↓", "scroll"), ("⌃C", "stop it"), ("q", "close")]
         } else if self.tasks.is_some() {
             &[
                 ("↑↓", "select"),
@@ -2017,15 +2016,17 @@ impl RefineScreen {
             .split(area);
         let band = rows[rows.len() - 2];
 
-        let toolbar = crate::ui::kit::toolbar::Toolbar::new(acts).has_menu(true).render(
-            ui,
-            Rect {
-                x: band.x + 1,
-                width: band.width.saturating_sub(2),
-                height: 1,
-                ..band
-            },
-        );
+        let toolbar = crate::ui::kit::toolbar::Toolbar::new(acts)
+            .has_menu(true)
+            .render(
+                ui,
+                Rect {
+                    x: band.x + 1,
+                    width: band.width.saturating_sub(2),
+                    height: 1,
+                    ..band
+                },
+            );
 
         let mut next = 1;
         if card_h > 0 {
@@ -2206,7 +2207,9 @@ impl RefineScreen {
         }
 
         let prompt_lines = crate::ui::kit::editor::wrap(&item.question, body.width);
-        let prompt_h = (prompt_lines.len() as u16).min(body.height.saturating_sub(2)).max(1);
+        let prompt_h = (prompt_lines.len() as u16)
+            .min(body.height.saturating_sub(2))
+            .max(1);
         for (n, range) in prompt_lines.iter().take(prompt_h as usize).enumerate() {
             ui.text(
                 Rect {
@@ -2281,7 +2284,9 @@ impl RefineScreen {
         let width = box_row.width.saturating_sub(2) as usize;
         let mut spans = vec![Span::styled(
             "› ".to_string(),
-            Style::default().fg(if on_box { accent } else { faint }).bg(bg),
+            Style::default()
+                .fg(if on_box { accent } else { faint })
+                .bg(bg),
         )];
         if answer.text.is_empty() && !on_box {
             spans.push(Span::styled(
@@ -2311,7 +2316,11 @@ impl RefineScreen {
             } else {
                 "↵ next"
             };
-            let nav = if s.items.len() > 1 { " · ←→ question" } else { "" };
+            let nav = if s.items.len() > 1 {
+                " · ←→ question"
+            } else {
+                ""
+            };
             format!("↑↓ choose · type to answer{nav} · {enter} · ^s send · Esc dismiss")
         };
         ui.text(
@@ -2530,7 +2539,9 @@ impl RefineScreen {
             .title(Span::styled(title, Style::default().fg(theme.ink_soft)))
             .style(Style::default().bg(theme.bg_inset));
         let w = area.width.min(78);
-        let h = area.height.min((rows.len() as u16).saturating_add(4).max(6));
+        let h = area
+            .height
+            .min((rows.len() as u16).saturating_add(4).max(6));
         let modal = Rect {
             x: area.x + (area.width.saturating_sub(w)) / 2,
             y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -2579,7 +2590,11 @@ impl RefineScreen {
                 "{} {mark} {} · {} · {} · {}  {}",
                 if chosen { "▌" } else { " " },
                 truncate_cols(run.title.trim(), 26),
-                if run.role.is_empty() { "—" } else { &run.role },
+                if run.role.is_empty() {
+                    "—"
+                } else {
+                    &run.role
+                },
                 short_model(&run.model),
                 fmt_elapsed(run.elapsed()),
                 truncate_cols(detail, 24),
@@ -2644,7 +2659,10 @@ impl RefineScreen {
             .border_set(theme::hairline_set())
             .border_style(Style::default().fg(theme.accent))
             .title(Span::styled(
-                format!(" ⟩ {} · {tags} · {status} {elapsed} ", truncate_cols(&title, 40)),
+                format!(
+                    " ⟩ {} · {tags} · {status} {elapsed} ",
+                    truncate_cols(&title, 40)
+                ),
                 Style::default().fg(theme.ink_soft),
             ))
             .style(Style::default().bg(theme.bg_panel));
@@ -2704,7 +2722,7 @@ impl RefineScreen {
             .border_set(theme::hairline_set())
             .border_style(Style::default().fg(theme.rule))
             .title(Span::styled(
-                " 推 Refine ",
+                " Refine ",
                 Style::default().fg(theme.ink_soft),
             ))
             .style(Style::default().bg(theme.bg_panel));
@@ -2718,7 +2736,7 @@ impl RefineScreen {
             )),
             Line::raw(""),
             Line::from(Span::styled(
-                "Refine is per-project — pick a book on 書架 Shelf (1), then come back.",
+                "Refine is per-project — pick a book on Shelf (1), then come back.",
                 Style::default().fg(theme.ink_faint),
             )),
         ];
@@ -2822,12 +2840,11 @@ impl RefineScreen {
     /// delta rebuilds the tail and nothing else.
     fn rebuild_renders(&mut self, width: u16, theme: &Theme) {
         if self.renders.len() != self.blocks.len() {
-            self.renders
-                .resize_with(self.blocks.len(), || BlockRender {
-                    key: None,
-                    lines: Vec::new(),
-                    rows: 0,
-                });
+            self.renders.resize_with(self.blocks.len(), || BlockRender {
+                key: None,
+                lines: Vec::new(),
+                rows: 0,
+            });
         }
         for (i, b) in self.blocks.iter().enumerate() {
             let key = blocks::cache_key(b, width, theme);
@@ -2857,7 +2874,7 @@ impl RefineScreen {
             .border_set(theme::hairline_set())
             .border_style(Style::default().fg(theme.rule))
             .title(Span::styled(
-                " 推 Refine — chat ",
+                " Refine — chat ",
                 Style::default().fg(theme.ink_soft),
             ))
             .style(Style::default().bg(theme.bg_panel));
@@ -3008,9 +3025,7 @@ impl RefineScreen {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, r)| {
-                !self.tasks_hide_done || r.status == RefineSubagentStatus::Running
-            })
+            .filter(|(_, r)| !self.tasks_hide_done || r.status == RefineSubagentStatus::Running)
             .map(|(i, _)| i)
             .collect()
     }
@@ -3098,7 +3113,12 @@ impl RefineScreen {
     /// the same one the TUI's own pane uses.
     pub fn subagent_views(&self) -> Vec<SubagentView<'_>> {
         let mut out: Vec<_> = self.subagents.iter().enumerate().collect();
-        out.sort_by_key(|(i, r)| (r.status != RefineSubagentStatus::Running, std::cmp::Reverse(*i)));
+        out.sort_by_key(|(i, r)| {
+            (
+                r.status != RefineSubagentStatus::Running,
+                std::cmp::Reverse(*i),
+            )
+        });
         out.into_iter()
             .map(|(_, r)| SubagentView {
                 id: &r.id,
@@ -3657,15 +3677,23 @@ mod tests {
         ];
         s.open_picker(sessions, "a".to_string());
         assert!(s.picker_open() && s.is_capturing());
-        let action = press(&mut s, ratatui::crossterm::event::KeyEvent::new(
+        let action = press(
+            &mut s,
+            ratatui::crossterm::event::KeyEvent::new(
                 KeyCode::Down,
                 ratatui::crossterm::event::KeyModifiers::empty(),
-            ), None);
+            ),
+            None,
+        );
         assert!(matches!(action, Action::None));
-        let action = press(&mut s, ratatui::crossterm::event::KeyEvent::new(
+        let action = press(
+            &mut s,
+            ratatui::crossterm::event::KeyEvent::new(
                 KeyCode::Enter,
                 ratatui::crossterm::event::KeyModifiers::empty(),
-            ), None);
+            ),
+            None,
+        );
         match action {
             Action::RefineSwitchSession { id } => assert_eq!(id, "b"),
             other => panic!("expected switch to b, got {other:?}"),
@@ -3857,7 +3885,10 @@ mod tests {
         for tool in ["read_chapter", "grep_chapter", "edit_chapter"] {
             assert!(shown.contains(tool), "{tool} missing from: {shown}");
         }
-        assert!(!shown.contains("→"), "the result is hidden when folded: {shown}");
+        assert!(
+            !shown.contains("→"),
+            "the result is hidden when folded: {shown}"
+        );
 
         s.on_app_event(&AppEvent::RefineToolReturned {
             id: "c1".to_string(),
@@ -3918,7 +3949,11 @@ mod tests {
                 },
                 zones.at(col, row),
             );
-            assert_eq!(s.selected, Some(i), "clicking block {i} selected something else");
+            assert_eq!(
+                s.selected,
+                Some(i),
+                "clicking block {i} selected something else"
+            );
         }
     }
 
@@ -3930,7 +3965,10 @@ mod tests {
         let (_, zones) =
             crate::ui::kit::ctx::draw_test(100, 20, |ui, area| s.render(ui, area, true, &acts));
         let rect = zones
-            .rect_of(crate::ui::kit::ZoneId::new(crate::ui::kit::ZoneKind::Row, 0))
+            .rect_of(crate::ui::kit::ZoneId::new(
+                crate::ui::kit::ZoneKind::Row,
+                0,
+            ))
             .expect("the tool block registered a zone");
         let (col, row) = (rect.x + 1, rect.y);
         s.handle_mouse(
@@ -4054,7 +4092,10 @@ mod tests {
         let roles = |s: &RefineScreen| s.blocks.iter().map(|b| b.role()).collect::<Vec<_>>();
         assert_eq!(roles(&live), roles(&reloaded));
         assert_eq!(
-            live.blocks.iter().map(|b| b.body.clone()).collect::<Vec<_>>(),
+            live.blocks
+                .iter()
+                .map(|b| b.body.clone())
+                .collect::<Vec<_>>(),
             reloaded
                 .blocks
                 .iter()
@@ -4163,7 +4204,11 @@ mod tests {
         assert!(s.owns_keyboard());
 
         // Read-only, and ⌃C stops that child rather than the turn.
-        match press(&mut s, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), None) {
+        match press(
+            &mut s,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            None,
+        ) {
             Action::RefineCancelSubagent { id } => assert_eq!(id, "call_0"),
             other => panic!("expected a cancel, got {other:?}"),
         }
@@ -4339,10 +4384,14 @@ mod tests {
         s.scroll = 3;
         s.follow = false;
 
-        let action = press(&mut s, ratatui::crossterm::event::KeyEvent::new(
+        let action = press(
+            &mut s,
+            ratatui::crossterm::event::KeyEvent::new(
                 KeyCode::End,
                 ratatui::crossterm::event::KeyModifiers::empty(),
-            ), None);
+            ),
+            None,
+        );
 
         assert!(matches!(action, Action::None));
         assert!(!s.follow);
@@ -4359,10 +4408,14 @@ mod tests {
         s.scroll = 2;
         s.follow = false;
 
-        let action = press(&mut s, ratatui::crossterm::event::KeyEvent::new(
+        let action = press(
+            &mut s,
+            ratatui::crossterm::event::KeyEvent::new(
                 KeyCode::End,
                 ratatui::crossterm::event::KeyModifiers::CONTROL,
-            ), None);
+            ),
+            None,
+        );
 
         assert!(matches!(action, Action::None));
         assert!(s.follow);
@@ -4375,10 +4428,14 @@ mod tests {
         let mut s = RefineScreen::new();
         s.begin_turn();
 
-        let action = press(&mut s, ratatui::crossterm::event::KeyEvent::new(
+        let action = press(
+            &mut s,
+            ratatui::crossterm::event::KeyEvent::new(
                 KeyCode::Char('c'),
                 ratatui::crossterm::event::KeyModifiers::CONTROL,
-            ), None);
+            ),
+            None,
+        );
 
         assert!(matches!(action, Action::RefineCancel));
     }
@@ -4389,10 +4446,14 @@ mod tests {
         s.begin_turn();
         assert!(s.focused);
 
-        let action = press(&mut s, ratatui::crossterm::event::KeyEvent::new(
+        let action = press(
+            &mut s,
+            ratatui::crossterm::event::KeyEvent::new(
                 KeyCode::Esc,
                 ratatui::crossterm::event::KeyModifiers::empty(),
-            ), None);
+            ),
+            None,
+        );
 
         assert!(matches!(action, Action::None));
         assert!(!s.focused);
@@ -4501,10 +4562,7 @@ mod tests {
     #[test]
     fn a_slash_completes_only_at_the_start_of_the_line() {
         let offers = completions("/mod", 4, None);
-        assert!(
-            offers.iter().any(|c| c.insert == "/model"),
-            "{offers:?}"
-        );
+        assert!(offers.iter().any(|c| c.insert == "/model"), "{offers:?}");
         // Mid-line a slash is a slash, not a command.
         assert!(completions("tighten /mod", 12, None).is_empty());
     }
@@ -4512,10 +4570,7 @@ mod tests {
     #[test]
     fn an_at_completes_the_reference_data_anywhere_in_the_line() {
         let offers = completions("also check @gloss", 17, None);
-        assert!(
-            offers.iter().any(|c| c.insert == "@glossary"),
-            "{offers:?}"
-        );
+        assert!(offers.iter().any(|c| c.insert == "@glossary"), "{offers:?}");
     }
 
     #[test]
@@ -4617,7 +4672,10 @@ mod tests {
 
         // First question: pick the second option, which advances.
         press(&mut s, key(KeyCode::Down), None);
-        assert!(matches!(press(&mut s, key(KeyCode::Enter), None), Action::None));
+        assert!(matches!(
+            press(&mut s, key(KeyCode::Enter), None),
+            Action::None
+        ));
         // Second question: type instead of picking.
         for c in "only for elders".chars() {
             press(&mut s, typed(c), None);
@@ -4646,7 +4704,11 @@ mod tests {
             panic!("card gone");
         };
         assert_eq!(sess.at, 0, "← should go back a question");
-        assert_eq!(sess.answers[0].picked, vec![0], "and keep what was answered");
+        assert_eq!(
+            sess.answers[0].picked,
+            vec![0],
+            "and keep what was answered"
+        );
     }
 
     /// Two sub-agents can each raise a question. The second used to overwrite
@@ -4713,7 +4775,8 @@ mod tests {
         for c in "neither".chars() {
             press(&mut s, typed(c), None);
         }
-        let Action::RefineRespondInteraction { answer, .. } = press(&mut s, key(KeyCode::Enter), None)
+        let Action::RefineRespondInteraction { answer, .. } =
+            press(&mut s, key(KeyCode::Enter), None)
         else {
             panic!("should submit");
         };
@@ -4742,9 +4805,11 @@ mod tests {
             panic!("a multi-select card must not submit on the first Enter");
         };
         assert_eq!(sess.answers[0].picked, vec![0, 2]);
-        let Action::RefineRespondInteraction { answer, .. } =
-            press(&mut s, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), None)
-        else {
+        let Action::RefineRespondInteraction { answer, .. } = press(
+            &mut s,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            None,
+        ) else {
             panic!("^s should send");
         };
         assert_eq!(
@@ -4758,7 +4823,10 @@ mod tests {
     #[test]
     fn a_long_diff_scrolls_rather_than_truncating() {
         let mut s = RefineScreen::new();
-        let diff = (0..60).map(|i| format!("+line {i}")).collect::<Vec<_>>().join("\n");
+        let diff = (0..60)
+            .map(|i| format!("+line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         s.on_app_event(&AppEvent::RefineApprovalRequest {
             id: 3,
             summary: "rewrite ch.3".into(),

@@ -106,10 +106,7 @@ impl<'a> Card<'a> {
                 self.accent.unwrap_or(ui.theme.accent_soft),
             )
         } else {
-            (
-                glyphs::ACCENT_RAIL,
-                self.accent.unwrap_or(ui.theme.rule),
-            )
+            (glyphs::ACCENT_RAIL, self.accent.unwrap_or(ui.theme.rule))
         };
         let sty = Style::default().fg(color).bg(bg);
         for y in area.y..area.y + area.height {
@@ -130,10 +127,7 @@ impl<'a> Card<'a> {
         if body.width == 0 {
             return;
         }
-        let row = Rect {
-            height: 1,
-            ..body
-        };
+        let row = Rect { height: 1, ..body };
         let title_style = Style::default()
             .fg(if st.selected || st.focused {
                 ui.theme.ink
@@ -169,10 +163,7 @@ pub fn rule(ui: &mut Ui, area: Rect) {
         return;
     }
     ui.text(
-        Rect {
-            height: 1,
-            ..area
-        },
+        Rect { height: 1, ..area },
         glyphs::RULE_H.as_str().repeat(area.width as usize),
         Style::default().fg(ui.theme.rule).bg(ui.surface()),
     );
@@ -247,7 +238,11 @@ mod tests {
                 .render(ui, area)
         });
         assert_eq!(lines[0].chars().count(), 24, "title row overflowed");
-        assert!(lines[0].contains("99%"), "meta must survive: {:?}", lines[0]);
+        assert!(
+            lines[0].contains("99%"),
+            "meta must survive: {:?}",
+            lines[0]
+        );
     }
 
     #[test]
@@ -269,5 +264,4 @@ mod tests {
             }
         }
     }
-
 }
