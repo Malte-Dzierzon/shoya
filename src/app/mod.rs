@@ -370,6 +370,8 @@ pub enum Action {
         prepass_extract: bool,
         /// Re-read each finished chapter end to end and flag drift.
         coherence_check: bool,
+        /// Mirror source paragraphs in EPUB exports (Path A).
+        bilingual_epub: bool,
         /// Validate and reuse one speculative next-chunk Translator draft.
         /// Only used by the legacy serial path (`ReviewMode::Always`).
         parallel_lookahead: bool,
@@ -3543,6 +3545,7 @@ impl App {
                 chunk_hard_cap_tokens,
                 prepass_extract,
                 coherence_check,
+                bilingual_epub,
                 system_one,
                 typesafe_key,
             } => {
@@ -3574,6 +3577,7 @@ impl App {
                     chunk_hard_cap_tokens,
                     prepass_extract,
                     coherence_check,
+                    bilingual_epub,
                     *system_one,
                     typesafe_key,
                 );
@@ -5271,6 +5275,7 @@ impl App {
         let vol_label = volume.label.clone();
         let chapters = volume.chapters.clone();
         let target_language = project.target_language;
+        let bilingual = self.cfg.bilingual_epub;
         let tx = self.tx.clone();
 
         self.export_active = true;
@@ -5292,7 +5297,14 @@ impl App {
                 target_language,
             )
             .await;
-            match crate::export::export_volume(&ws, book, &formats, &tx).await {
+            match crate::export::export_volume(
+                &ws,
+                book,
+                &formats,
+                &tx,
+                crate::export::EpubOptions { bilingual },
+            )
+            .await {
                 Ok((paths, warnings, epub_telemetry)) => tx.send(AppEvent::ExportFinished {
                     paths,
                     warnings,
@@ -5423,6 +5435,7 @@ impl App {
         chunk_hard_cap_tokens: usize,
         prepass_extract: bool,
         coherence_check: bool,
+        bilingual_epub: bool,
         system_one: crate::model::SystemOne,
         typesafe_key: Option<String>,
     ) {
@@ -5455,6 +5468,7 @@ impl App {
         self.cfg.chunk_hard_cap_tokens = chunk_hard_cap_tokens;
         self.cfg.prepass_extract = prepass_extract;
         self.cfg.coherence_check = coherence_check;
+        self.cfg.bilingual_epub = bilingual_epub;
         let mut keys_changed = false;
         if let Some(k) = openrouter_key {
             let k = k.trim();
@@ -8500,6 +8514,7 @@ mod live_settings_tests {
             app.cfg.chunk_hard_cap_tokens,
             app.cfg.prepass_extract,
             app.cfg.coherence_check,
+            app.cfg.bilingual_epub,
             app.cfg.system_one.clone(),
             None,
         );

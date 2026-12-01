@@ -341,6 +341,7 @@ impl Overlay {
             chunk_hard_cap_tokens: String::new(),
             prepass_extract: true,
             coherence_check: true,
+            bilingual_epub: false,
             preferred_language: TargetLanguage::default(),
             max_attempts: String::new(),
             continuity_sentences: String::new(),

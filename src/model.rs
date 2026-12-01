@@ -1302,6 +1302,10 @@ pub struct AppConfig {
     /// continuity notes for the QA inbox.
     #[serde(default = "default_false")]
     pub coherence_check: bool,
+    /// Mirror every translated paragraph with its source paragraph in EPUB
+    /// exports (Path A only). Off by default; toggled in Settings.
+    #[serde(default = "default_false")]
+    pub bilingual_epub: bool,
     /// Holds the relay `device_token` secret, so config.json's 0600 handling matters.
     /// Remote enablement is per-session, not persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1428,6 +1432,7 @@ impl Default for AppConfig {
             service_tier: None,
             prepass_extract: false,
             coherence_check: false,
+            bilingual_epub: false,
             account: None,
             codex_auth: None,
         }

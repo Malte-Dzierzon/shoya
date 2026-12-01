@@ -1647,7 +1647,7 @@ fn hifi_epub_export_roundtrip() {
         warnings: vec![],
     };
     let out = root.join("out-a.epub");
-    crate::export::epub::write_with_telemetry(&book, &out).unwrap();
+    crate::export::epub::write_with_options(&book, &out, crate::export::epub::EpubOptions::default()).unwrap();
 
     let bytes = std::fs::read(&out).unwrap();
     let mut za = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
@@ -1702,7 +1702,7 @@ fn hifi_epub_export_roundtrip() {
         ..book.clone()
     };
     let out2 = root.join("out-a2.epub");
-    crate::export::epub::write_with_telemetry(&book2, &out2).unwrap();
+    crate::export::epub::write_with_options(&book2, &out2, crate::export::epub::EpubOptions::default()).unwrap();
     let bytes2 = std::fs::read(&out2).unwrap();
     let mut za2 = zip::ZipArchive::new(std::io::Cursor::new(bytes2)).unwrap();
     let ch2 = String::from_utf8(slurp(&mut za2, "OEBPS/Text/chapter1.xhtml")).unwrap();
@@ -1733,7 +1733,7 @@ fn hifi_epub_export_roundtrip() {
     };
     assert!(!root_b.join("Vol_01").join("original.epub").is_file());
     let out_b = root_b.join("out-b.epub");
-    crate::export::epub::write_with_telemetry(&book_b, &out_b).unwrap();
+    crate::export::epub::write_with_options(&book_b, &out_b, crate::export::epub::EpubOptions::default()).unwrap();
     let bytes_b = std::fs::read(&out_b).unwrap();
     let mut za_b = zip::ZipArchive::new(std::io::Cursor::new(bytes_b)).unwrap();
     assert_eq!(za_b.name_for_index(0).unwrap(), "mimetype");
@@ -2285,7 +2285,7 @@ async fn end_to_end_import_and_mock_translate() {
     assert!(approx(project.usage_total().cost_usd, ch1.cost_usd));
 
     {
-        use crate::export::{ExportFormat, export_volume, gather};
+        use crate::export::{EpubOptions, ExportFormat, export_volume, gather};
         let ws = Workspace::new(project_root.clone(), 1);
         let vol = &project.volumes[0];
         let exbook = gather(
@@ -2307,6 +2307,7 @@ async fn end_to_end_import_and_mock_translate() {
                 ExportFormat::Docx,
             ],
             &EventTx(tx2),
+            EpubOptions::default(),
         )
         .await
         .expect("export_volume");

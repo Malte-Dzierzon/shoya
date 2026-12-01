@@ -18,7 +18,7 @@ use crate::workspace::Workspace;
 #[cfg(test)]
 pub use book::gather;
 pub use book::{ExportBook, gather_for_language};
-pub use epub::EpubTelemetry;
+pub use epub::{EpubOptions, EpubTelemetry};
 
 /// A deliverable output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,7 @@ pub async fn export_volume(
     book: ExportBook,
     formats: &[ExportFormat],
     tx: &EventTx,
+    epub_options: crate::export::epub::EpubOptions,
 ) -> anyhow::Result<(Vec<PathBuf>, Vec<String>, Option<EpubTelemetry>)> {
     let dir = exports_dir(&ws.root);
     tokio::fs::create_dir_all(&dir).await?;
@@ -119,7 +120,7 @@ pub async fn export_volume(
         let out = dir.join(format!("{base}.{}", format.ext()));
         let book = Arc::clone(&book);
         let out_for_task = out.clone();
-        let rendered = tokio::task::spawn_blocking(move || render(format, &book, &out_for_task))
+        let rendered = tokio::task::spawn_blocking(move || render(format, &book, &out_for_task, epub_options))
             .await?
             .map_err(|e| anyhow::anyhow!("{}: {e}", format.label()))?;
         if format == ExportFormat::Epub {
@@ -144,10 +145,11 @@ fn render(
     format: ExportFormat,
     book: &ExportBook,
     out: &Path,
+    epub_options: crate::export::epub::EpubOptions,
 ) -> std::io::Result<Option<EpubTelemetry>> {
     match format {
         ExportFormat::Markdown => markdown::write(book, out).map(|()| None),
-        ExportFormat::Epub => epub::write_with_telemetry(book, out).map(Some),
+        ExportFormat::Epub => epub::write_with_options(book, out, epub_options).map(Some),
         ExportFormat::Docx => docx::write(book, out).map(|()| None),
     }
 }
@@ -207,7 +209,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ws = crate::workspace::Workspace::new(root.clone(), 1);
         let (paths, warnings, telemetry) =
-            export_volume(&ws, book, &[ExportFormat::Epub], &EventTx(tx))
+            export_volume(&ws, book, &[ExportFormat::Epub], &EventTx(tx), EpubOptions::default())
                 .await
                 .unwrap();
         assert_eq!(paths.len(), 1);
@@ -300,7 +302,7 @@ mod tests {
         };
         // T5
         let (paths, warnings, telemetry) =
-            export_volume(&ws, book, &[ExportFormat::Epub], &EventTx(tx))
+            export_volume(&ws, book, &[ExportFormat::Epub], &EventTx(tx), EpubOptions::default())
                 .await
                 .unwrap();
         assert_eq!(paths.len(), 1, "one EPUB, warnings: {warnings:?}");

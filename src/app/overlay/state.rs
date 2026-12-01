@@ -847,6 +847,8 @@ pub struct SettingsState {
     pub prepass_extract: bool,
     /// Re-read each finished chapter end to end and flag drift.
     pub coherence_check: bool,
+    /// Mirror source paragraphs in EPUB exports (Path A).
+    pub bilingual_epub: bool,
     pub tab: SettingsTab,
     /// Which field is focused (index into [`settings_defs::ORDER`]).
     pub field: u8,
@@ -873,6 +875,7 @@ impl SettingsState {
             SField::ParallelLookahead => self.parallel_lookahead,
             SField::PrepassExtract => self.prepass_extract,
             SField::CoherenceCheck => self.coherence_check,
+            SField::BilingualEpub => self.bilingual_epub,
             SField::SystemOneEnabled => self.system_one.enabled,
             other => settings_defs::feature_of(other)
                 .map(|feat| self.system_one.armed(feat))
@@ -1039,6 +1042,7 @@ impl SettingsState {
             chunk_hard_cap_tokens: cfg.chunk_hard_cap_tokens.to_string(),
             prepass_extract: cfg.prepass_extract,
             coherence_check: cfg.coherence_check,
+            bilingual_epub: cfg.bilingual_epub,
             preferred_language: cfg.preferred_language,
             max_attempts: cfg.max_attempts.to_string(),
             retry_attempts: cfg.retry_attempts.to_string(),
@@ -1347,6 +1351,7 @@ impl SettingsState {
             SField::ParallelLookahead => self.parallel_lookahead = !self.parallel_lookahead,
             SField::PrepassExtract => self.prepass_extract = !self.prepass_extract,
             SField::CoherenceCheck => self.coherence_check = !self.coherence_check,
+            SField::BilingualEpub => self.bilingual_epub = !self.bilingual_epub,
             SField::SystemOneEnabled => self.system_one.enabled = !self.system_one.enabled,
             SField::GateMode => {
                 self.system_one.review_gate = self.system_one.review_gate.cycled(forward)
@@ -1788,6 +1793,7 @@ impl SettingsState {
             chunk_hard_cap_tokens: self.chunk_hard_cap_tokens_value(),
             prepass_extract: self.prepass_extract,
             coherence_check: self.coherence_check,
+            bilingual_epub: self.bilingual_epub,
             system_one: Box::new(self.system_one()),
             typesafe_key: (!self.typesafe_key_env).then(|| self.typesafe_key.clone()),
         }
