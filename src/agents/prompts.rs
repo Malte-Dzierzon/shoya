@@ -283,25 +283,31 @@ pub fn reviewer_system(target: TargetLanguage) -> &'static str {
     }
 }
 
-/// Prepend the complete project STYLE.md to a system prompt. System prompts
-/// Prepend the complete project STYLE.md to a system prompt. System prompts
-/// carry the rules plus the whole style guide; the user message carries only
-/// the variable excerpt (glossary/characters/continuity/chunk).
-/// Empty style passes through unchanged (fresh projects).
-pub fn with_style_block(system: &str, style_md: &str) -> String {
+/// Prepend the complete project STYLE.md plus the volume bible to a system
+/// prompt, as STATIC prefix blocks. Identical for every call in the volume, so
+/// the KV-cache stays hot; only the user message carries the variable excerpt
+/// (glossary/characters/continuity/chunk). Empty inputs pass through unchanged
+/// (fresh projects / no bible yet).
+pub fn with_style_bible_block(system: &str, style_md: &str, bible_md: &str) -> String {
     let style = style_md.trim();
-    if style.is_empty() {
+    let bible = bible_md.trim();
+    if style.is_empty() && bible.is_empty() {
         return system.to_string();
     }
-    format!(
-        "<<STYLE>>
-{style}
-<<END_STYLE>>
-
-{system}",
-        style = style,
-        system = system,
-    )
+    let mut s = String::new();
+    if !style.is_empty() {
+        s.push_str("<<STYLE>>\n");
+        s.push_str(style);
+        s.push_str("\n<<END_STYLE>>\n");
+    }
+    if !bible.is_empty() {
+        s.push_str("<<VOLUME_BIBLE>>\n");
+        s.push_str(bible);
+        s.push_str("\n<<END_VOLUME_BIBLE>>\n");
+    }
+    s.push('\n');
+    s.push_str(system);
+    s
 }
 
 pub fn reviewer_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
@@ -774,11 +780,31 @@ mod tests {
     #[test]
     fn style_block_wraps_complete_style_up_front() {
         let base = "You are a translator.";
-        assert_eq!(with_style_block(base, "  "), base);
-        let styled = with_style_block(base, "Tone: plain.");
+        assert_eq!(with_style_bible_block(base, "  ", ""), base);
+        let styled = with_style_bible_block(base, "Tone: plain.", "");
         assert!(styled.starts_with("<<STYLE>>"), "{styled}");
         assert!(styled.contains("Tone: plain."));
         assert!(styled.ends_with(base), "{styled}");
+        // Style-only case ignores a blank bible.
+        assert_eq!(
+            styled,
+            with_style_bible_block(base, "Tone: plain.", "  ")
+        );
+    }
+
+    #[test]
+    fn bible_block_sits_directly_after_style_block() {
+        let base = "Translate.";
+        let out = with_style_bible_block(base, "Tone: plain.", "Arc: war.\nFactions: red.");
+        let style_end = out.find("<<END_STYLE>>").expect("style block present");
+        let bible_start = out.find("<<VOLUME_BIBLE>>").expect("bible block present");
+        assert!(style_end < bible_start, "{out}");
+        assert!(out.contains("Arc: war."), "{out}");
+        assert!(out.ends_with(base), "{out}");
+        // Bible-only (no style yet) still prefixes the system prompt.
+        let bible_only = with_style_bible_block(base, "  ", "Arc: war.");
+        assert!(bible_only.starts_with("<<VOLUME_BIBLE>>"), "{bible_only}");
+        assert!(bible_only.ends_with(base), "{bible_only}");
     }
 
     #[test]

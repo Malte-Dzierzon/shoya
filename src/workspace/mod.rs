@@ -18,6 +18,7 @@ pub mod session;
 pub mod style;
 pub mod translation;
 pub mod volume;
+pub mod volume_bible;
 
 /// Resolves every path honya touches for a single project + active volume.
 #[derive(Debug, Clone)]
