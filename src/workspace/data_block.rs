@@ -231,4 +231,27 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&fresh);
     }
+
+    /// A crash between the temp write and the rename must leave the old file
+    /// intact — never a torn mix — and the next write still completes.
+    #[test]
+    fn crash_mid_write_leaves_old_or_new_never_partial() {
+        let path = temp_file("crash");
+        std::fs::write(&path, "old content").unwrap();
+
+        // Simulate the crash: temp sibling written, rename never happened.
+        let tmp = temp_sibling(&path);
+        std::fs::write(&tmp, "new con").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "old content",
+            "destination untouched by the crashed write"
+        );
+
+        atomic_write(&path, "new content").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+        assert!(!tmp.exists(), "no temp litter after a completed write");
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

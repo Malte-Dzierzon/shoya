@@ -4,13 +4,13 @@
 //! task); write_raw/write_image_only are sync (import path).
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 
 use crate::model::TargetLanguage;
 use crate::workspace::Workspace;
+use crate::workspace::data_block::atomic_write;
 
 const CHUNK_MARKER_PREFIX: &str = "<!-- honya:chunk ";
 const CHUNK_MARKER_SUFFIX: &str = " -->";
@@ -159,10 +159,7 @@ pub fn write_review_reason(
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     map.insert(chunk_idx.to_string(), reason.to_string());
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, serde_json::to_string(&map).unwrap_or_default())
+    atomic_write(&path, &serde_json::to_string(&map).unwrap_or_default())
 }
 
 /// Sidecar counterpart to `chunk_review_reason_in`: `""` when absent.
@@ -446,7 +443,8 @@ async fn append_guarded(
         && existing.contains(marker)
     {
         if let Some(replaced) = replace_review_needed_block(&existing, marker, block) {
-            tokio::fs::write(&path, replaced).await?;
+            // Crash-safe overwrite; this file is the resume substrate.
+            atomic_write(&path, &replaced)?;
         }
         return Ok(0);
     }
@@ -598,26 +596,13 @@ pub fn read_translated_blocking(ws: &Workspace, chapter: u32) -> String {
 
 /// Overwrite the cleansed source Markdown for `chapter` to `raw/ch_NNN.md`.
 pub fn write_raw(ws: &Workspace, chapter: u32, markdown: &str) -> std::io::Result<()> {
-    let path = ws.raw(chapter);
-    ensure_parent(&path)?;
-    std::fs::write(path, markdown)
+    atomic_write(&ws.raw(chapter), markdown)
 }
 
 /// Write image-only content straight to `translated/`: these chapters skip the
 /// agents, so the cleansed image-link Markdown is the finished translation.
 pub fn write_image_only(ws: &Workspace, chapter: u32, markdown: &str) -> std::io::Result<()> {
-    let path = ws.translated(chapter);
-    ensure_parent(&path)?;
-    std::fs::write(path, markdown)
-}
-
-fn ensure_parent(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
+    atomic_write(&ws.translated(chapter), markdown)
 }
 
 #[cfg(test)]
@@ -876,6 +861,35 @@ mod tests {
             skipped_chunk_indices_in(&fixed).is_empty(),
             "fixing the empty chunk removes the skip"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Resume substrate: an aborted run leaves the total marker plus whatever
+    /// chunks landed; a later run must skip exactly the clean committed chunks
+    /// and retranslate review-needed and missing ones — no token re-spend.
+    #[tokio::test]
+    async fn resume_skips_only_clean_committed_chunks() {
+        let (base, ws) = temp_ws("resume");
+
+        // Chunk 0 landed clean, chunk 1 landed flagged, chunk 2 never started.
+        record_total_chunks(&ws, 1, 3).await.unwrap();
+        append_chunk(&ws, 1, 0, "Geprüfte Übersetzung")
+            .await
+            .unwrap();
+        append_chunk_needs_review(&ws, 1, 1, "Entwurf", 3, TargetLanguage::German)
+            .await
+            .unwrap();
+
+        let body = read_translated(&ws, 1).await;
+        assert_eq!(total_chunks_in(&body), Some(3));
+        let committed = committed_chunk_indices_in(&body);
+        let needs_review = review_needed_chunk_indices_in(&body);
+        let clean: BTreeSet<u32> =
+            committed.difference(&needs_review).cloned().collect();
+        assert_eq!(clean, BTreeSet::from([0]), "resume skips chunk 0 only");
+        assert!(needs_review.contains(&1), "chunk 1 must retranslate");
+        assert!(!committed.contains(&2), "chunk 2 was never committed");
 
         let _ = std::fs::remove_dir_all(&base);
     }

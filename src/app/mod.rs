@@ -204,6 +204,10 @@ pub enum Action {
         vol: u32,
         formats: Vec<crate::export::ExportFormat>,
     },
+    /// Re-attach a loose shelf EPUB as `Vol_NN/original.epub` and rebuild the
+    /// chapter→spine map for legacy volumes that predate faithful export.
+    /// Sync and local; surfaces through toast + activity log.
+    RelinkVolume { vol: u32 },
     /// Permanently delete a project directory (raw + translations + metadata) from
     /// disk. Confirmed via a modal first; refuses if a run is in progress.
     DeleteProject {
@@ -1110,7 +1114,11 @@ impl App {
             AppEvent::ExportProgress { done, total, label } => {
                 self.overlay.set_export_progress(*done, *total, label);
             }
-            AppEvent::ExportFinished { paths, warnings } => {
+            AppEvent::ExportFinished {
+                paths,
+                warnings,
+                epub_telemetry,
+            } => {
                 self.export_active = false;
                 self.overlay
                     .set_export_done(paths.clone(), warnings.clone());
@@ -1127,6 +1135,9 @@ impl App {
                     LogLevel::Info,
                     format!("exported {} file(s) to {dir}", paths.len()),
                 );
+                if let Some(tele) = epub_telemetry {
+                    self.push_log(LogLevel::Info, tele.log_line());
+                }
                 for w in warnings {
                     self.push_log(LogLevel::Warn, format!("export: {w}"));
                 }
@@ -1642,7 +1653,9 @@ impl App {
         };
         match std::fs::read_to_string(ws.vol_rel(&rel)) {
             Ok(content) => {
-                if let Err(e) = std::fs::write(ws.translated(ch), content) {
+                if let Err(e) =
+                    crate::workspace::data_block::atomic_write(&ws.translated(ch), &content)
+                {
                     self.toast = Some(Toast::error(format!("undo failed: {e}")));
                     return;
                 }
@@ -2208,7 +2221,8 @@ impl App {
         }
         let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
         let fname = format!("{stamp}.md");
-        if let Err(e) = std::fs::write(dir.join(&fname), &content) {
+        if let Err(e) = crate::workspace::data_block::atomic_write(&dir.join(&fname), &content)
+        {
             self.push_log(
                 LogLevel::Warn,
                 format!("could not archive prior translation for ch {chapter}: {e}"),
@@ -3289,6 +3303,9 @@ impl App {
             Action::ExportVolume { vol, formats } => {
                 self.start_export(vol, formats);
             }
+            Action::RelinkVolume { vol } => {
+                self.relink_volume(vol);
+            }
             Action::DeleteProject { id } => {
                 self.delete_project(id);
             }
@@ -3985,6 +4002,63 @@ impl App {
         self.toast = Some(Toast::info(format!(
             "deleted {removed} chapter(s) from Vol.{vol:02}"
         )));
+    }
+
+    /// Re-attach a loose shelf EPUB as `Vol_NN/original.epub` for legacy
+    /// volumes. Sync and local; `translated/` is never written.
+    fn relink_volume(&mut self, vol: u32) {
+        if self.run_active {
+            self.toast = Some(Toast::warn("a run is already in progress"));
+            return;
+        }
+        let Some(active) = self.active.as_ref() else {
+            self.toast = Some(Toast::warn("no project open"));
+            return;
+        };
+        let ws = Workspace::new(active.project.dir.clone(), vol);
+        match crate::epub::relink::relink_volume(&ws, &working_root()) {
+            Ok(crate::epub::relink::RelinkOutcome::AlreadyLinked) => {
+                self.toast = Some(Toast::info(format!("Vol.{vol:02} already has original.epub")));
+            }
+            Ok(crate::epub::relink::RelinkOutcome::Relinked { source, chapters }) => {
+                let name = source
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| source.to_string_lossy().into_owned());
+                self.push_log(
+                    LogLevel::Info,
+                    format!("relinked Vol.{vol:02} to {name} ({chapters} chapters)"),
+                );
+                self.rescan_active();
+                self.toast = Some(Toast::info(format!(
+                    "Vol.{vol:02} relinked to {name} ({chapters} chapters)"
+                )));
+            }
+            Ok(crate::epub::relink::RelinkOutcome::NoMatch) => {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("relink Vol.{vol:02}: no shelf EPUB matches the chapters"),
+                );
+                self.toast = Some(Toast::warn("no shelf EPUB matches these chapters"));
+            }
+            Ok(crate::epub::relink::RelinkOutcome::Ambiguous { candidates }) => {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "relink Vol.{vol:02}: {} shelf EPUBs match, keeping one copy in the shelf",
+                        candidates.len()
+                    ),
+                );
+                self.toast = Some(Toast::warn(format!(
+                    "{} shelf EPUBs match — keep only one",
+                    candidates.len()
+                )));
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!("relink Vol.{vol:02} failed: {e}"));
+                self.toast = Some(Toast::warn(format!("relink failed: {e}")));
+            }
+        }
     }
 
     /// Re-scan the open project from disk and swap it into `self.active`, keeping
@@ -5219,7 +5293,11 @@ impl App {
             )
             .await;
             match crate::export::export_volume(&ws, book, &formats, &tx).await {
-                Ok((paths, warnings)) => tx.send(AppEvent::ExportFinished { paths, warnings }),
+                Ok((paths, warnings, epub_telemetry)) => tx.send(AppEvent::ExportFinished {
+                    paths,
+                    warnings,
+                    epub_telemetry,
+                }),
                 Err(e) => tx.send(AppEvent::Error {
                     context: "export".to_string(),
                     msg: e.to_string(),
@@ -7001,7 +7079,7 @@ fn rewrite_markdown_image_file(path: &Path, image_names: &[String]) -> std::io::
     if rewrites == 0 || updated == text {
         return Ok(false);
     }
-    std::fs::write(path, updated)?;
+    crate::workspace::data_block::atomic_write(path, &updated)?;
     Ok(true)
 }
 

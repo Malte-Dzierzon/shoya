@@ -2182,9 +2182,11 @@ pub enum AppEvent {
     },
     /// A volume export finished: the files written and any non-fatal warnings
     /// (chapters still NeedsReview / missing a translation / dangling images).
+    /// `epub_telemetry` carries the EPUB path + counts for the Activity Log line.
     ExportFinished {
         paths: Vec<PathBuf>,
         warnings: Vec<String>,
+        epub_telemetry: Option<crate::export::EpubTelemetry>,
     },
 
     RemoteAuthCode {

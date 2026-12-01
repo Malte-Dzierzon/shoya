@@ -450,6 +450,9 @@ fn export_panel(
                 if ui.button("Cancel").clicked() {
                     actions.push(Action::CloseOverlay);
                 }
+                if ui.button("Relink source").clicked() {
+                    actions.push(Action::RelinkVolume { vol: st.vol });
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_button(ui, pal, "Export").clicked() {
                         let formats = st.selected_formats();

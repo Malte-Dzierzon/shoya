@@ -867,6 +867,7 @@ impl Overlay {
                 st.formats[st.sel] = !st.formats[st.sel];
                 Action::None
             }
+            KeyCode::Char('r' | 'R') => Action::RelinkVolume { vol: st.vol },
             KeyCode::Enter => {
                 let formats = st.selected_formats();
                 if formats.is_empty() {
@@ -1649,23 +1650,29 @@ impl Overlay {
                 _ => &[("Esc", "close")],
             },
             Overlay::ImageSource(_) => &[
-                ("↑↓", "pick"),
+                ("↑↓/jk", "pick"),
                 ("↵", "update"),
                 ("r", "rescan"),
                 ("Esc", "cancel"),
             ],
             Overlay::Synopsis(st) => synopsis_hints(&st.syn, false),
             Overlay::ProjectTitle(st) => title_hints(&st.syn),
-            Overlay::Settings(_) => &[("Tab", "field"), ("type", "edit"), ("Esc/↵", "close")],
-            Overlay::Theme(_) => &[("jk/↑↓", "preview"), ("↵", "apply"), ("Esc", "revert")],
+            Overlay::Settings(_) => &[
+                ("Tab", "section"),
+                ("↑↓", "field"),
+                ("type", "edit"),
+                ("↵", "save"),
+                ("Esc", "close"),
+            ],
+            Overlay::Theme(_) => &[("jk/↑↓", "preview"), ("↵", "apply"), ("Esc/q", "revert")],
             Overlay::Palette(_) => &[
                 ("type", "filter"),
                 ("↑↓", "move"),
                 ("↵", "run"),
                 ("Esc", "close"),
             ],
-            Overlay::Log(_) => &[("jk", "scroll"), ("Esc/l", "close")],
-            Overlay::Help(_) => &[("jk", "scroll"), ("Esc/?", "close")],
+            Overlay::Log(_) => &[("jk", "scroll"), ("Esc/l/q", "close")],
+            Overlay::Help(_) => &[("jk", "scroll"), ("Esc/?/q", "close")],
             Overlay::About => &[("Esc/↵", "close")],
             Overlay::Qa(_) => &[("jk", "move"), ("↵", "jump to chapter"), ("Esc", "close")],
             Overlay::ReaderNote(_) => &[("type", "note"), ("↵", "save"), ("Esc", "cancel")],
@@ -1694,10 +1701,11 @@ impl Overlay {
                     &[("Esc", "close")]
                 } else {
                     &[
-                        ("↑↓", "move"),
+                        ("↑↓/jk", "move"),
                         ("Space", "toggle"),
+                        ("r", "relink"),
                         ("↵", "export"),
-                        ("Esc", "cancel"),
+                        ("Esc/q", "cancel"),
                     ]
                 }
             }
@@ -2177,6 +2185,48 @@ mod tests {
             "the clicked format should have flipped"
         );
         assert_eq!(&before[1..], &after[1..], "no other format may change");
+    }
+
+    #[test]
+    fn export_relink_key_requests_relink_and_keeps_overlay_open() {
+        let mut ov = Overlay::export(2);
+        match ov.handle_key(key(KeyCode::Char('r'))) {
+            Action::RelinkVolume { vol } => assert_eq!(vol, 2),
+            other => panic!("r should request relink, got {other:?}"),
+        }
+        assert!(matches!(ov, Overlay::Export(_)), "relink must not close the overlay");
+    }
+
+    /// Footer hints must name the keys the handlers actually accept.
+    #[test]
+    fn overlay_hints_match_the_keys_handlers_accept() {
+        fn has(hints: &[(&str, &str)], key: &str, what: &str) -> bool {
+            hints.iter().any(|(k, v)| *k == key && *v == what)
+        }
+        // Export: r relinks (keeps overlay open), jk move, Esc/q cancel.
+        let export = Overlay::export(1).hints();
+        assert!(has(export, "r", "relink"), "export hints: {export:?}");
+        assert!(has(export, "↑↓/jk", "move"), "export hints: {export:?}");
+        assert!(has(export, "Esc/q", "cancel"), "export hints: {export:?}");
+        // Settings: Tab switches section, Enter saves, Esc closes.
+        let settings_hints = Overlay::settings_at(0).hints();
+        assert!(has(settings_hints, "Tab", "section"), "{settings_hints:?}");
+        assert!(has(settings_hints, "↵", "save"), "{settings_hints:?}");
+        assert!(has(settings_hints, "Esc", "close"), "{settings_hints:?}");
+        // Help / Log: scroll keys plus the documented close keys.
+        assert!(has(Overlay::Help(0).hints(), "jk", "scroll"));
+        assert!(has(Overlay::Help(0).hints(), "Esc/?/q", "close"));
+        assert!(has(Overlay::Log(0).hints(), "jk", "scroll"));
+        assert!(has(Overlay::Log(0).hints(), "Esc/l/q", "close"));
+        // Reader-Note: type, Enter saves, Esc cancels.
+        let note = Overlay::reader_note(3, 12).hints();
+        assert!(has(note, "type", "note"), "{note:?}");
+        assert!(has(note, "↵", "save"), "{note:?}");
+        assert!(has(note, "Esc", "cancel"), "{note:?}");
+        // Palette: filter, move, run, close.
+        let palette = Overlay::palette().hints();
+        assert!(has(palette, "type", "filter"), "{palette:?}");
+        assert!(has(palette, "↵", "run"), "{palette:?}");
     }
 
     #[test]

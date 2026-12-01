@@ -71,7 +71,7 @@ impl Overlay {
 
         let frame = Modal::new("Help — keybindings")
             .sizing(Sizing::large())
-            .subtitle("jk scroll · Esc close")
+            .subtitle("jk scroll · Esc/? close")
             .render(ui, area);
 
         let rows = help_rows();
@@ -909,7 +909,7 @@ impl Overlay {
 
         if st.tab == SettingsTab::Account {
             self.render_settings_account(ui, form_area, st);
-            modal::footer_hint(ui, frame.footer, "  tab switch section · Esc close");
+            modal::footer_hint(ui, frame.footer, "  Tab switch section · ↵ save · Esc close");
             return;
         }
 
