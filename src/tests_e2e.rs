@@ -2569,10 +2569,19 @@ fn whole_volume_translate_requeues_legacy_partial_chapter() {
         chunk_hard_cap_tokens: 8,
         ..AppConfig::default()
     };
-    let raw = "# 第一章\n\n一文目。\n\n二文目。\n\n三文目。\n\n四文目。\n\n五文目。\n\n六文目。";
-    crate::workspace::translation::write_raw(&ws, 1, raw).unwrap();
+    // Eight distinct ~350-token paragraphs: above the short-chapter rule
+    // (≤2200 tokens or ≤6 paragraphs stays whole) so the fixture still
+    // chunks into several pieces at this tiny budget.
+    let raw = format!(
+        "# 第一章\n\n{}",
+        (1..=8)
+            .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    crate::workspace::translation::write_raw(&ws, 1, &raw).unwrap();
     let n_chunks = crate::agents::chunk::chunk_chapter(
-        raw,
+        &raw,
         cfg.chunk_target_tokens,
         cfg.chunk_hard_cap_tokens,
     )

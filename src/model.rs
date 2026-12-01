@@ -534,7 +534,10 @@ fn default_reviewer_model() -> AgentModel {
 }
 
 fn default_refine_model() -> AgentModel {
-    AgentModel::openrouter("openai/gpt-5.5")
+    // Refine/repair get low reasoning by default; translator/reviewer/
+    // orchestrator stay `None` (off) via `openrouter`, which pins explicit
+    // zero-thinking fields on the wire and a 400-fallback in `llm::client`.
+    AgentModel::new(Provider::OpenRouter, "openai/gpt-5.5", Some(Effort::Low))
 }
 
 impl Default for ModelSet {
@@ -1225,6 +1228,12 @@ pub struct AppConfig {
     /// providers get room without tripping the loop watchdog.
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// First-token watchdog in seconds: an SSE stream that yields no bytes
+    /// within this window after the request is sent trips a retryable stall.
+    /// Once bytes flow the 90 s stream-idle budget applies; the pipeline loop
+    /// watchdog stays on `loop_stall_secs`.
+    #[serde(default = "default_first_token_timeout_secs")]
+    pub first_token_timeout_secs: u64,
     /// HTTP referer/title sent to OpenRouter (ranking headers).
     pub referer: Option<String>,
     pub title: Option<String>,
@@ -1334,11 +1343,11 @@ fn default_max_attempts() -> u32 {
 }
 
 fn default_chunk_target_tokens() -> usize {
-    1400
+    2500
 }
 
 fn default_chunk_hard_cap_tokens() -> usize {
-    1900
+    3400
 }
 
 fn default_continuity_sentences() -> usize {
@@ -1378,13 +1387,17 @@ fn default_request_timeout_secs() -> u64 {
     120
 }
 
+fn default_first_token_timeout_secs() -> u64 {
+    35
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             models: ModelSet::default(),
             max_attempts: 2,
-            chunk_target_tokens: 1400,
-            chunk_hard_cap_tokens: 1900,
+            chunk_target_tokens: 2500,
+            chunk_hard_cap_tokens: 3400,
             continuity_sentences: 3,
             parallel_lookahead: true,
             parallel_workers: default_parallel_workers(),
@@ -1397,6 +1410,7 @@ impl Default for AppConfig {
             retry_cooldown_secs: default_retry_cooldown_secs(),
             max_chapter_retranslates: default_max_chapter_retranslates(),
             request_timeout_secs: default_request_timeout_secs(),
+            first_token_timeout_secs: default_first_token_timeout_secs(),
             referer: Some("https://github.com/altqx/honya".into()),
             title: Some("honya".into()),
             api_key: None,
@@ -3042,5 +3056,16 @@ mod provider_model_tests {
             ..AppConfig::default()
         };
         assert_eq!(zero.timeout(), std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn app_config_chunk_defaults() {
+        assert_eq!(default_chunk_target_tokens(), 2500);
+        assert_eq!(default_chunk_hard_cap_tokens(), 3400);
+        assert_eq!(default_first_token_timeout_secs(), 35);
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.chunk_target_tokens, 2500);
+        assert_eq!(cfg.chunk_hard_cap_tokens, 3400);
+        assert_eq!(cfg.first_token_timeout_secs, 35);
     }
 }

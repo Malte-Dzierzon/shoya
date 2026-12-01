@@ -338,8 +338,13 @@ pub struct ClientConfig {
     pub timeout: Duration,
     /// A stream may run past `timeout` (chapter-scale output takes minutes),
     /// but it must never go silent longer than this: silence trips a
-    /// retryable stall instead of hanging on a dead connection.
+    /// retryable stall instead of hanging on a dead connection. Fixed 90 s —
+    /// the pipeline loop watchdog stays on `AppConfig::loop_stall_secs`.
     pub stream_idle: Duration,
+    /// First-token watchdog: a stream that yields no bytes within this window
+    /// after the request is sent trips a retryable stall. Configurable via
+    /// `AppConfig::first_token_timeout_secs` (35 s default).
+    pub first_token: Duration,
     /// Zen Go routing session (`ses_` + 32 hex). `Some` only for opencode.ai
     /// endpoints — [`OpenRouterClient::request_builder`] stamps the header from
     /// this, so other providers never see it.
@@ -361,7 +366,8 @@ impl ClientConfig {
             title: cfg.title.clone(),
             service_tier: cfg.service_tier,
             timeout: cfg.timeout(),
-            stream_idle: Duration::from_secs(cfg.loop_stall_secs.max(1)),
+            stream_idle: Duration::from_secs(90),
+            first_token: Duration::from_secs(cfg.first_token_timeout_secs.max(1)),
             retry: RetryPolicy::from_app_config(cfg),
         }
     }
@@ -693,6 +699,84 @@ pub trait LlmClient: Send + Sync {
     }
 }
 
+/// True when the request must pin the provider to no thinking on the wire:
+/// `reasoning` absent (the `Effort::None` shape, which omits the param so a
+/// gateway default could still think) or already explicitly `"none"`.
+fn zero_thinking(req: &ChatRequest) -> bool {
+    match &req.reasoning {
+        None => true,
+        Some(v) => v.get("effort").and_then(|e| e.as_str()) == Some("none"),
+    }
+}
+
+/// A 400 only implicates the extra zero-thinking fields when the endpoint says
+/// so (unknown field / unsupported parameter); any other 400 is a real request
+/// fault and must surface, not trigger a stripped retry.
+fn looks_like_unknown_field(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("unknown")
+        || m.contains("unsupported")
+        || m.contains("unrecognized")
+        || m.contains("unrecognised")
+        || m.contains("unexpected")
+}
+
+/// Translator output budget: `source_tokens * 3` clamped to `[2048, 8192]`.
+/// An explicit override only wins when it asks for *more* — a smaller cap
+/// must never starve a long chunk mid-chapter.
+pub fn translator_max_tokens(source_tokens: usize, explicit: Option<u32>) -> u32 {
+    let scaled = source_tokens.saturating_mul(3).clamp(2048, 8192) as u32;
+    explicit.map(|cap| cap.max(scaled)).unwrap_or(scaled)
+}
+
+/// Wire payload for a chat request: the struct serialization plus, when the
+/// request carries no reasoning effort, explicit zero-thinking fields
+/// (`reasoning_effort`, `reasoning`, `enable_thinking`). Both the stream and
+/// the non-stream path build through here. With `strip`, exactly the added
+/// fields are removed again — the single retry after an HTTP 400.
+fn wire_payload(
+    req: &ChatRequest,
+    tier: Option<ServiceTier>,
+    strip: bool,
+) -> serde_json::Value {
+    let mut req = req.clone();
+    if tier.is_some() && req.service_tier.is_none() {
+        req.service_tier = tier;
+    }
+    let mut value = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        if strip {
+            if zero_thinking(&req) {
+                obj.remove("reasoning_effort");
+                obj.remove("enable_thinking");
+                if req.reasoning.is_none() {
+                    obj.remove("reasoning");
+                }
+            }
+        } else if zero_thinking(&req) {
+            obj.insert(
+                "reasoning_effort".to_string(),
+                serde_json::Value::from("none"),
+            );
+            obj.entry("reasoning")
+                .or_insert(serde_json::json!({"effort": "none"}));
+            obj.insert(
+                "enable_thinking".to_string(),
+                serde_json::Value::from(false),
+            );
+        }
+    }
+    value
+}
+
+/// Optional duration in wire-log shorthand (`1.2s`, `none` when absent).
+fn fmt_secs(d: Option<std::time::Duration>) -> String {
+    match d {
+        Some(d) => format!("{:.1}s", d.as_secs_f64()),
+        None => "none".to_string(),
+    }
+}
+
 /// Live OpenRouter chat client over reqwest + rustls.
 pub struct OpenRouterClient {
     http: reqwest::Client,
@@ -721,11 +805,44 @@ impl OpenRouterClient {
         let ctx = WireCtx::of(&url, req);
         let builder = self.request_builder(&self.http, req);
         ctx.log_request(&self.cfg);
+        let sent_at = std::time::Instant::now();
 
-        let resp = builder.send().await.map_err(|source| {
+        let mut resp = builder.send().await.map_err(|source| {
             super::debug_log::append(&format!("✕ {} {url} send failed: {source}", ctx.provider));
             LlmError::Transport(source)
         })?;
+        // Not every endpoint accepts the extra zero-thinking fields: on a 400
+        // that names an unknown field / unsupported parameter, retry once
+        // without them, then proceed with that answer. Any other 400 is a
+        // real request fault and surfaces as-is — no blind stripped retry.
+        if resp.status() == StatusCode::BAD_REQUEST && zero_thinking(req) {
+            let body = Self::recv_body(resp, &ctx).await;
+            let (status_code, message) = match body {
+                Ok((s, _, bytes)) => (s.as_u16(), body_text(&bytes)),
+                Err(fault) => (fault.status.as_u16(), fault.describe()),
+            };
+            if !looks_like_unknown_field(&message) {
+                return Err(LlmError::Api {
+                    status: status_code,
+                    message,
+                });
+            }
+            super::debug_log::append(&format!(
+                "↩ {} {url} zero-thinking fields rejected (400), retrying once without them",
+                ctx.provider
+            ));
+            resp = self
+                .request_builder_stripped(&self.http, req)
+                .send()
+                .await
+                .map_err(|source| {
+                    super::debug_log::append(&format!(
+                        "✕ {} {url} send failed: {source}",
+                        ctx.provider
+                    ));
+                    LlmError::Transport(source)
+                })?;
+        }
         let status = resp.status();
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -769,7 +886,7 @@ impl OpenRouterClient {
             serde_json::from_str(&raw).map_err(|source| LlmError::Parse {
                 target: "ChatResponse",
                 source,
-                raw,
+                raw: raw.clone(),
             })?;
 
         if parsed.choices.is_empty() {
@@ -783,6 +900,16 @@ impl OpenRouterClient {
         {
             usage.served_tier = parsed.service_tier;
         }
+
+        // Total latency plus whether the response carried reasoning fields
+        // (bool only — never body bytes beyond the existing 2KB error cap).
+        super::debug_log::append(&format!(
+            "✓ {} {url} model={} latency={:.1}s reasoning_fields={}",
+            ctx.provider,
+            ctx.model,
+            sent_at.elapsed().as_secs_f64(),
+            raw.contains("\"reasoning\""),
+        ));
 
         Ok(parsed)
     }
@@ -830,8 +957,9 @@ impl OpenRouterClient {
         let url = self.cfg.endpoint();
         let ctx = WireCtx::of(&url, &stream_req);
         ctx.log_request(&self.cfg);
+        let sent_at = std::time::Instant::now();
 
-        let resp = self
+        let mut resp = self
             .request_builder(&self.http_stream, &stream_req)
             .send()
             .await
@@ -839,6 +967,36 @@ impl OpenRouterClient {
                 super::debug_log::append(&format!("✕ {} {url} send failed: {source}", ctx.provider));
                 LlmError::Transport(source)
             })?;
+        // As in [`send_once`](Self::send_once): a 400 against the extra
+        // zero-thinking fields retries once without them, before any delta.
+        if resp.status() == StatusCode::BAD_REQUEST && zero_thinking(&stream_req) {
+            let body = Self::recv_body(resp, &ctx).await;
+            let (status_code, message) = match body {
+                Ok((s, _, bytes)) => (s.as_u16(), body_text(&bytes)),
+                Err(fault) => (fault.status.as_u16(), fault.describe()),
+            };
+            if !looks_like_unknown_field(&message) {
+                return Err(LlmError::Api {
+                    status: status_code,
+                    message,
+                });
+            }
+            super::debug_log::append(&format!(
+                "↩ {} {url} zero-thinking fields rejected (400), retrying once without them",
+                ctx.provider
+            ));
+            resp = self
+                .request_builder_stripped(&self.http_stream, &stream_req)
+                .send()
+                .await
+                .map_err(|source| {
+                    super::debug_log::append(&format!(
+                        "✕ {} {url} send failed: {source}",
+                        ctx.provider
+                    ));
+                    LlmError::Transport(source)
+                })?;
+        }
         let status = resp.status();
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -872,12 +1030,42 @@ impl OpenRouterClient {
         let mut line_buf: Vec<u8> = Vec::new();
         let mut total = 0usize;
         let mut stream_resp = StreamResponse::default();
+        // Split TTFT (send → first real content) from reasoning time (only
+        // thinking deltas so far): a gateway default could silently think even
+        // at zero effort, and the two numbers tell that apart.
+        let mut first_content_at: Option<std::time::Instant> = None;
+        let mut first_think_at: Option<std::time::Instant> = None;
+        let mut timed = |delta: StreamDelta<'_>| {
+            match delta {
+                StreamDelta::Content(t) if !t.is_empty() && first_content_at.is_none() => {
+                    first_content_at = Some(std::time::Instant::now());
+                }
+                StreamDelta::Reasoning(t)
+                    if !t.is_empty()
+                        && first_content_at.is_none()
+                        && first_think_at.is_none() =>
+                {
+                    first_think_at = Some(std::time::Instant::now());
+                }
+                _ => {}
+            }
+            on_delta(delta);
+        };
 
         loop {
             // Idle watchdog, not the wall-clock `timeout`: a silent stream is
-            // dead, a slow one is fine. Silence past `stream_idle` surfaces as
-            // a retryable stall (or the pipeline's partial-stream path).
-            let chunk = match tokio::time::timeout(self.cfg.stream_idle, bytes.next()).await {
+            // dead, a slow one is fine. Before the first bytes the tighter
+            // first-token budget applies (35 s default); afterwards the 90 s
+            // stream-idle window does. Silence past either surfaces as a
+            // retryable stall (or the pipeline's partial-stream path).
+            // shortcut: trips on first bytes, not first content token — a
+            // keep-alive-only stream disarms it; track content deltas if that bites.
+            let wait = if total == 0 {
+                self.cfg.first_token.min(self.cfg.stream_idle)
+            } else {
+                self.cfg.stream_idle
+            };
+            let chunk = match tokio::time::timeout(wait, bytes.next()).await {
                 Err(_) => {
                     super::debug_log::log_stream_stall(
                         ctx.provider,
@@ -885,13 +1073,13 @@ impl OpenRouterClient {
                         status,
                         &headers,
                         total,
-                        self.cfg.stream_idle.as_secs(),
+                        wait.as_secs(),
                     );
                     return Err(LlmError::StreamStall {
                         status: status.as_u16(),
                         headers: super::debug_log::headers_summary(&headers),
                         total_bytes: total,
-                        idle_secs: self.cfg.stream_idle.as_secs(),
+                        idle_secs: wait.as_secs(),
                     });
                 }
                 Ok(chunk) => chunk,
@@ -916,13 +1104,28 @@ impl OpenRouterClient {
             }
             while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = line_buf.drain(..=pos).collect();
-                handle_sse_line(&line, on_delta, &mut stream_resp)?;
+                handle_sse_line(&line, &mut timed, &mut stream_resp)?;
             }
         }
 
         if !line_buf.is_empty() {
-            handle_sse_line(&line_buf, on_delta, &mut stream_resp)?;
+            handle_sse_line(&line_buf, &mut timed, &mut stream_resp)?;
         }
+
+        // First-content-token time vs reasoning-only time (bool/timings only —
+        // never deltas or bodies).
+        let think = match (first_think_at, first_content_at) {
+            (Some(r), Some(c)) => c.duration_since(r),
+            (Some(r), None) => r.elapsed(),
+            (None, _) => std::time::Duration::ZERO,
+        };
+        super::debug_log::append(&format!(
+            "✓ {} {url} model={} ttft={} think={:.1}s",
+            ctx.provider,
+            ctx.model,
+            fmt_secs(first_content_at.map(|t| t.duration_since(sent_at))),
+            think.as_secs_f64(),
+        ));
 
         Ok(stream_resp.into_response())
     }
@@ -932,19 +1135,35 @@ impl OpenRouterClient {
         http: &reqwest::Client,
         req: &ChatRequest,
     ) -> reqwest::RequestBuilder {
+        self.request_builder_with(http, req, false)
+    }
+
+    /// Same POST without the zero-thinking fields: the single retry after an
+    /// endpoint rejects them with HTTP 400.
+    fn request_builder_stripped(
+        &self,
+        http: &reqwest::Client,
+        req: &ChatRequest,
+    ) -> reqwest::RequestBuilder {
+        self.request_builder_with(http, req, true)
+    }
+
+    fn request_builder_with(
+        &self,
+        http: &reqwest::Client,
+        req: &ChatRequest,
+        strip_zero: bool,
+    ) -> reqwest::RequestBuilder {
         let post = http
             .post(self.cfg.endpoint())
             .bearer_auth(&self.cfg.api_key);
 
         // Stamp the configured service tier unless the caller already set one.
-        let mut builder = match (self.cfg.service_tier, req.service_tier) {
-            (Some(tier), None) => {
-                let mut req = req.clone();
-                req.service_tier = Some(tier);
-                post.json(&req)
-            }
-            _ => post.json(req),
+        let tier = match (self.cfg.service_tier, req.service_tier) {
+            (Some(tier), None) => Some(tier),
+            _ => None,
         };
+        let mut builder = post.json(&wire_payload(req, tier, strip_zero));
 
         if let Some(referer) = &self.cfg.referer {
             builder = builder.header("HTTP-Referer", referer);
@@ -1873,6 +2092,7 @@ transfer-encoding: chunked
             service_tier,
             timeout: Duration::from_secs(1),
             stream_idle: Duration::from_secs(60),
+            first_token: Duration::from_secs(35),
             retry: RetryPolicy::default(),
         })
         .unwrap()
@@ -2303,5 +2523,241 @@ transfer-encoding: chunked
         };
         assert!(!p.should_retry(&bad_request, 1));
         assert!(!p.should_retry(&LlmError::EmptyChoices, 1));
+    }
+
+    /// Local HTTP mock for the zero-thinking wire tests: records each request
+    /// body and answers the i-th request with `respond(i)`. `Connection: close`
+    /// keeps framing to one request per connection; replies are immediate, so
+    /// no test waits on a sleep.
+    async fn mock_wire_server(
+        respond: impl Fn(usize) -> (u16, &'static str, String) + Send + Sync + 'static,
+        max_hits: usize,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        fn head_end(buf: &[u8]) -> Option<usize> {
+            buf.windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+        }
+        fn content_len(head: &str) -> usize {
+            head.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0)
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            for index in 0..max_hits {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let body = loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) => break String::new(),
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(end) = head_end(&buf) {
+                                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                                let want = content_len(&head);
+                                while buf.len() < end + want {
+                                    match sock.read(&mut tmp).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(m) => buf.extend_from_slice(&tmp[..m]),
+                                    }
+                                }
+                                let take = (end + want).min(buf.len());
+                                break String::from_utf8_lossy(&buf[end..take]).into_owned();
+                            }
+                        }
+                        Err(_) => break String::new(),
+                    }
+                };
+                seen.lock().unwrap().push(body);
+                let (status, ctype, payload) = respond(index);
+                let reason = if status == 200 { "OK" } else { "Bad Request" };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(payload.as_bytes()).await;
+            }
+        });
+        (url, bodies)
+    }
+
+    /// Client pointed at the mock with a single attempt (the 400 fallback is
+    /// inside `send_once`, not the outer policy) and short timeouts.
+    fn mock_wire_client(base_url: String) -> OpenRouterClient {
+        let cfg = AppConfig::default();
+        let mut cc = ClientConfig::for_endpoint(&cfg, base_url, "k".into());
+        cc.timeout = Duration::from_secs(5);
+        cc.stream_idle = Duration::from_secs(5);
+        cc.retry = RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        };
+        OpenRouterClient::new(cc).unwrap()
+    }
+
+    fn mock_ok_completion() -> String {
+        r#"{"id":"t","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#
+            .to_string()
+    }
+
+    /// Effort `None` pins explicit zero-thinking fields on the wire payload.
+    #[tokio::test]
+    async fn off_effort_pins_zero_thinking_fields() {
+        let ok = mock_ok_completion();
+        let (url, bodies) =
+            mock_wire_server(move |_| (200, "application/json", ok.clone()), 1).await;
+        let client = mock_wire_client(url);
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        client.chat(&req).await.expect("mock 200");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "one request expected");
+        let v: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(v["reasoning_effort"], serde_json::json!("none"), "{v}");
+        assert_eq!(v["reasoning"], serde_json::json!({"effort": "none"}), "{v}");
+        assert_eq!(v["enable_thinking"], serde_json::json!(false), "{v}");
+    }
+
+    /// A 400 against the extra fields retries exactly once without them.
+    #[tokio::test]
+    async fn zero_thinking_400_retries_once_without_fields() {
+        let ok = mock_ok_completion();
+        let (url, bodies) = mock_wire_server(
+            move |i| {
+                if i == 0 {
+                    (
+                        400,
+                        "application/json",
+                        r#"{"error":{"message":"reasoning_effort unsupported"}}"#.to_string(),
+                    )
+                } else {
+                    (200, "application/json", ok.clone())
+                }
+            },
+            2,
+        )
+        .await;
+        let client = mock_wire_client(url);
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let resp = client.chat(&req).await.expect("stripped retry succeeds");
+        assert_eq!(resp.choices.len(), 1);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one rejection plus one stripped retry");
+        assert!(
+            bodies[0].contains("reasoning_effort"),
+            "first payload carries the fields: {}",
+            bodies[0]
+        );
+        for key in ["reasoning_effort", "enable_thinking", "\"reasoning\""] {
+            assert!(
+                !bodies[1].contains(key),
+                "stripped retry must not carry {key}: {}",
+                bodies[1]
+            );
+        }
+        let log =
+            std::fs::read_to_string(super::super::debug_log::log_path()).expect("debug.log");
+        assert!(
+            log.contains("retrying once without them"),
+            "fallback must hit the debug log"
+        );
+    }
+
+    /// A 400 that does NOT name an unknown field is a real request fault: no
+    /// stripped retry, the 400 surfaces with the endpoint's message.
+    #[tokio::test]
+    async fn unrelated_400_does_not_trigger_stripped_retry() {
+        let (url, bodies) = mock_wire_server(
+            move |_| {
+                (
+                    400,
+                    "application/json",
+                    r#"{"error":{"message":"invalid prompt: empty messages"}}"#.to_string(),
+                )
+            },
+            1,
+        )
+        .await;
+        let client = mock_wire_client(url);
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let err = client.chat(&req).await.expect_err("400 must surface");
+        match err {
+            LlmError::Api { status, message } => {
+                assert_eq!(status, 400);
+                assert!(message.contains("empty messages"), "{message}");
+            }
+            other => panic!("wrong error shape: {other:?}"),
+        }
+        assert_eq!(bodies.lock().unwrap().len(), 1, "no retry expected");
+    }
+
+    /// Translator output budget: 3x source tokens clamped to [2048, 8192];
+    /// an explicit override only wins when it asks for more.
+    #[test]
+    fn translator_max_tokens_scales_and_clamps() {
+        assert_eq!(translator_max_tokens(100, None), 2048, "floor");
+        assert_eq!(translator_max_tokens(1000, None), 3000, "3x scaling");
+        assert_eq!(translator_max_tokens(5000, None), 8192, "cap");
+        assert_eq!(
+            translator_max_tokens(1000, Some(8000)),
+            8000,
+            "higher explicit override wins"
+        );
+        assert_eq!(
+            translator_max_tokens(1000, Some(1000)),
+            3000,
+            "lower explicit cap must not starve the chunk"
+        );
+    }
+
+    /// Endpoint wiring: 35 s first-token watchdog, 90 s stream-idle budget.
+    #[test]
+    fn endpoint_config_carries_first_token_and_idle_budgets() {
+        let cc = ClientConfig::for_endpoint(&AppConfig::default(), "https://x.test", "k".into());
+        assert_eq!(cc.first_token, Duration::from_secs(35));
+        assert_eq!(cc.stream_idle, Duration::from_secs(90));
+    }
+
+    /// An SSE stream with a thinking delta logs TTFT vs reasoning time.
+    #[tokio::test]
+    async fn sse_stream_logs_ttft_and_think() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"hmm\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .to_string();
+        let (url, _) =
+            mock_wire_server(move |_| (200, "text/event-stream", sse.clone()), 1).await;
+        let client = mock_wire_client(url);
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let mut texts = String::new();
+        let mut sink = |d: crate::llm::StreamDelta| {
+            if let crate::llm::StreamDelta::Content(t) = d {
+                texts.push_str(t);
+            }
+        };
+        client
+            .chat_stream(&req, &mut sink)
+            .await
+            .expect("mock sse");
+        assert_eq!(texts, "ok");
+        let log =
+            std::fs::read_to_string(super::super::debug_log::log_path()).expect("debug.log");
+        assert!(log.contains("ttft="), "stream timings missing: {log}");
+        assert!(log.contains("think="), "think timing missing: {log}");
     }
 }

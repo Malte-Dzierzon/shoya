@@ -520,8 +520,8 @@ mod tests {
             let cfg = load_from_path(&path);
             assert_eq!(cfg.models.translator.model, "beam-free");
             assert_eq!(cfg.max_attempts, 2);
-            assert_eq!(cfg.chunk_target_tokens, 1400);
-            assert_eq!(cfg.chunk_hard_cap_tokens, 1900);
+            assert_eq!(cfg.chunk_target_tokens, 2500);
+            assert_eq!(cfg.chunk_hard_cap_tokens, 3400);
             assert_eq!(cfg.continuity_sentences, 3);
             assert_eq!(cfg.models.orchestrator.model, "google/gemini-3.5-flash");
             assert!(!bak_of(&path).exists(), "a loadable file leaves no backup");

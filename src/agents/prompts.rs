@@ -182,6 +182,35 @@ pub fn build_repair_user_for_draft(draft: &str, findings: &str) -> String {
         "Fix ONLY the flagged defects in the existing draft; keep everything else verbatim.\n\n<DRAFT>\n{draft}\n</DRAFT>\n\n<AUDIT>\n{findings}\n</AUDIT>"
     )
 }
+
+/// Span-targeted GuardFallback repair: the failing paragraph is marked
+/// `<<PARA i/N — FIX ONLY THIS PARA>>` while the rest ships as read-only
+/// context, so the model rewrites one paragraph instead of the whole draft.
+pub fn build_span_repair_user_for_draft(paras: &[&str], failing: usize, findings: &str) -> String {
+    let total = paras.len();
+    let mut out = format!(
+        "Fix ONLY paragraph {}/{} in the draft below; copy every other paragraph back unchanged.\n",
+        failing + 1,
+        total
+    );
+    for (i, para) in paras.iter().enumerate() {
+        let tag = if i == failing {
+            format!("<<PARA {}/{} — FIX ONLY THIS PARA>>", i + 1, total)
+        } else {
+            format!("<<PARA {}/{} — CONTEXT, DO NOT CHANGE>>", i + 1, total)
+        };
+        out.push_str(&format!(
+            "\n{tag}\n{para}\n<<END PARA {}/{}>>\n",
+            i + 1,
+            total
+        ));
+    }
+    out.push_str(&format!(
+        "\nFindings to fix (paragraph {} only):\n{findings}\n\nReturn the full corrected translation with all {total} paragraphs in order.",
+        failing + 1
+    ));
+    out
+}
 /// Agent C — Reviewer (English, json_schema `review_result`).
 pub const REVIEWER_SYSTEM: &str = r#"You are the QA Reviewer for Japanese→Thai light-novel chunks. Compare SOURCE_JP with the Translator's Thai Markdown and return only a strict `review_result` JSON object.
 

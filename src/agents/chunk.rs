@@ -37,6 +37,9 @@ static SENTENCE_END: Lazy<Regex> = Lazy::new(|| {
 pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     let atoms = atomize(md);
     let paragraphs = group_paragraphs(&atoms);
+    // Pass-1 shape rule, counted before over-cap splitting: chapter shape, not
+    // how oversized units were cut, decides.
+    let paragraph_count = paragraphs.len();
 
     // Break over-cap paragraphs before packing.
     let mut units: Vec<String> = Vec::new();
@@ -56,6 +59,23 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
         } else {
             units.push(para);
         }
+    }
+
+    // Anti-fragmentation: a short chapter must never become several API
+    // roundtrips. Chapters with at most 2200 estimated tokens or at most 6
+    // paragraphs always yield exactly one chunk; beyond that, if everything
+    // fits within `target` the scene markers ride along inside the single
+    // chunk, and without any structural break even a chapter up to `hard_cap`
+    // stays whole. Only above that does the pack/break logic below apply.
+    let total: usize = units.iter().map(|u| estimate_tokens(u)).sum();
+    if total <= 2200
+        || paragraph_count <= 6
+        || total <= target
+        || (total <= hard_cap && !units.iter().any(|u| is_structural_break(u)))
+    {
+        let mut chunks: Vec<Chunk> = Vec::new();
+        push_chunk(&mut chunks, units.join("\n\n"));
+        return chunks;
     }
 
     // Greedy pack, never exceeding `target` unless a lone unit is itself larger.
@@ -641,11 +661,15 @@ mod tests {
     /// A paragraph with no terminal punctuation must still be broken so no chunk exceeds the hard cap.
     #[test]
     fn wall_of_text_without_terminators_is_capped() {
-        // ~600 CJK chars (≈630 tokens) with zero 。！？ — one giant "sentence".
+        // ~630 tokens per paragraph with zero 。！？ — one giant "sentence"
+        // each. Seven paragraphs keep the chapter above the short-chapter
+        // rule (≤2200 tokens or ≤6 paragraphs stay whole) so cap-splitting
+        // applies.
         let para = "あ".repeat(600);
+        let md = [para.as_str(); 7].join("\n\n");
         let target = 100;
         let hard_cap = 120;
-        let chunks = chunk_chapter(&para, target, hard_cap);
+        let chunks = chunk_chapter(&md, target, hard_cap);
 
         assert!(chunks.len() > 1, "must split into multiple chunks");
         for c in &chunks {
@@ -657,20 +681,39 @@ mod tests {
                 hard_cap
             );
         }
-        let rejoined: String = chunks.iter().map(|c| c.text.replace('\n', "")).collect();
-        assert_eq!(rejoined, para);
+        let rejoined: String = chunks
+            .iter()
+            .map(|c| c.text.chars().filter(|ch| *ch != '\n').collect::<String>())
+            .collect();
+        assert_eq!(rejoined, para.repeat(7));
     }
 
     /// A scene divider opens a fresh chunk so a POV switch never shares a chunk with
     /// the previous perspective, even when both halves would fit under `target`.
     #[test]
     fn scene_divider_starts_a_new_chunk() {
-        let md = "ひかりの場面。\n\n---\n\nゆずきの場面。";
-        let chunks = chunk_chapter(md, 1000, 2000);
-        assert_eq!(chunks.len(), 2, "divider must split into two chunks");
+        // Eight prose paragraphs (~320 tokens each) plus a divider: above the
+        // short-chapter rule, so the break logic applies despite the tiny `target`.
+        let scene_a = "ひかりの場面。".repeat(40);
+        let scene_b = "ゆずきの場面。".repeat(40);
+        let md = format!(
+            "{a}\n\n{a}\n\n{a}\n\n{a}\n\n---\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+            a = scene_a,
+            b = scene_b
+        );
+        let chunks = chunk_chapter(&md, 10, 100_000);
+        assert!(chunks.len() > 1, "divider must split the chapter");
         assert!(!chunks[0].text.contains("---"));
-        assert!(chunks[1].text.starts_with("---"));
-        assert!(chunks[1].text.contains("ゆずき"));
+        assert!(chunks[0].text.contains("ひかり"));
+        assert!(!chunks[0].text.contains("ゆずき"));
+        assert!(
+            chunks.iter().any(|c| c.text.starts_with("---") && c.text.contains("ゆずき")),
+            "divider must head the next chunk"
+        );
+        assert!(
+            !chunks.iter().any(|c| c.text.contains("ひかり") && c.text.contains("ゆずき")),
+            "no chunk may mix both perspectives"
+        );
     }
 
     #[test]
@@ -688,25 +731,43 @@ mod tests {
     /// their own marker-only chunks.
     #[test]
     fn run_of_dividers_is_a_single_boundary() {
-        let md = "前の場面。\n\n---\n\n＊\n\n---\n\n次の場面。";
-        let chunks = chunk_chapter(md, 1000, 2000);
-        assert_eq!(chunks.len(), 2, "the divider run yields exactly one split");
-        assert_eq!(chunks[0].text, "前の場面。");
+        // Four prose paragraphs (~960 tokens each) around a divider run: above
+        // the short-chapter rule, so the divider run still acts as a boundary.
+        let a = "前の場面。".repeat(160);
+        let b = "次の場面。".repeat(160);
+        let c = "続きの場面。".repeat(160);
+        let d = "最後の場面。".repeat(160);
+        let md = format!("{a}\n\n---\n\n＊\n\n---\n\n{b}\n\n{c}\n\n{d}");
+        let chunks = chunk_chapter(&md, 10, 100_000);
+        assert_eq!(chunks.len(), 4, "expected [a][markers+b][c][d]");
+        assert_eq!(chunks[0].text, a);
         // All three markers lead the second chunk, ahead of its prose.
         assert!(chunks[1].text.starts_with("---\n\n＊\n\n---"));
-        assert!(chunks[1].text.contains("次の場面。"));
+        assert!(chunks[1].text.contains(&b));
     }
 
     /// A standalone illustration is a section boundary too — and isn't emitted as a
     /// prose-less chunk of its own.
     #[test]
     fn standalone_image_starts_a_new_chunk() {
-        let md = "前の場面。\n\n![Illustration](../../images/i-021.jpg)\n\n次の場面。";
-        let chunks = chunk_chapter(md, 1000, 2000);
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].text, "前の場面。");
-        assert!(chunks[1].text.starts_with("![Illustration]"));
-        assert!(chunks[1].text.contains("次の場面。"));
+        // Seven paragraphs (~960 tokens of prose each) around an illustration:
+        // above the short-chapter rule, so it still acts as a boundary.
+        let a1 = "前の場面。".repeat(160);
+        let a2 = "後の場面。".repeat(160);
+        let b = "次の場面。".repeat(160);
+        let md = format!(
+            "{a1}\n\n{a2}\n\n![Illustration](../../images/i-021.jpg)\n\n{b}\n\n{b}\n\n{b}\n\n{b}"
+        );
+        let chunks = chunk_chapter(&md, 10, 100_000);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks[0].text, a1);
+        assert!(chunks[1].text.contains(&a2));
+        let img_chunk = chunks
+            .iter()
+            .find(|c| c.text.contains("![Illustration]"))
+            .expect("image chunk");
+        assert!(img_chunk.text.starts_with("![Illustration]"));
+        assert!(img_chunk.text.contains(&b));
         assert!(is_standalone_image("![x](a.jpg)"));
         assert!(!is_standalone_image("text ![x](a.jpg) more"));
     }
@@ -725,11 +786,81 @@ mod tests {
     /// Normal punctuated prose chunks on sentence boundaries and stays within the cap.
     #[test]
     fn punctuated_prose_stays_within_cap() {
+        // One paragraph is ~720 tokens; seven of them keep the chapter above
+        // the short-chapter rule (≤2200 tokens or ≤6 paragraphs stay whole)
+        // so sentence splitting applies.
         let para = "これは文です。".repeat(80);
-        let chunks = chunk_chapter(&para, 100, 120);
+        let md = [para.as_str(); 7].join("\n\n");
+        let chunks = chunk_chapter(&md, 100, 120);
         assert!(!chunks.is_empty());
         for c in &chunks {
             assert!(c.est_tokens <= 120, "chunk over cap: {}", c.est_tokens);
         }
+    }
+
+    /// Anti-fragmentation: three short paragraphs (~200 tokens, no dividers) are
+    /// one API roundtrip, not three.
+    #[test]
+    fn short_chapter_without_dividers_is_one_chunk() {
+        let para = "これは短い段落です。".repeat(6);
+        let md = format!("{para}\n\n{para}\n\n{para}");
+        let chunks = chunk_chapter(&md, 1800, 2500);
+        assert_eq!(chunks.len(), 1, "short chapter must stay whole");
+    }
+
+    /// Scene markers ride along inside the single chunk while the whole chapter
+    /// fits within `target`.
+    #[test]
+    fn short_chapter_with_dividers_stays_one_chunk() {
+        let md = "最初の場面。\n\n＊\n\n真ん中の場面。\n\n＊\n\n最後の場面。";
+        let chunks = chunk_chapter(md, 1800, 2500);
+        assert_eq!(chunks.len(), 1, "mini chapter must not become 3 roundtrips");
+        assert!(chunks[0].text.contains("＊"));
+        assert!(chunks[0].text.contains("最初の場面。"));
+        assert!(chunks[0].text.contains("最後の場面。"));
+    }
+
+    /// Without any structural break even a chapter between `target` and
+    /// `hard_cap` stays whole.
+    #[test]
+    fn chapter_between_target_and_cap_without_breaks_is_one_chunk() {
+        let para = "これは文です。".repeat(50);
+        let md = [para.as_str(); 7].join("\n\n");
+        let total: usize = md
+            .split("\n\n")
+            .map(crate::agents::tokenize::estimate_tokens)
+            .sum();
+        assert!(total > 2500 && total <= 3400, "fixture sanity: {total}");
+        let chunks = chunk_chapter(&md, 2500, 3400);
+        assert_eq!(chunks.len(), 1);
+    }
+
+    /// Pass-1 shape rule: ≤2200 estimated tokens or ≤6 paragraphs always yield
+    /// exactly one chunk — dividers and tiny `target` values must not split
+    /// a short chapter into extra API roundtrips.
+    #[test]
+    fn short_chapter_never_splits() {
+        // Token arm: 9 paragraphs but ~64 tokens with a divider in the middle.
+        let tiny = ["短い文です。"; 4].join("\n\n");
+        let md = format!("{tiny}\n\n---\n\n{tiny}");
+        let total: usize = md
+            .split("\n\n")
+            .map(crate::agents::tokenize::estimate_tokens)
+            .sum();
+        assert!(total <= 2200, "fixture sanity: {total}");
+        let chunks = chunk_chapter(&md, 10, 50);
+        assert_eq!(chunks.len(), 1, "≤2200 tokens must stay one chunk");
+        assert!(chunks[0].text.contains("---"));
+
+        // Paragraph arm: 3 paragraphs over 2200 tokens with a divider.
+        let big = "あ".repeat(1200);
+        let md = format!("{big}\n\n---\n\n{big}");
+        let total: usize = md
+            .split("\n\n")
+            .map(crate::agents::tokenize::estimate_tokens)
+            .sum();
+        assert!(total > 2200, "fixture sanity: {total}");
+        let chunks = chunk_chapter(&md, 10, 100_000);
+        assert_eq!(chunks.len(), 1, "≤6 paragraphs must stay one chunk");
     }
 }

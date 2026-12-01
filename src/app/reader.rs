@@ -1836,11 +1836,19 @@ mod tests {
 
     #[test]
     fn show_source_aligns_ja_to_the_th_chunk() {
-        // Two CJK paragraphs split into two chunks at this budget (probed).
-        let ja = "あいうえおかきくけこさしすせそ\n\nたちつてとなにぬねのはひふへほ\n";
+        // A long opening paragraph plus a divider and short followers: above
+        // the short-chapter rule (needs >2200 tokens AND >6 paragraphs to
+        // split), the divider still opens a fresh chunk, so chunk 1 starts at
+        // the divider on JA line index 2.
+        let para1 = "あいうえおかきくけこさしすせそ".repeat(134);
+        let follower = |s: &str| format!("{s}\n\n{s}\n\n{s}\n\n{s}\n\n{s}\n\n{s}");
+        let ja = format!(
+            "{para1}\n\n---\n\n{}",
+            follower(&"たちつてとなにぬねのはひふへほ".repeat(4))
+        );
         let translated = "<!-- honya:chunk 0 -->\nคำแปลหนึ่ง\n\n<!-- honya:chunk 1 -->\nคำแปลสอง\n";
-        let mut r = screen_with(ja, translated);
-        r.set_chunk_cfg(8, 80);
+        let mut r = screen_with(&ja, translated);
+        r.set_chunk_cfg(2200, 3400);
         // Start synced with the cursor inside chunk 1 (line 4 of the translation file).
         r.sync = true;
         r.scroll = 4;

@@ -1690,6 +1690,30 @@ const MAX_GLOSSARY_IN_CTX: usize = 80;
 const MAX_CHARACTERS_IN_CTX: usize = 40;
 const MAX_PROTECTED_TERMS_FOR_ORCH: usize = 40;
 const ORCHESTRATOR_MAX_TOOL_ROUNDS: usize = 32;
+/// Pre-sync budget: at most 2 tool rounds within 45 s, then a clean abort
+/// (no chapter reset) so the per-chunk turns catch up. The pre-sync is a
+/// best-effort seed, never worth stalling the chapter. Round 1 batches the
+/// upsert_glossary/upsert_character calls; round 2 is the optional recap
+/// update; then the loop hard-breaks.
+const PRESYNC_MAX_TOOL_ROUNDS: usize = 2;
+const PRESYNC_TIMEOUT_SECS: u64 = 45;
+
+/// Per-chunk metadata budget: same 2-round shape as the pre-sync — round 1
+/// batches upsert_glossary/upsert_character calls, round 2 optionally
+/// advances the volume recap via update_volume_recap, then hard break.
+const CHAPTER_METADATA_MAX_TOOL_ROUNDS: usize = 2;
+
+/// Tool rounds the pre-sync may spend. Capped well below the orchestrator
+/// budget — the seed turn only files glossary/characters.
+fn presync_tool_rounds() -> usize {
+    PRESYNC_MAX_TOOL_ROUNDS.min(ORCHESTRATOR_MAX_TOOL_ROUNDS)
+}
+
+/// Tool rounds the per-chunk metadata turn may spend: round 1 batches the
+/// upserts, round 2 optionally advances the recap, then hard break.
+fn metadata_tool_rounds() -> usize {
+    CHAPTER_METADATA_MAX_TOOL_ROUNDS.min(ORCHESTRATOR_MAX_TOOL_ROUNDS)
+}
 
 fn glossary_terms_for_chunk(ws: &Workspace, chunk_text: &str, max: usize) -> Vec<GlossaryTerm> {
     let mut terms = glossary_matches(ws, chunk_text);
@@ -3841,11 +3865,11 @@ fn proper_noun_candidates(text: &str) -> Vec<String> {
         out.push(cur);
     }
     // Capitalized Latin words (names in English/German-source text, including
-    // genitives like "Klein's"). Sentence-initial English function words
-    // ("The", "He", ...) are capitalization noise, not names — every English
-    // sentence starts capitalized, which used to cost an Orchestrator turn per
-    // chapter. Mid-sentence capitalized tokens still count, and German nouns
-    // are unaffected (no stop-list for them here).
+    // genitives like "Klein's"). A sentence-initial capitalized word is only a
+    // name candidate when it repeats in the chapter text or sits directly next
+    // to a speech verb ("Klein said") — a lone sentence-initial "The"/"Klein"
+    // is capitalization noise, not a name. Mid-sentence capitalized tokens
+    // still count as before, and katakana runs above are untouched.
     let mut span_start: Option<usize> = None;
     let mut spans: Vec<(usize, &str)> = Vec::new();
     for (i, ch) in text.char_indices() {
@@ -3861,15 +3885,40 @@ fn proper_noun_candidates(text: &str) -> Vec<String> {
     if let Some(s) = span_start {
         spans.push((s, &text[s..]));
     }
-    for (start, token) in spans {
+    let mut freq: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (_, token) in &spans {
         let token = token.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-');
-        if token.len() >= 2
-            && token
+        *freq.entry(token).or_insert(0) += 1;
+    }
+    for (idx, (start, token)) in spans.iter().enumerate() {
+        let token = token.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-');
+        if token.len() < 2
+            || !token
                 .chars()
                 .next()
                 .is_some_and(|first| first.is_ascii_uppercase())
-            && !(is_sentence_initial(text, start) && is_sentence_noise(token))
         {
+            continue;
+        }
+        if !is_sentence_initial(text, *start) {
+            out.push(token.to_string());
+            continue;
+        }
+        if is_sentence_noise(token) {
+            continue;
+        }
+        // shortcut: a repeated or speech-verb-adjacent sentence starter is a
+        // speaker name; a one-off starter is capitalization noise.
+        let repeated = freq.get(token).is_some_and(|&n| n >= 2);
+        let next_to_speech = (idx > 0
+            && spans
+                .get(idx - 1)
+                .is_some_and(|(_, t)| is_speech_verb(t.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-'))))
+            || spans
+                .get(idx + 1)
+                .is_some_and(|(_, t)| is_speech_verb(t.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-')));
+
+        if repeated || next_to_speech {
             out.push(token.to_string());
         }
     }
@@ -3992,6 +4041,23 @@ fn is_sentence_noise(token: &str) -> bool {
             | "hello"
             | "hi"
             | "please"
+    )
+}
+
+/// Dialogue verbs: a sentence-initial capitalized word directly next to one
+/// is a speaker name ("Klein said"), not capitalization noise.
+fn is_speech_verb(token: &str) -> bool {
+    matches!(
+        token.to_lowercase().as_str(),
+        "said"
+            | "asked"
+            | "replied"
+            | "whispered"
+            | "shouted"
+            | "sagte"
+            | "fragte"
+            | "flüsterte"
+            | "antwortete"
     )
 }
 /// True when every proper-noun candidate in the chunk already matches a known
@@ -4172,15 +4238,16 @@ async fn run_chapter_presync_inner(
         chapter,
         ctx.system_one(),
     );
-    match run_tool_loop(
-        orch_client.as_ref(),
-        req,
-        &executor,
-        ORCHESTRATOR_MAX_TOOL_ROUNDS,
+    // Cap: 2 rounds / 45 s. Round 1 batches upserts, round 2 optionally
+    // advances the recap, then hard break. A capped pre-sync aborts cleanly
+    // (no chapter reset) and the per-chunk turns catch up.
+    let capped = tokio::time::timeout(
+        std::time::Duration::from_secs(PRESYNC_TIMEOUT_SECS),
+        run_tool_loop(orch_client.as_ref(), req, &executor, presync_tool_rounds()),
     )
-    .await
-    {
-        Ok(outcome) => {
+    .await;
+    match capped {
+        Ok(Ok(outcome)) => {
             let mut usage = outcome.usage;
             usage.add(&executor.take_judgement_usage());
             let tool_calls = outcome.tool_calls;
@@ -4196,10 +4263,19 @@ async fn run_chapter_presync_inner(
                 usage,
             }
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Warn,
                 msg: format!("chapter {chapter}: pre-sync failed ({e}); per-chunk turns catch up"),
+            });
+            idle()
+        }
+        Err(_) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "chapter {chapter}: pre-sync: capped after 2 rounds/45s, continuing to translation"
+                ),
             });
             idle()
         }
@@ -4256,11 +4332,14 @@ async fn run_orchestrator_metadata_turn(
     );
 
     let orch_client = ctx.client_for(&ctx.models.orchestrator)?;
+    // Cap: 2 rounds per chapter — round 1 batches upsert_glossary /
+    // upsert_character calls, round 2 optionally advances the recap via
+    // update_volume_recap, then the tool loop hard-breaks.
     let outcome = run_tool_loop(
         orch_client.as_ref(),
         req,
         &executor,
-        ORCHESTRATOR_MAX_TOOL_ROUNDS,
+        metadata_tool_rounds(),
     )
     .await
     .map_err(|e| anyhow::anyhow!("orchestrator tool loop failed: {e}"))?;
@@ -7058,20 +7137,28 @@ mod tests {
     #[tokio::test]
     async fn pipeline_resumes_from_committed_chunk_markers() {
         let (base, ws) = temp_ws("resume");
-        let raw =
-            "# 第一章\n\n一文目。\n\n二文目。\n\n三文目。\n\n四文目。\n\n五文目。\n\n六文目。";
+        // Eight distinct ~300-token paragraphs: above the short-chapter
+        // rule (≤2200 tokens or ≤6 paragraphs stays whole) so resume spans
+        // several chunks.
+        let raw = format!(
+            "# 第一章\n\n{}",
+            (1..=8)
+                .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        );
         let cfg = crate::model::AppConfig {
             chunk_target_tokens: 4,
             chunk_hard_cap_tokens: 8,
             ..crate::model::AppConfig::default()
         };
-        let chunks = chunk_chapter(raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+        let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
         assert!(
             chunks.len() >= 3,
             "test raw should create multiple chunks: {chunks:?}"
         );
 
-        translation::write_raw(&ws, 1, raw).unwrap();
+        translation::write_raw(&ws, 1, &raw).unwrap();
         translation::append_chunk(&ws, 1, 0, "ข้อความเดิม")
             .await
             .unwrap();
@@ -7170,8 +7257,14 @@ mod tests {
         served: Option<crate::llm::ServedTier>,
     ) -> Vec<(LogLevel, String)> {
         let (base, ws) = temp_ws(tag);
-        let raw = "一文目。\n\n二文目。\n\n三文目。\n\n四文目。";
-        translation::write_raw(&ws, 1, raw).unwrap();
+        // Eight distinct paragraphs (~2800 tokens): above the short-chapter
+        // rule so the run spans several chunks. No katakana names, so the
+        // orchestrator prefilter still skips its turn.
+        let raw: String = (1..=8)
+            .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        translation::write_raw(&ws, 1, &raw).unwrap();
 
         let cfg = crate::model::AppConfig {
             chunk_target_tokens: 4,
@@ -7182,7 +7275,7 @@ mod tests {
             review_mode: crate::model::ReviewMode::Always,
             ..crate::model::AppConfig::default()
         };
-        let chunks = chunk_chapter(raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+        let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
         assert!(
             chunks.len() >= 2,
             "need several chunks to prove per-model dedup"
@@ -8375,17 +8468,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let ws = Workspace::new(base.clone(), 1);
-        let raw_ch1 = "# 第一章\n\n## 第一節\n\n短い章です。\n\n## 第二節\n\n次の段落です。";
-        let raw_ch2 = "# 第二章\n\n## 続編\n\n別の短い章です。\n\n## 結末\n\n最後の段落です。";
-        translation::write_raw(&ws, 1, raw_ch1).unwrap();
-        translation::write_raw(&ws, 2, raw_ch2).unwrap();
+        // Anti-frag rule: a fixture must exceed both 2200 tokens and 6
+        // paragraphs to span multiple chunks. Distinct paragraphs keep the
+        // repetition guard quiet.
+        let paras_a: Vec<String> = (1..=8)
+            .map(|i| format!("第{i}段落。{}", "短い章の本文がここに続きます。".repeat(20)))
+            .collect();
+        let raw_ch1 = format!(
+            "# 第一章\n\n## 第一節\n\n{}\n\n## 第二節\n\n{}",
+            paras_a[..4].join("\n\n"),
+            paras_a[4..].join("\n\n")
+        );
+        let paras_b: Vec<String> = (1..=8)
+            .map(|i| format!("第{i}段落。{}", "別の短い章の本文がここに続きます。".repeat(20)))
+            .collect();
+        let raw_ch2 = format!(
+            "# 第二章\n\n## 続編\n\n{}\n\n## 結末\n\n{}",
+            paras_b[..4].join("\n\n"),
+            paras_b[4..].join("\n\n")
+        );
+        translation::write_raw(&ws, 1, &raw_ch1).unwrap();
+        translation::write_raw(&ws, 2, &raw_ch2).unwrap();
 
         let cfg = crate::model::AppConfig {
             chunk_target_tokens: 6,
             chunk_hard_cap_tokens: 12,
             ..crate::model::AppConfig::default()
         };
-        let chunks_ch1 = chunk_chapter(raw_ch1, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+        let chunks_ch1 = chunk_chapter(&raw_ch1, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
         assert!(
             chunks_ch1.len() >= 2,
             "fixture must span multiple chunks to exercise streaming ordered commit: {chunks_ch1:?}"
@@ -9254,6 +9364,221 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn phase3_presync_capped_at_two_rounds() {
+        assert_eq!(presync_tool_rounds(), 2);
+        assert_eq!(PRESYNC_TIMEOUT_SECS, 45);
+        assert!(
+            presync_tool_rounds() < ORCHESTRATOR_MAX_TOOL_ROUNDS,
+            "pre-sync stays well below the orchestrator budget"
+        );
+    }
+
+    #[test]
+    fn phase3_metadata_turn_capped_at_two_rounds() {
+        assert_eq!(metadata_tool_rounds(), 2);
+        assert!(
+            metadata_tool_rounds() <= 2,
+            "metadata turn: round 1 batches upserts, round 2 optionally advances the recap"
+        );
+        assert!(
+            metadata_tool_rounds() < ORCHESTRATOR_MAX_TOOL_ROUNDS,
+            "metadata turn stays well below the orchestrator budget"
+        );
+    }
+
+    /// A model that never stops calling tools must hit the hard break after
+    /// exactly 2 chat rounds on both capped loops (round counter on the loop).
+    #[tokio::test]
+    async fn phase3_chapter_tool_loops_hard_break_after_two_rounds() {
+        use crate::llm::tool_loop::ToolExecutor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AlwaysToolClient {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::llm::client::LlmClient for AlwaysToolClient {
+            async fn chat(
+                &self,
+                _req: &crate::llm::ChatRequest,
+            ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::llm::ChatResponse {
+                    id: None,
+                    model: None,
+                    service_tier: None,
+                    usage: None,
+                    choices: vec![crate::llm::Choice {
+                        index: 0,
+                        finish_reason: Some("tool_calls".to_string()),
+                        message: crate::llm::ResponseMessage {
+                            role: Some("assistant".to_string()),
+                            content: None,
+                            tool_calls: Some(vec![crate::llm::ToolCall {
+                                id: "call_1".to_string(),
+                                kind: "function".to_string(),
+                                function: crate::llm::FunctionCall {
+                                    name: "upsert_glossary_term".to_string(),
+                                    arguments: "{}".to_string(),
+                                },
+                            }]),
+                        },
+                    }],
+                })
+            }
+        }
+
+        struct NoopTools;
+        #[async_trait::async_trait]
+        impl ToolExecutor for NoopTools {
+            async fn execute(&self, _name: &str, _args: &str) -> anyhow::Result<String> {
+                Ok("{\"ok\":true}".to_string())
+            }
+        }
+
+        for rounds in [presync_tool_rounds(), metadata_tool_rounds()] {
+            assert!(rounds <= 2, "loop budget is at most 2 rounds");
+            let client = AlwaysToolClient {
+                calls: AtomicUsize::new(0),
+            };
+            let err = match run_tool_loop(&client, ChatRequest::default(), &NoopTools, rounds).await
+            {
+                Ok(_) => panic!("never-settling tool caller must hit the hard break"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                client.calls.load(Ordering::SeqCst),
+                2,
+                "hard break after exactly 2 tool rounds"
+            );
+            assert!(
+                format!("{err:?}").contains("exceeded 2 rounds"),
+                "hard-break error names the 2-round cap: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase3_stopword_prefilter_needs_repeat_or_speech_verb() {
+        let once = proper_noun_candidates("Klein walked away.");
+        assert!(
+            !once.iter().any(|c| c == "Klein"),
+            "single sentence-initial Klein is noise: {once:?}"
+        );
+        let repeated = proper_noun_candidates("Klein walked away. Klein returned.");
+        assert!(
+            repeated.iter().any(|c| c == "Klein"),
+            "repeated Klein is a name: {repeated:?}"
+        );
+        let said = proper_noun_candidates("Klein said hello.");
+        assert!(
+            said.iter().any(|c| c == "Klein"),
+            "speech-verb-adjacent Klein is a name: {said:?}"
+        );
+        let the = proper_noun_candidates("The dog ran.");
+        assert!(
+            !the.iter().any(|c| c == "The"),
+            "sentence-initial The is never a name: {the:?}"
+        );
+        let mid = proper_noun_candidates("Er traf Klein gestern.");
+        assert!(
+            mid.iter().any(|c| c == "Klein"),
+            "mid-sentence German nouns still count: {mid:?}"
+        );
+        let kana = proper_noun_candidates("ヒカリは静かに微笑んだ。");
+        assert!(
+            kana.iter().any(|c| c == "ヒカリ"),
+            "katakana behavior unchanged: {kana:?}"
+        );
+    }
+
+    #[test]
+    fn phase3_aimd_slots() {
+        let mut a = Aimd::new(8);
+        assert_eq!(a.slots(), 2);
+        assert_eq!(Aimd::new(1).slots(), 1);
+        assert_eq!(a.on_success(), None);
+        assert_eq!(a.on_success(), None);
+        assert_eq!(a.on_success(), Some((2, 3)));
+        assert_eq!(a.on_success(), None, "streak restarts after growth");
+        let mut b = Aimd::new(8);
+        b.on_success();
+        b.on_success();
+        b.on_success();
+        assert_eq!(b.on_pressure(), Some((3, 1)));
+        assert_eq!(b.slots(), 1);
+        assert_eq!(b.on_success(), None);
+        assert_eq!(b.on_success(), None);
+        assert_eq!(b.on_success(), Some((1, 2)), "regrowth waits for 3 clean");
+        let mut c = Aimd::new(2);
+        for _ in 0..9 {
+            c.on_success();
+        }
+        assert_eq!(c.slots(), 2, "never above max");
+        let mut d = Aimd::new(4);
+        assert_eq!(d.on_pressure(), Some((2, 1)));
+        assert_eq!(d.on_pressure(), None, "floor is 1");
+        assert_eq!(
+            aimd_pressure_kind("translator rate-limited: rate limited (retry after 2s): x"),
+            Some("429")
+        );
+        assert_eq!(
+            aimd_pressure_kind("translator rate-limited: stream stalled: no chunk for 5s after 0 bytes (status 200); headers: -"),
+            Some("stall")
+        );
+        assert_eq!(aimd_pressure_kind("translator failed: boom"), None);
+        assert_eq!(aimd_pressure_kind("worker semaphore closed"), None);
+    }
+
+    #[test]
+    fn phase3_span_repair_marks_failing_paragraph() {
+        let draft = "Erste Zeile hier.\n\nZweite Zeile mit <b>Tag</b> drin.\n\nDritte Zeile hier.";
+        let errors = vec![
+            "remove HTML tag `<b>` from translated_text; keep Markdown only".to_string(),
+        ];
+        assert_eq!(
+            span_repair_target("eins\n\nzwei\n\ndrei", draft, &errors),
+            Some(1)
+        );
+        let paras = paragraph_blocks(draft);
+        assert_eq!(paras.len(), 3);
+        let msg = crate::agents::prompts::build_span_repair_user_for_draft(
+            &paras,
+            1,
+            &errors.join("\n"),
+        );
+        assert!(msg.contains("<<PARA 2/3 — FIX ONLY THIS PARA>>"), "{msg}");
+        assert_eq!(msg.matches("FIX ONLY THIS PARA").count(), 1);
+        assert!(msg.contains("Erste Zeile hier."), "context kept: {msg}");
+        assert!(msg.contains("Dritte Zeile hier."), "context kept: {msg}");
+        // Chunk-wide errors keep the full-draft repair.
+        let wide = vec![
+            "length ratio 0.50 outside 0.85-1.45: extend the translation".to_string(),
+        ];
+        assert_eq!(span_repair_target("eins\n\nzwei", draft, &wide), None);
+        // Single-paragraph drafts need no span.
+        assert_eq!(span_repair_target("eins", "solo", &errors), None);
+        // Markers in two paragraphs: full draft.
+        let split_draft = "eins zwei\n\nx\n\ndrei vier";
+        let split = vec![
+            "remove `eins` from translated_text".to_string(),
+            "remove `drei` from translated_text".to_string(),
+        ];
+        assert_eq!(
+            span_repair_target("a\n\nb\n\nc", split_draft, &split),
+            None
+        );
+        // Missing-stem errors resolve through the source paragraph.
+        let src = "夜鷹が飛んだ。\n\n彼女は丘に立った。";
+        let dst = "Die Nachtschwinge flog.\n\nSie stand auf dem Hügel.";
+        let stem = vec![
+            "missing glossary stem(s) in translated_text (inflected forms are fine): `夜鷹` → `Nachtschwinge`; use the listed rendering(s)".to_string(),
+        ];
+        assert_eq!(span_repair_target(src, dst, &stem), Some(0));
+    }
+
     /// Fast path: an approved chunk with no discoveries commits with zero
     /// metadata LLM calls — even when an uncovered proper noun is present,
     /// which the old prefilter-only gating would have spent a turn on.
@@ -9820,6 +10145,121 @@ fn paragraph_block_count(text: &str) -> usize {
     count
 }
 
+/// Blank-line paragraph blocks as slices (same splitting as
+/// `paragraph_block_count`, trimmed and non-empty).
+fn paragraph_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            if let Some(s) = start.take() {
+                let block = text[s..offset].trim();
+                if !block.is_empty() {
+                    blocks.push(block);
+                }
+            }
+        } else if start.is_none() {
+            start = Some(offset);
+        }
+        offset += line.len() + 1;
+    }
+    if let Some(s) = start {
+        let block = text[s..].trim();
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+    }
+    blocks.retain(|b| !b.is_empty());
+    blocks
+}
+
+/// Every `` `literal` `` span in a guard error string, without the backticks.
+fn backtick_literals(s: &str) -> Vec<&str> {
+    let mut lits = Vec::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        match after.find('`') {
+            Some(close) => {
+                lits.push(&after[..close]);
+                rest = &after[close + 1..];
+            }
+            None => break,
+        }
+    }
+    lits
+}
+
+/// Localize guard errors to a single draft paragraph for span repair.
+/// Leftover-marker/tag errors name literal text: the single draft paragraph
+/// containing it wins. Missing-stem errors name source terms instead: all
+/// named JP terms must sit in one source paragraph whose same-index draft
+/// paragraph is the span (block counts must match). Anything chunk-wide
+/// (ratio, address mix, counts) or spanning paragraphs yields `None` and the
+/// caller keeps the full-draft repair.
+fn span_repair_target(source: &str, draft: &str, errors: &[String]) -> Option<usize> {
+    let dst = paragraph_blocks(draft);
+    if dst.len() < 2 || errors.is_empty() {
+        return None;
+    }
+    let src = paragraph_blocks(source);
+    let mut target: Option<usize> = None;
+    for e in errors {
+        let idx = if e.starts_with("missing glossary stem(s)") {
+            if src.len() != dst.len() {
+                return None;
+            }
+            let lits = backtick_literals(e);
+            if lits.is_empty() {
+                return None;
+            }
+            let mut idx: Option<usize> = None;
+            // Missing entries render as "`jp` → `expected`": even positions
+            // are the source-side terms.
+            for lit in lits.iter().step_by(2) {
+                let mut hits = src
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.contains(lit))
+                    .map(|(i, _)| i);
+                match (hits.next(), hits.next()) {
+                    (Some(i), None) if i < dst.len() => {
+                        idx = Some(match idx {
+                            Some(p) if p == i => p,
+                            Some(_) => return None,
+                            None => i,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+            idx
+        } else {
+            let lits = backtick_literals(e);
+            if lits.is_empty() {
+                return None;
+            }
+            let mut idx: Option<usize> = None;
+            for (i, b) in dst.iter().enumerate() {
+                if lits.iter().any(|lit| b.contains(lit)) {
+                    idx = Some(match idx {
+                        Some(_) => return None,
+                        None => i,
+                    });
+                }
+            }
+            idx
+        };
+        match target {
+            Some(p) if p == idx? => {}
+            Some(_) => return None,
+            None => target = Some(idx?),
+        }
+    }
+    target
+}
+
 /// Stem guard for the translator pass: every in-scope glossary term with a
 /// target rendering must surface its stem in the translation. Matching reuses
 /// `term_in_chunk` (case/genitive/plural tolerant) plus German case/plural
@@ -10058,6 +10498,20 @@ async fn translate_chunk_parallel_worker(
             });
             let draft = out.translated_text.clone();
             let findings = errors.join("\n");
+            // shortcut: a single-paragraph defect repairs via a marked span
+            // (failing para flagged, rest read-only context) instead of
+            // resending the full draft for open repair.
+            let repair_user_msg = match span_repair_target(&chunk.text, &draft, &errors) {
+                Some(failing) => {
+                    let paras = paragraph_blocks(&draft);
+                    crate::agents::prompts::build_span_repair_user_for_draft(
+                        &paras, failing, &findings,
+                    )
+                }
+                None => {
+                    crate::agents::prompts::build_repair_user_for_draft(&draft, &findings)
+                }
+            };
             let mut repair = translator_input(
                 &ctx,
                 &reference_ctx,
@@ -10065,9 +10519,7 @@ async fn translate_chunk_parallel_worker(
                 None,
                 &window,
                 &chunk.text,
-                Some(&crate::agents::prompts::build_repair_user_for_draft(
-                    &draft, &findings,
-                )),
+                Some(&repair_user_msg),
                 2,
             );
             repair.model = ctx.models.repair_model();
@@ -10424,6 +10876,72 @@ async fn join_parallel_pool(drain: PoolDrain<'_>) -> anyhow::Result<usize> {
     }
     Ok(committed)
 }
+// PARALLEL-6a
+/// AIMD slot controller for the parallel pool: start small (min(2, max)),
+/// grow +1 every 3 consecutive error-free chunk completions up to `max`,
+/// halve (min 1) on provider pressure (HTTP 429 / stream stall). The clean
+/// streak resets on pressure, so regrowth waits out the backoff.
+struct Aimd {
+    max: usize,
+    slots: usize,
+    clean: u32,
+}
+
+impl Aimd {
+    fn new(max_workers: usize) -> Self {
+        let max = max_workers.max(1);
+        Self {
+            max,
+            slots: 2.min(max),
+            clean: 0,
+        }
+    }
+
+    fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// One chunk completed without provider pressure. Returns the new slot
+    /// count when the streak earned a slot, else `None`.
+    fn on_success(&mut self) -> Option<(usize, usize)> {
+        self.clean += 1;
+        if self.clean >= 3 && self.slots < self.max {
+            self.clean = 0;
+            let old = self.slots;
+            self.slots += 1;
+            return Some((old, self.slots));
+        }
+        None
+    }
+
+    /// Provider pressure (HTTP 429 / stream stall): halve slots (min 1) and
+    /// reset the clean streak so regrowth waits for 3 clean completions.
+    /// Returns `(old, new)` when slots changed.
+    fn on_pressure(&mut self) -> Option<(usize, usize)> {
+        self.clean = 0;
+        if self.slots <= 1 {
+            return None;
+        }
+        let old = self.slots;
+        self.slots = (self.slots / 2).max(1);
+        Some((old, self.slots))
+    }
+}
+
+/// Classify an aborted worker result for AIMD: provider pressure carries the
+/// `translator rate-limited` marker; the wrapped error text names HTTP 429
+/// (`rate limited`) vs anything else (stall/transport backoff).
+fn aimd_pressure_kind(aborted: &str) -> Option<&'static str> {
+    if !aborted.contains("rate-limited") {
+        return None;
+    }
+    Some(if aborted.contains("rate limited") {
+        "429"
+    } else {
+        "stall"
+    })
+}
+
 // PARALLEL-6b
 /// Run one chapter through the pool and commit in index order. Returns true
 /// when every pending chunk was committed (the serial loop then skips all).
@@ -10453,7 +10971,20 @@ async fn process_chapter_parallel(
             ctx.cfg.continuity_sentences,
         ),
     }));
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(workers));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        Aimd::new(workers).slots(),
+    ));
+    // AIMD admission: start small, grow on clean completions, halve on
+    // provider pressure. Commit order stays index-ordered (`join_parallel_pool`).
+    let aimd = std::sync::Arc::new(tokio::sync::Mutex::new(Aimd::new(workers)));
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: aimd slots start {}/{}",
+            Aimd::new(workers).slots(),
+            workers
+        ),
+    });
     let mut set = tokio::task::JoinSet::new();
     for (slot, (pos, chunk)) in pending.iter().enumerate() {
         let prev = if *pos > 0 {
@@ -10462,7 +10993,7 @@ async fn process_chapter_parallel(
             None
         };
         let next = chunks.get(pos + 1).map(|c| c.text.clone());
-        set.spawn(translate_chunk_parallel_worker(
+        let fut = translate_chunk_parallel_worker(
             ctx.clone(),
             chapter,
             (*chunk).clone(),
@@ -10471,7 +11002,42 @@ async fn process_chapter_parallel(
             snapshot.clone(),
             (slot as u64) * ctx.cfg.worker_stagger_ms,
             semaphore.clone(),
-        ));
+        );
+        let aimd_w = aimd.clone();
+        let sem_w = semaphore.clone();
+        let tx = ctx.tx.clone();
+        set.spawn(async move {
+            let r = fut.await;
+            let mut g = aimd_w.lock().await;
+            if let Some(kind) = r.aborted.as_deref().and_then(aimd_pressure_kind) {
+                if let Some((old, new)) = g.on_pressure() {
+                    drop(g);
+                    // Best-effort shrink: forget free permits down to the new
+                    // slot count. Permits held by running workers release
+                    // naturally, so any overshoot is transient and bounded.
+                    for _ in new..old {
+                        match sem_w.clone().try_acquire_owned() {
+                            Ok(permit) => permit.forget(),
+                            Err(_) => break,
+                        }
+                    }
+                    tx.send(AppEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: format!(
+                            "chapter {chapter}: aimd backoff: {kind}, slots {old}->{new}"
+                        ),
+                    });
+                }
+            } else if let Some((old, new)) = g.on_success() {
+                drop(g);
+                sem_w.add_permits(1);
+                tx.send(AppEvent::Log {
+                    level: LogLevel::Info,
+                    msg: format!("chapter {chapter}: aimd slots {old}->{new}"),
+                });
+            }
+            r
+        });
     }
     let total_pending = pending.len();
     let pending_indices: Vec<usize> = pending.iter().map(|(_, c)| c.index).collect();

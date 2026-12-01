@@ -4,7 +4,8 @@ use crate::agents::continuity::{
     SourceWindow, build_translator_user_msg_for_source,
 };
 use crate::agents::prompts::{translator_system_for_source, with_style_block};
-use crate::llm::client::{LlmClient, LlmError};
+use crate::agents::tokenize::estimate_tokens;
+use crate::llm::client::{LlmClient, LlmError, translator_max_tokens};
 use crate::llm::structured::{
     StructuredStreamDelta, chat_structured_stream_fields, translator_schema,
 };
@@ -219,6 +220,9 @@ fn translator_request_for_language(
         messages,
         temperature: Some(translator_temperature(feedback)),
         reasoning: model.reasoning_param(),
+        // Proportional output cap so hidden-thinking models can't burn 10k+
+        // tokens on a short paragraph; explicit overrides only raise it.
+        max_tokens: Some(translator_max_tokens(estimate_tokens(raw_chunk), None)),
         ..ChatRequest::default()
     }
 }
@@ -283,8 +287,25 @@ mod tests {
     }
 
     #[test]
-    fn first_attempt_has_no_retry_feedback_message() {
+    fn translator_request_sets_proportional_max_tokens() {
+        let raw = "彼女は笑った。".repeat(50);
         let req = translator_request(
+            &AgentModel::openrouter("test/model"),
+            "",
+            &[],
+            None,
+            &SourceWindow::empty(),
+            &raw,
+            None,
+            1,
+        );
+        let expected = translator_max_tokens(estimate_tokens(&raw), None);
+        assert_eq!(req.max_tokens, Some(expected));
+        assert!((2048..=8192).contains(&expected));
+    }
+
+    #[test]
+    fn first_attempt_has_no_retry_feedback_message() {        let req = translator_request(
             &AgentModel::openrouter("test/model"),
             "",
             &[],
