@@ -46,6 +46,21 @@ pub enum LlmError {
     #[error("the model returned no choices")]
     EmptyChoices,
 
+    /// Body/stream bytes arrived but could not be decoded (truncated chunked
+    /// transfer, dropped connection mid-body, …). Carries the HTTP status, the
+    /// response headers and the raw bytes received before the failure so the
+    /// true cause survives instead of collapsing into reqwest's bare
+    /// `error decoding response body`.
+    #[error("HTTP {status} body decode failed ({source}); headers: {headers} — raw ({raw_len} bytes): {raw}")]
+    BodyDecode {
+        status: u16,
+        headers: String,
+        raw: String,
+        raw_len: usize,
+        #[source]
+        source: reqwest::Error,
+    },
+
     /// A choice came back with empty/`null` content — usually a reasoning model
     /// hitting `finish_reason=length` (its whole token budget went to hidden
     /// reasoning before any answer). Distinct from [`Self::Parse`] so the message
@@ -129,7 +144,7 @@ impl LlmError {
     /// per-chunk pipeline attempt.
     pub fn is_retryable(&self) -> bool {
         match self {
-            LlmError::RateLimited { .. } | LlmError::Transport(_) => true,
+            LlmError::RateLimited { .. } | LlmError::Transport(_) | LlmError::BodyDecode { .. } => true,
             LlmError::Api { status: 0, .. } => self.is_transient_stream_error(),
             LlmError::Api { status, .. } => {
                 matches!(
@@ -669,15 +684,30 @@ impl OpenRouterClient {
     }
 
     /// Issue one POST and classify the response; 429 extracts the `Retry-After` seconds.
+    ///
+    /// Status line and response headers hit the wire-debug log before any
+    /// decoder runs, and a body that dies mid-transfer surfaces as
+    /// [`LlmError::BodyDecode`] with status, headers and the raw bytes that
+    /// did arrive — never a bare `error decoding response body`.
     async fn send_once(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        let url = self.cfg.endpoint();
+        let ctx = WireCtx::of(&url, req);
         let builder = self.request_builder(req);
+        ctx.log_request(&self.cfg);
 
-        let resp = builder.send().await?;
+        let resp = builder.send().await.map_err(|source| {
+            super::debug_log::append(&format!("✕ {} {url} send failed: {source}", ctx.provider));
+            LlmError::Transport(source)
+        })?;
         let status = resp.status();
 
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = parse_retry_after(&resp);
-            let message = resp.text().await.unwrap_or_default();
+            let headers = resp.headers().clone();
+            let retry_after = parse_retry_after_headers(&headers);
+            let body = Self::recv_body(resp, &ctx).await;
+            let message = body
+                .map(|(_, _, bytes)| body_text(&bytes))
+                .unwrap_or_else(|fault| fault.describe());
             return Err(LlmError::RateLimited {
                 retry_after,
                 message,
@@ -685,14 +715,19 @@ impl OpenRouterClient {
         }
 
         if !status.is_success() {
-            let message = resp.text().await.unwrap_or_default();
+            let body = Self::recv_body(resp, &ctx).await;
+            let (status_code, message) = match body {
+                Ok((status, _, bytes)) => (status.as_u16(), body_text(&bytes)),
+                Err(fault) => (fault.status.as_u16(), fault.describe()),
+            };
             return Err(LlmError::Api {
-                status: status.as_u16(),
+                status: status_code,
                 message,
             });
         }
 
-        let raw = resp.text().await?;
+        let (_, _, bytes) = Self::recv_body(resp, &ctx).await.map_err(|fault| fault.into_decode_error())?;
+        let raw = body_text(&bytes);
 
         // OpenRouter can answer HTTP 200 with an error envelope ({"error": {…}})
         // rather than a completion — typically an upstream provider failure. Detect
@@ -725,6 +760,37 @@ impl OpenRouterClient {
         Ok(parsed)
     }
 
+    /// Read a full response body through the byte stream (rather than
+    /// `resp.bytes()`/`resp.text()`) so a transfer that dies mid-body still
+    /// yields the status, headers and partial bytes for the debug log and the
+    /// error. The response head is logged before the first byte is read.
+    async fn recv_body(
+        resp: reqwest::Response,
+        ctx: &WireCtx,
+    ) -> std::result::Result<(StatusCode, reqwest::header::HeaderMap, Vec<u8>), Box<BodyFault>> {
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        super::debug_log::log_head(ctx.provider, &ctx.url, status, &headers);
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => buf.extend_from_slice(&bytes),
+                Err(source) => {
+                    let fault = Box::new(BodyFault {
+                        status,
+                        headers,
+                        partial: buf,
+                        source,
+                    });
+                    fault.log(ctx);
+                    return Err(fault);
+                }
+            }
+        }
+        Ok((status, headers, buf))
+    }
+
     async fn send_stream_once(
         &self,
         req: &ChatRequest,
@@ -732,13 +798,27 @@ impl OpenRouterClient {
     ) -> Result<ChatResponse> {
         let mut stream_req = req.clone();
         stream_req.stream = Some(true);
+        let url = self.cfg.endpoint();
+        let ctx = WireCtx::of(&url, &stream_req);
+        ctx.log_request(&self.cfg);
 
-        let resp = self.request_builder(&stream_req).send().await?;
+        let resp = self
+            .request_builder(&stream_req)
+            .send()
+            .await
+            .map_err(|source| {
+                super::debug_log::append(&format!("✕ {} {url} send failed: {source}", ctx.provider));
+                LlmError::Transport(source)
+            })?;
         let status = resp.status();
 
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = parse_retry_after(&resp);
-            let message = resp.text().await.unwrap_or_default();
+            let headers = resp.headers().clone();
+            let retry_after = parse_retry_after_headers(&headers);
+            let body = Self::recv_body(resp, &ctx).await;
+            let message = body
+                .map(|(_, _, bytes)| body_text(&bytes))
+                .unwrap_or_else(|fault| fault.describe());
             return Err(LlmError::RateLimited {
                 retry_after,
                 message,
@@ -746,19 +826,39 @@ impl OpenRouterClient {
         }
 
         if !status.is_success() {
-            let message = resp.text().await.unwrap_or_default();
+            let body = Self::recv_body(resp, &ctx).await;
+            let (status_code, message) = match body {
+                Ok((status, _, bytes)) => (status.as_u16(), body_text(&bytes)),
+                Err(fault) => (fault.status.as_u16(), fault.describe()),
+            };
             return Err(LlmError::Api {
-                status: status.as_u16(),
+                status: status_code,
                 message,
             });
         }
 
+        let headers = resp.headers().clone();
+        super::debug_log::log_head(ctx.provider, &ctx.url, status, &headers);
         let mut bytes = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut stream_resp = StreamResponse::default();
 
         while let Some(chunk) = bytes.next().await {
-            line_buf.extend_from_slice(&chunk?);
+            match chunk {
+                Ok(c) => {
+                    line_buf.extend_from_slice(&c);
+                }
+                Err(source) => {
+                    let fault = BodyFault {
+                        status,
+                        headers,
+                        partial: line_buf,
+                        source,
+                    };
+                    fault.log(&ctx);
+                    return Err(fault.into_decode_error());
+                }
+            }
             while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = line_buf.drain(..=pos).collect();
                 handle_sse_line(&line, on_delta, &mut stream_resp)?;
@@ -1108,11 +1208,146 @@ pub(super) fn parse_error_envelope(raw: &str) -> Option<LlmError> {
 
 /// Read the `Retry-After` header as whole seconds, defaulting to 1.
 pub(super) fn parse_retry_after(resp: &reqwest::Response) -> u64 {
-    resp.headers()
+    parse_retry_after_headers(resp.headers())
+}
+
+pub(super) fn parse_retry_after_headers(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(1)
+}
+
+/// Provider label inferred from the endpoint URL for wire-debug logging.
+fn provider_label(url: &str) -> &'static str {
+    if url.contains("opencode.ai") {
+        "opencode-go"
+    } else if url.contains("openrouter.ai") {
+        "openrouter"
+    } else if url.contains("tokenrouter") {
+        "tokenrouter"
+    } else if url.contains("googleapis.com") {
+        "google"
+    } else if url.contains("api.cloudflare.com") {
+        "cloudflare"
+    } else {
+        "custom"
+    }
+}
+
+/// Request context attached to every wire-debug log line.
+struct WireCtx {
+    provider: &'static str,
+    url: String,
+    model: String,
+    roles: String,
+}
+
+impl WireCtx {
+    fn of(url: &str, req: &ChatRequest) -> Self {
+        let mut roles = String::new();
+        for m in &req.messages {
+            if !roles.is_empty() {
+                roles.push('>');
+            }
+            roles.push_str(match m.role {
+                super::Role::System => "sys",
+                super::Role::User => "usr",
+                super::Role::Assistant => "asst",
+                super::Role::Tool => "tool",
+            });
+        }
+        Self {
+            provider: provider_label(url),
+            url: url.to_string(),
+            model: req.model.clone(),
+            roles,
+        }
+    }
+
+    fn log_request(&self, cfg: &ClientConfig) {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        if let Some(referer) = &cfg.referer
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(referer)
+        {
+            headers.insert(reqwest::header::REFERER, v);
+        }
+        if let Some(title) = &cfg.title
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(title)
+        {
+            headers.insert("x-title", v);
+        }
+        if let Some(session) = &cfg.opencode_session
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(session)
+        {
+            headers.insert(OPENCODE_SESSION_HEADER, v);
+        }
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", cfg.api_key)) {
+            headers.insert(reqwest::header::AUTHORIZATION, v);
+        }
+        super::debug_log::log_request(self.provider, &self.url, &self.model, &self.roles, &headers);
+    }
+}
+
+/// A body transfer that died mid-flight: status + headers survived, `partial`
+/// holds every byte that arrived before the failure.
+struct BodyFault {
+    status: StatusCode,
+    headers: reqwest::header::HeaderMap,
+    partial: Vec<u8>,
+    source: reqwest::Error,
+}
+
+impl BodyFault {
+    fn log(&self, ctx: &WireCtx) {
+        super::debug_log::log_body_fault(
+            ctx.provider,
+            &ctx.url,
+            self.status,
+            &self.headers,
+            &self.partial,
+            &self.source,
+        );
+    }
+
+    /// One-line summary for error payloads: status, headers and the raw
+    /// bytes that did arrive (snipped), so the Activity log shows the true
+    /// cause instead of swallowing it.
+    fn describe(&self) -> String {
+        format!(
+            "HTTP {} body unreadable ({}) — headers: {} — raw ({} bytes): {}",
+            self.status.as_u16(),
+            self.source,
+            super::debug_log::headers_summary(&self.headers),
+            self.partial.len(),
+            super::debug_log::snippet(&self.partial),
+        )
+    }
+
+    fn into_decode_error(self) -> LlmError {
+        let status = self.status.as_u16();
+        let headers = super::debug_log::headers_summary(&self.headers);
+        let raw_len = self.partial.len();
+        let raw = super::debug_log::snippet(&self.partial);
+        LlmError::BodyDecode {
+            status,
+            headers,
+            raw,
+            raw_len,
+            source: self.source,
+        }
+    }
+}
+
+/// Best-effort body text: UTF-8 lossy rather than failing the whole call on
+/// one stray byte (the strict JSON parse afterwards still rejects garbage).
+fn body_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[cfg(test)]
@@ -1168,6 +1403,42 @@ mod tests {
             "zen go /models rejected the stored key: {}",
             resp.status()
         );
+    }
+
+    /// Truncated chunked bodies must surface status, headers and the raw
+    /// bytes received — not a bare "error decoding response body".
+    #[tokio::test]
+    async fn truncated_chunked_body_reports_status_headers_and_raw_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncWriteExt as _;
+            let head = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "content-type: text/event-stream\r\n",
+                "x-test-marker: wire-debug\r\n",
+                "transfer-encoding: chunked\r\n",
+                "\r\n",
+                "7\r\n",
+                "{\"err\":",
+                "\r\n",
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            // Vanish mid-chunk: no terminating chunk, connection just dies.
+        });
+        let cfg = AppConfig::default();
+        let cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+        let client = OpenRouterClient::new(cc).unwrap();
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let err = client.send_once(&req).await.expect_err("body is truncated");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, LlmError::BodyDecode { status: 200, .. }),
+            "expected BodyDecode, got: {msg}"
+        );
+        assert!(msg.contains("x-test-marker"), "headers missing: {msg}");
+        assert!(msg.contains("{\"err\":"), "raw bytes missing: {msg}");
     }
 
     fn valid_session_id(id: &str) -> bool {
