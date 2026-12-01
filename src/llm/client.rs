@@ -97,8 +97,9 @@ impl LlmError {
     }
 
     /// True for a **transient** error injected into the SSE stream — e.g.
-    /// OpenRouter's "JSON error injected into SSE stream" or a mid-stream
-    /// `finish_reason=error` from a flaky upstream provider. These carry the
+    /// OpenRouter's "JSON error injected into SSE stream", a truncated line the
+    /// SSE parser rejects, or a mid-stream `finish_reason=error` from a flaky
+    /// upstream provider. These carry the
     /// synthetic `status 0` (a real HTTP fault has a non-zero status) and clear on
     /// a verbatim replay, so [`OpenRouterClient::chat_stream`] retries them once
     /// before the failure reaches the pipeline. A content-policy block also has
@@ -170,6 +171,17 @@ const RATE_LIMIT_MIN_ATTEMPTS: u32 = 10;
 /// Flex runs on spare, deprioritised capacity and faults far more often, so it
 /// gets a couple of extra tries before a chunk is given up on.
 const FLEX_EXTRA_ATTEMPTS: u32 = 2;
+
+/// Sub-second jitter for transport backoffs, so parallel workers that hit the
+/// same rate limit do not retry in lockstep. No rand crate: wall-clock
+/// sub-second nanos are entropy enough for desynchronisation.
+fn retry_jitter() -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    Duration::from_millis(u64::from(nanos % 250))
+}
 
 impl RetryPolicy {
     pub fn from_app_config(cfg: &AppConfig) -> Self {
@@ -253,7 +265,14 @@ impl RetryPolicy {
             sent += 1;
             match send_once().await {
                 Err(e) if self.should_retry(&e, sent) && may_replay() => {
-                    tokio::time::sleep(self.backoff(sent, retry_after_hint(&e))).await;
+                    let base = self.backoff(sent, retry_after_hint(&e));
+                    // A zero backoff (tests, `retry_after: 0`) stays instant.
+                    let wait = if base.is_zero() {
+                        base
+                    } else {
+                        base + retry_jitter()
+                    };
+                    tokio::time::sleep(wait).await;
                 }
                 other => return other,
             }
@@ -305,7 +324,7 @@ impl ClientConfig {
             referer: cfg.referer.clone(),
             title: cfg.title.clone(),
             service_tier: cfg.service_tier,
-            timeout: Duration::from_secs(120),
+            timeout: cfg.timeout(),
             retry: RetryPolicy::from_app_config(cfg),
         }
     }
@@ -970,10 +989,12 @@ fn handle_sse_line(
     }
 
     let chunk: ChatStreamChunk =
-        serde_json::from_str(payload).map_err(|source| LlmError::Parse {
-            target: "ChatStreamChunk",
-            source,
-            raw: payload.to_string(),
+        serde_json::from_str(payload).map_err(|source| LlmError::Api {
+            // A line the SSE parser rejects is a truncated delivery from a
+            // flaky upstream, not a deterministic schema fault: give it the
+            // synthetic status 0 so it retries like any other stream fault.
+            status: 0,
+            message: format!("SSE stream decode error: {source}"),
         })?;
 
     if let Some(err) = chunk.error {
@@ -1353,6 +1374,54 @@ mod tests {
         };
         assert!(err.is_transient_stream_error());
         assert!(!err.is_content_policy_block());
+    }
+
+    /// A truncated SSE line (mid-stream JSON cut by a flaky upstream) must
+    /// retry like any other stream fault — not die as a deterministic parse
+    /// error — and must emit nothing the pipeline could double-feed.
+    #[test]
+    fn truncated_sse_line_is_a_retryable_stream_error() {
+        let mut resp = StreamResponse::default();
+        let mut on_delta = |_: StreamDelta<'_>| {};
+        let err = handle_sse_line(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"half",
+            &mut on_delta,
+            &mut resp,
+        )
+        .expect_err("truncated JSON must fail");
+        match &err {
+            LlmError::Api { status, .. } => assert_eq!(*status, 0),
+            other => panic!("expected Api, got {other:?}"),
+        }
+        assert!(err.is_transient_stream_error());
+        assert!(err.is_retryable());
+        assert!(!err.is_content_policy_block());
+        assert!(resp.content.is_empty(), "no delta was emitted");
+    }
+
+    /// Transport faults (connection, TLS, body decode, timeout) all share one
+    /// retryable class: a verbatim replay may clear them.
+    #[tokio::test]
+    async fn transport_faults_are_retryable() {
+        let io_err = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .expect_err("nothing listens on port 1");
+        let err = LlmError::Transport(io_err);
+        assert!(err.is_retryable());
+        assert_eq!(
+            RetryPolicy::default().attempts_for(&err),
+            RetryPolicy::default().max_attempts
+        );
+    }
+
+    /// Jitter desynchronises parallel workers without ever stalling a run.
+    #[test]
+    fn retry_jitter_stays_sub_second() {
+        for _ in 0..16 {
+            assert!(retry_jitter() < Duration::from_millis(250));
+        }
     }
 
     #[test]

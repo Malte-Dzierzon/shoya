@@ -1058,31 +1058,89 @@ async fn run_volume_chapters(
     totals: &mut Totals,
     lookahead: &mut LookaheadState,
 ) -> Halt {
+    // Chapter-overlapping pre-sync: chapter N warms N+1 while it drains; the
+    // handle parks here and folds into the run total when N+1 starts.
+    let mut next_presync: Option<tokio::task::JoinHandle<PresyncOutcome>> = None;
     loop {
         if ctx.ctl.is_stopped() {
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Warn,
                 msg: "run stopped before chapter".to_string(),
             });
+            if let Some(handle) = next_presync.take() {
+                handle.abort();
+            }
             return Halt::Stopped;
         }
         let chapter = match vol_scope {
             Some(vol) => match ctx.queue.next_for(vol) {
                 Some((_, c)) => c,
-                None => return Halt::Completed,
+                None => {
+                    // Nobody left to warm: fold a finished warm-up if the
+                    // queue moved under us, else drop a still-running one.
+                    if let Some(handle) = next_presync.take() {
+                        if handle.is_finished() {
+                            if let Ok(outcome) = handle.await {
+                                fold_presync_outcome(ctx, acc, outcome);
+                            }
+                        } else {
+                            handle.abort();
+                        }
+                    }
+                    return Halt::Completed;
+                }
             },
             None => match ctx.queue.next() {
                 Some((_, c)) => c,
-                None => return Halt::Completed,
+                None => {
+                    if let Some(handle) = next_presync.take() {
+                        if handle.is_finished() {
+                            if let Ok(outcome) = handle.await {
+                                fold_presync_outcome(ctx, acc, outcome);
+                            }
+                        } else {
+                            handle.abort();
+                        }
+                    }
+                    return Halt::Completed;
+                }
             },
         };
+        // The previous chapter warmed this one in the background while it
+        // drained — fold that spend now, before this chapter spends anything.
+        // Block only when the warm-up is still in flight (slower than a whole
+        // chapter drain); a queue move under us still folds, it just notes it.
+        if let Some(handle) = next_presync.take() {
+            match handle.await {
+                Ok(outcome) => {
+                    if outcome.chapter != chapter {
+                        ctx.tx.send(AppEvent::Log {
+                            level: LogLevel::Warn,
+                            msg: format!(
+                                "chapter {chapter}: background pre-sync warmed chapter {}, folding its spend here",
+                                outcome.chapter
+                            ),
+                        });
+                    }
+                    fold_presync_outcome(ctx, acc, outcome);
+                }
+                Err(e) => {
+                    ctx.tx.send(AppEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: format!(
+                            "chapter {chapter}: background pre-sync lost ({e}); foreground pre-sync covers it"
+                        ),
+                    });
+                }
+            }
+        }
         ctx.tx.send(AppEvent::ChapterStarted { chapter });
         ctx.tx.send(AppEvent::ChapterStateChanged {
             chapter,
             state: ChapterStatus::Chunking,
         });
 
-        let outcome = process_chapter_watched(ctx, chapter, acc, wd, lookahead).await;
+        let outcome = process_chapter_watched(ctx, chapter, acc, wd, lookahead, &mut next_presync).await;
 
         // Persist this chapter's spend to VOLUME.md (cumulative lifetime accounting)
         // however it ended, then reset the per-chapter sub-total for the next one.
@@ -1130,6 +1188,9 @@ async fn run_volume_chapters(
                     level: LogLevel::Warn,
                     msg: format!("run stopped during chapter {chapter}"),
                 });
+                if let Some(handle) = next_presync.take() {
+                    handle.abort();
+                }
                 return Halt::Stopped;
             }
             Ok(Outcome::Aborted { reason }) => {
@@ -1158,6 +1219,9 @@ async fn run_volume_chapters(
                 });
                 // Stop so a project run does not advance to the next volume.
                 ctx.ctl.stop();
+                if let Some(handle) = next_presync.take() {
+                    handle.abort();
+                }
                 return Halt::Stopped;
             }
             Err(e) => {
@@ -1198,6 +1262,7 @@ async fn process_chapter_watched(
     acc: &mut Acc,
     wd: &Watchdog,
     lookahead: &mut LookaheadState,
+    next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
 ) -> anyhow::Result<Outcome> {
     let max_retranslates = ctx.cfg.max_chapter_retranslates;
     let mut retranslates = 0u32;
@@ -1206,7 +1271,7 @@ async fn process_chapter_watched(
         let owner = LookaheadOwner::default();
         let run = tokio::select! {
             biased;
-            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner) => ChapterRun::Finished(res),
+            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync) => ChapterRun::Finished(res),
             reason = wd.watch(&ctx.ctl) => ChapterRun::Looped(reason),
         };
 
@@ -1240,18 +1305,14 @@ async fn process_chapter_watched(
                 ctx.tx.send(AppEvent::Log {
                     level: LogLevel::Warn,
                     msg: format!(
-                        "chapter {chapter} {} — re-translating whole chapter ({retranslates}/{max_retranslates})",
+                        "chapter {chapter} {} — re-queueing unfinished chunks ({retranslates}/{max_retranslates})",
                         reason.describe()
                     ),
                 });
-                // Wipe the chapter so the re-translate starts clean (a poisoned
-                // continuity tail or half-looped chunk must not carry over).
-                if let Err(e) = translation::reset_chapter(&ctx.ws, chapter) {
-                    ctx.tx.send(AppEvent::Log {
-                        level: LogLevel::Warn,
-                        msg: format!("could not reset chapter {chapter} for re-translate: {e}"),
-                    });
-                }
+                // Chunk-isolated stall recovery: keep already-committed chunks on
+                // disk (process_chapter resumes via clean_committed) and only
+                // re-queue the unfinished chunk indices instead of wiping the
+                // whole chapter.
                 ctx.tx.send(AppEvent::ChapterStateChanged {
                     chapter,
                     state: ChapterStatus::Chunking,
@@ -1366,6 +1427,7 @@ async fn process_chapter(
     wd: &Watchdog,
     lookahead: &mut LookaheadState,
     owner: &LookaheadOwner,
+    next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
 ) -> anyhow::Result<Outcome> {
     let raw_path = ctx.ws.raw(chapter);
     let raw = tokio::fs::read_to_string(&raw_path)
@@ -1458,6 +1520,11 @@ async fn process_chapter(
     // commits in index order. Afterwards the serial loop below only sees
     // already-committed chunks and skips them, so each chunk is translated
     // exactly once. `Always` keeps the legacy serial reviewer path.
+    // OVERLAP: fire chapter N+1's pre-sync once, now that N's own seed is in
+    // and the long pool drain starts — it runs on a cloned ctx beside N.
+    if next_presync.is_none() {
+        *next_presync = spawn_next_chapter_presync(ctx, chapter);
+    }
     if ctx.cfg.review_mode != crate::model::ReviewMode::Always && !ctx.ctl.is_stopped() {
         let drained = process_chapter_parallel(
             ctx, chapter, &chunks, acc, wd, &existing_translation, &clean_committed, total,
@@ -3960,16 +4027,102 @@ fn chunk_proper_nouns_covered(ws: &Workspace, text: &str) -> bool {
 /// chapter's characters/terms, its tools running sequentially to keep file
 /// writes ordered. Glossary/character files land on disk before the chunk
 /// phase. Best-effort: a failed seed only logs, the per-chunk turns catch up.
+/// Outcome of one chapter pre-sync. `spent` is false when the local prefilter
+/// already covered every name (0 calls) or the seed was skipped/failed.
+struct PresyncOutcome {
+    chapter: u32,
+    spent: bool,
+    usage: Usage,
+}
+
 async fn run_chapter_presync(ctx: &PipelineCtx, acc: &mut Acc, chapter: u32, raw: &str) {
-    if ctx.ctl.is_stopped() {
+    let outcome = run_chapter_presync_inner(ctx, chapter, raw).await;
+    fold_presync_outcome(ctx, acc, outcome);
+}
+
+/// Fold a finished pre-sync into the run total. Pre-sync spend is the run's
+/// cost, never a chapter meter's (like the prepass): only `run` grows, so a
+/// background pre-sync folds the same whether its chapter still matches.
+fn fold_presync_outcome(ctx: &PipelineCtx, acc: &mut Acc, outcome: PresyncOutcome) {
+    if !outcome.spent {
         return;
+    }
+    acc.run.add(&stats_from_usage(&outcome.usage));
+    note_served_tier(ctx, acc, &ctx.models.orchestrator, &outcome.usage);
+    ctx.tx.send(AppEvent::UsageUpdate {
+        run: acc.run,
+        chapter: acc.chapter,
+    });
+}
+
+/// While chapter N drains its pool, warm chapter N+1 in the background
+/// (prefilter + ChapterPreSync) on a cloned ctx — never N's live `&mut Acc`.
+/// N+1's foreground prefilter then usually finds 0 calls, and the bundled
+/// call's usage folds into `acc` when N+1 starts. Spawned once at drain start:
+/// the pool join dominates the chapter's wall time, so a finer threshold
+/// would save little. Returns `None` when there is no next chapter to warm.
+fn spawn_next_chapter_presync(
+    ctx: &PipelineCtx,
+    current: u32,
+) -> Option<tokio::task::JoinHandle<PresyncOutcome>> {
+    if ctx.cfg.orchestrator_mode != crate::model::OrchestratorMode::ChapterPreSync
+        || ctx.ctl.is_stopped()
+    {
+        return None;
+    }
+    let vol = ctx.vol_number();
+    let (_, pending) = ctx.queue.snapshot();
+    let next = pending
+        .into_iter()
+        .find(|(v, c)| *v == vol && *c != current)
+        .map(|(_, c)| c)?;
+    let task_ctx = ctx.clone();
+    Some(tokio::spawn(async move {
+        let idle = || PresyncOutcome {
+            chapter: next,
+            spent: false,
+            usage: Usage::default(),
+        };
+        if task_ctx.ctl.is_stopped() {
+            return idle();
+        }
+        let raw_path = task_ctx.ws.raw(next);
+        let raw = match tokio::fs::read_to_string(&raw_path).await {
+            Ok(raw) => raw,
+            Err(e) => {
+                task_ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!("chapter {next}: background pre-sync skipped: {e}"),
+                });
+                return idle();
+            }
+        };
+        if raw.trim().is_empty() || cleanse::is_image_only(&raw) {
+            return idle();
+        }
+        run_chapter_presync_inner(&task_ctx, next, &raw).await
+    }))
+}
+
+async fn run_chapter_presync_inner(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    raw: &str,
+) -> PresyncOutcome {
+    let idle = || PresyncOutcome {
+        chapter,
+        spent: false,
+        usage: Usage::default(),
+    };
+    if ctx.ctl.is_stopped() {
+        return idle();
     }
     if chunk_proper_nouns_covered(&ctx.ws, raw) {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
             msg: format!("chapter {chapter}: pre-sync: all names already indexed - 0 calls"),
         });
-        return;
+        return idle();
     }
     let orch_client = match ctx.client_for(&ctx.models.orchestrator) {
         Ok(c) => c,
@@ -3978,7 +4131,7 @@ async fn run_chapter_presync(ctx: &PipelineCtx, acc: &mut Acc, chapter: u32, raw
                 level: LogLevel::Warn,
                 msg: format!("chapter {chapter}: pre-sync skipped: {e}"),
             });
-            return;
+            return idle();
         }
     };
     const PRESYNC_SOURCE_CAP: usize = 8000;
@@ -3995,7 +4148,7 @@ async fn run_chapter_presync(ctx: &PipelineCtx, acc: &mut Acc, chapter: u32, raw
                 level: LogLevel::Warn,
                 msg: format!("chapter {chapter}: pre-sync skipped: {e}"),
             });
-            return;
+            return idle();
         }
     };
     let req = ChatRequest {
@@ -4030,25 +4183,25 @@ async fn run_chapter_presync(ctx: &PipelineCtx, acc: &mut Acc, chapter: u32, raw
         Ok(outcome) => {
             let mut usage = outcome.usage;
             usage.add(&executor.take_judgement_usage());
-            acc.run.add(&stats_from_usage(&usage));
-            note_served_tier(ctx, acc, &ctx.models.orchestrator, &usage);
-            ctx.tx.send(AppEvent::UsageUpdate {
-                run: acc.run,
-                chapter: acc.chapter,
-            });
+            let tool_calls = outcome.tool_calls;
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Info,
                 msg: format!(
-                    "chapter {chapter}: pre-sync: 1 bundled call, {} tool call(s)",
-                    outcome.tool_calls
+                    "chapter {chapter}: pre-sync: 1 bundled call, {tool_calls} tool call(s)"
                 ),
             });
+            PresyncOutcome {
+                chapter,
+                spent: true,
+                usage,
+            }
         }
         Err(e) => {
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Warn,
                 msg: format!("chapter {chapter}: pre-sync failed ({e}); per-chunk turns catch up"),
             });
+            idle()
         }
     }
 }
@@ -7157,6 +7310,40 @@ mod tests {
     }
 
     #[test]
+    fn streaming_flush_commits_contiguous_prefix_only() {
+        use std::collections::BTreeMap;
+        let mut buf: BTreeMap<usize, &str> = BTreeMap::from([(0, "a"), (2, "c"), (3, "d")]);
+        let mut next = 0usize;
+        let first = pop_contiguous_ready(&mut buf, &mut next);
+        assert_eq!(first, vec!["a"]);
+        assert_eq!(next, 1);
+        assert!(buf.contains_key(&2));
+        buf.insert(1, "b");
+        let second = pop_contiguous_ready(&mut buf, &mut next);
+        assert_eq!(second, vec!["b", "c", "d"]);
+        assert_eq!(next, 4);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn zero_call_commit_skips_presync_and_empty_discoveries() {
+        use crate::model::OrchestratorMode;
+        assert!(should_skip_orchestrator_turn(OrchestratorMode::PerChunk, false));
+        assert!(should_skip_orchestrator_turn(
+            OrchestratorMode::ChapterPreSync,
+            true
+        ));
+        assert!(should_skip_orchestrator_turn(
+            OrchestratorMode::ChapterPreSync,
+            false
+        ));
+        assert!(!should_skip_orchestrator_turn(
+            OrchestratorMode::PerChunk,
+            true
+        ));
+    }
+
+    #[test]
     fn term_in_chunk_covers_case_and_inflections() {
         assert!(term_in_chunk(&"he drew his SWORD".to_lowercase(), "sword"));
         assert!(term_in_chunk(&"they walked home".to_lowercase(), "walk"));
@@ -8550,6 +8737,262 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compound_stems_accept_german_compounds_but_not_false_friends() {
+        // Direct stem-guard checks (default policy is Preferred, so stems bind).
+        let falcon = term("nightfalcon", "Nachtfalke");
+        // Valid compounds of the FULL stem pass — including a hyphenated form
+        // whose head word only survives as a fragment token.
+        assert!(
+            missing_glossary_stems(
+                "das Nachtfalkenmitglied erschien",
+                std::slice::from_ref(&falcon),
+            )
+            .is_empty(),
+            "compound member keeps the stem"
+        );
+        assert!(
+            missing_glossary_stems(
+                "der Nachtfalken-Hauptmann grüßte",
+                std::slice::from_ref(&falcon),
+            )
+            .is_empty(),
+            "hyphenated compound keeps the stem"
+        );
+        // A bare head word or a mere prefix word still fails.
+        assert!(
+            !missing_glossary_stems("der Falke kreiste", std::slice::from_ref(&falcon))
+                .is_empty(),
+            "bare head word misses the stem"
+        );
+        assert!(
+            !missing_glossary_stems(
+                "der Nachtfalter flog vorbei",
+                std::slice::from_ref(&falcon),
+            )
+            .is_empty(),
+            "prefix lookalike misses the stem"
+        );
+        assert!(
+            !missing_glossary_stems("nichts davon hier", &[falcon]).is_empty(),
+            "absent term still misses"
+        );
+
+        // Fugen-s compounds of an e-stem pass ("hilfsbereit", "Hilfs-Bereitschaft"
+        // for "Hilfe") while a lookalike without the stem fails.
+        let help = term("help", "Hilfe");
+        assert!(
+            missing_glossary_stems("er war hilfsbereit", std::slice::from_ref(&help))
+                .is_empty(),
+            "Fugen-s compound keeps the stem"
+        );
+        assert!(
+            missing_glossary_stems(
+                "die Hilfs-Bereitschaft war groß",
+                &[help],
+            )
+            .is_empty(),
+            "hyphenated Fugen-s fragment keeps the stem"
+        );
+        let situation = term("situation", "Lage");
+        assert!(
+            !missing_glossary_stems("die Lagune war still", &[situation])
+                .is_empty(),
+            "Lagune is not Lage: e-drop needs Fugen-s"
+        );
+    }
+
+    #[test]
+    fn guard_enforces_compound_stems_for_german_only() {
+        let (dir, ws) = temp_ws("guard_compound");
+        // The guard only checks terms the chunk actually uses, so the JP side
+        // must appear in the source text.
+        let mut locked = term("ナイトファルコン", "Nachtfalke");
+        locked.policy = Some(crate::model::TermPolicy::HardLocked);
+        glossary::upsert(&ws, locked).unwrap();
+        let source = "ナイトファルコンが現れた。";
+        // A Locked compound rendering passes the German stem guard ...
+        assert!(
+            guard_parallel_translation(&ws, TargetLanguage::German, source, "das Nachtfalkenmitglied erschien")
+                .iter()
+                .all(|e| !e.contains("missing glossary stem")),
+            "Locked compound must satisfy the stem guard"
+        );
+        // ... a true miss still fails ...
+        assert!(
+            guard_parallel_translation(&ws, TargetLanguage::German, source, "der Falke erschien")
+                .iter()
+                .any(|e| e.contains("missing glossary stem")),
+            "Locked true miss must still fail"
+        );
+        // ... and a non-German target never runs the stem guard at all.
+        assert!(
+            guard_parallel_translation(&ws, TargetLanguage::Thai, source, "เหยี่ยวปรากฏตัว")
+                .iter()
+                .all(|e| !e.contains("missing glossary stem")),
+            "stem guard is German-only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal orchestrator mock for the pre-sync overlap test: never emits a
+    /// tool call, so the bundled call completes after exactly one chat round
+    /// with fixed usage.
+    struct NoToolOrchestrator {
+        calls: AtomicU32,
+    }
+
+    impl NoToolOrchestrator {
+        fn response() -> crate::llm::ChatResponse {
+            crate::llm::ChatResponse {
+                id: Some("no-tool-orchestrator".to_string()),
+                model: Some("honya/test".to_string()),
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: Some("(test orchestrator: no tools)".to_string()),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: Some(crate::llm::Usage {
+                    prompt_tokens: 4,
+                    completion_tokens: 2,
+                    total_tokens: 6,
+                    cost: 0.0,
+                    cost_details: None,
+                    ..Default::default()
+                }),
+                service_tier: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::client::LlmClient for NoToolOrchestrator {
+        async fn chat(
+            &self,
+            _req: &crate::llm::ChatRequest,
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Self::response())
+        }
+    }
+
+    #[tokio::test]
+    async fn background_presync_warms_next_chapter_without_touching_live_acc() {
+        // N runs while N+1's pre-sync happens beside it: covered names mean
+        // 0 calls, so the join must be immediate and N's acc stays zero.
+        let (dir, ws) = temp_ws("presync_overlap_covered");
+        let raw_next = "これはてすとです。";
+        std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
+        std::fs::write(ws.raw(1), "これはてすとです。").unwrap();
+        std::fs::write(ws.raw(2), raw_next).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = PipelineCtx {
+            clients: ClientSet::default(),
+            ws: ws.clone(),
+            models: ModelSet::default(),
+            cfg: AppConfig {
+                orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+                ..AppConfig::default()
+            },
+            target_language: TargetLanguage::German,
+            source_language: SourceLanguage::Auto,
+            tx: EventTx(tx),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::default(),
+        };
+        // Simulate chapter 1 running: pop it so the snapshot's head is next.
+        ctx.queue.seed(vec![(1, 1), (1, 2)]);
+        assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+        let mut live_acc = Acc::default();
+        let handle = spawn_next_chapter_presync(&ctx, 1)
+            .expect("chapter 2 waits in the same volume");
+        let outcome = handle.await.expect("background pre-sync joins");
+        assert_eq!(outcome.chapter, 2, "overlap targets the next chapter");
+        assert!(!outcome.spent, "covered names cost 0 calls");
+        assert!(live_acc.run.is_zero(), "N's live acc is untouched");
+        // Folding at N+1 start is a no-op for a 0-call outcome.
+        fold_presync_outcome(&ctx, &mut live_acc, outcome);
+        assert!(live_acc.run.is_zero());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_presync_spend_folds_when_next_chapter_starts() {
+        // Uncovered names spend exactly 1 bundled mock call in the background;
+        // nothing folds into N's acc until N+1 starts and folds the outcome.
+        let (dir, ws) = temp_ws("presync_overlap_spent");
+        std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
+        std::fs::write(ws.raw(1), "これはてすとです。").unwrap();
+        std::fs::write(ws.raw(2), "アリステアが現れた。").unwrap();
+        let client = std::sync::Arc::new(NoToolOrchestrator {
+            calls: AtomicU32::new(0),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = PipelineCtx {
+            clients: ClientSet::single(client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>),
+            ws: ws.clone(),
+            models: ModelSet::default(),
+            cfg: AppConfig {
+                orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+                ..AppConfig::default()
+            },
+            target_language: TargetLanguage::German,
+            source_language: SourceLanguage::Auto,
+            tx: EventTx(tx),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::default(),
+        };
+        ctx.queue.seed(vec![(1, 1), (1, 2)]);
+        assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+        let mut live_acc = Acc::default();
+        let handle = spawn_next_chapter_presync(&ctx, 1)
+            .expect("chapter 2 waits in the same volume");
+        // The outcome is ready before chapter 2 starts; N's acc is still zero.
+        let outcome = handle.await.expect("background pre-sync joins");
+        assert!(live_acc.run.is_zero(), "nothing folds into N's live acc");
+        assert_eq!(outcome.chapter, 2);
+        assert!(outcome.spent, "uncovered names spend the bundled call");
+        assert!(outcome.usage.total_tokens > 0);
+        // Chapter 2 starts: fold the spend into the run total, never the chapter meter.
+        fold_presync_outcome(&ctx, &mut live_acc, outcome);
+        assert!(live_acc.run.tokens.total > 0, "N+1 start folds the background spend");
+        assert!(live_acc.chapter.is_zero(), "chapter meter stays clean");
+        assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "exactly 1 background orchestrator call");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_presync_spawns_only_for_a_real_next_chapter() {
+        let (dir, ws) = temp_ws("presync_overlap_none");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = PipelineCtx {
+            clients: ClientSet::default(),
+            ws: ws.clone(),
+            models: ModelSet::default(),
+            cfg: AppConfig {
+                orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+                ..AppConfig::default()
+            },
+            target_language: TargetLanguage::German,
+            source_language: SourceLanguage::Auto,
+            tx: EventTx(tx),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::default(),
+        };
+        // No next chapter queued: no spawn.
+        ctx.queue.seed(vec![(1, 1)]);
+        assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+        assert!(spawn_next_chapter_presync(&ctx, 1).is_none());
+        // A next chapter in ANOTHER volume is not this run's N+1.
+        ctx.queue.seed(vec![(2, 5)]);
+        assert!(spawn_next_chapter_presync(&ctx, 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Counting mock for the repair/commit tests: the translator serves the
     /// bad draft first and the repaired text after; every other schema counts
     /// as a non-translator (metadata) call and gets benign prose.
@@ -8812,7 +9255,12 @@ mod tests {
             good: "unused".to_string(),
         });
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let cfg = AppConfig::default();
+        // Explicit need must turn under PerChunk; ChapterPreSync skips the
+        // per-chunk turn (zero-call path, covered by should_skip test).
+        let cfg = AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::PerChunk,
+            ..AppConfig::default()
+        };
         let ctx = PipelineCtx {
             clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
             ws: ws.clone(),
@@ -9353,7 +9801,46 @@ fn german_stem_hit(hay_lower: &str, needle: &str) -> bool {
             return true;
         }
     }
-    false
+    // Valid compounds extend the full stem — "Nachtfalkenmitglied",
+    // "hilfsbereit". A bare head ("Falke" for "Nachtfalke") or a mere prefix
+    // word ("Nachthemd", "Lager" for "Lage") still fails.
+    german_compound_hit(
+        &hay_lower.replace('ß', "ss"),
+        &stem.replace('ß', "ss"),
+    )
+}
+
+/// Compound/hyphenated acceptance for one single-word stem (both sides
+/// ß-normalized): a token must hold the FULL stem — optionally inflected or
+/// e-dropped before a Fugen-s ("hilfsbereit", "Liebesbrief" for "Hilfe",
+/// "Liebe") — followed by more word material. Hyphenation falls out of the
+/// token split ("Nachtfalken-Hauptmann"). Short stems (<4 chars) are skipped:
+/// they collide with common words ("auch" for "Au"). Umlaut plurals
+/// ("Häuser") are out of scope.
+fn german_compound_hit(hay: &str, stem: &str) -> bool {
+    if stem.chars().count() < 4 {
+        return false;
+    }
+    let mut inflected = Vec::with_capacity(8);
+    inflected.push(stem.to_string());
+    for ending in ["e", "en", "em", "er", "es", "n", "s"] {
+        inflected.push(format!("{stem}{ending}"));
+    }
+    // Fugen-s forms never stand alone, so an exact token hit implies a
+    // hyphenated compound fragment ("Hilfs-bereitschaft").
+    let mut fugen = Vec::with_capacity(2);
+    if let Some(dropped) = stem.strip_suffix('e').filter(|d| !d.is_empty()) {
+        fugen.push(format!("{dropped}s"));
+        fugen.push(format!("{dropped}es"));
+    }
+    hay.split(|c: char| !c.is_alphabetic()).any(|w| {
+        !w.is_empty()
+            && (fugen.iter().any(|b| w == b)
+                || inflected
+                    .iter()
+                    .chain(fugen.iter())
+                    .any(|b| w.len() > b.len() && w.starts_with(b.as_str())))
+    })
 }
 
 /// True when German text mixes formal Sie-forms with informal du-forms.
@@ -9492,16 +9979,21 @@ async fn translate_chunk_parallel_worker(
                 max: 2,
                 feedback: errors.join("\n"),
             });
-            let repair = translator_input(
+            let draft = out.translated_text.clone();
+            let findings = errors.join("\n");
+            let mut repair = translator_input(
                 &ctx,
                 &reference_ctx,
                 &previous_translation,
                 None,
                 &window,
                 &chunk.text,
-                Some(&errors.join("\n")),
+                Some(&format!(
+                    "Fix ONLY the flagged defects in the existing draft; keep everything else verbatim.\n\n<DRAFT>\n{draft}\n</DRAFT>\n\n<AUDIT>\n{findings}\n</AUDIT>"
+                )),
                 2,
             );
+            repair.model = ctx.models.repair_model();
             ctx.tx.send(AppEvent::TranslatorRequested {
                 chapter,
                 chunk: chunk.index,
@@ -9653,15 +10145,15 @@ async fn commit_parallel_chunk(
         chunk: chunk.index,
         state: ChunkState::Committed,
     });
-    // Fast path: the approved chunk carries no discoveries, so the metadata
-    // turn could only restate the index — skip its LLM call entirely (local
-    // metadata only). The turn still runs on explicit need, and the ordered
-    // commit, tool-call accounting, and needs-review sidecar above stay
-    // exactly as they are.
-    if out.new_characters.is_empty()
-        && out.new_terms.is_empty()
-        && out.continuity_notes.is_empty()
-    {
+    // Fast path + zero-call commit path (see should_skip_orchestrator_turn):
+    // no discoveries, or ChapterPreSync already synced entities ahead of the
+    // workers — skip the per-chunk orchestrator network roundtrip.
+    if should_skip_orchestrator_turn(
+        ctx.cfg.orchestrator_mode,
+        !(out.new_characters.is_empty()
+            && out.new_terms.is_empty()
+            && out.continuity_notes.is_empty()),
+    ) {
         return Ok(ChunkOutcome::Committed);
     }
     let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
@@ -9707,16 +10199,43 @@ async fn commit_parallel_chunk(
     }
 }
 // PARALLEL-6a
-/// Join the pool: collect results, log workers/chunks progress, then commit in
-/// index order. Returns true when every pending chunk was committed.
+/// Pop contiguous ready entries starting at `*next` from a buffered pool map.
+/// Pure helper so the streaming flush order is unit-testable.
+fn pop_contiguous_ready<T>(buffered: &mut std::collections::BTreeMap<usize, T>, next: &mut usize) -> Vec<T> {
+    let mut out = Vec::new();
+    while let Some(v) = buffered.remove(next) {
+        out.push(v);
+        *next += 1;
+    }
+    out
+}
+
+/// Zero-call commit path: skip the orchestrator metadata turn when the chapter
+/// was already pre-synced (or the chunk carries no discoveries).
+fn should_skip_orchestrator_turn(
+    mode: crate::model::OrchestratorMode,
+    has_discoveries: bool,
+) -> bool {
+    !has_discoveries || mode == crate::model::OrchestratorMode::ChapterPreSync
+}
+// PARALLEL-6a
+/// Join the pool with streaming ordered commit: as workers finish via
+/// `join_next`, buffer in `BTreeMap` and immediately flush contiguous ready
+/// indices (`next_commit_idx`) to disk instead of waiting for the tail.
+/// Returns the number of chunks committed.
 async fn join_parallel_pool(
     ctx: &PipelineCtx,
     chapter: u32,
     set: &mut tokio::task::JoinSet<ParallelChunkResult>,
     workers: usize,
     total_pending: usize,
-) -> anyhow::Result<BTreeMap<usize, ParallelChunkResult>> {
+    pending_indices: &[usize],
+    acc: &mut Acc,
+    commit_wd: &Watchdog,
+) -> anyhow::Result<usize> {
     let mut done: BTreeMap<usize, ParallelChunkResult> = BTreeMap::new();
+    let mut next_commit_idx = pending_indices.iter().copied().min().unwrap_or(0);
+    let mut committed = 0usize;
     let stall_guard = std::time::Duration::from_secs(ctx.cfg.loop_stall_secs.max(30));
     loop {
         if set.is_empty() {
@@ -9757,8 +10276,64 @@ async fn join_parallel_pool(
                 done.len(),
             ),
         });
+        // Streaming flush: commit every contiguous ready index starting at
+        // `next_commit_idx` so early chunks reach disk while the tail runs.
+        for res in pop_contiguous_ready(&mut done, &mut next_commit_idx) {
+            if !gate(ctx, chapter).await {
+                ctx.tx.send(AppEvent::ChapterStateChanged {
+                    chapter,
+                    state: ChapterStatus::Partial,
+                });
+                return Ok(committed);
+            }
+            acc.fold(&res.usage);
+            note_served_tier(ctx, acc, &res.translator_model, &res.usage);
+            ctx.tx.send(AppEvent::UsageUpdate {
+                run: acc.run,
+                chapter: acc.chapter,
+            });
+            match commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await? {
+                ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
+                ChunkOutcome::Aborted { reason } => {
+                    ctx.tx.send(AppEvent::ChapterStateChanged {
+                        chapter,
+                        state: ChapterStatus::Partial,
+                    });
+                    anyhow::bail!("{reason}");
+                }
+            }
+            committed += 1;
+        }
     }
-    Ok(done)
+    // Flush any remaining contiguous tail after the pool drained (normally
+    // empty — the loop above already committed in order).
+    for res in pop_contiguous_ready(&mut done, &mut next_commit_idx) {
+        if !gate(ctx, chapter).await {
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::Partial,
+            });
+            return Ok(committed);
+        }
+        acc.fold(&res.usage);
+        note_served_tier(ctx, acc, &res.translator_model, &res.usage);
+        ctx.tx.send(AppEvent::UsageUpdate {
+            run: acc.run,
+            chapter: acc.chapter,
+        });
+        match commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await? {
+            ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
+            ChunkOutcome::Aborted { reason } => {
+                ctx.tx.send(AppEvent::ChapterStateChanged {
+                    chapter,
+                    state: ChapterStatus::Partial,
+                });
+                anyhow::bail!("{reason}");
+            }
+        }
+        committed += 1;
+    }
+    Ok(committed)
 }
 // PARALLEL-6b
 /// Run one chapter through the pool and commit in index order. Returns true
@@ -9810,35 +10385,21 @@ async fn process_chapter_parallel(
         ));
     }
     let total_pending = pending.len();
-    let done = join_parallel_pool(ctx, chapter, &mut set, workers, total_pending).await?;
-    if done.len() < total_pending || ctx.ctl.is_stopped() {
-        return Ok(false);
-    }
+    let pending_indices: Vec<usize> = pending.iter().map(|(_, c)| c.index).collect();
     let commit_wd = Watchdog::new(&ctx.cfg);
-    for (_index, res) in done {
-        if !gate(ctx, chapter).await {
-            ctx.tx.send(AppEvent::ChapterStateChanged {
-                chapter,
-                state: ChapterStatus::Partial,
-            });
-            return Ok(false);
-        }
-        acc.fold(&res.usage);
-        note_served_tier(ctx, acc, &res.translator_model, &res.usage);
-        ctx.tx.send(AppEvent::UsageUpdate {
-            run: acc.run,
-            chapter: acc.chapter,
-        });
-        match commit_parallel_chunk(ctx, acc, chapter, &res, &commit_wd).await? {
-            ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
-            ChunkOutcome::Aborted { reason } => {
-                ctx.tx.send(AppEvent::ChapterStateChanged {
-                    chapter,
-                    state: ChapterStatus::Partial,
-                });
-                anyhow::bail!("{reason}");
-            }
-        }
+    let committed = join_parallel_pool(
+        ctx,
+        chapter,
+        &mut set,
+        workers,
+        total_pending,
+        &pending_indices,
+        acc,
+        &commit_wd,
+    )
+    .await?;
+    if committed < total_pending || ctx.ctl.is_stopped() {
+        return Ok(false);
     }
     let _ = wd;
     let _ = total;

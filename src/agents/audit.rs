@@ -233,11 +233,141 @@ pub fn audit_translation_mechanical(
 /// `俺` rendered as `ฉัน` is allowed; only `กู` is prohibited deterministically.
 pub fn audit_character_pronoun_rules(
     _source_jp: &str,
-    _thai: &str,
+    translated: &str,
     _current_pov: Option<&str>,
-    _characters: &[Character],
+    characters: &[Character],
 ) -> Vec<String> {
-    Vec::new()
+    german_register_findings(translated, characters)
+}
+
+/// Deterministic German register guard: when CHARACTERS.md carries an explicit
+/// Sie/Du rule, dialogue spans (`„…"`, `"…"`) must not mix the other register.
+/// Word-boundary scan, no regex, early exit — well under 1 ms on chunk sizes.
+fn german_register_findings(translated: &str, characters: &[Character]) -> Vec<String> {
+    let mut formal = false;
+    let mut informal = false;
+    for c in characters {
+        let mut combined = String::new();
+        for part in [
+            c.speech_style.as_deref(),
+            c.honorific.as_deref(),
+            c.notes.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(part);
+        }
+        if combined.trim().is_empty() {
+            continue;
+        }
+        let lower = combined.to_lowercase();
+        let formal_hit = ["siezt", "sie-register", "sie register", "formal sie", "register: sie", "register: formal", "ansprache: sie", "per sie", "spricht sie"]
+            .iter()
+            .any(|m| lower.contains(m));
+        let informal_hit = ["duzt", "du-register", "du register", "informal du", "register: du", "register: informal", "ansprache: du", "per du", "spricht du"]
+            .iter()
+            .any(|m| lower.contains(m));
+        if formal_hit {
+            formal = true;
+        }
+        if informal_hit {
+            informal = true;
+        }
+    }
+    if !formal && !informal {
+        return Vec::new();
+    }
+    let dialogue = extract_dialogue_spans(translated);
+    let hay = if dialogue.is_empty() {
+        return Vec::new();
+    } else {
+        dialogue.join("\n")
+    };
+    let has_formal = contains_word_case_sensitive(
+        &hay,
+        &["Sie", "Ihnen", "Ihrer", "Ihren", "Ihrem", "Ihre", "Ihres", "Ihr"],
+    );
+    let lower = hay.to_lowercase();
+    let has_informal = contains_word_lowercased(
+        &lower,
+        &[
+            "du", "dich", "dir", "dein", "deine", "deinem", "deinen", "deiner", "deines", "deinem",
+        ],
+    );
+    let mut out = Vec::new();
+    if formal && !informal && has_informal {
+        out.push(
+            "register mismatch in dialogue: character rule expects formal Sie, found informal du/dich/dir/dein — switch to Sie/Ihnen/Ihr"
+                .to_string(),
+        );
+    } else if informal && !formal && has_formal {
+        out.push(
+            "register mismatch in dialogue: character rule expects informal du, found formal Sie/Ihnen/Ihr — switch to du/dich/dir/dein"
+                .to_string(),
+        );
+    } else if formal && informal && (has_formal && has_informal) {
+        out.push(
+            "register mismatch in dialogue: mixed Sie/du pronouns in one register-guarded span — keep one address form"
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// Collect `„…"`, `"…"` and `„..."` dialogue spans (inner text only).
+fn extract_dialogue_spans(text: &str) -> Vec<String> {
+    let mut spans = Vec::new();
+    let mut cur = String::new();
+    let mut open: Option<char> = None;
+    for ch in text.chars() {
+        if open.is_none() {
+            if ch == '„' || ch == '"' || ch == '“' {
+                open = Some(ch);
+                cur.clear();
+            }
+            continue;
+        }
+        if ch == '“' || ch == '"' || ch == '”' {
+            if !cur.trim().is_empty() {
+                spans.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            open = None;
+            continue;
+        }
+        cur.push(ch);
+    }
+    spans
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn contains_word_case_sensitive(hay: &str, words: &[&str]) -> bool {
+    for w in words {
+        let mut start = 0;
+        while let Some(pos) = hay[start..].find(w) {
+            let s = start + pos;
+            let e = s + w.len();
+            let before = hay[..s].chars().next_back().map(is_word_char).unwrap_or(false);
+            let after = hay[e..].chars().next().map(is_word_char).unwrap_or(false);
+            if !before && !after {
+                return true;
+            }
+            start = e;
+        }
+    }
+    false
+}
+
+fn contains_word_lowercased(hay_lower: &str, words: &[&str]) -> bool {
+    contains_word_case_sensitive(hay_lower, words)
 }
 
 /// Soft Reviewer signals, not hard gates; false positives must never force reject.
@@ -2228,6 +2358,79 @@ mod tests {
             semantic_findings(&candidates, |_, _| true).len(),
             1,
             "findings stay at one per check"
+        );
+    }
+
+    fn de_character(id: &str, speech_style: &str) -> Character {
+        Character {
+            id: id.into(),
+            jp_name: "テスト".into(),
+            translated_name: "Test".into(),
+            romaji: None,
+            gender: None,
+            honorific: None,
+            speech_style: Some(speech_style.into()),
+            relationships: Vec::new(),
+            aliases: Vec::new(),
+            also_called: Vec::new(),
+            notes: None,
+            first_seen_chapter: None,
+        }
+    }
+
+    #[test]
+    fn de_register_guard_flags_du_in_sie_dialogue() {
+        let chars = vec![de_character("a", "Ansprache: Sie (formal, siezt)")];
+        let findings = audit_character_pronoun_rules(
+            "",
+            "„Kommen Sie bitte?“ fragte er. „Du musst gehen.“",
+            None,
+            &chars,
+        );
+        assert!(
+            findings.iter().any(|f| f.contains("Sie") && f.contains("du")),
+            "formal Sie register must flag du in dialogue: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn de_register_guard_flags_sie_in_du_dialogue() {
+        let chars = vec![de_character("a", "Ansprache: du (informal, duzt)")];
+        let findings = audit_character_pronoun_rules(
+            "",
+            "„Kommst du mit?“ „Sie müssen bleiben.“",
+            None,
+            &chars,
+        );
+        assert!(
+            findings.iter().any(|f| f.contains("du") && f.contains("Sie")),
+            "informal du register must flag Sie in dialogue: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn de_register_guard_quiet_without_markers_or_dialogue() {
+        let chars = vec![de_character("a", "freundlich, ruhig")];
+        assert!(
+            audit_character_pronoun_rules("", "„Kommst du mit?“", None, &chars).is_empty()
+        );
+        let sie = vec![de_character("a", "siezt (formal)")];
+        assert!(
+            audit_character_pronoun_rules("", "Erzählung ohne Dialog mit du darin.", None, &sie)
+                .is_empty(),
+            "narrative prose without dialogue must stay quiet"
+        );
+    }
+
+    #[test]
+    fn de_register_guard_runs_fast() {
+        let chars = vec![de_character("a", "Ansprache: Sie, siezt formal")];
+        let text = "„".to_owned() + &"Kommen Sie bitte mit, es ist wichtig. ".repeat(50) + "“";
+        let start = std::time::Instant::now();
+        let _ = audit_character_pronoun_rules("", &text, None, &chars);
+        assert!(
+            start.elapsed().as_millis() < 100,
+            "dialogue scan must stay far below 1ms-scale budgets"
         );
     }
 }

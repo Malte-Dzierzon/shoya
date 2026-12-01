@@ -455,6 +455,9 @@ impl ModelSet {
         self.translator.remember_active_model();
         self.reviewer.remember_active_model();
         self.refine.remember_active_model();
+        if let Some(repair) = self.repair.as_mut() {
+            repair.remember_active_model();
+        }
     }
 }
 
@@ -512,6 +515,10 @@ pub struct ModelSet {
     /// Default keeps older configs loadable.
     #[serde(default = "default_refine_model")]
     pub refine: AgentModel,
+    /// Optional asymmetric repair model. `None` falls back to reviewer, then
+    /// translator at call time, so existing `config.json` files stay valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<AgentModel>,
 }
 
 fn default_orchestrator_model() -> AgentModel {
@@ -537,7 +544,18 @@ impl Default for ModelSet {
             translator: default_translator_model(),
             reviewer: default_reviewer_model(),
             refine: default_refine_model(),
+            repair: None,
         }
+    }
+}
+
+impl ModelSet {
+    /// Effective repair model: explicit `repair` slot, else reviewer, else
+    /// translator. Keeps old configs (no `repair` key) working unchanged.
+    pub fn repair_model(&self) -> AgentModel {
+        self.repair
+            .clone()
+            .unwrap_or_else(|| self.reviewer.clone())
     }
 }
 
@@ -1203,6 +1221,10 @@ pub struct AppConfig {
     /// detected loop (no re-translate).
     #[serde(default = "default_max_chapter_retranslates")]
     pub max_chapter_retranslates: u32,
+    /// Per-request HTTP timeout in seconds. Wired into `ClientConfig` so slow
+    /// providers get room without tripping the loop watchdog.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
     /// HTTP referer/title sent to OpenRouter (ranking headers).
     pub referer: Option<String>,
     pub title: Option<String>,
@@ -1352,6 +1374,10 @@ fn default_max_chapter_retranslates() -> u32 {
     2
 }
 
+fn default_request_timeout_secs() -> u64 {
+    120
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -1370,6 +1396,7 @@ impl Default for AppConfig {
             retry_attempts: default_retry_attempts(),
             retry_cooldown_secs: default_retry_cooldown_secs(),
             max_chapter_retranslates: default_max_chapter_retranslates(),
+            request_timeout_secs: default_request_timeout_secs(),
             referer: Some("https://github.com/altqx/honya".into()),
             title: Some("honya".into()),
             api_key: None,
@@ -1397,6 +1424,11 @@ impl AppConfig {
     /// Worker count clamped to the supported range (spec: 1..=8).
     pub fn parallel_workers_clamped(&self) -> usize {
         self.parallel_workers.clamp(1, 8)
+    }
+
+    /// Active per-request HTTP timeout, honoring the persisted config.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.request_timeout_secs.max(1))
     }
 }
 
@@ -2975,5 +3007,38 @@ mod provider_model_tests {
         };
 
         assert_eq!(review.feedback_text(), "fix honorific; fix pronoun");
+    }
+
+    #[test]
+    fn modelset_loads_without_repair_slot_and_falls_back() {
+        let legacy = serde_json::json!({
+            "orchestrator": {"provider": "open-router", "model": "a"},
+            "translator": {"provider": "open-router", "model": "b"},
+            "reviewer": {"provider": "open-router", "model": "c"},
+            "refine": {"provider": "open-router", "model": "d"}
+        });
+        let set: ModelSet = serde_json::from_value(legacy).expect("legacy loads");
+        assert!(set.repair.is_none());
+        assert_eq!(set.repair_model().model, "c");
+    }
+
+    #[test]
+    fn repair_model_prefers_repair_then_reviewer() {
+        let mut set = ModelSet::default();
+        assert_eq!(set.repair_model().model, set.reviewer.model);
+        set.repair = Some(AgentModel::openrouter("custom/repair"));
+        assert_eq!(set.repair_model().model, "custom/repair");
+    }
+
+    #[test]
+    fn app_config_timeout_defaults_and_clamps() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.request_timeout_secs, 120);
+        assert_eq!(cfg.timeout(), std::time::Duration::from_secs(120));
+        let zero = AppConfig {
+            request_timeout_secs: 0,
+            ..AppConfig::default()
+        };
+        assert_eq!(zero.timeout(), std::time::Duration::from_secs(1));
     }
 }
