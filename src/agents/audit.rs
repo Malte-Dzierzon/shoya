@@ -6,6 +6,9 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 
 use crate::model::{Character, GlossaryTerm, TargetLanguage, TermPolicy};
+use crate::workspace::characters::{
+    PersonaRegister, expected_register, text_claims_formal, text_claims_informal,
+};
 use crate::workspace::glossary;
 
 static HTML_TAG: Lazy<Regex> = Lazy::new(|| {
@@ -264,13 +267,11 @@ fn german_register_findings(translated: &str, characters: &[Character]) -> Vec<S
         if combined.trim().is_empty() {
             continue;
         }
-        let lower = combined.to_lowercase();
-        let formal_hit = ["siezt", "sie-register", "sie register", "formal sie", "register: sie", "register: formal", "ansprache: sie", "per sie", "spricht sie"]
-            .iter()
-            .any(|m| lower.contains(m));
-        let informal_hit = ["duzt", "du-register", "du register", "informal du", "register: du", "register: informal", "ansprache: du", "per du", "spricht du"]
-            .iter()
-            .any(|m| lower.contains(m));
+        // Marker sets live in `workspace::characters` (single source); the
+        // blob is still checked per character so mixed-roster semantics below
+        // do not change.
+        let formal_hit = text_claims_formal(&combined);
+        let informal_hit = text_claims_informal(&combined);
         if formal_hit {
             formal = true;
         }
@@ -318,7 +319,85 @@ fn german_register_findings(translated: &str, characters: &[Character]) -> Vec<S
     out
 }
 
-/// Collect `„…"`, `"…"` and `„..."` dialogue spans (inner text only).
+/// Paragraph-scoped audit finding (TEIL 2 contract for the reconciler lane).
+/// Findings that refer to a specific paragraph MUST be this type and carry
+/// the offending paragraph index in [`SpanViolation::p_idx`]: full path
+/// `crate::agents::audit::SpanViolation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanViolation {
+    /// 0-based paragraph index (blank-line separated) of the offending
+    /// paragraph. Always concrete — findings are only built per paragraph, so
+    /// there is no unknown case.
+    pub p_idx: usize,
+    pub message: String,
+}
+
+/// Split into blank-line-separated paragraphs, dropping empty runs.
+fn split_paragraphs(text: &str) -> Vec<&str> {
+    BLANK_RUN
+        .split(text.trim())
+        .filter(|p| !p.trim().is_empty())
+        .collect()
+}
+
+/// Persona-sensitive Sie/Du guard for [`TargetLanguage::German`] (TEIL 2).
+/// The expected register comes from the active speaker/addressee pair via
+/// [`expected_register`]: the speaker's directed relationship entry first,
+/// then the speaker's persona default, then the addressee's persona default.
+/// Dialogue spans (`„…"`, `"…"`) of each paragraph are scanned for
+/// du/dich/dir/dein vs Sie/Ihnen/Ihr mismatches; narrative prose stays quiet.
+/// Non-German targets and rule-less pairs yield no findings. Word-boundary
+/// scan, no regex, early exit — well under 1 ms on chunk sizes.
+pub fn audit_dialogue_register(
+    target_language: TargetLanguage,
+    translated: &str,
+    speaker: Option<&Character>,
+    addressee: Option<&Character>,
+) -> Vec<SpanViolation> {
+    if target_language != TargetLanguage::German {
+        return Vec::new();
+    }
+    let Some(expected) = expected_register(speaker, addressee) else {
+        return Vec::new();
+    };
+    let (want, have_label, switch_to) = match expected {
+        PersonaRegister::Sie => ("formal Sie", "informal du/dich/dir/dein", "Sie/Ihnen/Ihr"),
+        PersonaRegister::Du => ("informal du", "formal Sie/Ihnen/Ihr", "du/dich/dir/dein"),
+    };
+    let mut out = Vec::new();
+    for (p_idx, para) in split_paragraphs(translated).iter().enumerate() {
+        let spans = extract_dialogue_spans(para);
+        if spans.is_empty() {
+            continue;
+        }
+        let hay = spans.join("\n");
+        let has_formal = contains_word_case_sensitive(
+            &hay,
+            &["Sie", "Ihnen", "Ihrer", "Ihren", "Ihrem", "Ihre", "Ihres", "Ihr"],
+        );
+        let has_informal = contains_word_lowercased(
+            &hay.to_lowercase(),
+            &[
+                "du", "dich", "dir", "dein", "deine", "deinem", "deinen", "deiner", "deines",
+                "deinem",
+            ],
+        );
+        let mismatch = match expected {
+            PersonaRegister::Sie => has_informal,
+            PersonaRegister::Du => has_formal,
+        };
+        if mismatch {
+            out.push(SpanViolation {
+                p_idx,
+                message: format!(
+                    "register mismatch in dialogue paragraph {p_idx}: speaker rule expects {want} ({} register), found {have_label} — switch to {switch_to}",
+                    expected.as_str()
+                ),
+            });
+        }
+    }
+    out
+}
 fn extract_dialogue_spans(text: &str) -> Vec<String> {
     let mut spans = Vec::new();
     let mut cur = String::new();
@@ -1340,7 +1419,7 @@ fn japanese_char_count(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{GlossaryTerm, TermPolicy};
+    use crate::model::{GlossaryTerm, Relationship, TermPolicy};
 
     fn term(jp: &str, translated: &str, policy: TermPolicy) -> GlossaryTerm {
         GlossaryTerm {
@@ -2431,6 +2510,104 @@ mod tests {
         assert!(
             start.elapsed().as_millis() < 100,
             "dialogue scan must stay far below 1ms-scale budgets"
+        );
+    }
+
+    fn sie_speaker_toward(addressee_id: &str) -> (Character, Character) {
+        let mut speaker = de_character("klein", "distanziert (Register: Sie)");
+        speaker.relationships.push(Relationship {
+            target_id: addressee_id.into(),
+            relation: "Bekannter (Register: Sie)".into(),
+        });
+        (speaker, de_character(addressee_id, "freundlich"))
+    }
+
+    /// TEIL 2: a Sie rule flags du inside dialogue, and the finding points at
+    /// the offending paragraph via `p_idx`.
+    #[test]
+    fn dialogue_register_flags_du_in_sie_dialogue_with_p_idx() {
+        let (speaker, addressee) = sie_speaker_toward("morio");
+        let translated = "Er nickte knapp.\n\n„Kommen Sie bitte?“ fragte er. „Du musst gehen.“";
+        let findings = audit_dialogue_register(
+            TargetLanguage::German,
+            translated,
+            Some(&speaker),
+            Some(&addressee),
+        );
+        assert_eq!(findings.len(), 1, "one offending paragraph: {findings:?}");
+        assert_eq!(findings[0].p_idx, 1, "points at the dialogue paragraph");
+        assert!(findings[0].message.contains("Sie"));
+    }
+
+    /// TEIL 2: correct usage stays quiet, and narrative-prose du outside
+    /// dialogue never counts.
+    #[test]
+    fn dialogue_register_passes_correct_usage() {
+        let (speaker, addressee) = sie_speaker_toward("morio");
+        let clean = "Er nickte knapp.\n\n„Kommen Sie bitte mit?“";
+        assert!(
+            audit_dialogue_register(
+                TargetLanguage::German,
+                clean,
+                Some(&speaker),
+                Some(&addressee)
+            )
+            .is_empty()
+        );
+
+        let narrative_du = "Er dachte, du wärst längst fort.\n\n„Kommen Sie!“";
+        assert!(
+            audit_dialogue_register(
+                TargetLanguage::German,
+                narrative_du,
+                Some(&speaker),
+                Some(&addressee)
+            )
+            .is_empty(),
+            "narrative du outside spans must stay quiet"
+        );
+    }
+
+    /// TEIL 2: a Du rule (directed relationship entry) flags Sie, and
+    /// non-German targets plus rule-less pairs stay quiet.
+    #[test]
+    fn dialogue_register_flags_sie_in_du_dialogue() {
+        let mut speaker = de_character("klein", "distanziert (Register: Sie)");
+        speaker.relationships.push(Relationship {
+            target_id: "morio".into(),
+            relation: "Kindheitsfreund (Register: Du)".into(),
+        });
+        let addressee = de_character("morio", "freundlich");
+        let findings = audit_dialogue_register(
+            TargetLanguage::German,
+            "„Kommst du mit?“ „Sie müssen bleiben.“",
+            Some(&speaker),
+            Some(&addressee),
+        );
+        assert_eq!(findings.len(), 1, "Sie in du dialogue: {findings:?}");
+        assert_eq!(findings[0].p_idx, 0);
+
+        assert!(
+            audit_dialogue_register(
+                TargetLanguage::English,
+                "„Sie müssen bleiben.“",
+                Some(&speaker),
+                Some(&addressee)
+            )
+            .is_empty(),
+            "register guard is German-only"
+        );
+
+        let plain = de_character("x", "freundlich, ruhig");
+        assert!(
+            audit_dialogue_register(
+                TargetLanguage::German,
+                "„Du musst gehen.“",
+                Some(&plain),
+                None
+            )
+            .is_empty(),
+            "no rule means no findings"
         );
     }
 }

@@ -987,6 +987,98 @@ fn opt(s: &Option<String>) -> String {
     }
 }
 
+/// Address register of one persona (Du or Sie), parsed from the free-text
+/// CHARACTERS.md fields — an explicit `Register: Du` / `Register: Sie`
+/// marker wins, `siezt`/`duzt` style synonyms count as the same rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonaRegister {
+    Du,
+    Sie,
+}
+
+impl PersonaRegister {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PersonaRegister::Du => "Du",
+            PersonaRegister::Sie => "Sie",
+        }
+    }
+}
+
+const REGISTER_SIE_MARKERS: &[&str] = &[
+    "siezt", "sie-register", "sie register", "formal sie", "register: sie",
+    "register: formal", "ansprache: sie", "per sie", "spricht sie",
+];
+
+const REGISTER_DU_MARKERS: &[&str] = &[
+    "duzt", "du-register", "du register", "informal du", "register: du",
+    "register: informal", "ansprache: du", "per du", "spricht du",
+];
+
+/// True when free text claims formal Sie address (single source of truth for
+/// the marker set the audit guard enforces).
+pub fn text_claims_formal(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    REGISTER_SIE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// True when free text claims informal du address (single source of truth
+/// for the marker set the audit guard enforces).
+pub fn text_claims_informal(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    REGISTER_DU_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// The register rule one free-text field carries, if it carries exactly one.
+pub fn register_hint(text: &str) -> Option<PersonaRegister> {
+    match (text_claims_formal(text), text_claims_informal(text)) {
+        (true, false) => Some(PersonaRegister::Sie),
+        (false, true) => Some(PersonaRegister::Du),
+        _ => None,
+    }
+}
+
+/// Persona-level rule: first rule found across `speech_style`, `honorific`,
+/// `notes` (in that order). No schema change was needed: the explicit
+/// `Register: Du|Sie` marker is parsed from the same fields.
+pub fn persona_register(c: &Character) -> Option<PersonaRegister> {
+    [
+        c.speech_style.as_deref(),
+        c.honorific.as_deref(),
+        c.notes.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(register_hint)
+}
+
+/// Relationship-level rule: the register the bearer of `c` uses toward
+/// `addressee_id`, parsed from the matching `relation` text.
+pub fn relationship_register(c: &Character, addressee_id: &str) -> Option<PersonaRegister> {
+    c.relationships
+        .iter()
+        .find(|r| r.target_id == addressee_id)
+        .and_then(|r| register_hint(&r.relation))
+}
+
+/// Register expected for dialogue between `speaker` and `addressee`: the
+/// speaker's directed relationship entry first, then the speaker's persona
+/// default, then the addressee's persona default.
+pub fn expected_register(
+    speaker: Option<&Character>,
+    addressee: Option<&Character>,
+) -> Option<PersonaRegister> {
+    if let (Some(from), Some(to)) = (speaker, addressee)
+        && let Some(rule) = relationship_register(from, &to.id) {
+        return Some(rule);
+    }
+    if let Some(from) = speaker
+        && let Some(rule) = persona_register(from) {
+        return Some(rule);
+    }
+    addressee.and_then(persona_register)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1655,5 +1747,81 @@ honya:data -->
         let candidates = alignment_candidates(&roster, &ch("hina", "陽菜", "ฮินะ", None));
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].id, "haru");
+    }
+
+    fn styled(id: &str, speech_style: &str) -> Character {
+        Character {
+            speech_style: Some(speech_style.into()),
+            ..ch(id, "テスト", "Test", None)
+        }
+    }
+
+    /// TEIL 2: an explicit `Register: Du|Sie` marker on the persona parses to
+    /// the matching rule; the legacy style synonyms keep working.
+    #[test]
+    fn persona_register_parses_explicit_marker_and_synonyms() {
+        assert_eq!(
+            persona_register(&styled("a", "ruhig, förmlich (Register: Sie)")),
+            Some(PersonaRegister::Sie)
+        );
+        assert_eq!(
+            persona_register(&styled("b", "Register: Du, lockerer Ton")),
+            Some(PersonaRegister::Du)
+        );
+        assert_eq!(
+            persona_register(&styled("c", "siezt Fremde grundsätzlich")),
+            Some(PersonaRegister::Sie)
+        );
+        assert_eq!(
+            persona_register(&styled("d", "duzt enge Freunde")),
+            Some(PersonaRegister::Du)
+        );
+        assert_eq!(persona_register(&ch("e", "テスト", "Test", None)), None);
+    }
+
+    /// TEIL 2: the relationship entry carries a directed rule (e.g. Klein
+    /// duzt Morio but siezt the world).
+    #[test]
+    fn relationship_register_parses_directed_rule() {
+        let mut klein = styled("klein", "distanziert (Register: Sie)");
+        klein.relationships.push(Relationship {
+            target_id: "morio".into(),
+            relation: "Kindheitsfreund (Register: Du)".into(),
+        });
+        assert_eq!(
+            relationship_register(&klein, "morio"),
+            Some(PersonaRegister::Du)
+        );
+        assert_eq!(relationship_register(&klein, "fremder"), None);
+    }
+
+    /// TEIL 2: directed relationship beats persona default; the speaker's
+    /// persona default beats the addressee's fallback.
+    #[test]
+    fn expected_register_prefers_relationship_then_speaker() {
+        let mut klein = styled("klein", "distanziert (Register: Sie)");
+        klein.relationships.push(Relationship {
+            target_id: "morio".into(),
+            relation: "Kindheitsfreund (Register: Du)".into(),
+        });
+        let morio = styled("morio", "höflich (Register: Sie)");
+
+        assert_eq!(
+            expected_register(Some(&klein), Some(&morio)),
+            Some(PersonaRegister::Du),
+            "directed relationship wins"
+        );
+        let stranger = ch("x", "テスト", "X", None);
+        assert_eq!(
+            expected_register(Some(&klein), Some(&stranger)),
+            Some(PersonaRegister::Sie),
+            "speaker persona default applies without a directed entry"
+        );
+        assert_eq!(
+            expected_register(None, Some(&morio)),
+            Some(PersonaRegister::Sie),
+            "addressee persona is the fallback"
+        );
+        assert_eq!(expected_register(None, None), None);
     }
 }

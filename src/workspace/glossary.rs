@@ -1,6 +1,8 @@
 //! Read/upsert/render GLOSSARY.md. Data block is `{"terms": [GlossaryTerm,...]}`,
-//! keyed on the normalized (trimmed) `jp_term`. `render_context_blurb` builds the
-//! terminology-control list injected into the Translator prompt.
+//! keyed on the compound (normalized `jp_term`, normalized `category`) so one
+//! source name used by different personas/identities keeps separate entries.
+//! `render_context_blurb` builds the terminology-control list injected into the
+//! Translator prompt.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,41 +30,126 @@ pub enum GlossaryUpsertOutcome {
     Updated,
     /// The matching existing term is controlled/protected, so an automatic
     /// Orchestrator write was skipped. `conflict` means the attempted rendering
-    /// differed from, or would violate, the saved terminology policy.
+    /// differed from, or would violate, the saved terminology policy. Register
+    /// conflicts (TEIL 2: same compound key with a different established
+    /// target, or a new source stealing an established German name) also
+    /// surface here with `conflict: true`; the attempt is logged to the
+    /// `glossary-conflicts.json` sidecar, see [`conflicts`].
     Protected {
         existing: GlossaryTerm,
         conflict: bool,
     },
 }
 
-/// Insert or merge a term (matched on normalized `jp_term`) and re-render; on a
-/// match, non-empty incoming fields overwrite, missing fields are preserved.
+/// Why an automatic glossary write was refused by the conflict guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GlossaryConflictKind {
+    /// Same (source, persona/category) already has a different German target.
+    TargetOverwrite,
+    /// A different entry already owns the attempted German name.
+    TargetCollision,
+}
+
+/// One refused automatic write, appended to the `glossary-conflicts.json`
+/// sidecar next to GLOSSARY.md (best-effort: a failed append never fails the
+/// upsert itself).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GlossaryConflict {
+    pub at_unix: u64,
+    pub kind: GlossaryConflictKind,
+    pub jp_term: String,
+    pub category: Option<String>,
+    pub established: String,
+    pub attempted: String,
+}
+
+/// Sidecar path holding refused automatic writes, next to GLOSSARY.md.
+pub fn conflicts_path(ws: &Workspace) -> std::path::PathBuf {
+    ws.root.join("glossary-conflicts.json")
+}
+
+/// Read the logged glossary conflicts (empty when none were recorded).
+pub fn conflicts(ws: &Workspace) -> Vec<GlossaryConflict> {
+    let path = conflicts_path(ws);
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn log_conflict(ws: &Workspace, record: &GlossaryConflict) {
+    let mut logged = conflicts(ws);
+    logged.push(record.clone());
+    if let Ok(body) = serde_json::to_string_pretty(&logged) {
+        let _ = data_block::atomic_write(&conflicts_path(ws), &body);
+    }
+}
+
+/// Compound identity of a term: normalized source plus normalized persona or
+/// category. Separate entries for e.g. Klein Moretti / Der Narr / Sherlock
+/// Moriarty / Gehrman Sparrow never overwrite each other's register or German
+/// name, even when they share one source form. Normalization reuses the same
+/// [`normalize`] the file already uses for source matching.
+fn compound_key(t: &GlossaryTerm) -> (String, String) {
+    (
+        normalize(&t.jp_term),
+        normalize(t.category.as_deref().unwrap_or("")),
+    )
+}
+
+/// Insert or merge a term (matched on the compound normalized `jp_term` +
+/// normalized `category` key) and re-render; on a match, non-empty incoming
+/// fields overwrite, missing fields are preserved.
 /// This is the trusted/manual path used by the Lexicon and tests; it may edit or
-/// clear a protected flag.
+/// clear a protected flag, and it forces through the conflict guard.
 pub fn upsert(ws: &Workspace, t: GlossaryTerm) -> std::io::Result<()> {
-    upsert_inner(ws, t, false).map(|_| ())
+    upsert_inner(ws, t, false, true).map(|_| ())
 }
 
 /// Orchestrator-safe upsert: protected existing terms are terminology locks and
-/// are never overwritten by automatic metadata turns.
+/// are never overwritten by automatic metadata turns. Also runs the conflict
+/// guard in non-force mode: an established German target is kept and the
+/// attempt is logged instead of overwritten. Use [`upsert_with_options`] with
+/// `force = true` only for an explicit human/coherence override.
 pub fn upsert_from_orchestrator(
     ws: &Workspace,
     t: GlossaryTerm,
 ) -> std::io::Result<GlossaryUpsertOutcome> {
-    upsert_inner(ws, t, true)
+    upsert_with_options(ws, t, false)
+}
+
+/// [`upsert_from_orchestrator`] with an explicit conflict-guard bypass. All
+/// automatic callers default to `force = false`; pass `true` only for an
+/// explicit human/coherence decision that intentionally renames an
+/// established target.
+pub fn upsert_with_options(
+    ws: &Workspace,
+    t: GlossaryTerm,
+    force: bool,
+) -> std::io::Result<GlossaryUpsertOutcome> {
+    upsert_inner(ws, t, true, force)
 }
 
 fn upsert_inner(
     ws: &Workspace,
     mut t: GlossaryTerm,
     respect_protection: bool,
+    force: bool,
 ) -> std::io::Result<GlossaryUpsertOutcome> {
     normalize_term_controls(&mut t);
-    let key = normalize(&t.jp_term);
+    let key = compound_key(&t);
     let mut terms = load(ws);
     let outcome;
 
-    if let Some(existing) = terms.iter_mut().find(|e| normalize(&e.jp_term) == key) {
+    if let Some(existing) = terms.iter_mut().find(|e| compound_key(e) == key) {
         if respect_protection && blocks_automatic_update(existing) {
             let conflict = controlled_conflict(existing, &t);
             return Ok(GlossaryUpsertOutcome::Protected {
@@ -70,8 +157,71 @@ fn upsert_inner(
                 conflict,
             });
         }
+        let established_target = existing.translated_term.trim().to_string();
+        let attempted_target = t.translated_term.trim().to_string();
+        if !force
+            && !established_target.is_empty()
+            && !attempted_target.is_empty()
+            && normalize(&attempted_target) != normalize(&established_target)
+        {
+            log_conflict(
+                ws,
+                &GlossaryConflict {
+                    at_unix: now_unix(),
+                    kind: GlossaryConflictKind::TargetOverwrite,
+                    jp_term: existing.jp_term.clone(),
+                    category: existing.category.clone(),
+                    established: established_target.clone(),
+                    attempted: attempted_target.clone(),
+                },
+            );
+            return Ok(GlossaryUpsertOutcome::Protected {
+                existing: existing.clone(),
+                conflict: true,
+            });
+        }
         merge_into(existing, t);
         outcome = GlossaryUpsertOutcome::Updated;
+    } else if !force && !t.translated_term.trim().is_empty() {
+        // No compound-key match: an automatic write (often without
+        // `category`) must not slip past a source-wide protection lock by
+        // inserting a parallel entry next to the locked term.
+        if respect_protection
+            && let Some(existing) = terms.iter().find(|e| {
+                normalize(&e.jp_term) == key.0 && blocks_automatic_update(e)
+            })
+        {
+            let conflict = controlled_conflict(existing, &t);
+            return Ok(GlossaryUpsertOutcome::Protected {
+                existing: existing.clone(),
+                conflict,
+            });
+        }
+        let attempted_key = normalize(&t.translated_term);
+        let colliding = terms.iter().find(|e| {
+            compound_key(e) != key
+                && !e.translated_term.trim().is_empty()
+                && normalize(&e.translated_term) == attempted_key
+        });
+        if let Some(colliding) = colliding {
+            log_conflict(
+                ws,
+                &GlossaryConflict {
+                    at_unix: now_unix(),
+                    kind: GlossaryConflictKind::TargetCollision,
+                    jp_term: t.jp_term.clone(),
+                    category: t.category.clone(),
+                    established: colliding.translated_term.clone(),
+                    attempted: t.translated_term.clone(),
+                },
+            );
+            return Ok(GlossaryUpsertOutcome::Protected {
+                existing: colliding.clone(),
+                conflict: true,
+            });
+        }
+        terms.push(t);
+        outcome = GlossaryUpsertOutcome::Inserted;
     } else {
         terms.push(t);
         outcome = GlossaryUpsertOutcome::Inserted;
@@ -101,18 +251,25 @@ fn save_all(ws: &Workspace, mut terms: Vec<GlossaryTerm>) -> std::io::Result<()>
 /// human editing the form is authoritative, including about what should no
 /// longer be there — clearing a gloss or emptying the forbidden list has to
 /// mean it.
+/// Replace the stored term with this one outright (compound key: normalized
+/// `jp_term` + normalized `category`), inserting when absent. Human edits pass
+/// the loaded entry back, so the compound match resolves the right persona
+/// entry even when two identities share one source name.
 pub fn replace(ws: &Workspace, mut t: GlossaryTerm) -> std::io::Result<()> {
     normalize_term_controls(&mut t);
-    let key = normalize(&t.jp_term);
+    let key = compound_key(&t);
     let mut terms = load(ws);
-    match terms.iter().position(|e| normalize(&e.jp_term) == key) {
+    match terms.iter().position(|e| compound_key(e) == key) {
         Some(i) => terms[i] = t,
         None => terms.push(t),
     }
     save_all(ws, terms)
 }
 
-/// Remove the term whose normalized `jp_term` matches. No-op if absent.
+/// Remove the term(s) whose normalized `jp_term` matches. No-op if absent.
+/// Source-level on purpose: the callers pass a bare source string, so deleting
+/// one name clears every persona entry sharing it; re-add the surviving
+/// identities afterwards when that is not what was meant.
 pub fn remove(ws: &Workspace, jp_term: &str) -> std::io::Result<()> {
     let key = normalize(jp_term);
     let mut terms = load(ws);
@@ -875,5 +1032,140 @@ honya:data -->
     #[test]
     fn german_blurb_empty_stays_empty() {
         assert!(render_context_blurb_for_language(&[], TargetLanguage::German).is_empty());
+    }
+
+    fn person_term(jp: &str, translated: &str, persona: &str) -> GlossaryTerm {
+        GlossaryTerm {
+            jp_term: jp.into(),
+            translated_term: translated.into(),
+            category: Some(persona.into()),
+            ..GlossaryTerm::default()
+        }
+    }
+
+    /// TEIL 2: one source name shared by two identities keeps two entries and
+    /// neither register/description overwrites the other — on both the manual
+    /// (force) and the automatic path.
+    #[test]
+    fn compound_key_separates_personas_sharing_one_source() {
+        let (base, ws) = temp_ws("compound_persona");
+        upsert(&ws, person_term("愚者", "Der Narr", "Klein Moretti")).unwrap();
+        upsert(&ws, person_term("愚者", "Der Tor", "Gehrman Sparrow")).unwrap();
+
+        let terms = load(&ws);
+        assert_eq!(terms.len(), 2, "same source, different persona: {terms:?}");
+        let klein = terms
+            .iter()
+            .find(|t| t.category.as_deref() == Some("Klein Moretti"))
+            .expect("klein entry survives");
+        assert_eq!(klein.translated_term, "Der Narr");
+        let gehrman = terms
+            .iter()
+            .find(|t| t.category.as_deref() == Some("Gehrman Sparrow"))
+            .expect("gehrman entry survives");
+        assert_eq!(gehrman.translated_term, "Der Tor");
+
+        // Automatic path must not merge them either.
+        let outcome = upsert_from_orchestrator(
+            &ws,
+            person_term("愚者", "Der Narr (Anwärter)", "Klein Moretti"),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                GlossaryUpsertOutcome::Protected { conflict: true, .. }
+            ),
+            "renaming an established persona target needs force: {outcome:?}"
+        );
+        let terms = load(&ws);
+        assert_eq!(terms.len(), 2, "conflict keeps both entries: {terms:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// TEIL 2: overwriting an established German target without force is
+    /// refused, the entry is kept, and the attempt lands in the sidecar.
+    #[test]
+    fn conflict_guard_keeps_established_target_and_logs() {
+        let (base, ws) = temp_ws("conflict_overwrite");
+        upsert(&ws, person_term("愚者", "Der Narr", "Klein Moretti")).unwrap();
+
+        let outcome = upsert_from_orchestrator(
+            &ws,
+            person_term("愚者", "Der Seher", "Klein Moretti"),
+        )
+        .unwrap();
+        let existing = match outcome {
+            GlossaryUpsertOutcome::Protected {
+                existing,
+                conflict: true,
+            } => existing,
+            other => panic!("expected blocked conflict, got {other:?}"),
+        };
+        assert_eq!(existing.translated_term, "Der Narr");
+
+        let terms = load(&ws);
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].translated_term, "Der Narr", "established wins");
+
+        let logged = conflicts(&ws);
+        assert_eq!(logged.len(), 1, "one conflict logged: {logged:?}");
+        assert_eq!(logged[0].kind, GlossaryConflictKind::TargetOverwrite);
+        assert_eq!(logged[0].established, "Der Narr");
+        assert_eq!(logged[0].attempted, "Der Seher");
+        assert!(conflicts_path(&ws).exists(), "sidecar file written");
+
+        // Explicit force renames (human/coherence override path).
+        let forced = upsert_with_options(
+            &ws,
+            person_term("愚者", "Der Seher", "Klein Moretti"),
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(forced, GlossaryUpsertOutcome::Updated),
+            "force overwrites: {forced:?}"
+        );
+        assert_eq!(load(&ws)[0].translated_term, "Der Seher");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// TEIL 2: a new source name may not steal the German name of a different
+    /// figure/faction; the insert is blocked and logged.
+    #[test]
+    fn conflict_guard_blocks_new_source_stealing_german_name() {
+        let (base, ws) = temp_ws("conflict_collision");
+        upsert(&ws, person_term("シャーロック", "Sherlock Moriarty", "Moriarty")).unwrap();
+
+        let outcome = upsert_from_orchestrator(
+            &ws,
+            person_term("探偵", "Sherlock Moriarty", "Detective"),
+        )
+        .unwrap();
+        match outcome {
+            GlossaryUpsertOutcome::Protected {
+                conflict: true, ..
+            } => {}
+            other => panic!("expected TargetCollision, got {other:?}"),
+        }
+
+        let terms = load(&ws);
+        assert_eq!(terms.len(), 1, "thief insert blocked: {terms:?}");
+        assert_eq!(terms[0].jp_term, "シャーロック");
+        assert_eq!(conflicts(&ws).len(), 1);
+        assert_eq!(conflicts(&ws)[0].kind, GlossaryConflictKind::TargetCollision);
+
+        // Same German name on the SAME compound key is an update path, and a
+        // genuinely new name still inserts.
+        let fresh = upsert_from_orchestrator(&ws, person_term("怪盗", "Der Phantomdieb", "Detective")).unwrap();
+        assert!(
+            matches!(fresh, GlossaryUpsertOutcome::Inserted),
+            "unrelated name still inserts: {fresh:?}"
+        );
+        assert_eq!(load(&ws).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
