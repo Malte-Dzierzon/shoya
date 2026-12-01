@@ -27,7 +27,6 @@ pub fn config_dir() -> PathBuf {
     real_config_dir()
 }
 
-#[cfg(not(test))]
 fn real_config_dir() -> PathBuf {
     // Prefer roaming app data on Windows, where HOME is often unset.
     #[cfg(windows)]
@@ -64,8 +63,11 @@ pub fn load() -> AppConfig {
 
 fn load_from_path(path: &std::path::Path) -> AppConfig {
     match std::fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(cfg) => cfg,
+        Ok(bytes) => match serde_json::from_slice::<AppConfig>(&bytes) {
+            Ok(mut cfg) => {
+                backfill_opencode_key_from_sibling_file(&mut cfg, path);
+                cfg
+            }
             Err(_) => {
                 let _ = std::fs::write(path.with_extension("json.bak"), &bytes);
                 AppConfig::default()
@@ -78,17 +80,20 @@ fn load_from_path(path: &std::path::Path) -> AppConfig {
 /// Persist config as pretty JSON, creating the parent directory if needed.
 /// The file may hold the API key, so it is tightened to 0600 on Unix.
 pub fn save(cfg: &AppConfig) -> std::io::Result<()> {
-    let path = config_path();
+    save_to(cfg, &config_path())
+}
+
+fn save_to(cfg: &AppConfig, path: &std::path::Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&path, json)?;
+    std::fs::write(path, json)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }
@@ -144,15 +149,117 @@ pub fn tokenrouter_key_from_env() -> Option<String> {
 }
 
 /// OpenCodeGo key: the environment (HONYA_OPENCODE_API_KEY, then
-/// OPENCODE_API_KEY) wins over the saved config key.
+/// OPENCODE_API_KEY) wins, then the key saved in `config.json`, then the
+/// `opencode.key` fallback file. Empty/whitespace values count as absent at
+/// every step, so persisting an emptied provider field never shadows a
+/// fallback with a blank.
 pub fn resolve_opencode_key(cfg: &AppConfig) -> Option<String> {
-    opencode_key_from_env().or_else(|| {
-        cfg.opencode_api_key
-            .as_deref()
+    resolve_opencode_key_from(
+        opencode_key_from_env(),
+        cfg.opencode_api_key.clone(),
+        read_opencode_key_file(),
+    )
+}
+
+fn resolve_opencode_key_from(
+    env: Option<String>,
+    saved: Option<String>,
+    file: Option<String>,
+) -> Option<String> {
+    for cand in [env, saved, file] {
+        if let Some(key) = cand
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// Sibling fallback file `<config dir>/opencode.key`: one line holding the raw
+/// key. It survives a `config.json` that is ever re-created or migrated from a
+/// schema that did not know the field, and honya never writes it — create it
+/// once (e.g. `install -m 600 <(printf 'sk-...') ~/.config/honya/opencode.key`)
+/// outside the git repo.
+pub fn opencode_key_file() -> PathBuf {
+    config_dir().join("opencode.key")
+}
+
+/// The fallback file next to the *real* user config, even under `cfg(test)`
+/// (where [`config_dir`] points at a sandbox). Only `#[ignore]`d live tests
+/// may reach past the sandbox through this.
+#[cfg(test)]
+fn real_opencode_key_file() -> PathBuf {
+    real_config_dir().join("opencode.key")
+}
+
+fn read_key_file(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().and_then(|raw| {
+        raw.lines()
+            .next()
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     })
+}
+
+/// The key held by the `opencode.key` fallback file, if any.
+pub fn read_opencode_key_file() -> Option<String> {
+    read_key_file(&opencode_key_file())
+}
+
+/// Fill a key-less loaded config from the `opencode.key` file sitting next to
+/// the file it was loaded from, so the next save cements the key into
+/// `config.json` instead of cementing its absence (config migrations must
+/// never wipe a stored key).
+fn backfill_opencode_key_from_sibling_file(cfg: &mut AppConfig, path: &std::path::Path) {
+    let missing = cfg
+        .opencode_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_none();
+    if !missing {
+        return;
+    }
+    if let Some(dir) = path.parent()
+        && let Some(key) = read_key_file(&dir.join("opencode.key"))
+    {
+        cfg.opencode_api_key = Some(key);
+    }
+}
+
+/// Read the first non-empty env var without the `cfg(test)` sandbox gate: the
+/// regular suite must stay offline, but `#[ignore]`d live tests opt in.
+#[cfg(test)]
+fn first_env_live(vars: &[&str]) -> Option<String> {
+    vars.iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
+/// Key lookup for `#[ignore]`d live tests (`cargo test -- --ignored`): the
+/// real environment, then the real `~/.config/honya/config.json`, then the
+/// real `~/.config/honya/opencode.key`. The returned key is real and must
+/// never be written into a tracked file.
+#[cfg(test)]
+pub fn live_opencode_key() -> Option<String> {
+    if let Some(key) = first_env_live(&["HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY"]) {
+        return Some(key);
+    }
+    if let Ok(bytes) = std::fs::read(real_config_dir().join("config.json"))
+        && let Ok(cfg) = serde_json::from_slice::<AppConfig>(&bytes)
+        && let Some(key) = cfg
+            .opencode_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    {
+        return Some(key.to_string());
+    }
+    read_key_file(&real_opencode_key_file())
 }
 
 pub fn opencode_key_from_env() -> Option<String> {
@@ -259,7 +366,10 @@ pub fn env_truthy(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{any_provider_key, api_key_from_env, env_truthy, first_env, resolve_opencode_key};
+    use super::{
+        any_provider_key, api_key_from_env, env_truthy, first_env, read_key_file,
+        resolve_opencode_key, resolve_opencode_key_from,
+    };
     use crate::model::AppConfig;
 
     #[test]
@@ -308,8 +418,49 @@ mod tests {
         assert!(!any_provider_key(&cfg));
     }
 
+    /// Fallback order (env, then `config.json`, then `opencode.key`): a blank
+    /// at any step falls through instead of shadowing a later source.
+    #[test]
+    fn opencode_key_resolution_order_is_env_then_saved_then_file() {
+        let order = resolve_opencode_key_from;
+        assert_eq!(
+            order(Some("env".into()), Some("saved".into()), Some("file".into())).as_deref(),
+            Some("env")
+        );
+        assert_eq!(
+            order(None, Some("saved".into()), Some("file".into())).as_deref(),
+            Some("saved")
+        );
+        assert_eq!(
+            order(None, None, Some("  file-key  ".into())).as_deref(),
+            Some("file-key")
+        );
+        // Blanks fall through at every step.
+        assert_eq!(
+            order(Some("   ".into()), Some("".into()), Some("file".into())).as_deref(),
+            Some("file")
+        );
+        assert_eq!(order(None, None, None), None);
+        assert_eq!(order(Some(" ".into()), Some("\t".into()), Some("\n".into())), None);
+    }
+
+    /// The fallback file holds one line; blanks and missing files are absent.
+    #[test]
+    fn opencode_key_file_read_takes_first_line_and_rejects_blanks() {
+        let dir = std::env::temp_dir().join(format!("honya-keyfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode.key");
+        assert_eq!(read_key_file(&path), None);
+        std::fs::write(&path, "  zen-file-key  \nsecond-line-ignored\n").unwrap();
+        assert_eq!(read_key_file(&path).as_deref(), Some("zen-file-key"));
+        std::fs::write(&path, "   \n").unwrap();
+        assert_eq!(read_key_file(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     mod load_tests {
-        use super::super::{config_path, load_from_path};
+        use super::super::{config_path, load_from_path, save_to};
         use crate::model::{AgentModel, AppConfig, TargetLanguage};
         use std::path::PathBuf;
 
@@ -414,6 +565,68 @@ mod tests {
             assert!(cfg.onboarded);
             assert!(!bak_of(&path).exists(), "a valid file leaves no backup");
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+
+        /// A saved OpenCodeGo key survives a save/load round-trip with 0600
+        /// permissions; a sibling `opencode.key` backfills a key-less file
+        /// (migration safety) but never overrides a saved key.
+        #[test]
+        fn opencode_key_persists_and_backfills_from_sibling_file() {
+            let path = scratch("opencode-persist");
+            let dir = path.parent().unwrap();
+
+            // 1. Saved key round-trips through save_to/load_from_path.
+            let want = AppConfig {
+                opencode_api_key: Some("sk-opencode-saved".into()),
+                ..AppConfig::default()
+            };
+            save_to(&want, &path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "config.json must stay 0600, got {mode:o}");
+            }
+            let loaded = load_from_path(&path);
+            assert_eq!(
+                loaded.opencode_api_key.as_deref(),
+                Some("sk-opencode-saved")
+            );
+
+            // 2. A key-less file backfills from the sibling opencode.key.
+            let bare = scratch("opencode-backfill");
+            let bare_dir = bare.parent().unwrap();
+            std::fs::write(
+                &bare,
+                serde_json::to_string_pretty(&AppConfig::default()).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(bare_dir.join("opencode.key"), "sk-opencode-file\n").unwrap();
+            let backfilled = load_from_path(&bare);
+            assert_eq!(
+                backfilled.opencode_api_key.as_deref(),
+                Some("sk-opencode-file"),
+                "a key-less config must pick up the sibling fallback file"
+            );
+
+            // 3. A saved key wins over the sibling file (file is a fallback).
+            let both = scratch("opencode-both");
+            let both_dir = both.parent().unwrap();
+            let want = AppConfig {
+                opencode_api_key: Some("sk-opencode-saved".into()),
+                ..AppConfig::default()
+            };
+            std::fs::write(&both, serde_json::to_string_pretty(&want).unwrap()).unwrap();
+            std::fs::write(both_dir.join("opencode.key"), "sk-opencode-file\n").unwrap();
+            let loaded = load_from_path(&both);
+            assert_eq!(
+                loaded.opencode_api_key.as_deref(),
+                Some("sk-opencode-saved")
+            );
+
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_dir_all(bare_dir);
+            let _ = std::fs::remove_dir_all(both_dir);
         }
     }
 }

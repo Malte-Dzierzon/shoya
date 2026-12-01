@@ -1144,6 +1144,32 @@ mod tests {
         assert_eq!(via_serde, Provider::OpenCodeGo);
     }
 
+    /// Live smoke test: resolves the real OpenCodeGo key without any
+    /// environment variable (real `~/.config/honya/config.json`, then the real
+    /// `~/.config/honya/opencode.key`) and lists models through the Zen Go
+    /// gateway. Opt-in via `cargo test -- --ignored`. The key is only ever
+    /// read — never written into a tracked file.
+    #[tokio::test]
+    #[ignore = "needs a real OpenCodeGo key in ~/.config/honya/config.json or opencode.key"]
+    async fn live_opencodego_lists_models_without_env_var() {
+        let Some(key) = crate::config::live_opencode_key() else {
+            eprintln!("skipping: no OpenCodeGo key in env, config.json or opencode.key");
+            return;
+        };
+        let resp = reqwest::Client::new()
+            .get(format!("{OPENCODEGO_BASE_URL}/models"))
+            .bearer_auth(key)
+            .header(OPENCODE_SESSION_HEADER, super::opencode_session_id("live-smoke"))
+            .send()
+            .await
+            .expect("zen go /models reachable");
+        assert!(
+            resp.status().is_success(),
+            "zen go /models rejected the stored key: {}",
+            resp.status()
+        );
+    }
+
     fn valid_session_id(id: &str) -> bool {
         id.len() == 36
             && id.starts_with("ses_")

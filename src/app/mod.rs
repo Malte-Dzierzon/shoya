@@ -8439,6 +8439,75 @@ mod live_settings_tests {
         );
     }
 
+    /// An untouched provider key must survive a Settings save (in memory and
+    /// in `config.json`); only explicitly emptying the provider field clears
+    /// it. A `None` payload from any other save path leaves the stored key
+    /// alone.
+    #[test]
+    fn untouched_opencodego_key_survives_a_settings_save() {
+        let _home = PinnedHome::pin();
+        let mut app = app();
+        app.cfg.opencode_api_key = Some("sk-opencode-seeded".into());
+
+        // Untouched form round-trips the seeded key into config.json.
+        let st = form(&app);
+        assert_eq!(st.opencodego_key, "sk-opencode-seeded");
+        app.apply(st.save_action());
+        assert_eq!(
+            app.cfg.opencode_api_key.as_deref(),
+            Some("sk-opencode-seeded")
+        );
+        assert_eq!(
+            crate::config::load().opencode_api_key.as_deref(),
+            Some("sk-opencode-seeded"),
+            "the saved key must reach config.json"
+        );
+
+        // A save that carries no key payload (any non-provider path) keeps it.
+        app.save_settings(
+            app.cfg.models.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            app.cfg.theme,
+            app.cfg.update_mode,
+            app.cfg.release_channel,
+            app.cfg.service_tier,
+            app.cfg.preferred_language,
+            app.cfg.max_attempts,
+            app.cfg.retry_attempts,
+            app.cfg.retry_cooldown_secs,
+            app.cfg.continuity_sentences,
+            app.cfg.loop_stall_secs,
+            app.cfg.max_chapter_retranslates,
+            app.cfg.parallel_lookahead,
+            app.cfg.parallel_workers,
+            app.cfg.worker_stagger_ms,
+            app.cfg.review_mode,
+            app.cfg.orchestrator_mode,
+            app.cfg.chunk_target_tokens,
+            app.cfg.chunk_hard_cap_tokens,
+            app.cfg.prepass_extract,
+            app.cfg.coherence_check,
+            app.cfg.system_one.clone(),
+            None,
+        );
+        assert_eq!(
+            app.cfg.opencode_api_key.as_deref(),
+            Some("sk-opencode-seeded")
+        );
+
+        // Explicitly emptying the provider field is the only save that clears.
+        let mut st = form(&app);
+        st.opencodego_key.clear();
+        app.apply(st.save_action());
+        assert!(app.cfg.opencode_api_key.is_none());
+        assert!(crate::config::load().opencode_api_key.is_none());
+    }
+
     #[test]
     fn repair_model_round_trips_edits_and_clears_to_none_in_config_json() {
         let _home = PinnedHome::pin();
