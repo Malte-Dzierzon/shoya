@@ -5,3 +5,5 @@
 - [x] 3. Teil 2: Glossar-Konfliktwächter + Persona-Register + audit p_idx (L2)
 - [x] 4. Teil 3+4: Pipeline-Hook, Span-Repair, AIMD, Bilingual (L3 done — Reconcile offen)
 - [x] 5. Reconcile: 1 Suite-Failure prüfen, Settings-Toggle runtime-verdrahten, Full-Gates, Commit
+
+- [x] 8. LLM-400/410-Fix: minimal-payload-fallback, keine reasoning-felder bei Effort::Off, volle meldungen, 410-hinweis (52f1c25)
