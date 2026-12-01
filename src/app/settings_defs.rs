@@ -54,6 +54,7 @@ pub enum SField {
     ChunkHardCapTokens,
     PrepassExtract,
     CoherenceCheck,
+    BilingualEpub,
     SystemOneEnabled,
     GateMode,
     GateProvider,
@@ -450,6 +451,13 @@ pub const ORDER: &[Def] = &[
         Group::Pipeline,
         Kind::Toggle,
         "Re-read each finished chapter end to end and flag drift.",
+    ),
+    def(
+        SField::BilingualEpub,
+        "Bilingual EPUB",
+        Group::Pipeline,
+        Kind::Toggle,
+        "Mirror every translated paragraph with its source paragraph in EPUB exports.",
     ),
     // --- System One: one master switch, one transport, a toggle per judgement.
     def(

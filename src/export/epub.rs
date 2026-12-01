@@ -77,14 +77,27 @@ fn is_asset_name(name: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-/// Write the EPUB and report which path ran plus chapter/asset counts.
-pub fn write_with_telemetry(book: &ExportBook, out_path: &Path) -> io::Result<EpubTelemetry> {
+/// EPUB export switches. All fields default off (plain faithful export).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EpubOptions {
+    /// Path A only: mirror every translated `<p>` with its source paragraph
+    /// (`<p class="honya-src">`) for parallel reading. Cover, fonts and
+    /// illustrations are unaffected — they already ride the clone path.
+    pub bilingual: bool,
+}
+
+/// Write the EPUB with explicit options and report path telemetry.
+pub fn write_with_options(
+    book: &ExportBook,
+    out_path: &Path,
+    options: EpubOptions,
+) -> io::Result<EpubTelemetry> {
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if let Some(original) = original_epub_for(book)
         && original.is_file()
-        && let Ok(telemetry) = write_path_a(book, &original, out_path)
+        && let Ok(telemetry) = write_path_a(book, &original, out_path, options.bilingual)
     {
         return Ok(telemetry);
     }
@@ -104,7 +117,83 @@ fn original_epub_for(book: &ExportBook) -> Option<PathBuf> {
 // Path A: faithful original copy with patched chapters.
 // ---------------------------------------------------------------------------
 
-fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Result<EpubTelemetry> {
+/// Bilingual Path A: mirror every translated `<p>` with its source paragraph
+/// from the pristine entry (`<p class="honya-src">`). Pairing is by document
+/// order; translated extras without a source partner get no mirror. The
+/// source markup splices verbatim — never re-localized — so both sides keep
+/// their own typography (German „…" included).
+fn inject_bilingual_src(patched: &str, original: &str) -> String {
+    let srcs: Vec<&str> = para_ranges(original)
+        .iter()
+        .map(|&(s, e, _)| &original[s..e])
+        .collect();
+    if srcs.is_empty() {
+        return patched.to_string();
+    }
+    let targets = para_ranges(patched);
+    let mut out = String::with_capacity(patched.len() + original.len() / 2);
+    let mut cursor = 0usize;
+    for (k, &(_, _, close_end)) in targets.iter().enumerate() {
+        let Some(src) = srcs.get(k) else {
+            break;
+        };
+        out.push_str(&patched[cursor..close_end]);
+        out.push_str(
+            "<p class=\"honya-src\" style=\"opacity:0.65;font-size:0.88em;margin-top:0.2em;\">",
+        );
+        out.push_str(src);
+        out.push_str("</p>");
+        cursor = close_end;
+    }
+    out.push_str(&patched[cursor..]);
+    out
+}
+
+/// Byte ranges `(inner_start, inner_end, close_tag_end)` of `<p>…</p>`
+/// elements in document order (lowercase tags, matching the EPUB output).
+fn para_ranges(xhtml: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = xhtml.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && para_open_at(xhtml, i)
+            && let Some(gt) = xhtml[i..].find('>')
+        {
+            let inner_s = i + gt + 1;
+            if let Some(rel_close) = xhtml[inner_s..].find("</p>") {
+                let inner_e = inner_s + rel_close;
+                out.push((inner_s, inner_e, inner_e + "</p>".len()));
+                i = inner_e + "</p>".len();
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `<p` at `pos` with a tag-name boundary (excludes `<pre>`, `<path>` …).
+fn para_open_at(xhtml: &str, pos: usize) -> bool {
+    let Some(rest) = xhtml.get(pos + 1..) else {
+        return false;
+    };
+    let Some(after) = rest.strip_prefix('p') else {
+        return false;
+    };
+    match after.chars().next() {
+        Some('>') | Some('/') => true,
+        Some(c) => c.is_whitespace(),
+        None => false,
+    }
+}
+
+fn write_path_a(
+    book: &ExportBook,
+    original: &Path,
+    out_path: &Path,
+    bilingual: bool,
+) -> io::Result<EpubTelemetry> {
     let bytes = std::fs::read(original)?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -184,6 +273,11 @@ fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Resu
             && let Ok(text) = std::str::from_utf8(&entry.2) {
                 let next = patch::patch_xhtml(text, blocks, &book.language);
                 let next = patch::set_xhtml_title(&next, title, &book.language);
+                let next = if bilingual {
+                    inject_bilingual_src(&next, text)
+                } else {
+                    next
+                };
                 patched.insert(href.clone(), next.into_bytes());
             }
     }
@@ -567,7 +661,7 @@ mod tests {
         let orig = original_epub_for(&book).expect("path computes");
         assert!(!orig.is_file());
         let out = dir.join("Vol_01").join("out.epub");
-        write_with_telemetry(&book, &out).unwrap();
+        write_with_options(&book, &out, EpubOptions::default()).unwrap();
         assert!(out.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -669,7 +763,7 @@ mod tests {
             warnings: vec![],
         };
         let out = dir.join("Vol_01").join("out.epub");
-        write_with_telemetry(&book, &out).unwrap();
+        write_with_options(&book, &out, EpubOptions::default()).unwrap();
         for name in ["OEBPS/Text/a1.xhtml", "OEBPS/Text/a2.xhtml"] {
             let xhtml = read_zip(&out, name);
             // Translated title lands in <title> with German typography.
@@ -686,6 +780,102 @@ mod tests {
         let nav_out = read_zip(&out, "OEBPS/Text/nav.xhtml");
         assert!(nav_out.contains("href=\"Text/a1.xhtml#sec1\""), "{nav_out}");
         assert!(nav_out.contains("Start „Tor“ — eins"), "{nav_out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bilingual_book(dir: &std::path::Path, markdown: &str) -> ExportBook {
+        ExportBook {
+            project_title: "T".to_string(),
+            project_id: "t".to_string(),
+            volume_number: 1,
+            volume_label: None,
+            translated_synopsis: String::new(),
+            language: "de".to_string(),
+            chapters: vec![ExportChapter {
+                number: 1,
+                title: "Kapitel".to_string(),
+                markdown: markdown.to_string(),
+                spine_hrefs: vec!["OEBPS/Text/a1.xhtml".to_string()],
+            }],
+            images_dir: dir.join("images"),
+            images: vec![],
+            warnings: vec![],
+        }
+    }
+
+    fn bilingual_original(vol: &std::path::Path) {
+        let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language>ja</dc:language></metadata><manifest><item id="a1" href="Text/a1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a1"/></spine></package>"#;
+        let chap = "<html><head><title>alt</title></head><body>\
+            <p>彼女は「こんにちは」と言った。</p><p>風が吹いた。</p></body></html>";
+        write_zip(
+            &vol.join("original.epub"),
+            &[
+                ("mimetype", b"application/epub+zip"),
+                (
+                    "META-INF/container.xml",
+                    b"<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>",
+                ),
+                ("OEBPS/content.opf", opf.as_bytes()),
+                ("OEBPS/Text/a1.xhtml", chap.as_bytes()),
+            ],
+        );
+    }
+
+    #[test]
+    fn bilingual_path_a_mirrors_source_after_each_paragraph() {
+        let dir = std::env::temp_dir().join(format!(
+            "honya_epub_bi_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vol = dir.join("Vol_01");
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        bilingual_original(&vol);
+        // „…" in the translation must survive the injection untouched.
+        let book = bilingual_book(
+            &dir,
+            "Sie sagte „Hallo…“.\n\nDer Wind wehte.",
+        );
+        let out = vol.join("out.epub");
+        write_with_options(&book, &out, EpubOptions { bilingual: true }).unwrap();
+        let xhtml = read_zip(&out, "OEBPS/Text/a1.xhtml");
+        assert!(xhtml.contains("Sie sagte „Hallo…“."), "{xhtml}");
+        assert!(xhtml.contains("<p class=\"honya-src\""), "{xhtml}");
+        assert!(xhtml.contains("彼女は「こんにちは」と言った。"), "{xhtml}");
+        assert!(xhtml.contains("風が吹いた。"), "{xhtml}");
+        // One mirror per translated paragraph, in source order.
+        assert_eq!(xhtml.matches("honya-src").count(), 2);
+        let first_de = xhtml.find("Sie sagte").unwrap();
+        let first_src = xhtml.find("彼女は").unwrap();
+        let second_de = xhtml.find("Der Wind").unwrap();
+        assert!(first_de < first_src && first_src < second_de);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bilingual_off_by_default_leaves_chapters_untouched() {
+        assert!(!EpubOptions::default().bilingual);
+        let dir = std::env::temp_dir().join(format!(
+            "honya_epub_bi_off_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vol = dir.join("Vol_01");
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        bilingual_original(&vol);
+        let book = bilingual_book(&dir, "Sie sagte „Hallo…“.\n\nDer Wind wehte.");
+        // Default path (plain `EpubOptions::default()`) injects nothing.
+        let out = vol.join("out.epub");
+        write_with_options(&book, &out, EpubOptions::default()).unwrap();
+        let xhtml = read_zip(&out, "OEBPS/Text/a1.xhtml");
+        assert!(!xhtml.contains("honya-src"), "{xhtml}");
+        assert!(xhtml.contains("Sie sagte „Hallo…“."), "{xhtml}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
