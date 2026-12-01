@@ -699,28 +699,6 @@ pub trait LlmClient: Send + Sync {
     }
 }
 
-/// True when the request must pin the provider to no thinking on the wire:
-/// `reasoning` absent (the `Effort::None` shape, which omits the param so a
-/// gateway default could still think) or already explicitly `"none"`.
-fn zero_thinking(req: &ChatRequest) -> bool {
-    match &req.reasoning {
-        None => true,
-        Some(v) => v.get("effort").and_then(|e| e.as_str()) == Some("none"),
-    }
-}
-
-/// A 400 only implicates the extra zero-thinking fields when the endpoint says
-/// so (unknown field / unsupported parameter); any other 400 is a real request
-/// fault and must surface, not trigger a stripped retry.
-fn looks_like_unknown_field(message: &str) -> bool {
-    let m = message.to_lowercase();
-    m.contains("unknown")
-        || m.contains("unsupported")
-        || m.contains("unrecognized")
-        || m.contains("unrecognised")
-        || m.contains("unexpected")
-}
-
 /// Translator output budget: `source_tokens * 3` clamped to `[2048, 8192]`.
 /// An explicit override only wins when it asks for *more* — a smaller cap
 /// must never starve a long chunk mid-chapter.
@@ -729,44 +707,87 @@ pub fn translator_max_tokens(source_tokens: usize, explicit: Option<u32>) -> u32
     explicit.map(|cap| cap.max(scaled)).unwrap_or(scaled)
 }
 
-/// Wire payload for a chat request: the struct serialization plus, when the
-/// request carries no reasoning effort, explicit zero-thinking fields
-/// (`reasoning_effort`, `reasoning`, `enable_thinking`). Both the stream and
-/// the non-stream path build through here. With `strip`, exactly the added
-/// fields are removed again — the single retry after an HTTP 400.
-fn wire_payload(
-    req: &ChatRequest,
-    tier: Option<ServiceTier>,
-    strip: bool,
-) -> serde_json::Value {
+/// Wire payload for a chat request: the struct serialization plus the tier
+/// stamp. Reasoning control is whatever the caller set — `Effort::Off` means
+/// the `reasoning` param is simply absent, never a `"none"` placeholder, since
+/// gateways like OpenCode Go reject unknown values.
+fn wire_payload(req: &ChatRequest, tier: Option<ServiceTier>) -> serde_json::Value {
     let mut req = req.clone();
     if tier.is_some() && req.service_tier.is_none() {
         req.service_tier = tier;
     }
-    let mut value = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
-    if let Some(obj) = value.as_object_mut() {
-        if strip {
-            if zero_thinking(&req) {
-                obj.remove("reasoning_effort");
-                obj.remove("enable_thinking");
-                if req.reasoning.is_none() {
-                    obj.remove("reasoning");
-                }
-            }
-        } else if zero_thinking(&req) {
-            obj.insert(
-                "reasoning_effort".to_string(),
-                serde_json::Value::from("none"),
-            );
-            obj.entry("reasoning")
-                .or_insert(serde_json::json!({"effort": "none"}));
-            obj.insert(
-                "enable_thinking".to_string(),
-                serde_json::Value::from(false),
-            );
-        }
+    serde_json::to_value(&req).unwrap_or(serde_json::Value::Null)
+}
+
+/// Strict minimal payload for the single retry after an HTTP 400: only
+/// `model`, `messages`, `stream` and `max_tokens` survive. Any extra field —
+/// temperature, reasoning controls, tools, tiers — may be the rejected one, so
+/// all of them go.
+fn minimal_payload(req: &ChatRequest) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(4);
+    map.insert(
+        "model".to_string(),
+        serde_json::Value::from(req.model.clone()),
+    );
+    map.insert(
+        "messages".to_string(),
+        serde_json::to_value(&req.messages).unwrap_or(serde_json::Value::Null),
+    );
+    if let Some(stream) = req.stream {
+        map.insert("stream".to_string(), serde_json::Value::from(stream));
     }
-    value
+    if let Some(max_tokens) = req.max_tokens {
+        map.insert(
+            "max_tokens".to_string(),
+            serde_json::Value::from(max_tokens),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Error text for a failed HTTP status: the endpoint's `"message"` extracted
+/// from OpenAI-/Anthropic-shaped JSON (`{"error":{"message":…}}` or
+/// `{"message":…}`), kept whole up to a generous cap so the Activity Log shows
+/// the reason instead of a truncated JSON fragment. A 410 means the model is
+/// retired on the gateway and tells the user where to switch it.
+const GONE_410_HINT: &str =
+    "Model retired/gone (410) — bitte Modell-ID in Settings -> Agents wechseln";
+
+fn api_message(status: u16, bytes: &[u8]) -> String {
+    let raw = body_text(bytes);
+    let detail = extract_error_message(&raw);
+    if status == 410 {
+        return match detail {
+            Some(d) => format!("{GONE_410_HINT}: {d}"),
+            None => GONE_410_HINT.to_string(),
+        };
+    }
+    const CAP: usize = 2000;
+    let msg = detail.unwrap_or(raw);
+    if msg.len() > CAP {
+        // `floor_char_boundary` is stable; fall back to the raw cut on the
+        // (unreachable) non-boundary remainder.
+        let mut end = CAP;
+        while !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &msg[..end])
+    } else {
+        msg
+    }
+}
+
+/// Pull the human-readable `"message"` out of an error JSON body.
+fn extract_error_message(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let msg = v
+        .get("error")
+        .and_then(|e| e.get("message").or(Some(e)))
+        .or_else(|| v.get("message"))?;
+    match msg {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
 }
 
 /// Optional duration in wire-log shorthand (`1.2s`, `none` when absent).
@@ -811,28 +832,27 @@ impl OpenRouterClient {
             super::debug_log::append(&format!("✕ {} {url} send failed: {source}", ctx.provider));
             LlmError::Transport(source)
         })?;
-        // Not every endpoint accepts the extra zero-thinking fields: on a 400
-        // that names an unknown field / unsupported parameter, retry once
-        // without them, then proceed with that answer. Any other 400 is a
-        // real request fault and surfaces as-is — no blind stripped retry.
-        if resp.status() == StatusCode::BAD_REQUEST && zero_thinking(req) {
+        // A 400 means the endpoint rejected *something* in the payload — but
+        // the body rarely says which field, so instead of guessing, retry once
+        // with the strict minimal payload (model/messages/stream/max_tokens
+        // only), then proceed with that answer.
+        if resp.status() == StatusCode::BAD_REQUEST {
             let body = Self::recv_body(resp, &ctx).await;
             let (status_code, message) = match body {
-                Ok((s, _, bytes)) => (s.as_u16(), body_text(&bytes)),
+                Ok((s, _, bytes)) => (s.as_u16(), api_message(s.as_u16(), &bytes)),
                 Err(fault) => (fault.status.as_u16(), fault.describe()),
             };
-            if !looks_like_unknown_field(&message) {
-                return Err(LlmError::Api {
-                    status: status_code,
-                    message,
-                });
-            }
+            let _ = (status_code,);
             super::debug_log::append(&format!(
-                "↩ {} {url} zero-thinking fields rejected (400), retrying once without them",
+                "↩ {} {url} HTTP 400 ({message}), retrying once with a minimal payload",
+                ctx.provider
+            ));
+            super::debug_log::append(&format!(
+                "↩ {} {url} HTTP 400, retrying once with a minimal payload",
                 ctx.provider
             ));
             resp = self
-                .request_builder_stripped(&self.http, req)
+                .request_builder_minimal(&self.http, req)
                 .send()
                 .await
                 .map_err(|source| {
@@ -850,7 +870,7 @@ impl OpenRouterClient {
             let retry_after = parse_retry_after_headers(&headers);
             let body = Self::recv_body(resp, &ctx).await;
             let message = body
-                .map(|(_, _, bytes)| body_text(&bytes))
+                .map(|(_, _, bytes)| api_message(429, &bytes))
                 .unwrap_or_else(|fault| fault.describe());
             return Err(LlmError::RateLimited {
                 retry_after,
@@ -861,7 +881,7 @@ impl OpenRouterClient {
         if !status.is_success() {
             let body = Self::recv_body(resp, &ctx).await;
             let (status_code, message) = match body {
-                Ok((status, _, bytes)) => (status.as_u16(), body_text(&bytes)),
+                Ok((status, _, bytes)) => (status.as_u16(), api_message(status.as_u16(), &bytes)),
                 Err(fault) => (fault.status.as_u16(), fault.describe()),
             };
             return Err(LlmError::Api {
@@ -967,26 +987,21 @@ impl OpenRouterClient {
                 super::debug_log::append(&format!("✕ {} {url} send failed: {source}", ctx.provider));
                 LlmError::Transport(source)
             })?;
-        // As in [`send_once`](Self::send_once): a 400 against the extra
-        // zero-thinking fields retries once without them, before any delta.
-        if resp.status() == StatusCode::BAD_REQUEST && zero_thinking(&stream_req) {
+        // As in [`send_once`](Self::send_once): any 400 retries once with the
+        // minimal payload, before any delta.
+        if resp.status() == StatusCode::BAD_REQUEST {
             let body = Self::recv_body(resp, &ctx).await;
             let (status_code, message) = match body {
-                Ok((s, _, bytes)) => (s.as_u16(), body_text(&bytes)),
+                Ok((s, _, bytes)) => (s.as_u16(), api_message(s.as_u16(), &bytes)),
                 Err(fault) => (fault.status.as_u16(), fault.describe()),
             };
-            if !looks_like_unknown_field(&message) {
-                return Err(LlmError::Api {
-                    status: status_code,
-                    message,
-                });
-            }
+            let _ = (status_code,);
             super::debug_log::append(&format!(
-                "↩ {} {url} zero-thinking fields rejected (400), retrying once without them",
+                "↩ {} {url} HTTP 400 ({message}), retrying once with a minimal payload",
                 ctx.provider
             ));
             resp = self
-                .request_builder_stripped(&self.http_stream, &stream_req)
+                .request_builder_minimal(&self.http_stream, &stream_req)
                 .send()
                 .await
                 .map_err(|source| {
@@ -1004,7 +1019,7 @@ impl OpenRouterClient {
             let retry_after = parse_retry_after_headers(&headers);
             let body = Self::recv_body(resp, &ctx).await;
             let message = body
-                .map(|(_, _, bytes)| body_text(&bytes))
+                .map(|(_, _, bytes)| api_message(429, &bytes))
                 .unwrap_or_else(|fault| fault.describe());
             return Err(LlmError::RateLimited {
                 retry_after,
@@ -1015,7 +1030,7 @@ impl OpenRouterClient {
         if !status.is_success() {
             let body = Self::recv_body(resp, &ctx).await;
             let (status_code, message) = match body {
-                Ok((status, _, bytes)) => (status.as_u16(), body_text(&bytes)),
+                Ok((status, _, bytes)) => (status.as_u16(), api_message(status.as_u16(), &bytes)),
                 Err(fault) => (fault.status.as_u16(), fault.describe()),
             };
             return Err(LlmError::Api {
@@ -1138,9 +1153,9 @@ impl OpenRouterClient {
         self.request_builder_with(http, req, false)
     }
 
-    /// Same POST without the zero-thinking fields: the single retry after an
-    /// endpoint rejects them with HTTP 400.
-    fn request_builder_stripped(
+    /// Same POST with the strict minimal payload: the single retry after an
+    /// HTTP 400, whatever field the endpoint rejected.
+    fn request_builder_minimal(
         &self,
         http: &reqwest::Client,
         req: &ChatRequest,
@@ -1152,18 +1167,24 @@ impl OpenRouterClient {
         &self,
         http: &reqwest::Client,
         req: &ChatRequest,
-        strip_zero: bool,
+        minimal: bool,
     ) -> reqwest::RequestBuilder {
         let post = http
             .post(self.cfg.endpoint())
             .bearer_auth(&self.cfg.api_key);
 
         // Stamp the configured service tier unless the caller already set one.
+        // The minimal retry drops it along with every other extra field.
         let tier = match (self.cfg.service_tier, req.service_tier) {
             (Some(tier), None) => Some(tier),
             _ => None,
         };
-        let mut builder = post.json(&wire_payload(req, tier, strip_zero));
+        let payload = if minimal {
+            minimal_payload(req)
+        } else {
+            wire_payload(req, tier)
+        };
+        let mut builder = post.json(&payload);
 
         if let Some(referer) = &self.cfg.referer {
             builder = builder.header("HTTP-Referer", referer);
@@ -1480,6 +1501,11 @@ pub(super) fn parse_error_envelope(raw: &str) -> Option<LlmError> {
         .message
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| raw.trim().to_string());
+    let message = if status == 410 {
+        format!("{GONE_410_HINT}: {message}")
+    } else {
+        message
+    };
     Some(LlmError::Api { status, message })
 }
 
@@ -2614,9 +2640,10 @@ transfer-encoding: chunked
             .to_string()
     }
 
-    /// Effort `None` pins explicit zero-thinking fields on the wire payload.
+    /// Effort `None` sends no reasoning fields at all: gateways that only
+    /// accept `"low"|"medium"|"high"` (or nothing) reject explicit `"none"`.
     #[tokio::test]
-    async fn off_effort_pins_zero_thinking_fields() {
+    async fn off_effort_omits_reasoning_fields() {
         let ok = mock_ok_completion();
         let (url, bodies) =
             mock_wire_server(move |_| (200, "application/json", ok.clone()), 1).await;
@@ -2626,14 +2653,17 @@ transfer-encoding: chunked
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1, "one request expected");
         let v: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
-        assert_eq!(v["reasoning_effort"], serde_json::json!("none"), "{v}");
-        assert_eq!(v["reasoning"], serde_json::json!({"effort": "none"}), "{v}");
-        assert_eq!(v["enable_thinking"], serde_json::json!(false), "{v}");
+        let obj = v.as_object().expect("payload is an object");
+        for key in ["reasoning_effort", "reasoning", "enable_thinking"] {
+            assert!(!obj.contains_key(key), "payload must omit {key}: {v}");
+        }
     }
 
-    /// A 400 against the extra fields retries exactly once without them.
+    /// Any HTTP 400 retries exactly once with the strict minimal payload:
+    /// only `model`/`messages`/`stream`/`max_tokens` may appear, so whatever
+    /// field the endpoint rejected is gone for sure.
     #[tokio::test]
-    async fn zero_thinking_400_retries_once_without_fields() {
+    async fn any_400_retries_once_with_minimal_payload() {
         let ok = mock_ok_completion();
         let (url, bodies) = mock_wire_server(
             move |i| {
@@ -2651,35 +2681,41 @@ transfer-encoding: chunked
         )
         .await;
         let client = mock_wire_client(url);
-        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
-        let resp = client.chat(&req).await.expect("stripped retry succeeds");
+        let mut req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        req.temperature = Some(0.3);
+        req.reasoning = Some(serde_json::json!({"effort": "low"}));
+        req.max_tokens = Some(4096);
+        let resp = client.chat(&req).await.expect("minimal retry succeeds");
         assert_eq!(resp.choices.len(), 1);
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2, "one rejection plus one stripped retry");
+        assert_eq!(bodies.len(), 2, "one rejection plus one minimal retry");
         assert!(
-            bodies[0].contains("reasoning_effort"),
-            "first payload carries the fields: {}",
+            bodies[0].contains("temperature"),
+            "first payload is the full request: {}",
             bodies[0]
         );
-        for key in ["reasoning_effort", "enable_thinking", "\"reasoning\""] {
+        let retry: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let obj = retry.as_object().expect("retry payload is an object");
+        for (key, _) in obj.iter() {
             assert!(
-                !bodies[1].contains(key),
-                "stripped retry must not carry {key}: {}",
-                bodies[1]
+                ["model", "messages", "stream", "max_tokens"].contains(&key.as_str()),
+                "minimal retry carries only the four allowed keys, found {key}: {retry}"
             );
         }
+        assert_eq!(obj["model"], serde_json::json!("m"));
+        assert_eq!(obj["max_tokens"], serde_json::json!(4096));
         let log =
             std::fs::read_to_string(super::super::debug_log::log_path()).expect("debug.log");
         assert!(
-            log.contains("retrying once without them"),
+            log.contains("retrying once with a minimal payload"),
             "fallback must hit the debug log"
         );
     }
 
-    /// A 400 that does NOT name an unknown field is a real request fault: no
-    /// stripped retry, the 400 surfaces with the endpoint's message.
+    /// A 400 that persists on the minimal retry surfaces with the endpoint's
+    /// extracted message (not raw truncated JSON) after exactly two calls.
     #[tokio::test]
-    async fn unrelated_400_does_not_trigger_stripped_retry() {
+    async fn persistent_400_surfaces_extracted_message() {
         let (url, bodies) = mock_wire_server(
             move |_| {
                 (
@@ -2688,7 +2724,7 @@ transfer-encoding: chunked
                     r#"{"error":{"message":"invalid prompt: empty messages"}}"#.to_string(),
                 )
             },
-            1,
+            2,
         )
         .await;
         let client = mock_wire_client(url);
@@ -2698,10 +2734,60 @@ transfer-encoding: chunked
             LlmError::Api { status, message } => {
                 assert_eq!(status, 400);
                 assert!(message.contains("empty messages"), "{message}");
+                assert!(!message.contains("{\"error\""), "raw envelope must not leak: {message}");
             }
             other => panic!("wrong error shape: {other:?}"),
         }
-        assert_eq!(bodies.lock().unwrap().len(), 1, "no retry expected");
+        assert_eq!(bodies.lock().unwrap().len(), 2, "one minimal retry expected");
+    }
+
+    /// A long endpoint message survives whole (well past 240 chars) instead
+    /// of leaking a truncated raw-JSON fragment.
+    #[tokio::test]
+    async fn long_400_message_survives_whole() {
+        let detail = "explanation ".repeat(30); // ~360 chars
+        let body = serde_json::json!({"error": {"message": detail}}).to_string();
+        let (url, _) = mock_wire_server(move |_| (400, "application/json", body.clone()), 2).await;
+        let client = mock_wire_client(url);
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let err = client.chat(&req).await.expect_err("400 must surface");
+        match err {
+            LlmError::Api { status, message } => {
+                assert_eq!(status, 400);
+                assert!(message.len() >= 240, "message kept whole: {message}");
+                assert!(message.contains("explanation explanation"), "{message}");
+                assert!(!message.contains("{\"error\""), "no raw envelope: {message}");
+            }
+            other => panic!("wrong error shape: {other:?}"),
+        }
+    }
+
+    /// HTTP 410 names the retired model and points at Settings → Agents.
+    #[tokio::test]
+    async fn gone_410_points_at_settings() {
+        let (url, _) = mock_wire_server(
+            move |_| {
+                (
+                    410,
+                    "application/json",
+                    r#"{"type":"error","message":"muse-spark-1.2 is retired"}"#.to_string(),
+                )
+            },
+            1,
+        )
+        .await;
+        let client = mock_wire_client(url);
+        let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+        let err = client.chat(&req).await.expect_err("410 must surface");
+        match err {
+            LlmError::Api { status, message } => {
+                assert_eq!(status, 410);
+                assert!(message.contains("410"), "{message}");
+                assert!(message.contains("Settings -> Agents wechseln"), "{message}");
+                assert!(message.contains("retired"), "{message}");
+            }
+            other => panic!("wrong error shape: {other:?}"),
+        }
     }
 
     /// Translator output budget: 3x source tokens clamped to [2048, 8192];
