@@ -15,11 +15,12 @@ use crate::agents::audit::{
     strip_copied_continuity_for_language,
 };
 use crate::agents::audit_judge;
+use crate::agents::aimd::AimdLimiter;
 use crate::agents::chunk::{Chunk, chunk_chapter};
 use crate::agents::coherence;
 use crate::agents::continuity;
 use crate::agents::prepass;
-use crate::agents::prompts::with_style_block;
+use crate::agents::prompts::with_style_bible_block;
 use crate::agents::prompts::{build_orchestrator_metadata_msg, orchestrator_system_for_source};
 use crate::agents::reference_scope;
 use crate::agents::review_gate;
@@ -37,7 +38,7 @@ use crate::model::{
     GlossaryTerm, LogLevel, ModelSet, ReviewVerdict, ReviewerOut, ServiceTier, SourceLanguage,
     TargetLanguage, ThoughtProcess, ThoughtProcessField, TokenUsage, TranslatorOut, UsageStats,
 };
-use crate::workspace::{Workspace, characters, data_block, glossary, translation, volume};
+use crate::workspace::{Workspace, characters, data_block, glossary, translation, volume, volume_bible};
 
 /// Shared, cheap-to-clone run control toggled by the UI (p pause / s stop) and
 /// polled by the pipeline between chunks. 0 = running, 1 = paused, 2 = stopped.
@@ -864,6 +865,43 @@ impl PipelineCtx {
     }
 }
 
+/// Current volume bible text for system prompts (`""` when no bible exists
+/// yet). Static for the whole volume, so every call in it shares the same
+/// KV-cache-stable prefix.
+fn bible_for(ctx: &PipelineCtx) -> String {
+    volume_bible::volume_bible_text(&ctx.ws, ctx.vol_number())
+}
+
+/// TEIL 1 hook: build `Vol_NN/volume_bible.md` once per volume before its
+/// chapters run (LLM-written, orchestrator-driven). Best-effort — on any
+/// failure translation proceeds with an empty bible and behaves exactly as
+/// before; volumes with <2 chapters or a pre-existing bible are no-ops
+/// inside `ensure_volume_bible`.
+async fn ensure_bible_before_volume(ctx: &PipelineCtx) {
+    let vol = ctx.vol_number();
+    let client = match ctx.client_for(&ctx.models.orchestrator) {
+        Ok(client) => client,
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("volume {vol}: bible check skipped: {e}"),
+            });
+            return;
+        }
+    };
+    match volume_bible::ensure_volume_bible(&ctx.ws, vol, &ctx.models, client.as_ref()).await {
+        Ok(true) => ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!("volume {vol}: volume bible created"),
+        }),
+        Ok(false) => {}
+        Err(e) => ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!("volume {vol}: bible build failed, continuing without: {e:#}"),
+        }),
+    }
+}
+
 /// Run the pipeline across `chapters` of one volume (in the given order),
 /// emitting the full `AppEvent` sequence. A per-chapter failure is reported as
 /// `ChapterFailed` but does NOT abort the run; `PipelineFinished` always fires at
@@ -876,6 +914,7 @@ pub async fn run_pipeline(ctx: PipelineCtx, chapters: Vec<u32>) -> anyhow::Resul
     let vol = ctx.vol_number();
     ctx.queue
         .seed(chapters.into_iter().map(|c| (vol, c)).collect());
+    ensure_bible_before_volume(&ctx).await;
     maybe_run_prepass(&ctx, &mut acc).await;
     let halt = run_volume_chapters(&ctx, None, &wd, &mut acc, &mut totals, &mut lookahead).await;
     ctx.tx.send(AppEvent::PipelineFinished {
@@ -920,6 +959,7 @@ pub async fn run_project_pipeline(ctx: PipelineCtx, plan: Vec<VolumePlan>) -> an
                 vp.chapters.len()
             ),
         });
+        ensure_bible_before_volume(&vctx).await;
         maybe_run_prepass(&vctx, &mut acc).await;
         let halt = run_volume_chapters(
             &vctx,
@@ -944,6 +984,7 @@ pub async fn run_project_pipeline(ctx: PipelineCtx, plan: Vec<VolumePlan>) -> an
         };
         let vctx = ctx.with_volume(vol);
         vctx.tx.send(AppEvent::VolumeStarted { vol, label: None });
+        ensure_bible_before_volume(&vctx).await;
         maybe_run_prepass(&vctx, &mut acc).await;
         let halt =
             run_volume_chapters(&vctx, Some(vol), &wd, &mut acc, &mut totals, &mut lookahead).await;
@@ -1988,7 +2029,7 @@ fn render_reference_ctx(
         "<<END_PROJECT>>",
     );
     // NOTE: the complete STYLE.md travels in the SYSTEM prompt (see
-    // `with_style_block`), never duplicated here.
+    // `with_style_bible_block`), never duplicated here.
     s
 }
 
@@ -2289,6 +2330,7 @@ fn translator_input(
         target_language: ctx.target_language,
         source_language: ctx.source_language,
         style_md: style_block_for(&ctx.ws, ctx.target_language),
+        bible_md: bible_for(ctx),
         reference_ctx: reference_ctx.to_string(),
         previous_translation: previous_translation.to_vec(),
         current_pov: current_pov.map(str::to_string),
@@ -3320,12 +3362,14 @@ async fn process_chunk_with_lookahead(
                     let reviewer_client = ctx.client_for(&ctx.models.reviewer)?;
                     let result = {
                         let _wait = wd.external_wait();
+                        let bible_md = bible_for(ctx);
                         let review = review_chunk(
                             reviewer_client.as_ref(),
                             &ctx.models.reviewer,
                             ctx.target_language,
                             ctx.source_language,
                             &canonical.style_md,
+                            &bible_md,
                             &chunk.text,
                             &translated,
                             &reference_ctx,
@@ -4220,9 +4264,10 @@ async fn run_chapter_presync_inner(
     let req = ChatRequest {
         model: ctx.models.orchestrator.model.clone(),
         messages: vec![
-            Message::system(with_style_block(
+            Message::system(with_style_bible_block(
                 &orchestrator_system_for_source(ctx.target_language, ctx.source_language),
                 &style_block_for(&ctx.ws, ctx.target_language),
+                &bible_for(ctx),
             )),
             Message::user(user),
         ],
@@ -4311,9 +4356,10 @@ async fn run_orchestrator_metadata_turn(
     let req = ChatRequest {
         model: ctx.models.orchestrator.model.clone(),
         messages: vec![
-            Message::system(with_style_block(
+            Message::system(with_style_bible_block(
                 &orchestrator_system_for_source(ctx.target_language, ctx.source_language),
                 &style_block_for(&ctx.ws, ctx.target_language),
+                &bible_for(ctx),
             )),
             Message::user(user),
         ],
@@ -9496,30 +9542,18 @@ mod tests {
 
     #[test]
     fn phase3_aimd_slots() {
-        let mut a = Aimd::new(8);
-        assert_eq!(a.slots(), 2);
-        assert_eq!(Aimd::new(1).slots(), 1);
-        assert_eq!(a.on_success(), None);
-        assert_eq!(a.on_success(), None);
-        assert_eq!(a.on_success(), Some((2, 3)));
-        assert_eq!(a.on_success(), None, "streak restarts after growth");
-        let mut b = Aimd::new(8);
-        b.on_success();
-        b.on_success();
-        b.on_success();
-        assert_eq!(b.on_pressure(), Some((3, 1)));
-        assert_eq!(b.slots(), 1);
-        assert_eq!(b.on_success(), None);
-        assert_eq!(b.on_success(), None);
-        assert_eq!(b.on_success(), Some((1, 2)), "regrowth waits for 3 clean");
-        let mut c = Aimd::new(2);
-        for _ in 0..9 {
-            c.on_success();
+        // Slot policy lives in `crate::agents::aimd` (unit-tested there);
+        // here pin the pipeline wiring: start at the configured worker
+        // ceiling, halve on provider pressure, regrow on clean streaks.
+        use crate::agents::aimd::AimdLimiter;
+        let limiter = AimdLimiter::new(8);
+        assert_eq!(limiter.slots(), 8, "starts at parallel_workers");
+        assert_eq!(limiter.on_pressure(), Some((8, 4)));
+        assert_eq!(limiter.slots(), 4);
+        for _ in 0..3 {
+            assert_eq!(limiter.on_clean_chunk(), None);
         }
-        assert_eq!(c.slots(), 2, "never above max");
-        let mut d = Aimd::new(4);
-        assert_eq!(d.on_pressure(), Some((2, 1)));
-        assert_eq!(d.on_pressure(), None, "floor is 1");
+        assert_eq!(limiter.on_clean_chunk(), Some((4, 5)));
         assert_eq!(
             aimd_pressure_kind("translator rate-limited: rate limited (retry after 2s): x"),
             Some("429")
@@ -9577,6 +9611,103 @@ mod tests {
             "missing glossary stem(s) in translated_text (inflected forms are fine): `夜鷹` → `Nachtschwinge`; use the listed rendering(s)".to_string(),
         ];
         assert_eq!(span_repair_target(src, dst, &stem), Some(0));
+    }
+
+    #[test]
+    fn dialogue_span_plan_builds_source_neighbour_window() {
+        let src = "夜鷹が飛んだ。\n\n彼女は丘に立った。\n\n風が吹いた。";
+        let dst = "Die Nachtschwinge flog.\n\nSie stand auf dem Hügel.\n\nDer Wind wehte.";
+        let violations = vec![audit::SpanViolation {
+            p_idx: 1,
+            message: "speaker uses Sie where du was established".to_string(),
+        }];
+        let plan = dialogue_span_plan(src, dst, &violations).unwrap();
+        assert_eq!(plan.p_idx, 1);
+        assert_eq!(
+            plan.paras,
+            vec![
+                "夜鷹が飛んだ。".to_string(),
+                "彼女は丘に立った。".to_string(),
+                "Sie stand auf dem Hügel.".to_string(),
+            ]
+        );
+        assert_eq!(plan.failing, 2);
+        assert!(plan.finding.contains("du was established"));
+        // First paragraph has no p_idx-1 neighbour.
+        let first = dialogue_span_plan(
+            src,
+            dst,
+            &[audit::SpanViolation {
+                p_idx: 0,
+                message: "x".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(first.paras.len(), 2);
+        assert_eq!(first.failing, 1);
+        // Violations across paragraphs keep the full-draft fallback.
+        let split = dialogue_span_plan(
+            src,
+            dst,
+            &[
+                audit::SpanViolation {
+                    p_idx: 0,
+                    message: "a".to_string(),
+                },
+                audit::SpanViolation {
+                    p_idx: 2,
+                    message: "b".to_string(),
+                },
+            ],
+        );
+        assert!(split.is_none());
+        // Out-of-range p_idx cannot build a window.
+        let oob = dialogue_span_plan(
+            src,
+            dst,
+            &[audit::SpanViolation {
+                p_idx: 9,
+                message: "c".to_string(),
+            }],
+        );
+        assert!(oob.is_none());
+    }
+
+    #[test]
+    fn splice_paragraph_replaces_only_target_paragraph() {
+        let draft = "Erste Zeile.\n\nZweite Zeile.\n\nDritte Zeile.";
+        let out = splice_paragraph(draft, 1, "NEUE zweite Zeile.").unwrap();
+        assert_eq!(out, "Erste Zeile.\n\nNEUE zweite Zeile.\n\nDritte Zeile.");
+        // Uneven separators survive byte-identical around the splice.
+        let gappy = "Erste Zeile.\n\n\nZweite Zeile.\n\nDritte Zeile.\n";
+        let gap_out = splice_paragraph(gappy, 1, "NEU.").unwrap();
+        assert_eq!(gap_out, "Erste Zeile.\n\n\nNEU.\n\nDritte Zeile.\n");
+        assert!(splice_paragraph(draft, 3, "x").is_none());
+    }
+
+    #[test]
+    fn splice_span_repair_picks_fixed_window_tail() {
+        let draft = "Eins.\n\nZwei.\n\nDrei.";
+        // Full window echo: last block is the fixed draft paragraph.
+        let window = "eins-src\n\nzwei-src\n\nZwei FIXIERT.";
+        let out = splice_span_repair(draft, window, 1, 3).unwrap();
+        assert_eq!(out, "Eins.\n\nZwei FIXIERT.\n\nDrei.");
+        // Single-block reply is the fixed paragraph itself.
+        let single = splice_span_repair(draft, "Zwei FIXIERT.", 1, 3).unwrap();
+        assert_eq!(single, "Eins.\n\nZwei FIXIERT.\n\nDrei.");
+        // Wrong block count is not a splice.
+        assert!(splice_span_repair(draft, "a\n\nb", 1, 3).is_none());
+    }
+
+    #[test]
+    fn paragraph_block_ranges_match_paragraph_blocks() {
+        let text = "Erste.\n\n\nZweite mit\nUmbruch.\n\nDritte.";
+        let blocks = paragraph_blocks(text);
+        let ranges = paragraph_block_ranges(text);
+        assert_eq!(blocks.len(), ranges.len());
+        for (block, (s, e)) in blocks.iter().zip(ranges.iter()) {
+            assert_eq!(*block, &text[*s..*e]);
+        }
     }
 
     /// Fast path: an approved chunk with no discoveries commits with zero
@@ -10260,6 +10391,120 @@ fn span_repair_target(source: &str, draft: &str, errors: &[String]) -> Option<us
     target
 }
 
+/// TEIL 3: narrowed span-repair plan for dialogue-register violations.
+/// `paras` carries ONLY [source p_idx-1 (when it exists), source p_idx,
+/// draft p_idx]; `failing` indexes the draft paragraph inside that window
+/// and `p_idx` its index inside the real draft.
+struct DialogueSpanPlan {
+    paras: Vec<String>,
+    failing: usize,
+    p_idx: usize,
+    finding: String,
+}
+
+/// Build the narrowed repair window for dialogue-register violations. All
+/// violations must implicate ONE draft paragraph (`p_idx`); violations
+/// spread over several paragraphs fall back to the full-draft repair
+/// (`None`).
+fn dialogue_span_plan(
+    source: &str,
+    draft: &str,
+    violations: &[audit::SpanViolation],
+) -> Option<DialogueSpanPlan> {
+    let first = violations.first()?.p_idx;
+    if violations.iter().any(|v| v.p_idx != first) {
+        return None;
+    }
+    let dst = paragraph_blocks(draft);
+    let draft_para = dst.get(first)?.to_string();
+    let src = paragraph_blocks(source);
+    let mut paras = Vec::with_capacity(3);
+    if first > 0
+        && let Some(prev) = src.get(first - 1) {
+            paras.push(prev.to_string());
+        }
+    if let Some(cur) = src.get(first) {
+        paras.push(cur.to_string());
+    }
+    let failing = paras.len();
+    paras.push(draft_para);
+    let finding = violations
+        .iter()
+        .map(|v| v.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(DialogueSpanPlan {
+        paras,
+        failing,
+        p_idx: first,
+        finding,
+    })
+}
+
+/// Splice a narrowed window repair back into the draft: the model returns the
+/// whole window in order, so the fixed draft paragraph is the last block
+/// (a single-block reply is the fixed paragraph itself). Anything else is
+/// `None` — the caller keeps the original draft with its errors.
+fn splice_span_repair(
+    draft: &str,
+    window_response: &str,
+    p_idx: usize,
+    expected_blocks: usize,
+) -> Option<String> {
+    let blocks = paragraph_blocks(window_response);
+    let fixed = match blocks.as_slice() {
+        [single] => single,
+        many if many.len() == expected_blocks => many.last()?,
+        _ => return None,
+    };
+    splice_paragraph(draft, p_idx, fixed)
+}
+
+/// Replace ONLY block `p_idx` (same indexing as [`paragraph_blocks`]) and
+/// keep every other byte untouched, so neighbours are byte-identical.
+fn splice_paragraph(text: &str, p_idx: usize, replacement: &str) -> Option<String> {
+    let ranges = paragraph_block_ranges(text);
+    let (s, e) = *ranges.get(p_idx)?;
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    out.push_str(&text[..s]);
+    out.push_str(replacement.trim());
+    out.push_str(&text[e..]);
+    Some(out)
+}
+
+/// Trimmed byte ranges of the blocks [`paragraph_blocks`] returns, so a
+/// splice can replace one paragraph without touching its neighbours.
+fn paragraph_block_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            if let Some(s) = start.take() {
+                push_trimmed_range(text, &mut ranges, s, offset);
+            }
+        } else if start.is_none() {
+            start = Some(offset);
+        }
+        offset += line.len() + 1;
+    }
+    if let Some(s) = start {
+        push_trimmed_range(text, &mut ranges, s, text.len());
+    }
+    ranges
+}
+
+fn push_trimmed_range(text: &str, ranges: &mut Vec<(usize, usize)>, s: usize, e: usize) {
+    let block = text[s..e].trim();
+    if block.is_empty() {
+        return;
+    }
+    let raw = &text[s..e];
+    let leading = raw.len() - raw.trim_start().len();
+    let trailing = raw.len() - raw.trim_end().len();
+    ranges.push((s + leading, e - trailing));
+}
+
 /// Stem guard for the translator pass: every in-scope glossary term with a
 /// target rendering must surface its stem in the translation. Matching reuses
 /// `term_in_chunk` (case/genitive/plural tolerant) plus German case/plural
@@ -10479,12 +10724,45 @@ async fn translate_chunk_parallel_worker(
                     total: translator_usage.total_tokens,
                 },
             });
-            let errors = guard_parallel_translation(
+            let mut errors = guard_parallel_translation(
                 &ctx.ws,
                 ctx.target_language,
                 &chunk.text,
                 &out.translated_text,
             );
+            // TEIL 3: dialogue-register audit for German. The pipeline only
+            // resolves a speaker (translator POV tag → CHARACTERS.md); the
+            // addressee is untracked, so it stays `None`. Violations join the
+            // GuardFallback error list; a single implicated paragraph routes
+            // to the narrowed span repair below.
+            let mut dialogue_span: Option<DialogueSpanPlan> = None;
+            if ctx.target_language == TargetLanguage::German {
+                let speaker_name = out.pov.trim();
+                let speaker = if speaker_name.is_empty() {
+                    None
+                } else {
+                    characters::get(&ctx.ws, Some(speaker_name), None)
+                        .into_iter()
+                        .next()
+                };
+                let violations = audit::audit_dialogue_register(
+                    ctx.target_language,
+                    &out.translated_text,
+                    speaker.as_ref(),
+                    None,
+                );
+                if !violations.is_empty() {
+                    for v in &violations {
+                        errors.push(format!(
+                            "dialogue register (para {}): {}",
+                            v.p_idx + 1,
+                            v.message
+                        ));
+                    }
+                    dialogue_span =
+                        dialogue_span_plan(&chunk.text, &out.translated_text, &violations);
+                }
+            }
             if errors.is_empty() {
                 result.out = Some(out);
                 return result;
@@ -10500,17 +10778,35 @@ async fn translate_chunk_parallel_worker(
             let findings = errors.join("\n");
             // shortcut: a single-paragraph defect repairs via a marked span
             // (failing para flagged, rest read-only context) instead of
-            // resending the full draft for open repair.
-            let repair_user_msg = match span_repair_target(&chunk.text, &draft, &errors) {
-                Some(failing) => {
-                    let paras = paragraph_blocks(&draft);
-                    crate::agents::prompts::build_span_repair_user_for_draft(
-                        &paras, failing, &findings,
-                    )
+            // resending the full draft for open repair. Dialogue-register
+            // violations ship ONLY the source neighbours + the failing draft
+            // paragraph (source p_idx-1 when present, source p_idx, draft
+            // p_idx); anything else keeps the existing full-draft fallback.
+            let (repair_user_msg, span_splice) = match dialogue_span {
+                Some(plan) => {
+                    let refs: Vec<&str> = plan.paras.iter().map(String::as_str).collect();
+                    let msg = crate::agents::prompts::build_span_repair_user_for_draft(
+                        &refs,
+                        plan.failing,
+                        &plan.finding,
+                    );
+                    (msg, Some((plan.p_idx, plan.paras.len())))
                 }
-                None => {
-                    crate::agents::prompts::build_repair_user_for_draft(&draft, &findings)
-                }
+                None => match span_repair_target(&chunk.text, &draft, &errors) {
+                    Some(failing) => {
+                        let paras = paragraph_blocks(&draft);
+                        (
+                            crate::agents::prompts::build_span_repair_user_for_draft(
+                                &paras, failing, &findings,
+                            ),
+                            None,
+                        )
+                    }
+                    None => (
+                        crate::agents::prompts::build_repair_user_for_draft(&draft, &findings),
+                        None,
+                    ),
+                },
             };
             let mut repair = translator_input(
                 &ctx,
@@ -10537,6 +10833,30 @@ async fn translate_chunk_parallel_worker(
                 TranslatorAttemptRun::Finished(repair_boxed) => match *repair_boxed {
                     Ok((repaired, repair_usage, _)) => {
                     result.usage.add(&repair_usage);
+                    // TEIL 3: a dialogue span repair splices ONLY paragraph
+                    // p_idx back — neighbours stay byte-identical — then
+                    // re-audits the spliced draft. Anything unparseable keeps
+                    // the original draft with its errors (never chapter text).
+                    if let Some((p_idx, expected)) = span_splice {
+                        match splice_span_repair(&draft, &repaired.translated_text, p_idx, expected) {
+                            Some(spliced) => {
+                                let repair_errors = guard_parallel_translation(
+                                    &ctx.ws,
+                                    ctx.target_language,
+                                    &chunk.text,
+                                    &spliced,
+                                );
+                                let mut fixed = repaired;
+                                fixed.translated_text = spliced;
+                                result.guard_errors = repair_errors;
+                                result.out = Some(fixed);
+                            }
+                            None => {
+                                result.guard_errors = errors;
+                                result.out = Some(out);
+                            }
+                        }
+                    } else {
                     let repair_errors = guard_parallel_translation(
                         &ctx.ws,
                         ctx.target_language,
@@ -10545,6 +10865,7 @@ async fn translate_chunk_parallel_worker(
                     );
                     result.guard_errors = repair_errors;
                     result.out = Some(repaired);
+                    }
                     }
                     Err(e) => {
                         result.guard_errors = errors;
@@ -10881,53 +11202,6 @@ async fn join_parallel_pool(drain: PoolDrain<'_>) -> anyhow::Result<usize> {
 /// grow +1 every 3 consecutive error-free chunk completions up to `max`,
 /// halve (min 1) on provider pressure (HTTP 429 / stream stall). The clean
 /// streak resets on pressure, so regrowth waits out the backoff.
-struct Aimd {
-    max: usize,
-    slots: usize,
-    clean: u32,
-}
-
-impl Aimd {
-    fn new(max_workers: usize) -> Self {
-        let max = max_workers.max(1);
-        Self {
-            max,
-            slots: 2.min(max),
-            clean: 0,
-        }
-    }
-
-    fn slots(&self) -> usize {
-        self.slots
-    }
-
-    /// One chunk completed without provider pressure. Returns the new slot
-    /// count when the streak earned a slot, else `None`.
-    fn on_success(&mut self) -> Option<(usize, usize)> {
-        self.clean += 1;
-        if self.clean >= 3 && self.slots < self.max {
-            self.clean = 0;
-            let old = self.slots;
-            self.slots += 1;
-            return Some((old, self.slots));
-        }
-        None
-    }
-
-    /// Provider pressure (HTTP 429 / stream stall): halve slots (min 1) and
-    /// reset the clean streak so regrowth waits for 3 clean completions.
-    /// Returns `(old, new)` when slots changed.
-    fn on_pressure(&mut self) -> Option<(usize, usize)> {
-        self.clean = 0;
-        if self.slots <= 1 {
-            return None;
-        }
-        let old = self.slots;
-        self.slots = (self.slots / 2).max(1);
-        Some((old, self.slots))
-    }
-}
-
 /// Classify an aborted worker result for AIMD: provider pressure carries the
 /// `translator rate-limited` marker; the wrapped error text names HTTP 429
 /// (`rate limited`) vs anything else (stall/transport backoff).
@@ -10972,16 +11246,17 @@ async fn process_chapter_parallel(
         ),
     }));
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
-        Aimd::new(workers).slots(),
+        AimdLimiter::new(workers).slots(),
     ));
-    // AIMD admission: start small, grow on clean completions, halve on
-    // provider pressure. Commit order stays index-ordered (`join_parallel_pool`).
-    let aimd = std::sync::Arc::new(tokio::sync::Mutex::new(Aimd::new(workers)));
+    // AIMD admission: start at the configured worker ceiling, halve on
+    // provider pressure, regrow +1 every 4th clean chunk. Commit order stays
+    // index-ordered (`join_parallel_pool`). Atomics — no lock needed.
+    let aimd = std::sync::Arc::new(AimdLimiter::new(workers));
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
             "chapter {chapter}: aimd slots start {}/{}",
-            Aimd::new(workers).slots(),
+            aimd.slots(),
             workers
         ),
     });
@@ -11008,10 +11283,8 @@ async fn process_chapter_parallel(
         let tx = ctx.tx.clone();
         set.spawn(async move {
             let r = fut.await;
-            let mut g = aimd_w.lock().await;
             if let Some(kind) = r.aborted.as_deref().and_then(aimd_pressure_kind) {
-                if let Some((old, new)) = g.on_pressure() {
-                    drop(g);
+                if let Some((old, new)) = aimd_w.on_pressure() {
                     // Best-effort shrink: forget free permits down to the new
                     // slot count. Permits held by running workers release
                     // naturally, so any overshoot is transient and bounded.
@@ -11028,8 +11301,7 @@ async fn process_chapter_parallel(
                         ),
                     });
                 }
-            } else if let Some((old, new)) = g.on_success() {
-                drop(g);
+            } else if let Some((old, new)) = aimd_w.on_clean_chunk() {
                 sem_w.add_permits(1);
                 tx.send(AppEvent::Log {
                     level: LogLevel::Info,

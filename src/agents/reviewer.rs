@@ -1,7 +1,7 @@
 //! Run the Reviewer agent (English, json_schema `review_result`) for one chunk:
 //! diff Japanese source against target-language output for a verdict and feedback.
 
-use crate::agents::prompts::with_style_block;
+use crate::agents::prompts::with_style_bible_block;
 use crate::agents::prompts::{build_reviewer_user_for_source, reviewer_system_for_source};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, reviewer_schema};
@@ -17,6 +17,7 @@ pub async fn review_chunk(
     target_language: TargetLanguage,
     source_language: SourceLanguage,
     style_md: &str,
+    bible_md: &str,
     source_jp: &str,
     translated: &str,
     reference_ctx: &str,
@@ -37,9 +38,10 @@ pub async fn review_chunk(
     );
 
     let mut messages = vec![
-        Message::system(with_style_block(
+        Message::system(with_style_bible_block(
             &reviewer_system_for_source(target_language, source_language),
             style_md,
+            bible_md,
         )),
         Message::user(user),
     ];

@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod audit_judge;
+pub mod aimd;
 pub mod chunk;
 pub mod coherence;
 pub mod continuity;

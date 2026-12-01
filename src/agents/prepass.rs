@@ -10,7 +10,7 @@
 
 use serde::Deserialize;
 
-use crate::agents::prompts::{prepass_system_for_source, with_style_block};
+use crate::agents::prompts::{prepass_system_for_source, with_style_bible_block};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, prepass_schema};
 use crate::llm::{ChatRequest, Message, Usage};
@@ -123,10 +123,22 @@ pub async fn run_prepass(
     let req = ChatRequest {
         model: model.model.clone(),
         messages: vec![
-            Message::system(with_style_block(
-                &prepass_system_for_source(target_language, source_language),
-                &crate::workspace::data_block::read_body(&ws.style_md()),
-            )),
+            Message::system({
+                // Volume number for the bible lookup — same `Vol_NN`
+                // derivation as `PipelineCtx::vol_number` (no ctx here).
+                // Prepass runs once per volume, so this stays once-per-volume.
+                let vol_number = ws
+                    .vol_dir
+                    .file_name()
+                    .and_then(|n| n.to_string_lossy().strip_prefix("Vol_").map(str::to_string))
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(1);
+                with_style_bible_block(
+                    &prepass_system_for_source(target_language, source_language),
+                    &crate::workspace::data_block::read_body(&ws.style_md()),
+                    &crate::workspace::volume_bible::volume_bible_text(ws, vol_number),
+                )
+            }),
             Message::user(user),
         ],
         temperature: Some(0.2),

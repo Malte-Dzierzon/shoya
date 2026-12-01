@@ -3,7 +3,7 @@
 use crate::agents::continuity::{
     SourceWindow, build_translator_user_msg_for_source,
 };
-use crate::agents::prompts::{translator_system_for_source, with_style_block};
+use crate::agents::prompts::{translator_system_for_source, with_style_bible_block};
 use crate::agents::tokenize::estimate_tokens;
 use crate::llm::client::{LlmClient, LlmError, translator_max_tokens};
 use crate::llm::structured::{
@@ -24,6 +24,9 @@ pub struct TranslatorInput {
     pub source_language: SourceLanguage,
     /// Complete project STYLE.md for the system prompt (KV-Ordnung).
     pub style_md: String,
+    /// Volume bible text for the volume (`Vol_NN/volume_bible.md`, may be
+    /// empty): static system-prefix block alongside `style_md`.
+    pub bible_md: String,
     pub reference_ctx: String,
     pub previous_translation: Vec<String>,
     pub current_pov: Option<String>,
@@ -88,6 +91,7 @@ where
         input.target_language,
         input.source_language,
         &input.style_md,
+        &input.bible_md,
         &input.reference_ctx,
         &input.previous_translation,
         input.current_pov.as_deref(),
@@ -157,6 +161,7 @@ fn translator_request(
         TargetLanguage::Thai,
         SourceLanguage::Auto,
         "",
+        "",
         reference_ctx,
         previous_translation,
         current_pov,
@@ -173,6 +178,7 @@ fn translator_request_for_language(
     target_language: TargetLanguage,
     source_language: SourceLanguage,
     style_md: &str,
+    bible_md: &str,
     reference_ctx: &str,
     previous_translation: &[String],
     current_pov: Option<&str>,
@@ -202,9 +208,10 @@ fn translator_request_for_language(
     ));
 
     let mut messages = vec![
-        Message::system(with_style_block(
+        Message::system(with_style_bible_block(
             &translator_system_for_source(target_language, source_language),
             style_md,
+            bible_md,
         )),
         Message::user(user),
     ];
@@ -328,6 +335,7 @@ mod tests {
             SourceLanguage::Japanese,
             "",
             "",
+            "",
             &[],
             None,
             &SourceWindow::empty(),
@@ -345,12 +353,37 @@ mod tests {
         assert!(!reminder.contains("ก่อนตอบ"));
     }
 
+    #[test]
+    fn volume_bible_text_lands_in_the_system_prompt() {
+        let req = translator_request_for_language(
+            &AgentModel::openrouter("test/model"),
+            TargetLanguage::German,
+            SourceLanguage::Japanese,
+            "STYLE-MARKER",
+            "BIBLE-MARKER",
+            "",
+            &[],
+            None,
+            &SourceWindow::empty(),
+            "彼女は笑った。",
+            None,
+            1,
+        );
+        let system = req.messages[0].content.as_deref().unwrap();
+        assert!(system.contains("<<STYLE>>"));
+        assert!(system.contains("STYLE-MARKER"));
+        assert!(system.contains("<<VOLUME_BIBLE>>"));
+        assert!(system.contains("BIBLE-MARKER"));
+        assert!(system.find("BIBLE-MARKER") > system.find("STYLE-MARKER"));
+    }
+
     fn canonical_input() -> TranslatorInput {
         TranslatorInput {
             model: AgentModel::openrouter("test/model"),
             target_language: TargetLanguage::Thai,
             source_language: SourceLanguage::Auto,
             style_md: String::new(),
+            bible_md: String::new(),
             reference_ctx: "reference".into(),
             previous_translation: vec!["continuity".into()],
             current_pov: Some("POV".into()),
@@ -410,6 +443,10 @@ mod tests {
             },
             TranslatorInput {
                 source_language: SourceLanguage::Japanese,
+                ..base.clone()
+            },
+            TranslatorInput {
+                bible_md: "bible".into(),
                 ..base.clone()
             },
         ];
