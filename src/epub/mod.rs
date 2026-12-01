@@ -10,6 +10,7 @@ pub mod media;
 pub mod opf;
 pub mod patch;
 pub mod paths;
+pub mod relink;
 pub mod segment;
 pub mod toc;
 

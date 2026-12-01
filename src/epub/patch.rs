@@ -27,6 +27,82 @@ pub fn escape_xml(s: &str) -> String {
     out
 }
 
+/// True for German book targets (`de`, `de-DE`, …); typography and title
+/// localization below apply only then, never to other languages.
+pub fn is_german_target(lang: &str) -> bool {
+    lang.trim().to_ascii_lowercase().starts_with("de")
+}
+
+/// German book typography for plain text (never markup): ASCII `"` runs
+/// alternate `„`/`"`, ASCII `'` runs alternate `‚`/`'` (a `'` between word
+/// characters is an apostrophe and stays), and `--` becomes `—`.
+/// URL-like spans (`http://…`, `https://…`, `www.…` to whitespace) pass
+/// through untouched; output contains no convertible ASCII left, so the
+/// function is idempotent.
+pub fn german_typography(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut double_open = true;
+    let mut single_open = true;
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-' && chars.get(i + 1) == Some(&'-') {
+            out.push('—');
+            i += 2;
+            continue;
+        }
+        if s_starts_url(&chars, i) {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        match chars[i] {
+            '"' => {
+                out.push(if double_open { '„' } else { '“' });
+                double_open = !double_open;
+                i += 1;
+            }
+            '\'' => {
+                let prev_word = i > 0 && is_word_char(chars[i - 1]);
+                let next_word = chars.get(i + 1).is_some_and(|c| is_word_char(*c));
+                if prev_word && next_word {
+                    out.push('\'');
+                } else {
+                    out.push(if single_open { '‚' } else { '‘' });
+                    single_open = !single_open;
+                }
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+fn s_starts_url(chars: &[char], i: usize) -> bool {
+    let rest: String = chars[i..].iter().collect();
+    rest.starts_with("http://") || rest.starts_with("https://") || rest.starts_with("www.")
+}
+
+/// Plain-text localization: German typography for German targets, identity
+/// otherwise. Apply to text content before XML-escaping, never to markup.
+pub fn localize_plain(s: &str, lang: &str) -> String {
+    if is_german_target(lang) {
+        german_typography(s)
+    } else {
+        s.to_string()
+    }
+}
+
 /// Replace `![alt](url)` spans with their alt text so no new `<img>` is
 /// injected on the faithful path (original images stay untouched).
 fn image_spans_to_alt(s: &str) -> String {
@@ -53,14 +129,24 @@ fn image_spans_to_alt(s: &str) -> String {
 
 /// Minimal `**bold**` → `<strong>`, `*italic*` → `<em>` with XML-escaping.
 /// Anything else is escaped; markers are stripped first.
+// Kept as the language-neutral entry point (tests, external callers);
+// production paths use [`markdown_inline_to_xml_lang`].
+#[allow(dead_code)]
 pub fn markdown_inline_to_xml(s: &str) -> String {
+    markdown_inline_to_xml_lang(s, "")
+}
+
+/// [`markdown_inline_to_xml`] with book typography: for German targets the
+/// text runs (never the `<strong>`/`<em>` tags or attributes) get German
+/// quotes and dashes via [`localize_plain`] before escaping.
+pub fn markdown_inline_to_xml_lang(s: &str, lang: &str) -> String {
     let s = image_spans_to_alt(&strip_review_markers(s));
     let bytes: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut buf = String::new();
     let mut i = 0;
     let flush = |buf: &mut String, out: &mut String| {
-        out.push_str(&escape_xml(buf));
+        out.push_str(&escape_xml(&localize_plain(buf, lang)));
         buf.clear();
     };
     while i < bytes.len() {
@@ -69,7 +155,7 @@ pub fn markdown_inline_to_xml(s: &str) -> String {
                 flush(&mut buf, &mut out);
                 let inner: String = bytes[i + 2..end].iter().collect();
                 out.push_str("<strong>");
-                out.push_str(&escape_xml(inner.trim()));
+                out.push_str(&escape_xml(&localize_plain(inner.trim(), lang)));
                 out.push_str("</strong>");
                 i = end + 2;
                 continue;
@@ -81,7 +167,7 @@ pub fn markdown_inline_to_xml(s: &str) -> String {
                 flush(&mut buf, &mut out);
                 let inner: String = bytes[i + 1..end].iter().collect();
                 out.push_str("<em>");
-                out.push_str(&escape_xml(inner.trim()));
+                out.push_str(&escape_xml(&localize_plain(inner.trim(), lang)));
                 out.push_str("</em>");
                 i = end + 1;
                 continue;
@@ -246,7 +332,10 @@ pub fn patch_xhtml(original: &str, blocks: &[String], lang: &str) -> String {
     if containers.is_empty() {
         return set_html_lang(original, lang);
     }
-    let rendered: Vec<String> = blocks.iter().map(|b| markdown_inline_to_xml(b)).collect();
+    let rendered: Vec<String> = blocks
+        .iter()
+        .map(|b| markdown_inline_to_xml_lang(b, lang))
+        .collect();
     let mut result = String::with_capacity(original.len() + 1024);
     let mut last = 0;
     let n = containers.len().min(rendered.len());
@@ -333,6 +422,31 @@ pub fn set_html_lang(xhtml: &str, lang: &str) -> String {
     }
     tag.push_str(&format!(" lang=\"{lang}\" xml:lang=\"{lang}\""));
     format!("{}{tag}{}", &xhtml[..start], &xhtml[end..])
+}
+
+/// Replace the first `<title>…</title>` content with the translated chapter
+/// title (escaped, with book typography for German targets). Anchors and
+/// attributes elsewhere are untouched; documents without `<title>` pass
+/// through unchanged.
+pub fn set_xhtml_title(xhtml: &str, title: &str, lang: &str) -> String {
+    let Some(start) = xhtml.find("<title") else {
+        return xhtml.to_string();
+    };
+    let after = start + "<title".len();
+    let Some(rel_end) = xhtml[after..].find('>') else {
+        return xhtml.to_string();
+    };
+    let content_start = after + rel_end + 1;
+    let Some(rel_close) = xhtml[content_start..].find("</title>") else {
+        return xhtml.to_string();
+    };
+    let content_end = content_start + rel_close;
+    format!(
+        "{}{}{}",
+        &xhtml[..content_start],
+        escape_xml(&localize_plain(title.trim(), lang)),
+        &xhtml[content_end..]
+    )
 }
 
 /// Replace `<dc:language>` content; leaves the rest of the OPF byte-identical.
@@ -631,5 +745,82 @@ mod tests {
         let out = update_ncx(ncx, &m);
         assert!(out.contains("src=\"Text/ch1.xhtml\""), "{out}");
         assert!(out.contains(">Neu<"), "{out}");
+    }
+
+    #[test]
+    fn german_quotes_and_dashes_converted() {
+        let out = german_typography("Er sagte \"Hallo\" -- und 'Tschüss' ging.");
+        assert!(out.contains("„Hallo“"), "{out}");
+        assert!(out.contains("—"), "{out}");
+        assert!(!out.contains("--"), "{out}");
+        assert!(out.contains("‚Tschüss‘"), "{out}");
+    }
+
+    #[test]
+    fn german_typography_nested_and_sequential_quotes() {
+        let out = german_typography("\"eins\" und \"zwei\"");
+        assert_eq!(out, "„eins“ und „zwei“", "{out}");
+    }
+
+    #[test]
+    fn german_typography_keeps_apostrophes_and_skips_urls() {
+        let out = german_typography("geht's gut, siehe https://a--b.de/x und www.c--d.de/y");
+        assert!(out.contains("geht's"), "{out}");
+        assert!(out.contains("https://a--b.de/x"), "{out}");
+        assert!(out.contains("www.c--d.de/y"), "{out}");
+    }
+
+    #[test]
+    fn german_typography_idempotent() {
+        let once = german_typography("Er sagte \"Hallo\" -- wirklich.");
+        let twice = german_typography(&once);
+        assert_eq!(once, twice, "{once}");
+    }
+
+    #[test]
+    fn typography_german_target_only() {
+        assert_eq!(localize_plain("\"Hi\" -- ok", "th"), "\"Hi\" -- ok");
+        assert_eq!(localize_plain("\"Hi\" -- ok", "en"), "\"Hi\" -- ok");
+        assert!(localize_plain("\"Hi\" -- ok", "de").contains("„Hi“"));
+        assert!(localize_plain("\"Hi\" -- ok", "de-DE").contains("„Hi“"));
+    }
+
+    #[test]
+    fn patch_xhtml_typography_only_inside_text_nodes() {
+        let orig = "<html><head><title>t</title></head><body>\
+            <p class=\"a--b\" data-x=\"say &quot;hi&quot;\" data-href=\"p--q.xhtml\">alt</p>\
+            <style>.a--b { content: \"x\"; }</style>\
+            </body></html>";
+        let out = patch_xhtml(orig, &["Er sagte \"Hallo\" -- ok, siehe https://a--b.de/x".into()], "de");
+        assert!(out.contains("„Hallo“"), "{out}");
+        assert!(out.contains("—"), "{out}");
+        assert!(out.contains("https://a--b.de/x"), "{out}");
+        assert!(out.contains("class=\"a--b\""), "{out}");
+        assert!(out.contains("data-href=\"p--q.xhtml\""), "{out}");
+        assert!(out.contains(".a--b { content: \"x\"; }"), "{out}");
+        assert!(out.contains("say &quot;hi&quot;"), "{out}");
+    }
+
+    #[test]
+    fn patch_xhtml_no_typography_for_other_languages() {
+        let orig = "<html><body><p>alt</p></body></html>";
+        let out = patch_xhtml(orig, &["Er sagte \"Hallo\" -- ok".into()], "th");
+        assert!(out.contains("&quot;Hallo&quot; -- ok"), "{out}");
+    }
+
+    #[test]
+    fn set_xhtml_title_replaces_and_localizes() {
+        let xml = "<html><head><title>Old &amp; stuff</title></head><body><p id=\"keep\">x</p></body></html>";
+        let out = set_xhtml_title(xml, "Kapitel \"Eins\" -- Anfang", "de");
+        assert!(out.contains("<title>Kapitel „Eins“ — Anfang</title>"), "{out}");
+        assert!(out.contains("<p id=\"keep\">"), "{out}");
+        let out_en = set_xhtml_title(xml, "Chapter \"One\" -- start", "en");
+        assert!(out_en.contains("<title>Chapter &quot;One&quot; -- start</title>"), "{out_en}");
+    }
+
+    #[test]
+    fn set_xhtml_title_missing_element_leaves_xml_alone() {
+        let xml = "<html><body><p>x</p></body></html>";
+        assert_eq!(set_xhtml_title(xml, "Neu", "de"), xml);
     }
 }

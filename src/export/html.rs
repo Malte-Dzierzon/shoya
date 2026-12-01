@@ -25,7 +25,22 @@ pub fn esc_attr(s: &str) -> String {
 }
 
 /// Render block IR to an XHTML body fragment.
+// Kept as the language-neutral entry point (tests); production paths use
+// [`blocks_to_xhtml_lang`].
+#[allow(dead_code)]
 pub fn blocks_to_xhtml(blocks: &[Block], img_prefix: &str, embedded: &HashSet<String>) -> String {
+    blocks_to_xhtml_lang(blocks, img_prefix, embedded, "")
+}
+
+/// [`blocks_to_xhtml`] with book typography: for German targets text runs
+/// get German quotes and dashes. Alt text keeps ASCII quotes on purpose — it
+/// also feeds the `<img alt="…">` attribute, which must stay untouched.
+pub fn blocks_to_xhtml_lang(
+    blocks: &[Block],
+    img_prefix: &str,
+    embedded: &HashSet<String>,
+    lang: &str,
+) -> String {
     let mut out = String::new();
     for block in blocks {
         match block {
@@ -33,19 +48,19 @@ pub fn blocks_to_xhtml(blocks: &[Block], img_prefix: &str, embedded: &HashSet<St
                 let lvl = (*level).clamp(1, 6);
                 out.push_str(&format!(
                     "<h{lvl}>{}</h{lvl}>\n",
-                    inlines_to_xhtml(spans, img_prefix, embedded)
+                    inlines_to_xhtml_lang(spans, img_prefix, embedded, lang)
                 ));
             }
             Block::Para(spans) => {
                 out.push_str(&format!(
                     "<p>{}</p>\n",
-                    inlines_to_xhtml(spans, img_prefix, embedded)
+                    inlines_to_xhtml_lang(spans, img_prefix, embedded, lang)
                 ));
             }
             Block::Image { alt, file } => {
                 out.push_str(&format!(
                     "<p class=\"illus\">{}</p>\n",
-                    image_or_caption(alt, file, img_prefix, embedded)
+                    image_or_caption_lang(alt, file, img_prefix, embedded, lang)
                 ));
             }
             Block::Rule => out.push_str("<hr/>\n"),
@@ -54,29 +69,41 @@ pub fn blocks_to_xhtml(blocks: &[Block], img_prefix: &str, embedded: &HashSet<St
     out
 }
 
-fn inlines_to_xhtml(spans: &[Inline], img_prefix: &str, embedded: &HashSet<String>) -> String {
+fn inlines_to_xhtml_lang(
+    spans: &[Inline],
+    img_prefix: &str,
+    embedded: &HashSet<String>,
+    lang: &str,
+) -> String {
+    use crate::epub::patch::localize_plain;
     let mut out = String::new();
     for span in spans {
         match span {
-            Inline::Text(t) => out.push_str(&esc(t)),
+            Inline::Text(t) => out.push_str(&esc(&localize_plain(t, lang))),
             Inline::Bold(inner) => out.push_str(&format!(
                 "<strong>{}</strong>",
-                inlines_to_xhtml(inner, img_prefix, embedded)
+                inlines_to_xhtml_lang(inner, img_prefix, embedded, lang)
             )),
             Inline::Italic(inner) => out.push_str(&format!(
                 "<em>{}</em>",
-                inlines_to_xhtml(inner, img_prefix, embedded)
+                inlines_to_xhtml_lang(inner, img_prefix, embedded, lang)
             )),
             Inline::Image { alt, file } => {
-                out.push_str(&image_or_caption(alt, file, img_prefix, embedded))
+                out.push_str(&image_or_caption_lang(alt, file, img_prefix, embedded, lang))
             }
         }
     }
     out
 }
 
-/// `<img>` when the file is embedded, else the alt text as a plain caption.
-fn image_or_caption(alt: &str, file: &str, img_prefix: &str, embedded: &HashSet<String>) -> String {
+fn image_or_caption_lang(
+    alt: &str,
+    file: &str,
+    img_prefix: &str,
+    embedded: &HashSet<String>,
+    lang: &str,
+) -> String {
+    use crate::epub::patch::localize_plain;
     if embedded.contains(file) {
         format!(
             "<img src=\"{}{}\" alt=\"{}\"/>",
@@ -87,7 +114,7 @@ fn image_or_caption(alt: &str, file: &str, img_prefix: &str, embedded: &HashSet<
     } else if alt.is_empty() {
         String::new()
     } else {
-        esc(alt)
+        esc(&localize_plain(alt, lang))
     }
 }
 
@@ -120,5 +147,17 @@ mod tests {
         let no = blocks_to_xhtml(&blocks, "images/", &embedded(&[]));
         assert!(!no.contains("<img"));
         assert!(no.contains("cap"));
+    }
+
+    #[test]
+    fn german_typography_hits_text_not_attributes() {
+        let md = "Er sagte \"Hallo\" -- ok\n\n![sag \"hi\"](../../images/p.png)";
+        let blocks = parse_blocks(md);
+        let de = blocks_to_xhtml_lang(&blocks, "images/", &embedded(&["p.png"]), "de");
+        assert!(de.contains("„Hallo“ — ok"), "{de}");
+        // `alt` doubles as an attribute value: ASCII quotes stay escaped there.
+        assert!(de.contains("alt=\"sag &quot;hi&quot;\""), "{de}");
+        let th = blocks_to_xhtml_lang(&blocks, "images/", &embedded(&["p.png"]), "th");
+        assert!(th.contains("\"Hallo\" -- ok"), "{th}");
     }
 }

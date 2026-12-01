@@ -19,22 +19,74 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 
 use super::blocks::parse_blocks;
 use super::book::ExportBook;
-use super::html::{blocks_to_xhtml, esc, esc_attr};
+use super::html::{blocks_to_xhtml_lang, esc, esc_attr};
 use crate::epub::patch;
 
 /// Deterministic EPUB metadata timestamp.
 const MODIFIED: &str = "2024-01-01T00:00:00Z";
 
-/// Write the EPUB to `out_path`.
-pub fn write(book: &ExportBook, out_path: &Path) -> io::Result<()> {
+/// Which EPUB builder path produced the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpubPath {
+    /// Original archive cloned byte-identical, chapters patched in.
+    OriginalClone,
+    /// Clean-room builder (no original.epub present).
+    FallbackBuilder,
+}
+
+impl EpubPath {
+    /// Short human label used in the Activity Log line.
+    pub fn label(self) -> &'static str {
+        match self {
+            EpubPath::OriginalClone => "Path A (Original Clone)",
+            EpubPath::FallbackBuilder => "Path B (Fallback Builder)",
+        }
+    }
+}
+
+/// Minimal EPUB export telemetry for the Activity Log: which path ran plus
+/// embedded chapter and copied asset counts. No behavior change, just numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpubTelemetry {
+    pub path: EpubPath,
+    pub chapters: usize,
+    pub assets: usize,
+}
+
+impl EpubTelemetry {
+    /// Clear one-line summary, e.g.
+    /// `EPUB export · Path A (Original Clone) · 3 chapter(s), 5 asset(s)`.
+    pub fn log_line(self) -> String {
+        format!(
+            "EPUB export · {} · {} chapter(s), {} asset(s)",
+            self.path.label(),
+            self.chapters,
+            self.assets
+        )
+    }
+}
+
+/// True for archive entries that count as copied assets (images/fonts/css).
+fn is_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".ttf", ".otf", ".woff",
+        ".woff2",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// Write the EPUB and report which path ran plus chapter/asset counts.
+pub fn write_with_telemetry(book: &ExportBook, out_path: &Path) -> io::Result<EpubTelemetry> {
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if let Some(original) = original_epub_for(book)
         && original.is_file()
-        && let Ok(()) = write_path_a(book, &original, out_path)
+        && let Ok(telemetry) = write_path_a(book, &original, out_path)
     {
-        return Ok(());
+        return Ok(telemetry);
     }
     write_path_b(book, out_path)
 }
@@ -52,7 +104,7 @@ fn original_epub_for(book: &ExportBook) -> Option<PathBuf> {
 // Path A: faithful original copy with patched chapters.
 // ---------------------------------------------------------------------------
 
-fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Result<()> {
+fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Result<EpubTelemetry> {
     let bytes = std::fs::read(original)?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -88,11 +140,14 @@ fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Resu
             bodies.insert(href.clone(), (ch.title.clone(), blocks.clone()));
         }
     }
-    // nav href -> translated title (first spine href wins per chapter)
+    // nav href -> translated title (first spine href wins per chapter);
+    // localized so nav/ncx entries carry German book typography too.
     let mut titles: BTreeMap<String, String> = BTreeMap::new();
     for ch in &book.chapters {
         for href in &ch.spine_hrefs {
-            titles.entry(href.clone()).or_insert_with(|| ch.title.clone());
+            titles
+                .entry(href.clone())
+                .or_insert_with(|| patch::localize_plain(&ch.title, &book.language));
         }
     }
 
@@ -127,8 +182,8 @@ fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Resu
     for (href, (title, blocks)) in &bodies {
         if let Some(entry) = entries.iter().find(|(n, _, _)| n == href)
             && let Ok(text) = std::str::from_utf8(&entry.2) {
-                let _ = title;
                 let next = patch::patch_xhtml(text, blocks, &book.language);
+                let next = patch::set_xhtml_title(&next, title, &book.language);
                 patched.insert(href.clone(), next.into_bytes());
             }
     }
@@ -164,6 +219,16 @@ fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Resu
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // Chapters actually patched in (distinct chapters with a replaced href).
+    let chapters = book
+        .chapters
+        .iter()
+        .filter(|ch| ch.spine_hrefs.iter().any(|h| patched.contains_key(h)))
+        .count();
+    let assets = entries
+        .iter()
+        .filter(|(n, _, _)| is_asset_name(n))
+        .count();
     let file = std::fs::File::create(out_path)?;
     let mut zip = ZipWriter::new(file);
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -188,14 +253,18 @@ fn write_path_a(book: &ExportBook, original: &Path, out_path: &Path) -> io::Resu
         let _ = stored;
     }
     zip.finish()?;
-    Ok(())
+    Ok(EpubTelemetry {
+        path: EpubPath::OriginalClone,
+        chapters,
+        assets,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Path B: clean-room builder (no original.epub) + cover support.
 // ---------------------------------------------------------------------------
 
-fn write_path_b(book: &ExportBook, out_path: &Path) -> io::Result<()> {
+fn write_path_b(book: &ExportBook, out_path: &Path) -> io::Result<EpubTelemetry> {
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -221,7 +290,12 @@ fn write_path_b(book: &ExportBook, out_path: &Path) -> io::Result<()> {
 
     add(&mut zip, "OEBPS/front.xhtml", front_xhtml(book).as_bytes())?;
     for ch in &book.chapters {
-        let body = blocks_to_xhtml(&parse_blocks(&ch.markdown), "images/", &embedded);
+        let body = blocks_to_xhtml_lang(
+            &parse_blocks(&ch.markdown),
+            "images/",
+            &embedded,
+            &book.language,
+        );
         let doc = chapter_xhtml(&ch.title, &body, &book.language);
         add(
             &mut zip,
@@ -252,7 +326,18 @@ fn write_path_b(book: &ExportBook, out_path: &Path) -> io::Result<()> {
     )?;
 
     zip.finish()?;
-    Ok(())
+    let mut assets = book.images.len();
+    if let Some(cover_path) = cover.as_ref() {
+        let name = cover_name(cover_path);
+        if !book.images.iter().any(|f| f == &name) {
+            assets += 1;
+        }
+    }
+    Ok(EpubTelemetry {
+        path: EpubPath::FallbackBuilder,
+        chapters: book.chapters.len(),
+        assets,
+    })
 }
 
 /// Look for a cover file in the project dir or images dir (Path B only).
@@ -313,28 +398,34 @@ fn xhtml_shell(title: &str, lang: &str, body: &str) -> String {
 {body}</body>
 </html>"#,
         lang = esc_attr(lang),
-        title = esc(title),
+        title = et(title, lang),
         body = body,
     )
 }
 
+/// Escape text content with book typography for German targets.
+fn et(s: &str, lang: &str) -> String {
+    esc(&patch::localize_plain(s, lang))
+}
+
 fn chapter_xhtml(title: &str, body_html: &str, lang: &str) -> String {
-    let body = format!("<h1>{}</h1>\n{}", esc(title), body_html);
+    let body = format!("<h1>{}</h1>\n{}", et(title, lang), body_html);
     xhtml_shell(title, lang, &body)
 }
 
 fn front_xhtml(book: &ExportBook) -> String {
-    let mut body = format!("<h1>{}</h1>\n", esc(&book.display_title()));
+    let lang = book.language.as_str();
+    let mut body = format!("<h1>{}</h1>\n", et(&book.display_title(), lang));
     if let Some(label) = book.volume_label.as_ref().filter(|l| !l.trim().is_empty()) {
-        body.push_str(&format!("<p><strong>{}</strong></p>\n", esc(label.trim())));
+        body.push_str(&format!("<p><strong>{}</strong></p>\n", et(label.trim(), lang)));
     }
     let synopsis = book.translated_synopsis.trim();
     if !synopsis.is_empty() {
-        body.push_str(&format!("<h2>{}</h2>\n", esc(book.synopsis_heading())));
+        body.push_str(&format!("<h2>{}</h2>\n", et(book.synopsis_heading(), lang)));
         for para in synopsis.split("\n\n") {
             let p = para.trim();
             if !p.is_empty() {
-                body.push_str(&format!("<p>{}</p>\n", esc(p)));
+                body.push_str(&format!("<p>{}</p>\n", et(p, lang)));
             }
         }
     }
@@ -342,16 +433,17 @@ fn front_xhtml(book: &ExportBook) -> String {
 }
 
 fn nav_xhtml(book: &ExportBook) -> String {
+    let lang = book.language.as_str();
     let mut items = String::new();
     items.push_str(&format!(
         "      <li><a href=\"front.xhtml\">{}</a></li>\n",
-        esc(&book.display_title())
+        et(&book.display_title(), lang)
     ));
     for ch in &book.chapters {
         items.push_str(&format!(
             "      <li><a href=\"{}\">{}</a></li>\n",
             chapter_href(ch.number),
-            esc(&ch.title)
+            et(&ch.title, lang)
         ));
     }
     format!(
@@ -475,7 +567,7 @@ mod tests {
         let orig = original_epub_for(&book).expect("path computes");
         assert!(!orig.is_file());
         let out = dir.join("Vol_01").join("out.epub");
-        write(&book, &out).unwrap();
+        write_with_telemetry(&book, &out).unwrap();
         assert!(out.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -487,5 +579,113 @@ mod tests {
         let next = patch::set_opf_language(opf, "de");
         assert!(patch::opf_has_cover_image(&next));
         assert!(next.contains("<dc:language>de</dc:language>"));
+    }
+
+    fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let f = std::fs::File::create(path).unwrap();
+        let mut zip = ZipWriter::new(f);
+        for (name, data) in files {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn read_zip(path: &Path, name: &str) -> String {
+        let f = std::fs::File::open(path).unwrap();
+        let mut zip = zip::ZipArchive::new(f).unwrap();
+        let mut s = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn path_a_syncs_title_per_file_and_keeps_anchors_on_multi_spine() {
+        let dir = std::env::temp_dir().join(format!(
+            "honya_epub_a_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vol = dir.join("Vol_01");
+        let images = dir.join("images");
+        std::fs::create_dir_all(&vol).unwrap();
+        std::fs::create_dir_all(&images).unwrap();
+        let opf = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:language>ja</dc:language></metadata><manifest><item id="nav" href="Text/nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="a1" href="Text/a1.xhtml" media-type="application/xhtml+xml"/><item id="a2" href="Text/a2.xhtml" media-type="application/xhtml+xml"/><item id="b" href="Text/b.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a1"/><itemref idref="a2"/><itemref idref="b"/></spine></package>"#;
+        let chap = |title: &str, body: &str| {
+            format!(
+                "<html><head><title>{title}</title></head>\
+                 <body><h1 id=\"sec1\" class=\"h\">{title}</h1><p>{body}</p><p>anchor</p></body></html>"
+            )
+        };
+        let nav = "<html><body><nav><ol>\
+            <li><a href=\"Text/a1.xhtml#sec1\">alt</a></li>\
+            <li><a href=\"Text/a2.xhtml\">alt</a></li>\
+            <li><a href=\"Text/b.xhtml\">alt</a></li>\
+            </ol></nav></body></html>";
+        write_zip(
+            &vol.join("original.epub"),
+            &[
+                ("mimetype", b"application/epub+zip"),
+                (
+                    "META-INF/container.xml",
+                    b"<container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>",
+                ),
+                ("OEBPS/content.opf", opf.as_bytes()),
+                ("OEBPS/Text/nav.xhtml", nav.as_bytes()),
+                ("OEBPS/Text/a1.xhtml", chap("alt", "alt").as_bytes()),
+                ("OEBPS/Text/a2.xhtml", chap("alt", "alt").as_bytes()),
+                ("OEBPS/Text/b.xhtml", chap("alt", "alt").as_bytes()),
+            ],
+        );
+        // Chapter 1 spans two spine files (multi-spine); chapter 2 one file.
+        let book = ExportBook {
+            project_title: "T".to_string(),
+            project_id: "t".to_string(),
+            volume_number: 1,
+            volume_label: None,
+            translated_synopsis: String::new(),
+            language: "de".to_string(),
+            chapters: vec![
+                ExportChapter {
+                    number: 1,
+                    title: "Start \"Tor\" -- eins".to_string(),
+                    markdown: "Sagte \"Hallo\" -- los.".to_string(),
+                    spine_hrefs: vec![
+                        "OEBPS/Text/a1.xhtml".to_string(),
+                        "OEBPS/Text/a2.xhtml".to_string(),
+                    ],
+                },
+                ExportChapter {
+                    number: 2,
+                    title: "Kapitel Zwei".to_string(),
+                    markdown: "Weiter.".to_string(),
+                    spine_hrefs: vec!["OEBPS/Text/b.xhtml".to_string()],
+                },
+            ],
+            images_dir: images,
+            images: vec![],
+            warnings: vec![],
+        };
+        let out = dir.join("Vol_01").join("out.epub");
+        write_with_telemetry(&book, &out).unwrap();
+        for name in ["OEBPS/Text/a1.xhtml", "OEBPS/Text/a2.xhtml"] {
+            let xhtml = read_zip(&out, name);
+            // Translated title lands in <title> with German typography.
+            assert!(xhtml.contains("<title>Start „Tor“ — eins</title>"), "{name}: {xhtml}");
+            // Translated body text, typographically converted.
+            assert!(xhtml.contains("Sagte „Hallo“ — los."), "{name}: {xhtml}");
+            // Anchors on the original page survive the patch.
+            assert!(xhtml.contains("id=\"sec1\""), "{name}: {xhtml}");
+            assert!(xhtml.contains("class=\"h\""), "{name}: {xhtml}");
+        }
+        let b = read_zip(&out, "OEBPS/Text/b.xhtml");
+        assert!(b.contains("<title>Kapitel Zwei</title>"), "{b}");
+        // Fragment anchor in nav survives; only the link text changes.
+        let nav_out = read_zip(&out, "OEBPS/Text/nav.xhtml");
+        assert!(nav_out.contains("href=\"Text/a1.xhtml#sec1\""), "{nav_out}");
+        assert!(nav_out.contains("Start „Tor“ — eins"), "{nav_out}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
