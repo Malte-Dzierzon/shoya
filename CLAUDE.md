@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-honya (本屋) is a Ratatui terminal app for AI-assisted **Japanese → Thai or English** light-novel translation. It imports an EPUB, pre-processes it (spine-ordered chapters, relocated illustrations, HTML→Markdown cleanse), and runs a three-agent LLM pipeline (Orchestrator · Translator · Reviewer) over an OpenRouter-compatible API. Binary name is `honya`; Rust edition 2024.
+honya (本屋) is a Ratatui terminal app for AI-assisted **Japanese → Thai or English** light-novel translation. It imports an EPUB, pre-processes it (spine-ordered chapters, relocated illustrations, HTML→Markdown cleanse), and runs a three-agent LLM pipeline (Orchestrator · Translator · Reviewer) over an OpenRouter-compatible API. Binary name is `honya`; Rust edition 2024. Pipeline-Zielbild und Optimierungs-Backlog: siehe `PIPELINE_OPTIMIZATION.md`.
 
 ## Commands
 
