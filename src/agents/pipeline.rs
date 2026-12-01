@@ -9988,8 +9988,8 @@ async fn translate_chunk_parallel_worker(
                 None,
                 &window,
                 &chunk.text,
-                Some(&format!(
-                    "Fix ONLY the flagged defects in the existing draft; keep everything else verbatim.\n\n<DRAFT>\n{draft}\n</DRAFT>\n\n<AUDIT>\n{findings}\n</AUDIT>"
+                Some(&crate::agents::prompts::build_repair_user_for_draft(
+                    &draft, &findings,
                 )),
                 2,
             );
@@ -10223,16 +10223,28 @@ fn should_skip_orchestrator_turn(
 /// `join_next`, buffer in `BTreeMap` and immediately flush contiguous ready
 /// indices (`next_commit_idx`) to disk instead of waiting for the tail.
 /// Returns the number of chunks committed.
-async fn join_parallel_pool(
-    ctx: &PipelineCtx,
+struct PoolDrain<'a> {
+    ctx: &'a PipelineCtx,
     chapter: u32,
-    set: &mut tokio::task::JoinSet<ParallelChunkResult>,
+    set: &'a mut tokio::task::JoinSet<ParallelChunkResult>,
     workers: usize,
     total_pending: usize,
-    pending_indices: &[usize],
-    acc: &mut Acc,
-    commit_wd: &Watchdog,
-) -> anyhow::Result<usize> {
+    pending_indices: &'a [usize],
+    acc: &'a mut Acc,
+    commit_wd: &'a Watchdog,
+}
+
+async fn join_parallel_pool(drain: PoolDrain<'_>) -> anyhow::Result<usize> {
+    let PoolDrain {
+        ctx,
+        chapter,
+        set,
+        workers,
+        total_pending,
+        pending_indices,
+        acc,
+        commit_wd,
+    } = drain;
     let mut done: BTreeMap<usize, ParallelChunkResult> = BTreeMap::new();
     let mut next_commit_idx = pending_indices.iter().copied().min().unwrap_or(0);
     let mut committed = 0usize;
@@ -10387,16 +10399,16 @@ async fn process_chapter_parallel(
     let total_pending = pending.len();
     let pending_indices: Vec<usize> = pending.iter().map(|(_, c)| c.index).collect();
     let commit_wd = Watchdog::new(&ctx.cfg);
-    let committed = join_parallel_pool(
+    let committed = join_parallel_pool(PoolDrain {
         ctx,
         chapter,
-        &mut set,
+        set: &mut set,
         workers,
         total_pending,
-        &pending_indices,
+        pending_indices: &pending_indices,
         acc,
-        &commit_wd,
-    )
+        commit_wd: &commit_wd,
+    })
     .await?;
     if committed < total_pending || ctx.ctl.is_stopped() {
         return Ok(false);

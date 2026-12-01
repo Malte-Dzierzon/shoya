@@ -171,6 +171,17 @@ pub fn translator_system(target: TargetLanguage) -> &'static str {
 pub fn translator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
     with_source_note(translator_system(target), source)
 }
+
+/// Targeted GuardFallback repair instruction: the repair model receives the
+/// existing draft plus the exact deterministic audit findings and fixes ONLY
+/// the flagged defects, keeping everything else verbatim. This avoids blind
+/// full-chunk regeneration (which risks new defects) and one extra
+/// translator-model roundtrip with identical input.
+pub fn build_repair_user_for_draft(draft: &str, findings: &str) -> String {
+    format!(
+        "Fix ONLY the flagged defects in the existing draft; keep everything else verbatim.\n\n<DRAFT>\n{draft}\n</DRAFT>\n\n<AUDIT>\n{findings}\n</AUDIT>"
+    )
+}
 /// Agent C — Reviewer (English, json_schema `review_result`).
 pub const REVIEWER_SYSTEM: &str = r#"You are the QA Reviewer for Japanese→Thai light-novel chunks. Compare SOURCE_JP with the Translator's Thai Markdown and return only a strict `review_result` JSON object.
 
@@ -1040,5 +1051,15 @@ mod tests {
         assert!(msg.contains("<<TRANSLATION_DE>>"));
         assert!(!msg.contains("<<TRANSLATION_EN>>"));
         assert!(!msg.contains("<<TRANSLATION_TARGET>>"));
+    }
+
+    #[test]
+    fn repair_prompt_carries_draft_and_findings() {
+        let msg = super::build_repair_user_for_draft("Sie geht.", "register mismatch: du");
+        assert!(msg.contains("<DRAFT>"));
+        assert!(msg.contains("Sie geht."));
+        assert!(msg.contains("<AUDIT>"));
+        assert!(msg.contains("register mismatch: du"));
+        assert!(msg.contains("ONLY the flagged defects"));
     }
 }
