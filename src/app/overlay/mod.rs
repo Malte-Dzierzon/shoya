@@ -306,6 +306,10 @@ impl Overlay {
     pub fn settings_at(field: u8) -> Self {
         Overlay::Settings(Box::new(SettingsState {
             models: crate::model::ModelSet::default(),
+            repair_provider: None,
+            repair_model: String::new(),
+            repair_effort: None,
+            repair_provider_models: std::collections::BTreeMap::new(),
             theme: crate::model::ThemeId::default(),
             retry_attempts: String::new(),
             retry_cooldown_secs: String::new(),
@@ -3173,19 +3177,14 @@ mod tests {
 
         st.switch_tab(true);
         assert_eq!(st.tab, SettingsTab::Providers);
-        assert_eq!(st.field, 12, "focus jumps to the tab's first field");
+        let providers = Group::Providers.fields();
+        assert_eq!(st.field, providers[0], "focus jumps to the tab's first field");
+        for expected in &providers[1..] {
+            st.next_field();
+            assert_eq!(st.field, *expected);
+        }
         st.next_field();
-        assert_eq!(st.field, 13);
-        st.next_field();
-        assert_eq!(st.field, 14);
-        st.next_field();
-        assert_eq!(st.field, 15);
-        st.next_field();
-        assert_eq!(st.field, 16);
-        st.next_field();
-        assert_eq!(st.field, 17);
-        st.next_field();
-        assert_eq!(st.field, 12, "field nav wraps within the tab");
+        assert_eq!(st.field, providers[0], "field nav wraps within the tab");
 
         let st = SettingsState::for_test(settings_defs::index_of(SField::PreferredLanguageField));
         assert_eq!(st.tab, SettingsTab::Pipeline);
@@ -3517,6 +3516,84 @@ mod tests {
         assert!(
             glyphs.contains(&last_label),
             "selected palette row should stay in view: missing {last_label:?} in {glyphs:?}"
+        );
+    }
+
+    #[test]
+    fn repair_fields_unset_by_default_and_save_none() {
+        let st = SettingsState::for_test(settings_defs::index_of(SField::RepairProvider));
+        assert_eq!(st.tab, SettingsTab::Agents);
+        assert_eq!(st.settings_select_label(SField::RepairProvider), "Auto");
+        assert_eq!(st.settings_text(SField::RepairModel), "");
+        assert_eq!(st.settings_select_label(SField::RepairEffort), "Off");
+
+        let Action::SaveSettings { models, .. } = st.save_action() else {
+            panic!("expected SaveSettings");
+        };
+        assert!(models.repair.is_none());
+    }
+
+    #[test]
+    fn repair_fields_edit_through_tui_keys_and_clear_to_none() {
+        let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(settings_defs::index_of(
+            SField::RepairProvider,
+        ))));
+        // Auto -> OpenRouter -> Tokenrouter -> Google
+        for _ in 0..3 {
+            ov.handle_key(synth(KeyCode::Right));
+        }
+        // Move down to RepairModel and type a model id.
+        ov.handle_key(synth(KeyCode::Down));
+        for c in "gemini-2.5-flash".chars() {
+            ov.handle_key(synth(KeyCode::Char(c)));
+        }
+        // Move down to RepairEffort and set Minimal -> Low.
+        ov.handle_key(synth(KeyCode::Down));
+        ov.handle_key(synth(KeyCode::Right));
+        ov.handle_key(synth(KeyCode::Right));
+
+        let Action::SaveSettings { models, .. } = ov.handle_key(synth(KeyCode::Enter)) else {
+            panic!("expected SaveSettings on Enter");
+        };
+        let repair = models.repair.expect("repair should be Some when model set");
+        assert_eq!(repair.provider, crate::model::Provider::Google);
+        assert_eq!(repair.model, "gemini-2.5-flash");
+        assert_eq!(repair.effort, Some(crate::model::Effort::Low));
+
+        // Reload with that repair model, then clear RepairModel back to empty.
+        let mut cfg = AppConfig::default();
+        cfg.models.repair = Some(repair);
+        let mut ov = Overlay::settings_with_field(&cfg, settings_defs::index_of(SField::RepairModel));
+        for _ in 0.."gemini-2.5-flash".len() {
+            ov.handle_key(synth(KeyCode::Backspace));
+        }
+        let Action::SaveSettings { models, .. } = ov.handle_key(synth(KeyCode::Enter)) else {
+            panic!("expected SaveSettings on Enter");
+        };
+        assert!(
+            models.repair.is_none(),
+            "clearing RepairModel to empty must save repair: None"
+        );
+    }
+
+    #[test]
+    fn repair_provider_auto_clears_repair_to_none() {
+        let mut cfg = AppConfig::default();
+        cfg.models.repair = Some(crate::model::AgentModel::new(
+            crate::model::Provider::OpenRouter,
+            "openai/gpt-5-mini",
+            Some(crate::model::Effort::Low),
+        ));
+        let mut ov =
+            Overlay::settings_with_field(&cfg, settings_defs::index_of(SField::RepairProvider));
+        // Cycle backward from OpenRouter -> Auto.
+        ov.handle_key(synth(KeyCode::Left));
+        let Action::SaveSettings { models, .. } = ov.handle_key(synth(KeyCode::Enter)) else {
+            panic!("expected SaveSettings on Enter");
+        };
+        assert!(
+            models.repair.is_none(),
+            "cycling RepairProvider to Auto must save repair: None"
         );
     }
 }

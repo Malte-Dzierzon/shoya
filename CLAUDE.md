@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-honya (本屋) is a Ratatui terminal app for AI-assisted **Japanese → Thai or English** light-novel translation. It imports an EPUB, pre-processes it (spine-ordered chapters, relocated illustrations, HTML→Markdown cleanse), and runs a three-agent LLM pipeline (Orchestrator · Translator · Reviewer) over an OpenRouter-compatible API. Binary name is `honya`; Rust edition 2024. Pipeline-Zielbild und Optimierungs-Backlog: siehe `PIPELINE_OPTIMIZATION.md`.
+honya (本屋) is a Ratatui terminal app for AI-assisted **Japanese → German, English, or Thai** light-novel translation. It imports an EPUB, pre-processes it (spine-ordered chapters, relocated illustrations, HTML→Markdown cleanse), and runs a three-agent LLM pipeline (Orchestrator · Translator · Reviewer, plus optional asymmetric Repair) over an OpenRouter-compatible API. Binary name is `honya`; Rust edition 2024. See `CHANGELOG.md` for recent milestones.
 
 ## Commands
 
@@ -82,7 +82,7 @@ Image-only chapters skip the agents entirely. `RunControl` is a cloneable `Atomi
 
 The live run queue is `ChapterQueue`, shared between the UI and pipeline like `RunControl`. It stores `(vol, chapter)` identities because chapter numbers repeat across volumes. The active chapter lives in a separate `running` slot, so UI mutations only touch pending items: enqueue, move up/down, sort, and remove. A single-volume run drains one workspace and rejects cross-volume enqueues; a whole-project run drains by volume and then sweeps any live-added volumes the original plan did not cover. Whenever the UI adds/removes chapters, `App` resyncs the recovery checkpoint so crash resume follows the live queue.
 
-The three agents (`translator.rs`, `reviewer.rs`, plus the Orchestrator metadata turn) — and the Refine agent — each pick their own **provider + model + reasoning effort** (`ModelSet` of `AgentModel { provider, model, effort }`); prompts live in `prompts.rs`. `AgentModel` deserializes a bare model-id string from legacy configs (→ OpenRouter, no effort). The effort, when set, is sent as the request's `reasoning: {"effort": …}` param.
+The three agents (`translator.rs`, `reviewer.rs`, plus the Orchestrator metadata turn) — and the Refine agent — each pick their own **provider + model + reasoning effort** (`ModelSet` of `AgentModel { provider, model, effort }`), with an optional `repair: Option<AgentModel>` slot (`ModelSet::repair_model()` falls back to `reviewer`) for `GuardFallback` targeted draft repair (`DRAFT`/`AUDIT`); prompts live in `prompts.rs`. `AgentModel` deserializes a bare model-id string from legacy configs (→ OpenRouter, no effort). The effort, when set, is sent as the request's `reasoning: {"effort": …}` param. `AppConfig.request_timeout_secs` (default `120`) governs client HTTP request timeouts, and `GuardFallback` parallel workers commit contiguous chunks in streaming order (`PoolDrain`) with zero-call `ChapterPreSync` skips and chunk-isolated stall recovery.
 
 Language is project-owned: `PROJECT.md` persists `target_language`, and every translation, Refine, editor, resume, and export path reads it from the scanned active project. `AppConfig.preferred_language` only seeds the first language choice in the new-project wizard. Older configs accept the legacy `target_language` key as that preference; older projects with no language field default to Thai.
 
@@ -109,9 +109,9 @@ A `Workspace` binds a project root to one active volume (`Vol_NN`) and resolves 
 
 Layout per project: `PROJECT.md`/`CHARACTERS.md`/`GLOSSARY.md`/`STYLE.md` + `images/` at the root, and `Vol_NN/{VOLUME.md, raw/ch_NNN.md, translated/ch_NNN.md}` per volume.
 
-### EPUB import & cleanse (`src/epub/`, `src/cleanse.rs`)
+### EPUB import, cleanse & high-fidelity export (`src/epub/`, `src/cleanse.rs`, `src/export/`)
 
-Import reads true **spine order** from the OPF (not filename order), relocates every illustration into `images/` (dedup-safe), detects image-only pages (rendered straight to `translated/`, skipping agents), and cleanses XHTML → Markdown with fixed rules (`<ruby>` → `Base (Furigana)`, 「」/『』 → "/' quotes, `<img>`/SVG `<image>` → markdown image links). XML is parsed with `roxmltree` (namespace-aware), HTML with `scraper`.
+Import reads true **spine order** from the OPF (not filename order), relocates every illustration into `images/` (dedup-safe), detects image-only pages (rendered straight to `translated/`, skipping agents), and cleanses XHTML → Markdown with fixed rules (`<ruby>` → `Base (Furigana)`, 「」/『』 → "/' quotes, `<img>`/SVG `<image>` → markdown image links). XML is parsed with `roxmltree` (namespace-aware), HTML with `scraper`. Export supports a high-fidelity EPUB Path A clone (`src/epub/patch.rs`, `src/epub/relink.rs`) preserving original layout with German book typography, `<title>`/TOC synchronization, and legacy shelf spine relinking.
 
 ### Text rendering for CJK + Thai (`src/ui/text.rs`)
 

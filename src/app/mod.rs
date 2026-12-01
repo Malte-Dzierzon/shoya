@@ -8438,6 +8438,68 @@ mod live_settings_tests {
             "the agent holds a client built from the key"
         );
     }
+
+    #[test]
+    fn repair_model_round_trips_edits_and_clears_to_none_in_config_json() {
+        let _home = PinnedHome::pin();
+        let mut app = app();
+
+        // 1. Default unset repair fields save as `None` (no `repair` key in config.json).
+        let st = form(&app);
+        app.apply(st.save_action());
+        let loaded = crate::config::load();
+        assert!(loaded.models.repair.is_none());
+        let raw_json = std::fs::read_to_string(crate::config::config_path()).unwrap();
+        assert!(
+            !raw_json.contains("\"repair\""),
+            "unset repair should omit repair key: {raw_json}"
+        );
+
+        // 2. Edit RepairProvider + RepairModel + RepairEffort and save to config.json.
+        let mut st = form(&app);
+        st.cycle_field(crate::app::settings_defs::SField::RepairProvider, true); // Auto -> OpenRouter
+        st.cycle_field(crate::app::settings_defs::SField::RepairProvider, true); // OpenRouter -> Tokenrouter
+        st.cycle_field(crate::app::settings_defs::SField::RepairProvider, true); // Tokenrouter -> Google
+        *st.text_field_mut_of(crate::app::settings_defs::SField::RepairModel)
+            .unwrap() = "gemini-2.5-flash".to_string();
+        st.cycle_field(crate::app::settings_defs::SField::RepairEffort, true); // Off -> minimal
+        app.apply(st.save_action());
+
+        let loaded = crate::config::load();
+        let repair = loaded.models.repair.as_ref().expect("persisted repair");
+        assert_eq!(repair.provider, crate::model::Provider::Google);
+        assert_eq!(repair.model, "gemini-2.5-flash");
+        assert_eq!(repair.effort, Some(crate::model::Effort::Minimal));
+        assert_eq!(loaded.models.repair_model().model, "gemini-2.5-flash");
+
+        // 3. Re-load into SettingsState, clear RepairModel to empty, save, and verify `None`.
+        let mut reloaded_app = App::new(app.tx.clone(), loaded);
+        let mut st = form(&reloaded_app);
+        assert_eq!(
+            st.settings_select_label(crate::app::settings_defs::SField::RepairProvider),
+            "Google"
+        );
+        assert_eq!(
+            st.settings_text(crate::app::settings_defs::SField::RepairModel),
+            "gemini-2.5-flash"
+        );
+        st.text_field_mut_of(crate::app::settings_defs::SField::RepairModel)
+            .unwrap()
+            .clear();
+        reloaded_app.apply(st.save_action());
+
+        let cleared = crate::config::load();
+        assert!(cleared.models.repair.is_none());
+        assert_eq!(
+            cleared.models.repair_model().model,
+            cleared.models.reviewer.model
+        );
+        let cleared_json = std::fs::read_to_string(crate::config::config_path()).unwrap();
+        assert!(
+            !cleared_json.contains("\"repair\""),
+            "cleared repair should omit repair key: {cleared_json}"
+        );
+    }
 }
 
 #[cfg(test)]

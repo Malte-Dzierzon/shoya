@@ -28,6 +28,9 @@ pub enum SField {
     RefineProvider,
     RefineModel,
     RefineEffort,
+    RepairProvider,
+    RepairModel,
+    RepairEffort,
     OpenRouterKey,
     TokenrouterKey,
     OpenCodeGoKey,
@@ -173,7 +176,7 @@ const fn def(
 
 /// Every setting, in the order it appears on screen.
 pub const ORDER: &[Def] = &[
-    // --- Agents: each of the four picks its own provider, model and effort.
+    // --- Agents: each agent picks its own provider, model and effort.
     def(
         SField::OrchProvider,
         "Orchestrator provider",
@@ -257,6 +260,27 @@ pub const ORDER: &[Def] = &[
         Group::Agents,
         Kind::Select,
         "Reasoning effort for Refine.",
+    ),
+    def(
+        SField::RepairProvider,
+        "Repair provider",
+        Group::Agents,
+        Kind::Select,
+        "Optional provider override for GuardFallback draft repair; Auto falls back to Reviewer.",
+    ),
+    def(
+        SField::RepairModel,
+        "Repair model",
+        Group::Agents,
+        Kind::Text,
+        "Optional model id for targeted repair. Leave unset to fall back to Reviewer/Translator.",
+    ),
+    def(
+        SField::RepairEffort,
+        "Repair effort",
+        Group::Agents,
+        Kind::Select,
+        "Reasoning effort for the dedicated repair model when configured.",
     ),
     // --- Providers: keys. Any set by the environment win and show read-only.
     def(

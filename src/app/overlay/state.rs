@@ -666,7 +666,7 @@ pub(super) fn provider_model_fallback(
 /// A constant because the GUI needs one; a test pins it to
 /// [`settings_defs::key_field`] so inserting a row above it cannot quietly
 /// point this somewhere else.
-pub const SETTINGS_KEY_FIELD: u8 = 12;
+pub const SETTINGS_KEY_FIELD: u8 = 15;
 
 /// Number of focusable settings rows.
 pub(super) fn settings_fields() -> u8 {
@@ -766,6 +766,11 @@ pub(super) const ACCOUNT_REMOTE: u16 = 2;
 pub struct SettingsState {
     /// Working copy of the per-agent provider/model/effort selection.
     pub models: crate::model::ModelSet,
+    /// Working copy of the optional `ModelSet.repair` override (`None` = Auto fallback).
+    pub repair_provider: Option<crate::model::Provider>,
+    pub repair_model: String,
+    pub repair_effort: Option<crate::model::Effort>,
+    pub repair_provider_models: std::collections::BTreeMap<crate::model::Provider, String>,
     /// The config-stored OpenRouter key, editable here (masked). Empty = none.
     pub openrouter_key: String,
     /// True when an env var (HONYA_API_KEY / OPENROUTER_API_KEY) supplies the key;
@@ -882,6 +887,9 @@ impl SettingsState {
             SField::TransProvider => self.models.translator.provider.label().to_string(),
             SField::ReviewProvider => self.models.reviewer.provider.label().to_string(),
             SField::RefineProvider => self.models.refine.provider.label().to_string(),
+            SField::RepairProvider => self
+                .repair_provider
+                .map_or_else(|| "Auto".to_string(), |p| p.label().to_string()),
             SField::OrchEffort => {
                 crate::model::Effort::label(self.models.orchestrator.effort).to_string()
             }
@@ -894,6 +902,7 @@ impl SettingsState {
             SField::RefineEffort => {
                 crate::model::Effort::label(self.models.refine.effort).to_string()
             }
+            SField::RepairEffort => crate::model::Effort::label(self.repair_effort).to_string(),
             SField::PreferredLanguageField => self.preferred_language.label().to_string(),
             SField::ServiceTierField => {
                 crate::model::ServiceTier::label(self.service_tier).to_string()
@@ -916,7 +925,11 @@ impl SettingsState {
             SField::ReleaseChannelField => self.release_channel.label().to_string(),
             // A Codex model row is picked from the account's list rather than
             // typed, so it has a current value like any other choice row.
-            SField::OrchModel | SField::TransModel | SField::ReviewModel | SField::RefineModel => {
+            SField::OrchModel
+            | SField::TransModel
+            | SField::ReviewModel
+            | SField::RefineModel
+            | SField::RepairModel => {
                 self.agent_model_of(f).unwrap_or_default().to_string()
             }
             _ => String::new(),
@@ -946,6 +959,7 @@ impl SettingsState {
             SField::TransModel => self.models.translator.model.clone(),
             SField::ReviewModel => self.models.reviewer.model.clone(),
             SField::RefineModel => self.models.refine.model.clone(),
+            SField::RepairModel => self.repair_model.clone(),
             SField::CloudflareAccount => self.cloudflare_account_id.clone(),
             SField::MaxAttempts => self.max_attempts.clone(),
             SField::RetryAttempts => self.retry_attempts.clone(),
@@ -987,6 +1001,20 @@ impl SettingsState {
     pub(super) fn from_cfg_focus(cfg: &AppConfig, field: u8) -> Self {
         let mut st = Self {
             models: cfg.models.clone(),
+            repair_provider: cfg.models.repair.as_ref().map(|r| r.provider),
+            repair_model: cfg
+                .models
+                .repair
+                .as_ref()
+                .map(|r| r.model.clone())
+                .unwrap_or_default(),
+            repair_effort: cfg.models.repair.as_ref().and_then(|r| r.effort),
+            repair_provider_models: cfg
+                .models
+                .repair
+                .as_ref()
+                .map(|r| r.provider_models.clone())
+                .unwrap_or_default(),
             openrouter_key: cfg.api_key.clone().unwrap_or_default(),
             api_key_env: crate::config::api_key_from_env().is_some(),
             tokenrouter_key: cfg.tokenrouter_api_key.clone().unwrap_or_default(),
@@ -1068,6 +1096,7 @@ impl SettingsState {
             SField::TransModel => &mut self.models.translator.model,
             SField::ReviewModel => &mut self.models.reviewer.model,
             SField::RefineModel => &mut self.models.refine.model,
+            SField::RepairModel => &mut self.repair_model,
             SField::OpenRouterKey => &mut self.openrouter_key,
             SField::TokenrouterKey => &mut self.tokenrouter_key,
             SField::OpenCodeGoKey => &mut self.opencodego_key,
@@ -1125,6 +1154,9 @@ impl SettingsState {
             SField::RefineProvider | SField::RefineModel | SField::RefineEffort => {
                 self.models.refine.model.as_str()
             }
+            SField::RepairProvider | SField::RepairModel | SField::RepairEffort => {
+                self.repair_model.as_str()
+            }
             _ => return None,
         })
     }
@@ -1143,6 +1175,9 @@ impl SettingsState {
             SField::RefineProvider | SField::RefineModel | SField::RefineEffort => {
                 self.models.refine.provider
             }
+            SField::RepairProvider | SField::RepairModel | SField::RepairEffort => {
+                return self.repair_provider;
+            }
             _ => return None,
         })
     }
@@ -1155,7 +1190,11 @@ impl SettingsState {
     pub(crate) fn is_codex_model_of(&self, f: SField) -> bool {
         matches!(
             f,
-            SField::OrchModel | SField::TransModel | SField::ReviewModel | SField::RefineModel
+            SField::OrchModel
+                | SField::TransModel
+                | SField::ReviewModel
+                | SField::RefineModel
+                | SField::RepairModel
         ) && self.agent_provider_of(f) == Some(crate::model::Provider::Codex)
     }
 
@@ -1177,7 +1216,17 @@ impl SettingsState {
     pub(crate) fn cycle_field(&mut self, cur: SField, forward: bool) {
         if self.is_codex_model_of(cur) {
             let models = self.codex_models.clone();
-            if let Some(a) = self.agent_for(cur)
+            if cur == SField::RepairModel {
+                if !models.is_empty() {
+                    let next = match models.iter().position(|m| *m == self.repair_model) {
+                        Some(i) => step(i, models.len(), forward),
+                        None => 0,
+                    };
+                    self.repair_model = models[next].clone();
+                    self.repair_provider_models
+                        .insert(crate::model::Provider::Codex, self.repair_model.clone());
+                }
+            } else if let Some(a) = self.agent_for(cur)
                 && !models.is_empty()
             {
                 let next = match models.iter().position(|m| *m == a.model) {
@@ -1201,6 +1250,59 @@ impl SettingsState {
                     a.switch_provider(next, Some(&fallback));
                 }
             }
+            SField::RepairProvider => {
+                let mut options: Vec<Option<crate::model::Provider>> = vec![None];
+                let first = crate::model::Provider::default();
+                let mut p = first;
+                loop {
+                    options.push(Some(p));
+                    p = p.cycled(true);
+                    if p == first {
+                        break;
+                    }
+                }
+                let prev = self.repair_provider;
+                if let Some(prev_p) = prev {
+                    let trimmed = self.repair_model.trim();
+                    if !trimmed.is_empty() {
+                        self.repair_provider_models
+                            .insert(prev_p, trimmed.to_string());
+                    }
+                }
+                let i = options.iter().position(|o| *o == prev).unwrap_or(0);
+                let next = options[step(i, options.len(), forward)];
+                self.repair_provider = next;
+                match next {
+                    None => {
+                        self.repair_model.clear();
+                        self.repair_effort = None;
+                    }
+                    Some(next_p) => {
+                        if let Some(remembered) = self
+                            .repair_provider_models
+                            .get(&next_p)
+                            .filter(|m| !m.trim().is_empty())
+                        {
+                            self.repair_model = remembered.clone();
+                        } else if next_p == crate::model::Provider::Codex {
+                            self.repair_model = codex_models.first().cloned().unwrap_or_default();
+                            if !self.repair_model.is_empty() {
+                                self.repair_provider_models
+                                    .insert(next_p, self.repair_model.clone());
+                            }
+                        } else if let Some(prev_p) = prev
+                            && !self.repair_model.trim().is_empty()
+                        {
+                            self.repair_model = provider_model_fallback(
+                                prev_p,
+                                next_p,
+                                &self.repair_model,
+                                &codex_models,
+                            );
+                        }
+                    }
+                }
+            }
             SField::OrchEffort
             | SField::TransEffort
             | SField::ReviewEffort
@@ -1217,6 +1319,21 @@ impl SettingsState {
                     let i = E.iter().position(|e| *e == a.effort).unwrap_or(0);
                     a.effort = E[step(i, E.len(), forward)];
                 }
+            }
+            SField::RepairEffort => {
+                const E: [Option<crate::model::Effort>; 6] = [
+                    None,
+                    Some(crate::model::Effort::Minimal),
+                    Some(crate::model::Effort::Low),
+                    Some(crate::model::Effort::Medium),
+                    Some(crate::model::Effort::High),
+                    Some(crate::model::Effort::Xhigh),
+                ];
+                let i = E
+                    .iter()
+                    .position(|e| *e == self.repair_effort)
+                    .unwrap_or(0);
+                self.repair_effort = E[step(i, E.len(), forward)];
             }
             SField::ServiceTierField => {
                 const T: [Option<ServiceTier>; 3] =
@@ -1273,7 +1390,11 @@ impl SettingsState {
         match f {
             // A Codex model row is a pick from the account's model list, not a
             // free choice from a fixed domain.
-            SField::OrchModel | SField::TransModel | SField::ReviewModel | SField::RefineModel => {
+            SField::OrchModel
+            | SField::TransModel
+            | SField::ReviewModel
+            | SField::RefineModel
+            | SField::RepairModel => {
                 if self.is_codex_model_of(f) {
                     self.codex_models.clone()
                 } else {
@@ -1285,6 +1406,19 @@ impl SettingsState {
             | SField::ReviewProvider
             | SField::RefineProvider => {
                 let mut out = Vec::new();
+                let first = Provider::default();
+                let mut p = first;
+                loop {
+                    out.push(p.label().to_string());
+                    p = p.cycled(true);
+                    if p == first {
+                        break;
+                    }
+                }
+                out
+            }
+            SField::RepairProvider => {
+                let mut out = vec!["Auto".to_string()];
                 let first = Provider::default();
                 let mut p = first;
                 loop {
@@ -1314,7 +1448,8 @@ impl SettingsState {
             SField::OrchEffort
             | SField::TransEffort
             | SField::ReviewEffort
-            | SField::RefineEffort => [
+            | SField::RefineEffort
+            | SField::RepairEffort => [
                 None,
                 Some(Effort::Minimal),
                 Some(Effort::Low),
@@ -1607,6 +1742,21 @@ impl SettingsState {
     /// so they never overwrite saved config.
     pub fn save_action(&self) -> Action {
         let mut models = self.models.clone();
+        let repair_model = self.repair_model.trim();
+        models.repair = if repair_model.is_empty() {
+            None
+        } else {
+            let provider = self.repair_provider.unwrap_or_default();
+            let mut agent = models.repair.take().unwrap_or_else(|| {
+                crate::model::AgentModel::new(provider, repair_model, self.repair_effort)
+            });
+            agent.provider = provider;
+            agent.model = repair_model.to_string();
+            agent.effort = self.repair_effort;
+            agent.provider_models = self.repair_provider_models.clone();
+            agent.remember_active_model();
+            Some(agent)
+        };
         models.remember_active_models();
         Action::SaveSettings {
             models: Box::new(models),

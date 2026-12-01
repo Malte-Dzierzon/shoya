@@ -5051,6 +5051,54 @@ mod tests {
         }
     }
 
+    fn mock_translate_preserving_blocks(req: &crate::llm::ChatRequest) -> String {
+        let source = req
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .find_map(|c| {
+                let (_, after) = c.split_once("<<SOURCE_JP>>\n")?;
+                let (body, _) = after.split_once("\n<<END_SOURCE_JP>>")?;
+                Some(body)
+            });
+        let Some(source) = source else {
+            return "ข้อความแปลต่อ".to_string();
+        };
+        let mut blocks = Vec::new();
+        let mut cur = Vec::new();
+        for line in source.split('\n') {
+            if line.trim().is_empty() {
+                if !cur.is_empty() {
+                    blocks.push(cur.join("\n"));
+                    cur.clear();
+                }
+            } else {
+                cur.push(line);
+            }
+        }
+        if !cur.is_empty() {
+            blocks.push(cur.join("\n"));
+        }
+        if blocks.is_empty() {
+            return "ข้อความแปลต่อ".to_string();
+        }
+        blocks
+            .into_iter()
+            .map(|block| {
+                let trimmed = block.trim_start();
+                if trimmed == "---" {
+                    "---".to_string()
+                } else if trimmed.starts_with('#') {
+                    let hashes: String = trimmed.chars().take_while(|c| *c == '#').collect();
+                    format!("{hashes} หัวข้อจำลอง")
+                } else {
+                    "ข้อความแปลต่อ".to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     #[async_trait::async_trait]
     impl crate::llm::client::LlmClient for CountingClient {
         async fn chat(
@@ -5071,7 +5119,7 @@ mod tests {
                         "scene_analysis": "(test)",
                         "glossary_check": "(test)"
                     },
-                    "translated_text": "ข้อความแปลต่อ",
+                    "translated_text": mock_translate_preserving_blocks(req),
                     "new_characters": [],
                     "new_terms": [],
                     "continuity_notes": []
@@ -8327,11 +8375,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let ws = Workspace::new(base.clone(), 1);
-        // Single-block raws: the shared CountingClient mock translates one
-        // block, so a heading block would (correctly) trip the paragraph
-        // guard into NeedsReview and hide the drain this test is about.
-        translation::write_raw(&ws, 1, "短い章です。").unwrap();
-        translation::write_raw(&ws, 2, "別の短い章です。").unwrap();
+        let raw_ch1 = "# 第一章\n\n## 第一節\n\n短い章です。\n\n## 第二節\n\n次の段落です。";
+        let raw_ch2 = "# 第二章\n\n## 続編\n\n別の短い章です。\n\n## 結末\n\n最後の段落です。";
+        translation::write_raw(&ws, 1, raw_ch1).unwrap();
+        translation::write_raw(&ws, 2, raw_ch2).unwrap();
+
+        let cfg = crate::model::AppConfig {
+            chunk_target_tokens: 6,
+            chunk_hard_cap_tokens: 12,
+            ..crate::model::AppConfig::default()
+        };
+        let chunks_ch1 = chunk_chapter(raw_ch1, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+        assert!(
+            chunks_ch1.len() >= 2,
+            "fixture must span multiple chunks to exercise streaming ordered commit: {chunks_ch1:?}"
+        );
 
         let client = std::sync::Arc::new(CountingClient::default());
         let queue = ChapterQueue::new(vec![]);
@@ -8343,7 +8401,7 @@ mod tests {
             ),
             ws: ws.clone(),
             models: crate::model::ModelSet::default(),
-            cfg: crate::model::AppConfig::default(),
+            cfg,
             target_language: TargetLanguage::Thai,
             source_language: SourceLanguage::Auto,
             tx: crate::model::EventTx(tx),
@@ -8377,6 +8435,25 @@ mod tests {
             queue.snapshot().1.is_empty(),
             "the queue drains fully by the end of the run"
         );
+
+        for ch in [1, 2] {
+            let translated = translation::read_translated(&ws, ch).await;
+            assert!(
+                translated.contains("## หัวข้อจำลอง"),
+                "ch {ch} must preserve Markdown headings: {translated}"
+            );
+            assert!(
+                !translated.contains(translation::REVIEW_NEEDED_MARKER),
+                "ch {ch} must pass audit/guard without false-positive NeedsReview: {translated}"
+            );
+            let p0 = translated
+                .find("<!-- honya:chunk 0 -->")
+                .expect("chunk 0 marker");
+            let p1 = translated
+                .find("<!-- honya:chunk 1 -->")
+                .expect("chunk 1 marker");
+            assert!(p0 < p1, "ch {ch} chunks must commit in streaming order");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
