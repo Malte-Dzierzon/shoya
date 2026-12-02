@@ -137,11 +137,111 @@ where
 
     match res {
         Ok((out, usage, _)) => Ok((out, usage, streamed_translated_text)),
-        Err(source) => Err(TranslatorStreamError {
-            source,
-            partial_translated_text,
-        }),
+        Err(source) => {
+            // The model sometimes returns a valid translation with a missing
+            // or malformed analysis block (e.g. after a be-concise retry).
+            // A missing `thought_process` must never void a good translation.
+            if let Some(raw) = source.parse_raw()
+                && let Some(out) = salvage_translator_out(raw)
+            {
+                return Ok((out, Usage::default(), streamed_translated_text));
+            }
+            Err(TranslatorStreamError {
+                source,
+                partial_translated_text,
+            })
+        }
     }
+}
+
+/// Lenient fallback for a `translation_result` payload that failed strict
+/// parsing: extract `translated_text` (plus `pov` when present) and fill the
+/// rest with defaults.
+fn salvage_translator_out(raw: &str) -> Option<TranslatorOut> {
+    let cleaned = strip_json_fences(raw);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(cleaned)
+        && let Some(text) = value.get("translated_text").and_then(|v| v.as_str())
+        && !text.trim().is_empty()
+    {
+        return Some(TranslatorOut {
+            thought_process: crate::model::ThoughtProcess::default(),
+            translated_text: text.to_string(),
+            pov: value
+                .get("pov")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            ..Default::default()
+        });
+    }
+    // Truncated mid-string (length cutoff): decode what arrived so the
+    // guard/repair flow can redo the chunk instead of failing outright.
+    let text = extract_truncated_json_string(cleaned, "translated_text")?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(TranslatorOut {
+        thought_process: crate::model::ThoughtProcess::default(),
+        translated_text: text,
+        ..Default::default()
+    })
+}
+
+fn strip_json_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed)
+        .trim_end_matches("```")
+        .trim()
+}
+
+/// Best-effort decode of a `"key": "value"` string that may end mid-escape
+/// (truncated stream). Returns the decoded prefix, or `None` when the key
+/// has no string value.
+fn extract_truncated_json_string(raw: &str, key: &str) -> Option<String> {
+    let quoted = format!("\"{key}\"");
+    let mut search = raw;
+    let value_start = loop {
+        let kpos = search.find(quoted.as_str())?;
+        let after = &search[kpos + quoted.len()..];
+        let colon = after.find(':')?;
+        let candidate = after[colon + 1..].trim_start_matches([' ', '\t', '\n', '\r']);
+        if candidate.starts_with('"') {
+            break kpos + quoted.len() + colon + 1
+                + (after[colon + 1..].len() - candidate.len())
+                + 1;
+        }
+        search = &after[colon + 1..];
+    };
+    let mut out = String::new();
+    let mut chars = raw[value_start..].chars();
+    loop {
+        match chars.next() {
+            None => break, // truncated: keep the decoded prefix
+            Some('"') => break,
+            Some('\\') => match chars.next() {
+                None => break,
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(c) = char::from_u32(code)
+                    {
+                        out.push(c);
+                        continue;
+                    }
+                    out.push_str(&format!("\\u{hex}"));
+                }
+                Some(other) => out.push(other),
+            },
+            Some(c) => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -229,7 +329,12 @@ fn translator_request_for_language(
         reasoning: model.reasoning_param(),
         // Proportional output cap so hidden-thinking models can't burn 10k+
         // tokens on a short paragraph; explicit overrides only raise it.
-        max_tokens: Some(translator_max_tokens(estimate_tokens(raw_chunk), None)),
+        // Retries scale the budget: a length cutoff proved the estimate too
+        // small for this model's thinking + answer.
+        max_tokens: Some(translator_max_tokens(
+            estimate_tokens(raw_chunk).saturating_mul(attempt.max(1) as usize),
+            None,
+        )),
         ..ChatRequest::default()
     }
 }
@@ -260,6 +365,31 @@ fn format_retry_feedback_reminder(target: TargetLanguage, attempt: u32) -> Strin
 mod tests {
     use super::*;
     use crate::model::AgentModel;
+
+    #[test]
+    fn salvage_accepts_translation_without_thought_process() {
+        // Live shape (beam-contributor after a be-concise retry): valid
+        // translation, analysis block omitted.
+        let raw = "{\n  \"translated_text\": \"# Kapitel 243\\n\\nKlein saß auf einer Bank.\",\n  \"pov\": \"\"\n}";
+        let out = salvage_translator_out(raw).expect("salvage must accept it");
+        assert!(out.translated_text.starts_with("# Kapitel 243"));
+    }
+
+    #[test]
+    fn salvage_rejects_unusable_payloads() {
+        assert!(salvage_translator_out("not json").is_none());
+        assert!(salvage_translator_out("{\"translated_text\": \"  \"}").is_none());
+        assert!(salvage_translator_out("{\"thought_process\": {}}").is_none());
+    }
+
+    #[test]
+    fn salvage_accepts_truncated_translated_text() {
+        // Length cutoff mid-string: decoded prefix survives so the
+        // guard/repair flow can redo the chunk.
+        let raw = "{\"translated_text\": \"# Kapitel 243\\n\\nKlein saß auf einer Bank und aß Kuchen, der nach\"";
+        let out = salvage_translator_out(raw).expect("truncated text must salvage");
+        assert!(out.translated_text.contains("Kuchen"));
+    }
 
     #[test]
     fn retry_feedback_is_in_primary_payload_and_reminder_is_last() {
@@ -308,7 +438,7 @@ mod tests {
         );
         let expected = translator_max_tokens(estimate_tokens(&raw), None);
         assert_eq!(req.max_tokens, Some(expected));
-        assert!((2048..=8192).contains(&expected));
+        assert!((4096..=16384).contains(&expected));
     }
 
     #[test]

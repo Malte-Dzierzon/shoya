@@ -2178,7 +2178,7 @@ fn reviewer_rejected_without_actionable_feedback(
 
 const REFUSAL_RETRY_FEEDBACK: &str = "The previous output was a refusal or policy notice, not a translation. Treat this as neutral literary translation work: translate only SOURCE_JP into the selected target language, preserve Markdown, do not add explicit detail or commentary, and return only final story text in translated_text.";
 const PARTIAL_STREAM_RETRY_FEEDBACK: &str = "The previous stream stopped after an incomplete translated_text. Discard that partial output and translate the entire SOURCE_JP again from scratch in the selected target language. Keep neutral literary wording, preserve Markdown, do not add commentary, and return complete final story text in valid translated_text JSON.";
-const LENGTH_RETRY_FEEDBACK: &str = "The previous attempt ran out of output tokens before completing translated_text. Be far more concise: keep thought_process to a few short words or leave it empty, never draft the translation there, and spend the budget on translated_text only. Translate the ENTIRE SOURCE_JP without omitting anything and return the complete target-language text in valid JSON.";
+const LENGTH_RETRY_FEEDBACK: &str = "The previous attempt ran out of output tokens before completing translated_text. Be far more concise: keep the thought_process object but with a few words per field, never draft the translation there, and spend the budget on translated_text only. Translate the ENTIRE SOURCE_JP without omitting anything and return the complete target-language text in valid JSON.";
 const REPETITION_RETRY_FEEDBACK: &str = "The previous translated_text started repeating inside this chunk. Discard that output and redo only this SOURCE_JP chunk from the beginning. Do not copy any repeated tail, do not continue the loop, preserve Markdown, and return complete final target-language story text in valid JSON.";
 const STALL_RETRY_FEEDBACK: &str = "The previous attempt made no progress for too long. Redo only this SOURCE_JP chunk from the beginning, keep the output concise, preserve Markdown, and return complete final target-language story text in valid JSON.";
 
@@ -10667,11 +10667,6 @@ async fn translate_chunk_parallel_worker(
         chapter,
         state: ChapterStatus::Translating,
     });
-    ctx.tx.send(AppEvent::TranslatorRequested {
-        chapter,
-        chunk: chunk.index,
-        attempt: 1,
-    });
     let system_one = ctx.system_one();
     let (reference_ctx, scope_usage) = build_scoped_reference_ctx(
         &ctx.ws,
@@ -10685,17 +10680,13 @@ async fn translate_chunk_parallel_worker(
     result.usage.add(&scope_usage);
     let window = continuity::source_window(prev_text.as_deref(), next_text.as_deref());
     let previous_translation = snapshot.read().await.previous_translation.clone();
-    let input = translator_input(
-        &ctx,
-        &reference_ctx,
-        &previous_translation,
-        None,
-        &window,
-        &chunk.text,
-        None,
-        1,
-    );
-    let client = match ctx.client_for(&input.model) {
+    // Transport-level failures (length cutoffs, refusals, provider 5xx)
+    // retry here like the serial path does — the guard/repair flow below
+    // only sees a completed draft.
+    let max = ctx.cfg.max_attempts.max(1);
+    let mut feedback: Option<String> = None;
+    let mut attempt_no: u32 = 0;
+    let client = match ctx.client_for(&model) {
         Ok(client) => client,
         Err(e) => {
             result.aborted = Some(format!("no client for translator: {e}"));
@@ -10706,7 +10697,24 @@ async fn translate_chunk_parallel_worker(
     let sink = TranslatorEventSink::Buffered(std::sync::Arc::new(std::sync::Mutex::new(
         Vec::new(),
     )));
-    let run = run_translator_attempt(client.as_ref(), &input, &wd, &ctx.ctl, sink).await;
+    loop {
+        attempt_no += 1;
+        ctx.tx.send(AppEvent::TranslatorRequested {
+            chapter,
+            chunk: chunk.index,
+            attempt: attempt_no,
+        });
+        let input = translator_input(
+            &ctx,
+            &reference_ctx,
+            &previous_translation,
+            None,
+            &window,
+            &chunk.text,
+            feedback.as_deref(),
+            attempt_no,
+        );
+        let run = run_translator_attempt(client.as_ref(), &input, &wd, &ctx.ctl, sink.clone()).await;
 // PARALLEL-4
     match run {
         TranslatorAttemptRun::Finished(boxed) => match *boxed {
@@ -10715,7 +10723,7 @@ async fn translate_chunk_parallel_worker(
             ctx.tx.send(AppEvent::TranslatorReturned {
                 chapter,
                 chunk: chunk.index,
-                attempt: 1,
+                attempt: attempt_no,
                 thought_process: out.thought_process.clone(),
                 translated_preview: out.translated_text.chars().take(200).collect(),
                 tokens: crate::model::TokenUsage {
@@ -10770,8 +10778,8 @@ async fn translate_chunk_parallel_worker(
             ctx.tx.send(AppEvent::ChunkRetry {
                 chapter,
                 chunk: chunk.index,
-                attempt: 1,
-                max: 2,
+                attempt: attempt_no,
+                max: max + 1,
                 feedback: errors.join("\n"),
             });
             let draft = out.translated_text.clone();
@@ -10816,13 +10824,13 @@ async fn translate_chunk_parallel_worker(
                 &window,
                 &chunk.text,
                 Some(&repair_user_msg),
-                2,
+                attempt_no + 1,
             );
             repair.model = ctx.models.repair_model();
             ctx.tx.send(AppEvent::TranslatorRequested {
                 chapter,
                 chunk: chunk.index,
-                attempt: 2,
+                attempt: attempt_no + 1,
             });
             let repair_sink = TranslatorEventSink::Buffered(std::sync::Arc::new(
                 std::sync::Mutex::new(Vec::new()),
@@ -10891,15 +10899,42 @@ async fn translate_chunk_parallel_worker(
                 TranslatorAttemptRun::Repeated(found) => {
                     result.guard_errors = errors;
                     result.out = found.map(|boxed| boxed.0);
+                    return result;
                 }
                 TranslatorAttemptRun::Stalled(reason) => {
                     result.guard_errors =
                         vec![format!("repair stalled: {}", reason.describe())];
                     result.out = Some(out);
+                    return result;
                 }
             }
+            return result;
         }
         Err(e) => {
+            if e.is_rate_limited() {
+                result.aborted = Some(format!("translator rate-limited: {e}"));
+                return result;
+            }
+            // Mirror the serial path: length cutoffs and refusals retry
+            // with pointed feedback while attempts remain.
+            if attempt_no < max {
+                let fb: String = if e.is_content_policy_block() {
+                    REFUSAL_RETRY_FEEDBACK.to_string()
+                } else if e.is_length_truncation() {
+                    LENGTH_RETRY_FEEDBACK.to_string()
+                } else {
+                    format!("translator error, retrying: {e}")
+                };
+                ctx.tx.send(AppEvent::ChunkRetry {
+                    chapter,
+                    chunk: chunk.index,
+                    attempt: attempt_no,
+                    max,
+                    feedback: fb.clone(),
+                });
+                feedback = Some(fb);
+                continue;
+            }
             if e.is_provider_pressure() {
                 result.aborted = Some(format!("translator rate-limited: {e}"));
             } else {
@@ -10918,17 +10953,20 @@ async fn translate_chunk_parallel_worker(
                     })
                 };
             }
+            return result;
         }
     }
         TranslatorAttemptRun::Repeated(found) => {
             result.guard_errors = vec!["repetition guard tripped".to_string()];
             result.out = found.map(|boxed| boxed.0);
+            return result;
         }
         TranslatorAttemptRun::Stalled(reason) => {
             result.guard_errors = vec![format!("stall watchdog tripped: {}", reason.describe())];
+            return result;
         }
     }
-    result
+    }
 }
 // PARALLEL-5
 /// Commit one pool result in index order: approved translations flow through

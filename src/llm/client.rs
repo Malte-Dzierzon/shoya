@@ -138,6 +138,14 @@ impl LlmError {
         matches!(self, LlmError::Api { status: 0, .. }) && !self.is_content_policy_block()
     }
 
+    /// The raw body behind a [`LlmError::Parse`] failure, if any.
+    pub fn parse_raw(&self) -> Option<&str> {
+        match self {
+            LlmError::Parse { raw, .. } => Some(raw),
+            _ => None,
+        }
+    }
+
     /// True for a no-content `finish_reason=length`; replaying usually fails the same way.
     pub fn is_length_truncation(&self) -> bool {
         matches!(
@@ -699,11 +707,12 @@ pub trait LlmClient: Send + Sync {
     }
 }
 
-/// Translator output budget: `source_tokens * 3` clamped to `[2048, 8192]`.
-/// An explicit override only wins when it asks for *more* — a smaller cap
-/// must never starve a long chunk mid-chapter.
+/// Translator output budget. Reasoning models draft large parts of the
+/// translation in hidden thinking, so the cap must cover thinking *and*
+/// content: `source_tokens * 4`, clamped to `[4096, 16384]`. Live-measured:
+/// a ~1500-token chunk needed ~4600 thinking + ~1800 content tokens.
 pub fn translator_max_tokens(source_tokens: usize, explicit: Option<u32>) -> u32 {
-    let scaled = source_tokens.saturating_mul(3).clamp(2048, 8192) as u32;
+    let scaled = source_tokens.saturating_mul(4).clamp(4096, 16384) as u32;
     explicit.map(|cap| cap.max(scaled)).unwrap_or(scaled)
 }
 
@@ -2790,13 +2799,13 @@ transfer-encoding: chunked
         }
     }
 
-    /// Translator output budget: 3x source tokens clamped to [2048, 8192];
+    /// Translator output budget: 4x source tokens clamped to [4096, 16384];
     /// an explicit override only wins when it asks for more.
     #[test]
     fn translator_max_tokens_scales_and_clamps() {
-        assert_eq!(translator_max_tokens(100, None), 2048, "floor");
-        assert_eq!(translator_max_tokens(1000, None), 3000, "3x scaling");
-        assert_eq!(translator_max_tokens(5000, None), 8192, "cap");
+        assert_eq!(translator_max_tokens(100, None), 4096, "floor");
+        assert_eq!(translator_max_tokens(2000, None), 8000, "4x scaling");
+        assert_eq!(translator_max_tokens(5000, None), 16384, "cap");
         assert_eq!(
             translator_max_tokens(1000, Some(8000)),
             8000,
@@ -2804,7 +2813,7 @@ transfer-encoding: chunked
         );
         assert_eq!(
             translator_max_tokens(1000, Some(1000)),
-            3000,
+            4096,
             "lower explicit cap must not starve the chunk"
         );
     }

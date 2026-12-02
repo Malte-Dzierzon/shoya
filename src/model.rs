@@ -1452,7 +1452,7 @@ impl AppConfig {
 }
 
 /// Translator strict-schema output for `translation_result`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranslatorOut {
     pub thought_process: ThoughtProcess,
     pub translated_text: String,
