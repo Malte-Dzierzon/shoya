@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
@@ -27,7 +26,7 @@ use crate::llm::{
 };
 use crate::model::{
     AppEvent, Character, ContinuityNote, EventTx, GlossaryTerm, LogLevel, PlanStep, RefineQuestion,
-    RefineRequest, RefineSubagentStatus, Relationship, StyleExample, TermPolicy, ToolResult,
+    RefineRequest, RefineSubagentStatus, StyleExample, ToolResult,
 };
 use crate::workspace::{Workspace, characters, glossary, style, translation, volume};
 
@@ -35,6 +34,9 @@ mod prompts;
 
 pub use self::prompts::model_max_context;
 mod diff;
+mod tool_args;
+
+use self::tool_args::*;
 
 use self::prompts::{
     maybe_compact, refine_system_prompt, seed_messages,
@@ -1798,284 +1800,6 @@ fn describe_target(t: &MentionTarget) -> String {
         MentionTarget::Project => "the project metadata".into(),
         MentionTarget::Recap => "the recap/synopsis".into(),
     }
-}
-
-#[derive(Deserialize)]
-struct VolArg {
-    #[serde(default)]
-    vol: Option<u32>,
-}
-#[derive(Deserialize)]
-struct ReadChapterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    ch: u32,
-    #[serde(default = "default_true")]
-    include_jp: bool,
-    #[serde(default = "default_true", alias = "include_th")]
-    include_translation: bool,
-    #[serde(default)]
-    offset: Option<usize>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-#[derive(Deserialize)]
-struct GrepChapterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    ch: u32,
-    query: String,
-    #[serde(default)]
-    side: Option<String>,
-    #[serde(default = "default_true")]
-    ignore_case: bool,
-}
-#[derive(Deserialize)]
-struct ReadMetaArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    #[serde(default)]
-    kind: Option<String>,
-}
-#[derive(Deserialize)]
-struct UpdatePlanArgs {
-    steps: Vec<PlanStep>,
-}
-#[derive(Deserialize)]
-struct ReadLexiconArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    kind: Option<String>,
-}
-#[derive(Deserialize)]
-struct SearchArgs {
-    query: String,
-    #[serde(default)]
-    vol: Option<u32>,
-}
-#[derive(Deserialize)]
-struct UpsertCharacterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    #[serde(default)]
-    id: Option<String>,
-    jp_name: String,
-    #[serde(alias = "thai_name")]
-    translated_name: String,
-    #[serde(default)]
-    romaji: Option<String>,
-    #[serde(default)]
-    gender: Option<String>,
-    #[serde(default)]
-    honorific: Option<String>,
-    #[serde(default)]
-    speech_style: Option<String>,
-    #[serde(default)]
-    relationships: Vec<Relationship>,
-    #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
-    also_called: Vec<crate::model::AltName>,
-    #[serde(default)]
-    notes: Option<String>,
-    #[serde(default)]
-    first_seen_chapter: Option<u32>,
-}
-#[derive(Deserialize)]
-struct MergeCharacterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    from_id: String,
-    into_id: String,
-}
-#[derive(Deserialize)]
-struct RemoveCharacterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    id: String,
-}
-#[derive(Deserialize)]
-struct UpsertGlossaryArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    jp_term: String,
-    #[serde(alias = "thai_term")]
-    translated_term: String,
-    #[serde(default)]
-    romaji: Option<String>,
-    #[serde(default)]
-    category: Option<String>,
-    #[serde(default)]
-    gloss: Option<String>,
-    #[serde(default)]
-    policy: Option<TermPolicy>,
-    #[serde(default, alias = "forbidden_thai")]
-    forbidden_translations: Vec<String>,
-    #[serde(default)]
-    context_rule: Option<String>,
-    #[serde(default)]
-    do_not_translate: Option<bool>,
-    #[serde(default)]
-    first_seen_chapter: Option<u32>,
-}
-#[derive(Deserialize)]
-struct RemoveGlossaryArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    jp_term: String,
-}
-#[derive(Deserialize)]
-struct SetRecapArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    recap: String,
-}
-#[derive(Deserialize)]
-struct SetChapterSummaryArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    chapter: u32,
-    summary: String,
-}
-#[derive(Deserialize)]
-struct SetSynopsisArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    #[serde(default)]
-    raw: Option<String>,
-    #[serde(alias = "thai")]
-    translated_synopsis: String,
-}
-#[derive(Deserialize)]
-struct StyleNoteArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    note: String,
-}
-#[derive(Deserialize)]
-struct StyleExampleArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    jp: String,
-    #[serde(alias = "th")]
-    translated_text: String,
-    #[serde(default)]
-    note: Option<String>,
-}
-#[derive(Deserialize)]
-struct ReplaceChapterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    ch: u32,
-    new_text: String,
-}
-#[derive(Deserialize)]
-struct EditChapterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    ch: u32,
-    old: String,
-    new: String,
-    #[serde(default)]
-    replace_all: bool,
-}
-#[derive(Deserialize)]
-struct EditOp {
-    old: String,
-    new: String,
-    #[serde(default)]
-    replace_all: bool,
-}
-#[derive(Deserialize)]
-struct MultiEditArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    ch: u32,
-    edits: Vec<EditOp>,
-}
-#[derive(Deserialize)]
-struct ReplaceAcrossArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    find: String,
-    replace: String,
-    #[serde(default)]
-    dry_run: bool,
-}
-#[derive(Deserialize)]
-struct ListFlaggedArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    #[serde(default)]
-    ch: Option<u32>,
-}
-#[derive(Deserialize)]
-struct AddNoteArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    severity: String,
-    note: String,
-    #[serde(default)]
-    chapter: Option<u32>,
-    #[serde(default)]
-    kind: Option<String>,
-}
-#[derive(Deserialize)]
-struct RetranslateArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    chapters: Vec<u32>,
-}
-#[derive(Deserialize)]
-struct RefineChapterArgs {
-    #[serde(default)]
-    vol: Option<u32>,
-    ch: u32,
-    feedback: String,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn slugify(name: &str) -> String {
-    crate::workspace::slugify(name)
-}
-
-fn cap_to(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…(truncated)", &s[..end])
-}
-
-fn cap(s: &str) -> String {
-    cap_to(s, READ_CAP)
-}
-
-const DEFAULT_LINE_LIMIT: usize = 400;
-
-/// Return a capped, 1-based line window with the `N│ ` prefix the model must strip.
-/// Tuple is `(numbered_text, total_lines, returned_to_line)`.
-fn numbered_window(text: &str, offset: usize, limit: usize) -> (String, usize, usize) {
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    let start = offset.saturating_sub(1).min(total);
-    let end = start.saturating_add(limit).min(total);
-    let width = (end).max(1).to_string().len();
-    let mut out = String::new();
-    for (i, line) in lines[start..end].iter().enumerate() {
-        let n = start + i + 1;
-        out.push_str(&format!("{n:>width$}│ {line}\n"));
-    }
-    (cap(out.trim_end_matches('\n')), total, end)
 }
 
 pub async fn dispatch_refine_tool(
