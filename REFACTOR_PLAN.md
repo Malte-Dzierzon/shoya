@@ -184,8 +184,13 @@ Alle Fassade-Dateien behalten ihre bisherigen `pub`-Pfade per
 
 Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 
-- [ ] 0.1 Grüne Basis committen/taggen (Dirty Tree!)
-- [ ] 1.1–1.5 Reine Test-Moves (`glossary`, `chunk`, `client`, `audit`, `pipeline/tests`)
+- [x] 0.1 Grüne Basis committen/taggen (Dirty Tree!) — erledigt:
+  `feat(agents): preserve title-name collocations…` + `docs: add modular
+  refactoring plan`; Gate grün (1413/1413, Clippy sauber)
+- [x] 1.4-Anteil `agents/audit/tests.rs` vorgezogen (Test-`mod` ab Z. 1419,
+  inkl. 8 `#[cfg(test)]`-Shims → `audit/tests.rs`; `audit.rs` 2613 → 1265
+  Zeilen; Gate grün, s. `refactor(agents): extract audit tests`)
+- [ ] 1.1–1.3, 1.5 Reine Test-Moves (`glossary`, `chunk`, `client`, `pipeline/tests`)
 - [ ] 2.1–2.7 Leaf-Module (`retry`, `wire_flags`, `sse`, `refine/prompts`, `refine/diff`, `pipeline/repair`, `pipeline/style_refine`)
 - [ ] 3.1–3.8 Mittlere Kopplung (`presync`, `commit`, `refine/session`, `refine/tool_args`, `model/*`)
 - [ ] 4.1–4.6 Kernpfade (`worker`/`lookahead`, `refine/subagent`, `refine/tools`, `audit`-Prod-Split, `app/*`, `app/refine/*`)
