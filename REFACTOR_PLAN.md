@@ -200,8 +200,9 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 2.4 `refine/prompts` (165 rein; grün)
 - [x] 2.5 `refine/diff` (164 rein; grün)
 - [x] 2.6 `pipeline/repair` (352 rein; grün, keine Flake)
-- [ ] 2.7 Leaf-Modul (`pipeline/style_refine`)
-- [ ] 3.1–3.8 Mittlere Kopplung (`presync`, `commit`, `refine/session`, `refine/tool_args`, `model/*`)
+- [x] 2.7 `pipeline/style_refine` (105 rein; gruen inkl. Doc-Blank-Fix)
+- [x] 3.1 `pipeline/presync` (579 rein; gruen)
+- [ ] 3.2–3.8 Mittlere Kopplung (`worker`, `commit`, `refine/session`, `refine/tool_args`, `model/*`)
 - [ ] 4.1–4.6 Kernpfade (`worker`/`lookahead`, `refine/subagent`, `refine/tools`, `audit`-Prod-Split, `app/*`, `app/refine/*`)
 - [ ] 5.1 Read-Only-Review (`git diff` vs. Basis: Prompts/Defaults/Guards identisch)
 - [ ] 5.2 `AGENT.md`-Landkarte aktualisieren, diesen Plan archivieren

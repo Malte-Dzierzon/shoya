@@ -1,6 +1,7 @@
 //! Parallel-chunk guard, span repair and German stem checks (from `pipeline.rs`; unchanged).
 
-use super::{MAX_GLOSSARY_IN_CTX, glossary_terms_for_chunk, term_in_chunk};
+use super::presync::term_in_chunk;
+use super::{MAX_GLOSSARY_IN_CTX, glossary_terms_for_chunk};
 use crate::agents::audit;
 use crate::model::{GlossaryTerm, TargetLanguage};
 use crate::workspace::{Workspace, glossary};
