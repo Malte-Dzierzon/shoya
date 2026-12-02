@@ -211,7 +211,7 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 3.8 `pipeline/worker` (`process_chunk_with_lookahead`, 807 rein; dokumentierte Ausnahme — Split wuerde 12-Parameter-Signatur erzwingen; gruen)
 - [x] 4.1 `model/*` (`project`/`models`/`settings`/`config`/`types`/`events` + `tests.rs`; alle ≤470 rein; gruen)
 - [x] 4.2 `refine/tool_args` (274 rein; gruen)
-- [ ] 4.3 `refine/session` + `refine/turns` (Session-Typen/Steuerung + Turn-/Tool-Loop-Helfer)
+- [x] 4.3 `refine/session` (358 rein) + `refine/turns` (439 rein; gruen)
 - [ ] 4.4 Rest (`refine/subagent`, `refine/tools`, `app/*`, `app/refine/*`)
 - [ ] 5.1 Read-Only-Review (`git diff` vs. Basis: Prompts/Defaults/Guards identisch)
 - [ ] 5.2 `AGENT.md`-Landkarte aktualisieren, diesen Plan archivieren
