@@ -19,6 +19,7 @@ use crate::agents::aimd::AimdLimiter;
 use crate::agents::chunk::{Chunk, chunk_chapter};
 use crate::agents::coherence;
 use crate::agents::continuity;
+use crate::agents::entity_candidates;
 use crate::agents::prepass;
 use crate::agents::prompts::with_style_bible_block;
 use crate::agents::prompts::{build_orchestrator_metadata_msg, orchestrator_system_for_source};
@@ -1810,7 +1811,9 @@ fn glossary_matches(ws: &Workspace, chunk_text: &str) -> Vec<GlossaryTerm> {
     // the chunk rather than the whole, ever-growing volume.
     let chunk_lower = chunk_text.to_lowercase();
     terms.retain(|t| term_in_chunk(&chunk_lower, t.jp_term.trim()));
-    terms
+    // Longest match wins: a longer phrase already covering a text span
+    // suppresses its shorter substrings (`Miss Justice` beats `Justice`).
+    entity_candidates::longest_match_filter(terms, |t| t.jp_term.trim(), &chunk_lower)
 }
 
 fn characters_for_chunk(
@@ -3969,6 +3972,10 @@ fn proper_noun_candidates(text: &str) -> Vec<String> {
             out.push(token.to_string());
         }
     }
+    // Title-led phrases (`Miss Justice`, `Mr. Hanged Man`) are one
+    // candidate; the bare trailing word must not seed the Orchestrator alone.
+    out.extend(entity_candidates::title_collocations(text));
+    entity_candidates::suppress_bare_title_words(text, &mut out);
     out
 }
 

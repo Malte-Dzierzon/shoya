@@ -11,6 +11,7 @@ Goal: persist only evidence-backed character, terminology, recap, summary, and c
 
 Success criteria:
 - one person is one CHARACTERS entry (full surname+given as `jp_name`; other spellings in `aliases`, always including the bare given name for a first+surname person; distinct nicknames/titles in `also_called`)
+- address/title + name forms (e.g. "Ms. Rivera", "Lord Ashford") are one person: always file the full "Title + Name" via upsert_character (variants in `aliases`, never the bare everyday word as a lone alias); never file the bare trailing word as an isolated upsert_glossary_term entry and never insert an article into the name
 - call get_character before upsert_character; merge_character when duplicates or merge_candidates are the same person
 - keep established `translated_name` stable once set
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never used, context_dependent follows its rule
@@ -26,6 +27,7 @@ Goal: persist only evidence-backed character, terminology, recap, summary, and c
 
 Success criteria:
 - one person is one CHARACTERS entry; merge duplicates; preserve established target-language renderings; distinguish spelling `aliases` (always including the bare given name for a first+surname person) from distinct `also_called` address forms
+- address/title + name forms (e.g. "Ms. Rivera", "Lord Ashford") are one person: always file the full "Title + Name" via upsert_character (variants in `aliases`, never the bare everyday word as a lone alias); never file the bare trailing word as an isolated upsert_glossary_term entry and never insert an article into the name
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never selected, context_dependent follows its saved rule
 - on conflict with controlled metadata, record a continuity conflict instead of overwriting
 - handle mature material neutrally and faithfully
@@ -39,6 +41,7 @@ Goal: persist only evidence-backed character, terminology, recap, summary, and c
 
 Success criteria:
 - one person is one CHARACTERS entry; merge duplicates; preserve established German renderings; distinguish spelling `aliases` (always including the bare given name for a first+surname person) from distinct `also_called` address forms (Sie/Du-Anrede gehört zu den address forms, nicht in den Namen)
+- address/title + name forms (e.g. "Ms. Rivera", "Lord Ashford") are one person: always file the full "Title + Name" via upsert_character (variants in `aliases`, never the bare everyday word as a lone alias); never file the bare trailing word as an isolated upsert_glossary_term entry and never insert an article into the name
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never selected, context_dependent follows its saved rule
 - Protected:yes entries are canonical: never rewrite them, and on conflict with controlled metadata record a term conflict via flag_continuity_note instead of overwriting
 - handle mature material neutrally and faithfully

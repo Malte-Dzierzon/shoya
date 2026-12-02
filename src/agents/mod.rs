@@ -11,6 +11,7 @@ pub mod chunk;
 pub mod coherence;
 pub mod continuity;
 pub mod entity_align;
+pub mod entity_candidates;
 pub mod pipeline;
 pub mod prepass;
 pub mod prompts;

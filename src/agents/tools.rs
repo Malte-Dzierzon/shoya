@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agents::entity_align;
+use crate::agents::entity_candidates;
 use crate::llm::decisions::SystemOneHandle;
 use crate::llm::tool_loop::ToolExecutor;
 use crate::model::{
@@ -93,7 +94,7 @@ pub fn orchestrator_tools() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "upsert_glossary_term",
-                "description": "Create or update a glossary term in GLOSSARY.md (skills, places, organizations, items, titles, concepts, sound effects). Existing controlled/protected terms (hard_locked, forbidden, context_dependent, or protected=true) will not be overwritten by automatic Orchestrator updates.",
+                "description": "Create or update a glossary term in GLOSSARY.md (skills, places, organizations, items, titles, concepts, sound effects). Existing controlled/protected terms (hard_locked, forbidden, context_dependent, or protected=true) will not be overwritten by automatic Orchestrator updates. Never use this for a bare word that only appears right after a title/address (e.g. the trailing word of a Title + Name form) — that is a person, file the full Title + Name via upsert_character.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -490,6 +491,18 @@ pub async fn dispatch_tool(
                     return ToolResult::err(format!("invalid upsert_glossary_term args: {e}"));
                 }
             };
+            // Deterministic title guard: a lone everyday word used (almost)
+            // exclusively right after a title/address is a person, not a term.
+            if entity_candidates::is_single_english_word(a.jp_term.trim())
+                && !entity_candidates::is_title_token(a.jp_term.trim())
+                && let Ok(source) = std::fs::read_to_string(ws.raw(chapter))
+                && entity_candidates::is_mostly_title_bound(&source, a.jp_term.trim())
+            {
+                return ToolResult::err(format!(
+                    "Rejected isolated glossary term '{}': this chapter uses it (almost) exclusively right after a title/address (e.g. 'Ms. Rivera'). File the full 'Title + Name' as one person via upsert_character (variants in aliases, never the bare everyday word as a lone alias) instead of upsert_glossary_term, and never insert an article into the name.",
+                    a.jp_term.trim()
+                ));
+            }
             let term = GlossaryTerm {
                 jp_term: a.jp_term.clone(),
                 translated_term: a.translated_term.clone(),
@@ -949,6 +962,57 @@ mod tests {
         assert!(appended.ok, "{}", appended.message);
         assert!(translation::read_translated(&ws, 1).await.contains("คำแปล"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn upsert_glossary_term_rejects_title_bound_bare_word() {
+        let (base, ws) = temp_ws("title_guard");
+        let raw = ws.raw(1);
+        std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        std::fs::write(&raw, "Miss Justice entered. Everyone bowed to Miss Justice.").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx = EventTx(tx);
+        let rejected = dispatch_tool(
+            &ws,
+            &tx,
+            1,
+            "upsert_glossary_term",
+            r#"{"jp_term":"Justice","translated_term":"die Gerechtigkeit"}"#,
+            &ToolCtx::default(),
+        )
+        .await;
+        assert!(
+            !rejected.ok,
+            "title-bound bare word must be rejected: {}",
+            rejected.message
+        );
+        assert!(
+            rejected.message.contains("upsert_character"),
+            "{}",
+            rejected.message
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn upsert_glossary_term_accepts_standalone_word() {
+        let (base, ws) = temp_ws("title_guard_pass");
+        let raw = ws.raw(1);
+        std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        std::fs::write(&raw, "Justice is a virtue. Justice matters to all.").unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx = EventTx(tx);
+        let accepted = dispatch_tool(
+            &ws,
+            &tx,
+            1,
+            "upsert_glossary_term",
+            r#"{"jp_term":"Justice","translated_term":"die Gerechtigkeit"}"#,
+            &ToolCtx::default(),
+        )
+        .await;
+        assert!(accepted.ok, "{}", accepted.message);
         let _ = std::fs::remove_dir_all(&base);
     }
 
