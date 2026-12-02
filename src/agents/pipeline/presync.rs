@@ -1,7 +1,8 @@
 //! Pre-sync: glossary/character warm-up, proper-noun coverage, orchestrator metadata.
 //! (from `pipeline.rs`; unchanged.)
 
-use super::{Acc, PipelineCtx, bible_for, note_served_tier, stats_from_usage, target_glossary_terms};
+use super::{Acc, PipelineCtx, bible_for, note_served_tier, stats_from_usage};
+use super::attempt::target_glossary_terms;
 use super::style_refine::style_block_for;
 use crate::agents::entity_candidates;
 use crate::agents::prompts::{build_orchestrator_metadata_msg, orchestrator_system_for_source, with_style_bible_block};
