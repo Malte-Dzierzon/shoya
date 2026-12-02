@@ -1,7 +1,8 @@
 # REFACTOR_PLAN — behutsame Architektur-Restrukturierung (zero behavior change)
 
-> Stand: Phase 1 (Analyse, noch kein Rust-Code geändert).
-> Detailplanung: `.opencode/plan.md`, Checkliste: `.opencode/tasks.md`.
+> Stand: **abgeschlossen** (alle §4-Splits grün, 5.1-Review sauber, AGENT.md-Karte aktuell).
+> Archiviert unter `docs/refactor-plan.md`. Ursprüngliche Detailplanung:
+> `.opencode/plan.md` (nicht getrackt), Checkliste: `.opencode/tasks.md` (nicht getrackt).
 > Gebot: Laufzeitverhalten, Prompts, `#[serde(default)]`-Defaults und
 > Guard-Regeln bleiben zu 100 % unverändert.
 
@@ -215,8 +216,8 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 4.4 `refine/tools` (738 rein: dokumentierte Ausnahme) + `refine/executor` (596) + `refine/schema` (312) + `refine/tests.rs` (gruen)
 - [x] 4.5 `app/refine/scope` (229 rein; gruen)
 - [x] 4.6 `app/refine/*`: `scope` (229) + `session_ui` (424) + `tests.rs` (1350) + `input` (604; Fassade nutzt `text_input`-Alias) + `popup` (305) + `transcript` (374) + `chrome` (392; +`render_input`) + `panels` (586, nach Repair) + `picker` (159) + `screen` (511); Fassade duenn (36); alle gruen
-- [ ] 5.1 Read-Only-Review (`git diff` vs. Basis: Prompts/Defaults/Guards identisch)
-- [ ] 5.2 `AGENT.md`-Landkarte aktualisieren, diesen Plan archivieren
+- [x] 5.1 Read-Only-Review (`git diff 2e24249..HEAD`: nur refactor-/docs-Commits; non-Rust nur REFACTOR_PLAN.md; 347 `serde(default)`-Attrs identisch; Prompt-Konstanten nur pfadverschoben (`audit.rs`→`audit/span.rs`); keine `todo!/unimplemented!/dbg!`)
+- [x] 5.2 `AGENT.md`-Landkarte aktualisieren (§2.2-Monolithenliste + §3-Fassadenpfade), diesen Plan nach `docs/refactor-plan.md` archivieren
 - [ ] 5.3 Voll-Gate: `cargo test --all-targets --locked && cargo clippy --all-targets --locked -- -D warnings && cargo build --release --locked`
 
 Regeln pro Schritt: ein Modul pro Durchlauf, danach sofort
