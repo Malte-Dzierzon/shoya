@@ -14,6 +14,7 @@ mod popup;
 mod transcript;
 mod chrome;
 mod panels;
+mod picker;
 #[cfg(test)]
 mod tests;
 pub use self::scope::{COMPACT_SUMMARY_PREFIX, Completion, MentionTarget, accept_completion, completions, parse_scope};
@@ -283,35 +284,6 @@ impl RefineScreen {
             self.last_turn_elapsed = Some(start.elapsed());
         }
         self.in_flight = false;
-    }
-
-    pub fn open_picker(&mut self, sessions: Vec<SessionMeta>, active_session: String) {
-        self.active_session = active_session;
-        let sel = sessions
-            .iter()
-            .position(|s| s.id == self.active_session)
-            .unwrap_or(0);
-        self.sessions = sessions;
-        self.picker = Some(sel);
-    }
-
-    pub fn picker_open(&self) -> bool {
-        self.picker.is_some()
-    }
-
-    /// Which row the picker is on, for a front end that draws its own list.
-    pub fn picker_selection(&self) -> Option<usize> {
-        self.picker
-    }
-
-    pub fn set_picker_selection(&mut self, sel: usize) {
-        if self.picker.is_some() {
-            self.picker = Some(sel);
-        }
-    }
-
-    pub fn close_picker(&mut self) {
-        self.picker = None;
     }
 
     pub fn clear(&mut self) {

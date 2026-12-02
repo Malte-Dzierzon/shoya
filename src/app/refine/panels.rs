@@ -1,7 +1,7 @@
 //! Refine sub-agent panels and inputs (from refine.rs; unchanged).
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -9,7 +9,6 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::app::refine_blocks::{self as blocks};
 use crate::model::{PlanStep, PlanStepStatus, RefineSubagentStatus};
 use crate::theme::{self, Theme};
-use crate::ui::input::{self as text_input};
 use crate::ui::text::truncate_cols;
 
 use super::popup::popup_window_start;
@@ -442,123 +441,6 @@ impl super::RefineScreen {
         );
     }
 
-    pub(super) fn render_no_project(&self, f: &mut Frame, area: Rect, theme: &Theme) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_set(theme::hairline_set())
-            .border_style(Style::default().fg(theme.rule))
-            .title(Span::styled(
-                " Refine ",
-                Style::default().fg(theme.ink_soft),
-            ))
-            .style(Style::default().bg(theme.bg_panel));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        let lines = vec![
-            Line::raw(""),
-            Line::from(Span::styled(
-                "Open a project to use Refine.",
-                Style::default().fg(theme.ink_soft),
-            )),
-            Line::raw(""),
-            Line::from(Span::styled(
-                "Refine is per-project — pick a book on Shelf (1), then come back.",
-                Style::default().fg(theme.ink_faint),
-            )),
-        ];
-        f.render_widget(
-            Paragraph::new(lines)
-                .alignment(Alignment::Center)
-                .style(Style::default().bg(theme.bg_panel)),
-            inner,
-        );
-    }
-
-    pub(super) fn render_session_picker(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
-        let Some(sel) = self.picker else {
-            return;
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_set(theme::hairline_set())
-            .border_style(Style::default().fg(theme.accent))
-            .title(Span::styled(
-                " conversations ",
-                Style::default().fg(theme.ink_soft),
-            ))
-            .style(Style::default().bg(theme.bg_inset));
-        let w = area.width.min(64);
-        let h = area
-            .height
-            .min((self.sessions.len() as u16).saturating_add(4).max(6));
-        let modal = Rect {
-            x: area.x + (area.width.saturating_sub(w)) / 2,
-            y: area.y + (area.height.saturating_sub(h)) / 2,
-            width: w,
-            height: h,
-        };
-        let inner = block.inner(modal);
-        f.render_widget(Clear, modal);
-        f.render_widget(block, modal);
-        self.picker_area = inner;
-
-        if self.sessions.is_empty() {
-            self.picker_start = 0;
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "no saved conversations yet — press n for a new one",
-                    Style::default().fg(theme.ink_faint),
-                )))
-                .style(Style::default().bg(theme.bg_inset)),
-                inner,
-            );
-            return;
-        }
-
-        let label_w = inner.width as usize;
-        // Window the list so the selected row stays visible past the modal height.
-        let visible = (inner.height as usize).max(1);
-        let start = if sel >= visible { sel + 1 - visible } else { 0 };
-        self.picker_start = start;
-        let lines: Vec<Line> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(visible)
-            .map(|(i, s)| {
-                let marker = if s.id == self.active_session {
-                    "● "
-                } else {
-                    "  "
-                };
-                let title = if s.title.is_empty() {
-                    "(untitled)".to_string()
-                } else {
-                    s.title.clone()
-                };
-                let label = format!(
-                    "{marker}{}  · {} msg · {}",
-                    title,
-                    s.message_count,
-                    s.updated.format("%Y-%m-%d %H:%M")
-                );
-                let style = if i == sel {
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.ink_soft)
-                };
-                Line::from(Span::styled(truncate_cols(&label, label_w), style))
-            })
-            .collect();
-        f.render_widget(
-            Paragraph::new(lines).style(Style::default().bg(theme.bg_inset)),
-            inner,
-        );
-    }
-
     pub(super) fn toggle_tasks(&mut self) {
         self.tasks = match self.tasks {
             Some(_) => None,
@@ -700,70 +582,5 @@ impl super::RefineScreen {
         let mut spans = vec![Span::styled(text, faint)];
         still(&mut spans);
         Some(Line::from(spans))
-    }
-
-    pub(super) fn render_input(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
-        let border = if self.focused {
-            theme.accent
-        } else {
-            theme.rule
-        };
-        let title = if self.last_scope.is_empty() {
-            " message ".to_string()
-        } else {
-            let scope = self
-                .last_scope
-                .iter()
-                .map(|t| t.token())
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(" scope: {scope} ")
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_set(theme::hairline_set())
-            .border_style(Style::default().fg(border))
-            .title(Span::styled(title, Style::default().fg(theme.ink_faint)))
-            .style(Style::default().bg(theme.bg_panel));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        self.input_area = inner;
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
-
-        let prompt = "› ";
-        let field_w = (inner.width as usize).saturating_sub(prompt.len());
-        if self.input.is_empty() && !self.focused {
-            let para = Paragraph::new(Line::from(vec![
-                Span::styled(prompt, Style::default().fg(theme.ink_faint)),
-                Span::styled(
-                    "type to chat — Esc releases the keyboard",
-                    Style::default().fg(theme.ink_faint),
-                ),
-            ]))
-            .style(Style::default().bg(theme.bg_panel));
-            f.render_widget(para, inner);
-            return;
-        }
-
-        let (before, after) = text_input::caret_halves(&self.input, self.cursor, field_w);
-        let mut spans = vec![
-            Span::styled(prompt, Style::default().fg(theme.accent)),
-            Span::styled(before, Style::default().fg(theme.ink)),
-        ];
-        if self.focused {
-            spans.push(Span::styled(
-                "▏",
-                Style::default()
-                    .fg(theme.stream_cursor)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        spans.push(Span::styled(after, Style::default().fg(theme.ink)));
-        f.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg_panel)),
-            inner,
-        );
     }
 }

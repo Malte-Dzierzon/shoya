@@ -11,7 +11,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use crate::app::Action;
 use crate::app::action_table::Act;
 use crate::model::Project;
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
+use crate::ui::input::{self as text_input};
 
 use super::session_ui::RefinePending;
 use super::{R_APPROVAL, R_COMPACT, R_COPY, R_EXPORT, R_NEW, R_SESSIONS, R_TASKS, R_UNDO};
@@ -322,6 +323,70 @@ impl super::RefineScreen {
         f.render_widget(
             Paragraph::new(line).style(Style::default().bg(theme.bg_panel)),
             inset,
+        );
+    }
+    pub(super) fn render_input(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
+        let border = if self.focused {
+            theme.accent
+        } else {
+            theme.rule
+        };
+        let title = if self.last_scope.is_empty() {
+            " message ".to_string()
+        } else {
+            let scope = self
+                .last_scope
+                .iter()
+                .map(|t| t.token())
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(" scope: {scope} ")
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_set(theme::hairline_set())
+            .border_style(Style::default().fg(border))
+            .title(Span::styled(title, Style::default().fg(theme.ink_faint)))
+            .style(Style::default().bg(theme.bg_panel));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.input_area = inner;
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+
+        let prompt = "› ";
+        let field_w = (inner.width as usize).saturating_sub(prompt.len());
+        if self.input.is_empty() && !self.focused {
+            let para = Paragraph::new(Line::from(vec![
+                Span::styled(prompt, Style::default().fg(theme.ink_faint)),
+                Span::styled(
+                    "type to chat — Esc releases the keyboard",
+                    Style::default().fg(theme.ink_faint),
+                ),
+            ]))
+            .style(Style::default().bg(theme.bg_panel));
+            f.render_widget(para, inner);
+            return;
+        }
+
+        let (before, after) = text_input::caret_halves(&self.input, self.cursor, field_w);
+        let mut spans = vec![
+            Span::styled(prompt, Style::default().fg(theme.accent)),
+            Span::styled(before, Style::default().fg(theme.ink)),
+        ];
+        if self.focused {
+            spans.push(Span::styled(
+                "▏",
+                Style::default()
+                    .fg(theme.stream_cursor)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(after, Style::default().fg(theme.ink)));
+        f.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg_panel)),
+            inner,
         );
     }
 }
