@@ -1,174 +1,154 @@
-# AGENT.md — shoya developer handbook
+# AGENT.md — `shoya` Engineering Handbook
 
-Sole entry point and binding full reference for every future agent and
-sub-agent run in this repo. No other skill files exist. Follow this file.
+Authoritative project contract and architectural reference for all LLM
+coding agents and sub-agents working in this repository. No separate
+`CLAUDE.md` or `AGENTS.md` files exist; treat this document as the
+single source of truth.
 
-Repo: `Malte-Dzierzon/shoya` (working copy: `~/honya-de`, branch `main`).
-Fork of `altqx/honya`, Apache-2.0. Pure Rust, no Python, no SQLite.
+- **Repository:** `Malte-Dzierzon/shoya` (local: `~/honya-de`, `main`)
+- **Stack:** pure-Rust fork of `altqx/honya` (`Apache-2.0`); one static
+  binary (Ratatui TUI, `egui` GUI, web remote); no Python, no SQLite.
+
+## 1. End-to-end architecture & pipeline contracts
+
+`shoya` translates English fiction/web novels into literary German
+(Thai/English targets supported) via a four-stage, KV-cache-aligned
+pipeline over OpenAI-compatible APIs:
 
 ```text
-EPUB → chunk → [ChapterPreSync] → translate → guard → (repair) → commit → export
-        1 chunk   once/chapter    JoinSet+Semaphore  <1 ms      ordered 0..N
-        short     ≤2 rounds/45s   AIMD-limited       audit.rs   atomic flush
+EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
+  ▼ 1. Chunking (agents/chunk.rs): 1 chunk for short chapters; longer
+      chapters split on paragraph boundaries with overlap tails
+  ▼ 2. Volume memory (workspace/volume_bible.rs): map/reduce prescan
+      → Vol_NN/digests.json → VOLUME_BIBLE.md (≤ 40 lines), static in
+      `system` for KV-cache reuse
+  ▼ 3. ChapterPreSync (agents/pipeline.rs, agents/tools.rs): <1 ms
+      prefilter; ≤ 1 bundled turn/chapter (≤ 2 rounds / 45 s cap)
+  ▼ 4. Workers + guard + ordered commit: JoinSet+Semaphore+AIMD →
+      audit (<1 ms) → span/full-draft repair → BTreeMap flush →
+      EPUB Path-A export
 ```
 
----
+### Verified subsystem behavior
 
-## 1. Repo identity & end-to-end architecture
+1. **Chunking:** short chapters stay one chunk; longer ones cut on
+   paragraph boundaries with `prev_source_tail` / `next_source_head`.
+2. **Volume memory:** `digests.json` resume cache → `VOLUME_BIBLE.md`
+   (40-line cap, atomic write), pinned in static `system` prefix.
+3. **Presync & lexicon:** stopword prefilter, `>= 2×` sentence-start
+   exception, speech verbs; ≤ 2 tool rounds / 45 s; given name always
+   in `Aliases:`; `(source, persona)` isolation; conflict guard for
+   `Protected: yes`; best-effort sync on light `NeedsReview`.
+4. **Workers & wire (`agents/aimd.rs`, `llm/client.rs`):** AIMD starts
+   at max slots, +1/clean chunk, halve on 429/StreamStall (floor 1).
+   At `Effort::Off` thinking params are *omitted* (never `"none"`
+   placeholders) with 400-minimal-payload fallback; adaptive
+   `max_tokens`; idle watchdog only, no total SSE timeout.
+5. **Guard & repair (`agents/audit.rs`):** `audit_translation_mechanical`
+   <1 ms (stems, `Protected: yes`, persona scope, Sie/Du, parity).
+   All findings pointing at one paragraph → span repair
+   (`span_repair_target`/`splice_span_repair` via optional
+   `ModelSet.repair`, rest byte-identical); ambiguous/wide errors →
+   full-draft repair, else `NeedsReview` + sidecar JSON.
+6. **Commit & export:** `BTreeMap` flushes contiguous `0..N` chunks
+   atomically (`temp → flush → rename`), 0 post-chunk turns.
+   `maybe_refine_style` every 6 chapters (skip if `STYLE.md` ≥45
+   lines). EPUB Path A clones `Vol_NN/original.epub` (`„…"`,
+   title/TOC sync, legacy relink, bilingual toggle in Settings).
 
-`shoya` translates English web-novel chapters into German (Thai/English
-targets supported) via Orchestrator · Translator · Reviewer plus optional
-asymmetric repair (`ModelSet.repair`), over an OpenAI-compatible API.
-Verified behavior only:
+## 2. Hard rules (when → do → avoid → verify)
 
-1. **Chunking** (`src/agents/chunk.rs`): short chapters stay one chunk;
-   longer ones cut with `prev_source_tail` / `next_source_head` overlap.
-2. **Memory** (`src/workspace/volume_bible.rs`): map/reduce prescan →
-   `Vol_NN/digests.json` → `Vol_NN/VOLUME_BIBLE.md` (40-line cap, atomic
-   write, static `system` content inside the KV-cache prefix).
-3. **ChapterPreSync** (`src/agents/pipeline.rs`, `src/agents/tools.rs`):
-   stopword prefilter, `>= 2×` sentence-start exception, speech-verb
-   detection; one bundled turn/chapter (presync ≤2 rounds/45 s, then
-   abort); given name always in `aliases`; conflict guard; best-effort
-   sync even on light `NeedsReview`.
-4. **Workers & wire** (`src/llm/client.rs`): `JoinSet`+`Semaphore`, AIMD
-   (slots start at max, +1/clean, halve on pressure, floor 1, 429/
-   StreamStall); KV-cache prefix static in `system`,
-   Mandatory Term-Map + chunk last in `user`; zero thinking flags at
-   `Effort::Off`; adaptive `max_tokens`; split HTTP client, idle
-   watchdog only, no total timeout on SSE.
-5. **Guard & repair** (`src/agents/audit.rs`): `audit_translation_mechanical`
-   <1 ms, German-stem guard, `Protected: yes`, `(source, persona)` split,
-   Sie/Du dialog guard, paragraph parity; narrow violations →
-   span repair (`span_repair_target`/`splice_span_repair`,
-   `src/agents/pipeline.rs:10442/10558`), wide errors → full-draft
-   repair via `ModelSet.repair`, else `NeedsReview` + sidecar
-   (`Vol_NN/review-reasons-{ch:02}.json`).
-6. **Commit & export**: `BTreeMap` ordered commit, atomic
-   `temp → flush → rename`, 0 orchestrator calls at commit;
-   `maybe_refine_style` (`src/agents/pipeline.rs:1378`) every 6 chapters,
-   skip if `STYLE.md` ≥45 lines; Path-A EPUB clone
-   (`src/export/epub.rs`, legacy relink, `„…"`, bilingual toggle).
+### 2.1 Compatibility & naming
 
-## 2. File & symbol map (`wc -l` totals; >700 = monolith, do not grow)
+- **When:** `Cargo.toml`, config paths, metadata parsers, scaffolding.
+- **Do:** keep binary/crate name **`shoya`**, runtime dir
+  `~/.config/honya/`, block tags `<!-- honya:data … honya:data -->`.
+- **Avoid:** renaming `honya` runtime paths/tags (breaks workspaces,
+  keys, crash checkpoints).
+- **Verify:** `config_dir` → `~/.config/honya` (XDG-aware);
+  existing `PROJECT.md`/`GLOSSARY.md` still parse.
 
-| File (lines) | Owns | Entry points |
+### 2.2 Module size (≤ 700 pure LOC)
+
+- **When:** new `.rs` files or touching `[MONOLITH]`
+  (`agents/pipeline.rs`, `app/mod.rs`, `agents/refine.rs`,
+  `app/refine.rs`, `app/overlay/*`, `model.rs`, `llm/client.rs`,
+  `gui/screens.rs`, `tests_e2e.rs`).
+- **Do:** new files ≤700 pure lines (no comments/blanks/tests);
+  extract submodules first (e.g. `agents/pipeline/{presync,worker,
+  commit,repair,style_refine}.rs`).
+- **Avoid:** growing monoliths; mistaking test-heavy files for prod
+  monoliths.
+- **Verify:** count pure non-test lines on touched files pre-commit.
+
+### 2.3 Crash safety, async & streams
+
+- **When:** persisting files, writing `async` tasks, touching SSE.
+- **Do:** every persistent write atomically (`temp → flush →
+  rename`); clean `Result` propagation; idle watchdogs only;
+  per-chunk isolation with jittered backoff.
+- **Avoid:** `.unwrap()`/`.expect()` in prod; `std::sync::Mutex`
+  across `.await`; total SSE timeouts; aborting healthy siblings.
+- **Verify:** `cargo clippy --all-targets --locked -- -D warnings`
+  is clean.
+
+### 2.4 KV-cache, neutrality & secrets
+
+- **When:** prompts, templates, tests, config handling.
+- **Do:** static `STYLE.md`+bible first in `system`; Term-Map +
+  continuity + chunk last in `user`. Book assets only in
+  `templates/`. Sandbox config paths in tests.
+- **Avoid:** dynamic text in `system`; lore names in `src/`;
+  committing keys, tokens, fixtures, `~/.config/honya/`.
+- **Verify:** `git status`/`git diff` show no secrets or lore.
+
+## 3. Navigation map (load only what the task needs)
+
+| Domain | Files | Symbols |
 |---|---|---|
-| `src/agents/pipeline.rs` (11486) | Runs, workers, commit, presync, style refine | `run_pipeline:909`, `run_project_pipeline:935`, `process_chapter_parallel:11375`, `run_chapter_presync:4151`, `run_orchestrator_metadata_turn:4363`, `maybe_refine_style:1378`, `span_repair_target:10442`, `splice_span_repair:10558` |
-| `src/agents/chunk.rs` (866) | Anti-frag chunking | overlap fields `prev_source_tail` / `next_source_head` |
-| `src/agents/audit.rs` (2613) | Mechanical guard | `audit_translation_mechanical:90`, `SpanViolation.p_idx` |
-| `src/agents/prompts.rs` (1146) | Prompt builders | `build_orchestrator_metadata_msg:693`, `build_span_repair_user_for_draft`, `ORCHESTRATOR_SYSTEM*` (genre-neutral!) |
-| `src/agents/tools.rs` (1267) | Orchestrator tools | `upsert_character` (+`aliases` = given name), `upsert_term` |
-| `src/agents/translator.rs` (618) | Translator call + salvage | translator prompt, truncation parsing |
-| `src/agents/reviewer.rs` (78) | Reviewer call | verdict + feedback retry loop driver (in pipeline) |
-| `src/agents/review_gate.rs` (597) | System One (Jev) gate | defer-to-LLM on uncertainty; saves calls, never blocks |
-| `src/agents/prepass.rs` (525) | Volume pre-extract | per-volume pass before chapters |
-| `src/agents/aimd.rs` (116) | Concurrency limiter | `on_clean_chunk`, `on_pressure:49` (halve, floor 1) |
-| `src/agents/subagent.rs` | Delegation roles | capability gates for child sessions |
-| `src/agents/refine.rs` (6281) | Agent-side chapter edit loop | approval diff, English-target mode |
-| `src/agents/tokenize.rs` (37), `continuity.rs` (509), `coherence.rs` (119), `entity_align.rs`, `reference_scope.rs`, `synopsis.rs` (164) | Pipeline helpers | continuity sentences, coherence, entity alignment |
-| `src/llm/client.rs` (2858) | SSE client | `ClientConfig::for_endpoint`, `RetryPolicy`, `Effort::Off`, TTFT/reasoning split `:1057`, 400-minimal-retry |
-| `src/llm/debug_log.rs` (196) | Wire log | `<config dir>/debug.log`, 0600, 5 MiB rotation, `HONYA_DEBUG=0` off |
-| `src/llm/mock.rs` (117), `structured.rs` (752), `google.rs` (867), `codex.rs` (599), `decisions.rs` (657), `mod.rs` (513), `tool_loop.rs` (203) | Transports | per-provider clients, tool loop, typed outputs |
+| Pipeline/repair | `agents/pipeline.rs`, `agents/aimd.rs`, `agents/chunk.rs`, `agents/review_gate.rs`, `agents/prepass.rs`, `agents/subagent.rs` | `run_pipeline`, `run_project_pipeline`, `run_chapter_presync`, `maybe_refine_style`, `span_repair_target`, `splice_span_repair`, `AimdConcurrency`, `chunk_chapter` |
+| Audit/prompts/tools | `agents/audit.rs`, `agents/prompts.rs`, `agents/tools.rs`, `agents/translator.rs`, `agents/reviewer.rs` | `audit_translation_mechanical`, `SpanViolation.p_idx`, `build_orchestrator_metadata_msg`, `build_span_repair_user_for_draft`, `upsert_character`, `upsert_term` |
 
-| `src/model.rs` (3076) | All types | `ModelSet:507` (orchestrator/translator/repair/reviewer/refine + effort), `AppConfig:1169`, `AppEvent:1970`, `TargetLanguage:1035`, `SourceLanguage:1074`, `ReviewMode`, `OrchestratorMode` (ChapterPreSync default) |
-| `src/config.rs` (637) | Config + keys | `config_dir:16` (XDG/`~/.config/honya`), `save:82` (0600), `resolve_opencode_key:156` (env→config→file), `live_opencode_key:248`, `HONYA_OPENCODE_API_KEY`/`OPENCODE_API_KEY:265` |
-| `src/main.rs` | CLI | `update`/`version`/`help`/`doctor`, `--version`, `--help`, `--gui`/`-g`, `--remote`, `HONYA_GUI`/`HONYA_REMOTE` |
-| `src/workspace/volume_bible.rs` (440) | Bible prescan | 40-line cap `:62`, atomic write `:66` |
-| `src/workspace/volume.rs` | Volume meta | `VOLUME.md` read/render, `ws.vol_dir` paths |
-| `src/workspace/glossary.rs` (1171) | Glossary | compound-key guard, `(source, persona)` lookup |
-| `src/workspace/characters.rs` (1844) | Characters | upsert/merge, `Aliases:` read/write |
-| `src/workspace/translation.rs` (929) | Chapter state | translated read, `review-reasons-{ch:02}.json:145` |
-| `src/workspace/data_block.rs` (257) | Metadata blocks | `BLOCK_OPEN:13` / `BLOCK_CLOSE:14` (`honya:data`) |
-| `src/workspace/style.rs` (21) | Style notes | `append_note` (STYLE.md side) |
-| `src/workspace/scan.rs` (547), `scaffold.rs` (760), `session.rs` (643), `backlog.rs` (75), `consistency.rs` (171), `kana.rs` (172), `sample.rs`, `mod.rs` (125) | Project IO | `raw/`+`translated/` creation, volume scan, session/backlog |
+| LLM/telemetry | `llm/client.rs`, `llm/debug_log.rs`, `llm/{google,codex,structured,tool_loop,mock}.rs` | `ClientConfig::for_endpoint`, `RetryPolicy`, `Effort::Off`, `debug.log` (0600, 5 MiB rotation, `HONYA_DEBUG=0` off) |
+| Domain/config | `model.rs`, `config.rs`, `main.rs` | `ModelSet` (orchestrator/translator/repair?/reviewer/refine), `AppConfig`, `AppEvent`, `TargetLanguage`, `SourceLanguage`, `resolve_opencode_key`, `live_opencode_key` |
+| Workspace | `workspace/{volume_bible,glossary,characters,translation,data_block,volume,scan,scaffold,session}.rs` | `read_body`, `BLOCK_OPEN/CLOSE`, `(source, persona)`, `Protected: yes` guard, `review-reasons-{ch:02}.json` |
 
-| `src/app/mod.rs` (8770) | TUI root | event loop, `cfg.bilingual_epub:5278`, export wiring `:3548/3580` |
-| `src/app/translate.rs` (2000) | Translate screen | chunk queue, worker status, AIMD/slot surfacing |
-| `src/app/reader.rs` (2012) | Reader screen | review markers, paragraph navigation |
-| `src/app/lexicon.rs` (1961) + `lexicon_defs.rs` (616) | Lexicon screen | glossary/character editing |
-| `src/app/project.rs` (1797) | Project screen | volume/chapter selection |
-| `src/app/shelf.rs` (832) | Shelf screen | project list, rescan |
-| `src/app/refine.rs` (4842) | Refine UI | `refine_blocks.rs` (650), approval flow |
-| `src/app/overlay/mod.rs` (3600) + `overlay/state.rs` (2287) + `overlay/render.rs` (1659) | Settings overlay | `SField` decl, `settings_toggle:873`, `save_action:1748` (state.rs) |
-| `src/app/settings_defs.rs` (732) | Settings schema | groups Agents/Providers/Pipeline/Appearance/Account, `BilingualEpub` |
-| `src/app/qa.rs` (223) | QA helpers | pre-commit style checks |
-| `src/export/epub.rs` (881) | EPUB export | `EpubOptions.bilingual:82-86`, Path A clone, telemetry |
-| `src/export/book.rs` (239), `markdown.rs` (100), `html.rs` (163) | Other exports | merged Markdown/HTML/DOCX assembly |
-| `src/epub/patch.rs` (826), `relink.rs` (+`relink/tests.rs` 265), `opf.rs`, `toc.rs`, `segment.rs` (726), `judge.rs`, `extract.rs` (138), `import.rs` (168), `media.rs`, `paths.rs` (150), `mod.rs` (173) | EPUB import | Path A original clone, spine order, illustrations, legacy relink |
-| `src/document_import.rs` (715) | Import entry | `is_supported_import_path:43`, `split_markdown_chapters:232` |
-| `src/cleanse.rs` (938) | HTML→Markdown | spine-order cleanse rules |
-| `src/gui/screens.rs` (2281), `overlays.rs` (1561), `mod.rs` (1078), `inspector.rs` (643), `commands.rs` (237), `shell.rs` (263), `focus.rs` (198), `fonts.rs` (158), `widgets.rs` (59) | Native GUI | egui desktop, same pipeline underneath |
-| `src/remote/auth.rs` (264), `mod.rs` (182), `protocol.rs`, `relay.rs` (193) | Web remote | GitHub linking, event mirror (`AppEvent`), relay |
-| `src/update.rs` (845), `doctor.rs`, `error.rs` (13), `theme/*`, `ui/*` | Ops + kits | self-update, diagnostics, render kits |
+| EPUB/import/export | `export/{epub,book,markdown,html}.rs`, `epub/{patch,relink,opf,toc,segment,extract,import}.rs`, `document_import.rs`, `cleanse.rs` | `EpubOptions{bilingual}`, Path A, `is_supported_import_path`, `split_markdown_chapters` |
+| TUI/GUI/remote | `app/mod.rs`, `app/settings_defs.rs`, `app/overlay/{mod,state,render}.rs`, `app/{translate,reader,lexicon,project,shelf,refine}.rs`, `gui/screens.rs`, `remote/{auth,protocol,relay}.rs` | `SField`, `settings_toggle`, `save_action`, `cfg.bilingual_epub` |
 
-## 3. Data formats, workspace layout & runtime paths
+Layout: root `PROJECT/STYLE(≤45)/GLOSSARY/CHARACTERS.md`, `images/`;
+`Vol_NN/`: `VOLUME.md`, `VOLUME_BIBLE.md`(≤40), `digests.json`,
+`original.epub`, `raw/ch_*.md`, `translated/`, `review-reasons-*.json`.
+Runtime `~/.config/honya/`: `config.json`, `opencode.key`, `debug.log`
+(all 0600). Key chain: `HONYA_OPENCODE_API_KEY`/`OPENCODE_API_KEY` →
+`config.json` → `opencode.key`.
 
-Project root: `PROJECT.md`, `CHARACTERS.md`, `GLOSSARY.md`, `STYLE.md`,
-`images/`. Per volume `Vol_NN/`: `VOLUME.md`, `VOLUME_BIBLE.md`,
-`digests.json`, `raw/ch_*.md`, `translated/`, `review-reasons-*.json`,
-`original.epub` (absent for pre-restructure projects; `src/workspace/scan.rs:170`).
+## 4. Change recipes
 
-- Metadata files carry body + `<!-- honya:data … honya:data -->` JSON
-  (`src/workspace/data_block.rs:13-14`); read body via `read_body`, never
-  hand-parse. Human body stays editable (Enter-guard,
-  `src/workspace/volume.rs:106`).
-- Glossary rows: `(source, persona)` keys, `Protected: yes` hard locks;
-  characters: `Aliases:` (bare given name mandatory), `Register: Du|Sie`.
-- Runtime (never in repo): `~/.config/honya/config.json` (XDG-aware,
-  0600), `~/.config/honya/opencode.key` (one line, `install -m 600`),
-  `~/.config/honya/debug.log` (append-only, 0600, 5 MiB rotation,
-  `HONYA_DEBUG=0` disables). Key chain:
-  `HONYA_OPENCODE_API_KEY`/`OPENCODE_API_KEY` → `config.json`
-  (`opencode_api_key`) → `opencode.key`; tests redirect to a sandbox
-  (never touch the real config); ignored live tests use
-  `live_opencode_key()` + `SHOYA_LIVE_SHELF`.
+- **Config/settings field:** `model.rs` (`AppConfig`, serde default)
+  → `config.rs` load/save → `settings_defs.rs` (`SField`+`Group`) →
+  `overlay/state.rs` (`settings_toggle`, `save_action`) →
+  `overlay/mod.rs` → round-trip + legacy-deser test.
+- **Deterministic guard:** `audit.rs` (`audit_translation_mechanical`)
+  → `SpanViolation{p_idx}` (0-based) for single-paragraph splice →
+  positive + false-positive tests.
+- **AppEvent:** `model.rs` variant → `pipeline.rs` (`ctx.tx.send`) →
+  handle in `app/mod.rs` + `gui/screens.rs` + `remote/protocol.rs`.
+- **Live diagnosis:** `~/.config/honya/debug.log` (TTFT vs reasoning,
+  429/stall, AIMD slots, guard, repair) + sidecar
+  `review-reasons-{ch:02}.json`.
 
-## 4. Hard Rust & architecture rules
+## 5. Workflow & mandatory gates
 
-1. **600–700-line limit (pure code, no comments/blanks/tests):** new
-   `.rs` files stay ≤700; beyond that split first (e.g.
-   `src/agents/pipeline/` → `presync.rs`, `worker.rs`, `commit.rs`,
-   `repair.rs`, `style_refine.rs`). Monoliths
-   (`pipeline.rs`, `app/mod.rs`, `agents/refine.rs`, `app/refine.rs`,
-   `overlay/*`, `tests_e2e.rs`, `model.rs`, `client.rs`, `audit.rs`)
-   must not grow; split on touch.
-2. **Crash & concurrency:** every persistent write
-   (`translated/`, `*.md`, `config.json`, `review-reasons-*.json`)
-   atomic via `temp → flush → rename`. No `.unwrap()`/`.expect()` in
-   prod paths; no `std::sync::Mutex` guards across `.await`; no total
-   timeout on SSE streams (idle watchdog only).
-3. **KV-cache & domain:** static `STYLE.md` + `VOLUME_BIBLE.md` first in
-   `system`; Mandatory Term-Map + context + source last in `user`.
-   Never hardcode book names in Rust (only `templates/`). Never commit
-   keys, tokens, or personal paths; `~/.config/honya/` stays local.
-
-## 5. Recipes (“where do I touch?”)
-
-- **New config/settings field:** `model.rs` (`AppConfig`, `#[serde(default)]`,
-  default fn) → `config.rs` load/save → `settings_defs.rs` (`SField` +
-  group) → `overlay/state.rs` (`settings_toggle`, `save_action`) →
-  `overlay/mod.rs` wiring → round-trip test.
-- **New deterministic guard:** `audit.rs` (`audit_translation_mechanical`),
-  return the paragraph index as `p_idx` so span repair
-  (`span_repair_target`/`splice_span_repair`, pipeline) can splice
-  exactly that paragraph; add a unit test per new branch.
-- **New `AppEvent`:** variant in `model.rs:1970`, emit via `ctx.tx.send`
-  in `pipeline.rs`, handle in TUI (`app/mod.rs`), GUI (`gui/screens.rs`),
-  remote (`remote/protocol.rs`).
-- **Live debugging:** `~/.config/honya/debug.log` carries TTFT,
-  reasoning time, 429/stall events, AIMD slots, guard findings,
-  repair spans; ignored e2e (`SHOYA_LIVE_SHELF`, `live_opencode_key()`).
-
-## 6. Workflow, sub-agents & mandatory gates
-
-1. Read first via the §2 map; for big refactors spawn 2–3 parallel
-   read-only explorer sub-agents on exact symbols (paths/lines, no
-   pasted file dumps). `src/agents/subagent.rs` defines delegation
-   roles (capability gates).
-2. Implement in passes (outline → structure → detail); `cargo check`
-   after each step; unit/integration test per new logic path.
-3. Gates before every commit (no exceptions):
-   `cargo test --all-targets --locked && cargo clippy --all-targets --locked -- -D warnings && cargo build --release --locked`.
-   Optional live: `cargo test -- --ignored` (key via `live_opencode_key()`).
-[slim: 18.0 KB of this argument elided]
+1. Scope via §3 first; big refactors → 2–3 parallel read-only
+   explorer sub-agents on exact symbols (role gates:
+   `agents/subagent.rs`).
+2. Incremental passes with `cargo check`; unit/integration test per
+   new branch.
+3. Gate (zero exceptions):
+   `cargo test --all-targets --locked && cargo clippy
+   --all-targets --locked -- -D warnings && cargo build
+   --release --locked`
+   (+ optional `cargo test -- --ignored` with `SHOYA_LIVE_SHELF`,
+   key via `live_opencode_key()`).
+[slim: 1.8 KB of this argument elided]
