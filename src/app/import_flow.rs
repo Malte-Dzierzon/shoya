@@ -10,9 +10,9 @@ use crate::workspace::Workspace;
 
 use super::{
     base_name, body_class, collect_img_srcs, count_internal_xhtml_links, insert_metadata,
-    markdown_image_basenames, rewrite_markdown_image_file, slugify, volume_image_prefix,
-    working_root,
+    markdown_image_basenames, rewrite_markdown_image_file, volume_image_prefix,
 };
+use super::progress::{slugify, working_root};
 
 /// Import driver: scaffold the tree, convert the selected source to Markdown,
 /// write raw/ (+ translated/ for image-only), emit ImportProgress. Returns the slug.

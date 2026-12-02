@@ -20,7 +20,8 @@ use crate::ui::text::thai_display_safe;
 use super::{Overlay, prettify_stem};
 use crate::app::qa;
 use crate::app::settings_defs::{self, Group, SField};
-use crate::app::{Action, Screen, slugify};
+use crate::app::{Action, Screen};
+use crate::app::progress::slugify;
 
 /// Zone indices for the choices every confirm dialog offers. Distinct from a
 /// modal's close button, which the kit owns.

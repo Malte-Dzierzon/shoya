@@ -1,6 +1,6 @@
 //! completeness_tests (moved verbatim from `app/mod.rs`; behavior unchanged).
 
-use crate::app::chapter_complete_on_disk;
+use crate::app::progress::chapter_complete_on_disk;
 use crate::model::AppConfig;
 use crate::workspace::{Workspace, translation};
 
