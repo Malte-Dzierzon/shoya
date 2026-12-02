@@ -1,6 +1,6 @@
 <div align="center">
 
-# honya 本屋
+# shoya 本屋
 
 **A calm, literary terminal app for AI-assisted Japanese → Thai or English light-novel translation.**
 

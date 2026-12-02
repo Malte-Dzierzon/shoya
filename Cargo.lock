@@ -2176,43 +2176,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
-name = "honya"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chardetng",
- "chrono",
- "crossterm",
- "csv",
- "eframe",
- "ego-tree",
- "egui",
- "encoding_rs",
- "futures",
- "htmd",
- "libc",
- "once_cell",
- "pdf-extract",
- "ratatui",
- "regex",
- "reqwest",
- "roxmltree",
- "scraper",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "termimad",
- "thiserror 2.0.18",
- "tokio",
- "tokio-tungstenite",
- "unicode-segmentation",
- "unicode-width 0.2.2",
- "walkdir",
- "zip",
-]
-
-[[package]]
 name = "htmd"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4720,6 +4683,43 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "shoya"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chardetng",
+ "chrono",
+ "crossterm",
+ "csv",
+ "eframe",
+ "ego-tree",
+ "egui",
+ "encoding_rs",
+ "futures",
+ "htmd",
+ "libc",
+ "once_cell",
+ "pdf-extract",
+ "ratatui",
+ "regex",
+ "reqwest",
+ "roxmltree",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "termimad",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite",
+ "unicode-segmentation",
+ "unicode-width 0.2.2",
+ "walkdir",
+ "zip",
+]
 
 [[package]]
 name = "signal-hook"

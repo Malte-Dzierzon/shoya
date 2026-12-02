@@ -4,3 +4,13 @@
 /web/node_modules
 .serena/
 .slim/deepwork/
+# Release hygiene: never track build output, exported books, local locks,
+# private keys, live configs, or local shelf checkouts.
+*.epub
+.honya.lock
+*.key
+config.json
+bookshelf/
+shelf/
+fixtures/
+benchmarks/

@@ -1,5 +1,5 @@
 [package]
-name = "honya"
+name = "shoya"
 version = "0.7.0"
 edition = "2024"
 description = "A terminal app for AI-assisted Japanese→Thai/English light-novel translation (EPUB import + a three-agent LLM pipeline over OpenAI-compatible providers)."
@@ -9,7 +9,7 @@ homepage = "https://honya.altqx.com"
 readme = "README.md"
 keywords = ["epub", "translation", "tui", "japanese", "light-novel"]
 categories = ["command-line-utilities", "text-processing", "localization"]
-# Keep the published crate lean: ship only what a `cargo install honya` build needs.
+# Keep the published crate lean: ship only what a `cargo install shoya` build needs.
 exclude = ["web/", "CLAUDE.md", "AGENTS.md", ".github/", ".remember/"]
 
 [dependencies]

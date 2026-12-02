@@ -3082,7 +3082,11 @@ async fn live_translate_single_untranslated_chapter() {
     eprintln!("live cfg: max_attempts={} chunk_target={} first_token={}s",
         cfg.max_attempts, cfg.chunk_target_tokens, cfg.first_token_timeout_secs);
     let clients = ClientSet::build(&cfg).expect("real clients from stored keys");
-    let root = PathBuf::from("/home/xealom/bookshelf/lord-of-the-mysterys");
+    let Some(shelf) = std::env::var_os("SHOYA_LIVE_SHELF") else {
+        eprintln!("SHOYA_LIVE_SHELF not set — opt-in live test skipped");
+        return;
+    };
+    let root = PathBuf::from(shelf);
     let ws = Workspace::new(root, 1);
     let raw = std::fs::read_to_string(ws.raw(32)).expect("Vol_01/raw/ch_032.md present");
     assert!(!raw.trim().is_empty(), "raw chapter must not be empty");
