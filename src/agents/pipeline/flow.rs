@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 
 use std::time::Duration;
 
-use super::{Acc, ChunkOutcome, Halt, Outcome, PipelineCtx, Totals, note_served_tier, process_chunk_with_lookahead, stats_from_usage};
+use super::{Acc, ChunkOutcome, Halt, Outcome, PipelineCtx, Totals, note_served_tier, stats_from_usage};
 use super::commit::process_chapter_parallel;
+use super::worker::process_chunk_with_lookahead;
 use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, abort_owned_lookahead,
     discard_prepared_lookahead,

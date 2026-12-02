@@ -1,7 +1,6 @@
 //! Parallel-chunk guard, span repair and German stem checks (from `pipeline.rs`; unchanged).
 
-use super::presync::term_in_chunk;
-use super::{MAX_GLOSSARY_IN_CTX, glossary_terms_for_chunk};
+use super::presync::{MAX_GLOSSARY_IN_CTX, glossary_terms_for_chunk, term_in_chunk};
 use crate::agents::audit;
 use crate::model::{GlossaryTerm, TargetLanguage};
 use crate::workspace::{Workspace, glossary};
@@ -75,7 +74,7 @@ pub(super) fn guard_parallel_translation(
 
 /// Blank-line paragraph blocks in a chunk; a lone trailing newline is not a
 /// paragraph. Exact by construction — the guard's first check.
-fn paragraph_block_count(text: &str) -> usize {
+pub(super) fn paragraph_block_count(text: &str) -> usize {
     let mut count = 0;
     let mut in_block = false;
     for line in text.split('\n') {

@@ -11,8 +11,8 @@ use crate::model::{
     TranslatorOut,
 };
 
-use super::{Acc, PipelineCtx, note_served_tier, run_translator_attempt};
-use super::attempt::replay_buffered_translator_events;
+use super::{Acc, PipelineCtx, note_served_tier};
+use super::attempt::{replay_buffered_translator_events, run_translator_attempt};
 use super::watchdog::{LoopReason, Watchdog};
 
 pub(super) enum TranslatorAttemptRun {
