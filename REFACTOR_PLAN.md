@@ -211,8 +211,9 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 3.8 `pipeline/worker` (`process_chunk_with_lookahead`, 807 rein; dokumentierte Ausnahme — Split wuerde 12-Parameter-Signatur erzwingen; gruen)
 - [x] 4.1 `model/*` (`project`/`models`/`settings`/`config`/`types`/`events` + `tests.rs`; alle ≤470 rein; gruen)
 - [x] 4.2 `refine/tool_args` (274 rein; gruen)
-- [x] 4.3 `refine/session` (358 rein) + `refine/turns` (439 rein; gruen)
-- [ ] 4.4 Rest (`refine/subagent`, `refine/tools`, `app/*`, `app/refine/*`)
+- [x] 4.3 `refine/session` (358 rein) + `refine/turns` (439 rein) + `refine/subagent` (430 rein; gruen)
+- [ ] 4.4 `refine/tools` (Dispatch, 738 rein: dokumentierte Ausnahme) + `refine/executor` (596) + `refine/schema` (312) + `refine/tests.rs`; Gate laeuft
+- [ ] 4.5 `app/*` + `app/refine/*`
 - [ ] 5.1 Read-Only-Review (`git diff` vs. Basis: Prompts/Defaults/Guards identisch)
 - [ ] 5.2 `AGENT.md`-Landkarte aktualisieren, diesen Plan archivieren
 - [ ] 5.3 Voll-Gate: `cargo test --all-targets --locked && cargo clippy --all-targets --locked -- -D warnings && cargo build --release --locked`
