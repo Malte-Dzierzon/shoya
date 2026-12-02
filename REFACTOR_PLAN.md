@@ -205,7 +205,7 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 3.2 `pipeline/watchdog` (338 rein; gruen)
 - [x] 3.3 `pipeline/lookahead` (412 rein; gruen nach 1 Flake-Rerun)
 - [x] 3.4 `pipeline/attempt` (496 rein; gruen nach 1 Flake-Rerun)
-- [ ] 3.5 `pipeline/review` (assess + Review-Loop-Helfer + NeedsReview)
+- [x] 3.5 `pipeline/review` (395 rein; gruen)
 - [ ] 3.6 `pipeline/flow` (run_volume/process_chapter/gate)
 - [ ] 3.7 `pipeline/commit` (Worker-Pool + Commit + PoolDrain)
 - [ ] 3.8 `pipeline/worker` (`process_chunk_with_lookahead` als einzige Ausnahme, ~759 rein: kohaerente Attempt+Review-State-Machine, Split wuerde 12-Param-Signatur erfordern)
