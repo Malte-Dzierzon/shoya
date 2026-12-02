@@ -12,11 +12,17 @@ use crate::agents::subagent::{
     ChildMessage, Delivery, SubagentRegistry,
 };
 use crate::llm::client::LlmClient;
-use crate::llm::{ChatRequest, Message, Tool, ToolCall};
-use crate::model::{AppEvent, EventTx, RefineQuestion, RefineSubagentStatus, ToolResult};
+use crate::llm::tool_loop::ToolExecutor;
+use crate::llm::{ChatRequest, Message, Role, Tool, ToolCall};
+use crate::model::{AppEvent, EventTx, PlanStep, RefineQuestion, RefineSubagentStatus, ToolResult};
 use super::prompts::{maybe_compact, refine_system_prompt, seed_messages};
-use super::{CANCEL_POLL, RefineTools, emit_subagent_terminal, refine_tools_schema, run_refine_turn};
-use super::turns::{approval_directive, build_user_message, clear_steering};
+use super::executor::RefineTools;
+use super::schema::refine_tools_schema;
+use super::subagent::emit_subagent_terminal;
+use super::subagent::execute_tool_calls_parallel;
+use super::subagent::execute_tool_call_result;
+use super::turns::{approval_directive, build_user_message, clear_completed_plan, clear_steering, drain_steering, emit_tool_invoked, emit_tool_returned, fallback_final_summary, parse_plan_steps, tool_summary_for_final};
+use super::{CANCEL_POLL, MAX_TOOL_ROUNDS};
 
 
 pub struct RefineCtx {
@@ -425,4 +431,193 @@ pub(super) fn decode_answers(raw: &str, n: usize) -> Vec<String> {
         serde_json::from_str::<Vec<String>>(raw).unwrap_or_else(|_| vec![raw.to_string()]);
     out.resize(n, String::new());
     out
+}
+
+/// Streams one user turn and executes tool calls until the model stops.
+pub(super) async fn run_refine_turn(
+    client: &dyn LlmClient,
+    req: &mut ChatRequest,
+    tools: &dyn ToolExecutor,
+    runtime: &RefineTurnRuntime<'_>,
+) {
+    let tx = runtime.tx;
+    let mut turn_tool_summaries = Vec::new();
+    let mut latest_plan: Option<Vec<PlanStep>> = None;
+
+    for _round in 0..MAX_TOOL_ROUNDS {
+        if runtime.cancel.load(Ordering::Relaxed) {
+            tx.send(AppEvent::RefineMessageDone);
+            return;
+        }
+
+        maybe_compact(req, tx, false);
+
+        let mut on_delta = |d: crate::llm::StreamDelta| match d {
+            crate::llm::StreamDelta::Content(s) => tx.send(AppEvent::RefineDelta {
+                delta: s.to_string(),
+            }),
+            crate::llm::StreamDelta::Reasoning(s) => tx.send(AppEvent::RefineReasoning {
+                delta: s.to_string(),
+            }),
+        };
+        let resp = match cancellable(runtime.cancel, client.chat_stream(req, &mut on_delta)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tx.send(AppEvent::RefineError { msg: e.to_string() });
+                return;
+            }
+            Err(_) => {
+                tx.send(AppEvent::RefineMessageDone);
+                return;
+            }
+        };
+
+        if let Some(u) = resp.usage {
+            tx.send(AppEvent::RefineUsage {
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+            });
+        }
+
+        let Some(choice) = resp.choices.first() else {
+            tx.send(AppEvent::RefineError {
+                msg: "the model returned no choices".to_string(),
+            });
+            return;
+        };
+        let content = choice.message.content.clone();
+        let tool_calls = choice.message.tool_calls.clone().unwrap_or_default();
+
+        if tool_calls.is_empty() {
+            if let Some(c) = content.filter(|c| !c.trim().is_empty()) {
+                req.messages.push(Message::assistant(c));
+            }
+            if drain_steering(
+                req,
+                runtime.default_vol,
+                runtime.interact,
+                runtime.steering,
+                tx,
+            ) > 0
+            {
+                continue;
+            }
+            if req
+                .messages
+                .last()
+                .is_some_and(|m| m.role != Role::Assistant)
+                && !turn_tool_summaries.is_empty()
+            {
+                let summary = fallback_final_summary(&turn_tool_summaries);
+                tx.send(AppEvent::RefineDelta {
+                    delta: summary.clone(),
+                });
+                req.messages.push(Message::assistant(summary));
+            }
+            clear_completed_plan(tx, latest_plan.as_deref());
+            tx.send(AppEvent::RefineMessageDone);
+            return;
+        }
+
+        // Assistant tool-call turn (content stays null on a tool turn).
+        req.messages.push(Message {
+            role: Role::Assistant,
+            content,
+            tool_calls: Some(tool_calls.clone()),
+            tool_call_id: None,
+            name: None,
+        });
+
+        let mut idx = 0;
+        while idx < tool_calls.len() {
+            if runtime.cancel.load(Ordering::Relaxed) {
+                push_cancelled_tool_results(req, &tool_calls[idx..], tx, runtime.registry, "");
+                tx.send(AppEvent::RefineMessageDone);
+                return;
+            }
+
+            if let Some(kind) = parallel_tool_batch(&tool_calls[idx]) {
+                let start = idx;
+                let mut end = idx + 1;
+                while end < tool_calls.len() && parallel_tool_batch(&tool_calls[end]) == Some(kind)
+                {
+                    end += 1;
+                }
+
+                for call in &tool_calls[start..end] {
+                    emit_tool_invoked(tx, call);
+                }
+
+                let results = match cancellable(
+                    runtime.cancel,
+                    execute_tool_calls_parallel(tools, &tool_calls[start..end]),
+                )
+                .await
+                {
+                    Ok(results) => results,
+                    Err(_) => {
+                        push_cancelled_tool_results(
+                            req,
+                            &tool_calls[start..],
+                            tx,
+                            runtime.registry,
+                            "",
+                        );
+                        tx.send(AppEvent::RefineMessageDone);
+                        return;
+                    }
+                };
+
+                for ToolExecution { call, result } in results {
+                    emit_tool_returned(tx, &call, &result);
+                    if let Some(summary) = tool_summary_for_final(&call.function.name, &result) {
+                        turn_tool_summaries.push(summary);
+                    }
+                    req.messages.push(Message::tool_result(call.id, result));
+                }
+
+                idx = end;
+                continue;
+            }
+
+            let call = &tool_calls[idx];
+            if call.function.name == "update_plan" {
+                latest_plan = parse_plan_steps(&call.function.arguments);
+            }
+            // Plan calls render in the pinned panel, not the transcript.
+            if call.function.name != "update_plan" {
+                emit_tool_invoked(tx, call);
+            }
+            let result = match cancellable(runtime.cancel, execute_tool_call_result(tools, call))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    push_cancelled_tool_results(req, &tool_calls[idx..], tx, runtime.registry, "");
+                    tx.send(AppEvent::RefineMessageDone);
+                    return;
+                }
+            };
+            emit_tool_returned(tx, call, &result);
+            if let Some(summary) = tool_summary_for_final(&call.function.name, &result) {
+                turn_tool_summaries.push(summary);
+            }
+            req.messages
+                .push(Message::tool_result(call.id.clone(), result));
+            idx += 1;
+        }
+
+        drain_steering(
+            req,
+            runtime.default_vol,
+            runtime.interact,
+            runtime.steering,
+            tx,
+        );
+    }
+
+    tx.send(AppEvent::RefineError {
+        msg: format!("stopped after {MAX_TOOL_ROUNDS} tool rounds"),
+    });
+    tx.send(AppEvent::RefineMessageDone);
 }

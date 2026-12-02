@@ -10,12 +10,14 @@ use futures::{StreamExt, stream};
 
 use crate::agents::subagent::{ChildMessage, SubagentRole, SubagentSpec};
 use crate::llm::client::LlmClient;
+use crate::llm::tool_loop::ToolExecutor;
 use crate::llm::{ChatRequest, ChatResponse, Choice, LlmError, ResponseMessage, ToolCall};
 use crate::model::{AppEvent, EventTx, LogLevel, RefineSubagentStatus, ToolResult};
 
 use super::session::{ParallelToolBatch, ToolExecution, refine_tool_parallelism};
 use super::turns::{run_compacting_tool_loop, summarize_args, tool_result_first_line};
-use super::{RefineTools, SUBAGENT_MAX_TOOL_ROUNDS, SUBAGENT_RATE_LIMIT_MAX_RETRIES, SUBAGENT_RATE_LIMIT_MAX_SLEEP_SECS, ToolExecutor};
+use super::executor::RefineTools;
+use super::{SUBAGENT_MAX_TOOL_ROUNDS, SUBAGENT_RATE_LIMIT_MAX_RETRIES, SUBAGENT_RATE_LIMIT_MAX_SLEEP_SECS};
 
 
 /// One delegated child, packed so foreground and background take the same path.

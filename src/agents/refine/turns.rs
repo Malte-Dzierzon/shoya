@@ -11,16 +11,16 @@ use crate::llm::{ChatRequest, LlmError, Message, Role, ToolCall, Usage};
 use crate::model::{AppEvent, EventTx, LogLevel, PlanStep, ToolResult};
 
 use super::prompts::maybe_compact;
-use super::session::{RefineInteract, ToolExecution, cancellable, parallel_tool_batch};
+use super::session::{ApprovalMode, RefineInteract, ToolExecution, cancellable, parallel_tool_batch};
 use super::tool_args::{UpdatePlanArgs, cap_to};
 use super::{MentionTarget, parse_scope};
-use super::{
-    ApprovalMode, SubagentLoopOptions, ToolExecutor, ToolLoopOutcome,
-    emit_subagent_activity, emit_subagent_turn, execute_tool_call_result,
+use super::subagent::{
+    SubagentLoopOptions, emit_subagent_activity, emit_subagent_turn, execute_tool_call_result,
     execute_tool_calls_parallel, finish_subagent_checkpoint, save_subagent_checkpoint,
     subagent_chat_resuming_after_rate_limit, synthetic_subagent_budget_response, tool_activity,
     tool_batch_activity,
 };
+use crate::llm::tool_loop::{ToolExecutor, ToolLoopOutcome};
 use super::SUBAGENT_FINALIZE_ROUNDS;
 use super::session::{Inbox, UserTurn, parent_message};
 
