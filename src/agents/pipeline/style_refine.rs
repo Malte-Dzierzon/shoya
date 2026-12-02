@@ -1,0 +1,113 @@
+//! Chapter style-refine pass (from `pipeline.rs`; unchanged).
+
+use super::{Acc, PipelineCtx};
+use crate::agents::continuity;
+use crate::llm::{ChatRequest, Message};
+use crate::model::{AppEvent, LogLevel, TargetLanguage};
+use crate::workspace::{Workspace, data_block, translation};
+
+/// Complete STYLE.md for the SYSTEM prompt: rules plus the whole style guide
+/// up front; the user-side reference_ctx carries no STYLE.md (see above).
+pub(super) fn style_block_for(ws: &Workspace, target_language: TargetLanguage) -> String {
+    target_style_context(ws, target_language)
+}
+
+pub fn target_style_context(ws: &Workspace, target_language: TargetLanguage) -> String {
+    let body = data_block::read_body(&ws.style_md());
+    if target_language == TargetLanguage::Thai {
+        return body;
+    }
+    let body = body.replace(
+        "2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ",
+        "2. Avoid literal translation and write natural, publication-ready English.",
+    );
+    format!(
+        "Target language: English. Treat any remaining Thai labels as legacy template text, not as an instruction to translate into Thai.\n\n{body}"
+    )
+}
+
+pub(super) async fn maybe_refine_style(ctx: &PipelineCtx, acc: &mut Acc, chapter: u32) {
+    if chapter == 0 || !chapter.is_multiple_of(6) {
+        return;
+    }
+    if ctx.ctl.is_stopped() {
+        return;
+    }
+    let body = data_block::read_body(&ctx.ws.style_md());
+    if body.lines().count() >= 45 {
+        return;
+    }
+    let recent = continuity::last_translated_sentences_from_text(
+        &translation::read_translated_blocking(&ctx.ws, chapter),
+        6,
+    );
+    if recent.is_empty() {
+        return;
+    }
+    let client = match ctx.client_for(&ctx.models.orchestrator) {
+        Ok(client) => client,
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("chapter {chapter}: style refinement skipped ({e})"),
+            });
+            return;
+        }
+    };
+    let user = format!(
+        "Chapter {chapter} just finished. Propose up to 3 NEW style rules for STYLE.md \
+         (target-language voice, recurring terms, tone) based on this tail of the chapter:\n\
+         {}\n\
+         Reply with one rule per line, each starting with `- `, or exactly `NO_CHANGE` \
+         when nothing is worth persisting.",
+        recent.join("\n")
+    );
+    let req = ChatRequest {
+        model: ctx.models.orchestrator.model.clone(),
+        messages: vec![
+            Message::system("You curate a translation style guide. Be terse. Never invent plot."),
+            Message::user(user),
+        ],
+        temperature: Some(0.2),
+        max_tokens: Some(300),
+        ..ChatRequest::default()
+    };
+    let res = client.chat(&req).await;
+    match res {
+        Ok(res) => {
+            if let Some(usage) = &res.usage {
+                acc.fold(usage);
+            }
+            let text = res
+                .choices
+                .first()
+                .and_then(|c| c.message.content.clone())
+                .unwrap_or_default();
+            let mut added = 0;
+            for line in text.lines().map(str::trim).filter(|l| l.starts_with("- ")) {
+                if added >= 3 {
+                    break;
+                }
+                let rule = line.trim_start_matches("- ").trim();
+                if rule.is_empty() || body.contains(rule) {
+                    continue;
+                }
+                if crate::workspace::style::append_note(&ctx.ws, rule).is_ok() {
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Info,
+                    msg: format!("chapter {chapter}: style refinement added {added} rule(s)"),
+                });
+            }
+        }
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("chapter {chapter}: style refinement skipped ({e})"),
+            });
+        }
+    }
+}
