@@ -214,7 +214,7 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 4.3 `refine/session` (358 rein) + `refine/turns` (439 rein) + `refine/subagent` (430 rein; gruen)
 - [x] 4.4 `refine/tools` (738 rein: dokumentierte Ausnahme) + `refine/executor` (596) + `refine/schema` (312) + `refine/tests.rs` (gruen)
 - [x] 4.5 `app/refine/scope` (229 rein; gruen)
-- [ ] 4.6 `app/refine/session_ui` (424 rein; gruen) + `tests.rs` (1350, gruen nach 1 Flake-Rerun) + `input` (604 rein; gruen; Fassade nutzt `text_input`-Alias) + `popup` (305 rein; gruen nach 1 Flake-Rerun) + `transcript` (374 rein; gruen) + `chrome` (392 rein; gruen; +`render_input`; fmt_*-Helfer bewusst in Fassade) + `panels` (586 rein; gruen, nach Repair) + `picker` (159 rein; gruen) + `screen`-Fassade (531); Details s. 4.6-Plan unten
+- [x] 4.6 `app/refine/*`: `scope` (229) + `session_ui` (424) + `tests.rs` (1350) + `input` (604; Fassade nutzt `text_input`-Alias) + `popup` (305) + `transcript` (374) + `chrome` (392; +`render_input`) + `panels` (586, nach Repair) + `picker` (159) + `screen` (511); Fassade duenn (36); alle gruen
 - [ ] 5.1 Read-Only-Review (`git diff` vs. Basis: Prompts/Defaults/Guards identisch)
 - [ ] 5.2 `AGENT.md`-Landkarte aktualisieren, diesen Plan archivieren
 - [ ] 5.3 Voll-Gate: `cargo test --all-targets --locked && cargo clippy --all-targets --locked -- -D warnings && cargo build --release --locked`

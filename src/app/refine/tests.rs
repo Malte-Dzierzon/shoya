@@ -1,6 +1,8 @@
 //! Refine screen unit tests (moved verbatim from `refine.rs`; behavior unchanged).
 
 use super::popup::popup_window_start;
+use super::scope::CHILD_TRANSCRIPT_CAP;
+use super::session_ui::RefinePending;
 use super::transcript::wrapped_line_count;
 use super::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8,8 +10,10 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::Line;
 use crate::app::Action;
-use crate::model::{PlanStepStatus, Project, RefineQuestion};
+use crate::app::refine_blocks::{self as blocks, ToolStatus};
+use crate::model::{AppEvent, PlanStep, PlanStepStatus, Project, RefineQuestion, RefineSubagentStatus};
 use crate::ui::mouse::{MouseGesture, MouseInput};
+use crate::workspace::refine_session::SessionMeta;
 
 /// Press a key the way `App` does: resolve the table first, then dispatch
 /// from it. The screen no longer builds its own.
