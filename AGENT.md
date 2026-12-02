@@ -1,9 +1,8 @@
 # AGENT.md — shoya agent handbook
 
-Single entry point for every future agent and sub-agent run in this repo.
-`AGENTS.md` (symlink → `CLAUDE.md`) is the short skill pointer; **this file**
-is the binding full reference. If they ever contradict each other, this file
-wins.
+Sole entry point and binding full reference for every future agent and
+sub-agent run in this repo. No other skill files exist (`AGENTS.md` and
+`CLAUDE.md` were removed); follow this file.
 
 Repo: `Malte-Dzierzon/shoya` (working copy: `~/honya-de`, branch `main`).
 Fork of `altqx/honya`, Apache-2.0. Pure Rust, no Python, no SQLite.
