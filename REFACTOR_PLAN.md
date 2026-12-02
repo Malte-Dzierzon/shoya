@@ -213,7 +213,8 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 4.2 `refine/tool_args` (274 rein; gruen)
 - [x] 4.3 `refine/session` (358 rein) + `refine/turns` (439 rein) + `refine/subagent` (430 rein; gruen)
 - [x] 4.4 `refine/tools` (738 rein: dokumentierte Ausnahme) + `refine/executor` (596) + `refine/schema` (312) + `refine/tests.rs` (gruen)
-- [ ] 4.5 `app/*` + `app/refine/*`
+- [x] 4.5 `app/refine/scope` (229 rein; gruen)
+- [ ] 4.6 `app/refine/session_ui` (ask_record + Ask/Plan/Subagent-Typen + ask_card) + `input` + `popup` + `transcript` + `chrome` + `panels` + `screen`-Fassade; Details s. 4.6-Plan unten
 - [ ] 5.1 Read-Only-Review (`git diff` vs. Basis: Prompts/Defaults/Guards identisch)
 - [ ] 5.2 `AGENT.md`-Landkarte aktualisieren, diesen Plan archivieren
 - [ ] 5.3 Voll-Gate: `cargo test --all-targets --locked && cargo clippy --all-targets --locked -- -D warnings && cargo build --release --locked`
@@ -233,3 +234,45 @@ Bench (`bench_parallel_chapter_pipeline`); die Budget-Mathematik
 (`should_retry`: `sent < attempts_for`) schließt einen Code-Effekt der
 Moves aus. Bei genau diesen beiden Tests: einmalig Vollsuite-Rerun, kein
 Rollback.
+
+## Arbeitskonventionen (evolviert; für Resume nach Compact unbedingt beachten)
+
+- Sichtbarkeit: Submodule nutzen `pub(super)` für alles, was Geschwister
+  oder Fassade brauchen; `pub` nur für kisten-externe Nutzer (`gui`,
+  `app`, `tests_e2e`). Tests hängen an `use super::*` + gezielten
+  `#[cfg(test)] use ...` in der Fassade (niemals `pub use` unter cfg —
+  E0364). Struct-Felder bei Bedarf `pub(super)`.
+- Enum-Variantenfelder kennen keine Sichtbarkeit → solche Typen
+  (z. B. `Popup`) bleiben in der Fassade statt umzuziehen.
+- Beim Ausschneiden wandern `///`-Docs UND `#[...]`-Attribute (z. B.
+  `#[derive]`) immer mit dem Item mit (vorhergehende Zeilen hochlaufen).
+- `super::` in Submodulen, `self::` in der Fassade; kein
+  `use super::X` für Namen aus derselben Datei.
+- Schneiden: 1-basierte Grenzen per `awk` verifizieren, bottom-up
+  löschen, pro Schritt asserten; der Compiler ist die Quelle der Wahrheit
+  (Importlisten iterativ per `cargo check --all-targets --locked` trimmen,
+  max. ~3 Runden, keine parallelen Edits während ein Gate läuft).
+- `use self::{...::*}`-Globs nur als `#[cfg(test)]`-Sammelimport für Tests.
+- Tests verwenden teils FQ-Pfade (`crate::...`) — dann braucht die Fassade
+  dafuer keinen Import; nur bei E0425 nachziehen.
+- Ausnahmen vom 700-Limit sind dokumentiert (`pipeline/worker.rs` 807,
+  `refine/tools.rs` 738): kohärente State-Machines, Split wuerde
+  12-Parameter-Signaturen erzwingen.
+
+## 4.6-Plan `app/refine/*` (Stand: nur vermessen, noch nichts geschnitten)
+
+- `session_ui.rs`: `ask_record`, `PendingPromptView`, `RefinePending`,
+  `AskSession` (+impl), `SubagentView`, `SubagentRun` (+impl),
+  `ask_card_height`, `render_ask_card`.
+- `input.rs`: Tasten/Maus/Picker-Navigation (~797–1317 alt) + `handle_tasks_key`,
+  `handle_child_key`; `popup.rs`: Popup-Navigation/Completion (~1317–1499)
+  + Popup-Helfer; `transcript.rs`: Nav/Selektion + `render_transcript`/
+  `rebuild_renders` + `BlockRender`-Helfer; `chrome.rs`: Dispatch +
+  Status/Input/Popup-Rendering; `panels.rs`: Ask/Plan/Tasks/Child/NoProject/
+  Picker-Rendering; `screen.rs`: Struct + State + Fassade.
+- Neue `impl RefineScreen`-Blöcke dürfen in jede Datei (gleiche Crate);
+  Methoden werkzeugseitig per `grep '^    \(pub \)\?\(async \)\?fn '` listen
+  und per schließender Klammer auf 0-Ebene paketieren (je Datei ≤700 rein).
+- Externe Nutzer von `RefineScreen` (`app/mod.rs`) und `gui/screens.rs`
+  (`completions`, `accept_completion`, `Completion`) brauchen `pub use` in
+  der Fassade — beim Schneiden per Check verifizieren.
