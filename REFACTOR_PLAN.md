@@ -187,9 +187,9 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
 - [x] 0.1 Grüne Basis committen/taggen (Dirty Tree!) — erledigt:
   `feat(agents): preserve title-name collocations…` + `docs: add modular
   refactoring plan`; Gate grün (1413/1413, Clippy sauber)
-- [x] 1.4-Anteil `agents/audit/tests.rs` vorgezogen (Test-`mod` ab Z. 1419,
-  inkl. 8 `#[cfg(test)]`-Shims → `audit/tests.rs`; `audit.rs` 2613 → 1265
-  Zeilen; Gate grün, s. `refactor(agents): extract audit tests`)
+- [x] 1.4-Anteil `agents/audit/tests.rs` + Audit-Prod-Split vorgezogen:
+  `audit.rs` 2613 → 314 (Fassade) + `audit/span.rs` (401, 316 rein) +
+  `audit/rules.rs` (587, 507 rein); Gate grün (1413/1413, Clippy sauber)
 - [ ] 1.1–1.3, 1.5 Reine Test-Moves (`glossary`, `chunk`, `client`, `pipeline/tests`)
 - [ ] 2.1–2.7 Leaf-Module (`retry`, `wire_flags`, `sse`, `refine/prompts`, `refine/diff`, `pipeline/repair`, `pipeline/style_refine`)
 - [ ] 3.1–3.8 Mittlere Kopplung (`presync`, `commit`, `refine/session`, `refine/tool_args`, `model/*`)
