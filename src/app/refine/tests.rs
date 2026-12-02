@@ -1,9 +1,14 @@
 //! Refine screen unit tests (moved verbatim from `refine.rs`; behavior unchanged).
 
+use super::popup::popup_window_start;
+use super::transcript::wrapped_line_count;
 use super::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use ratatui::text::Line;
 use crate::app::Action;
-use crate::model::{Project, RefineQuestion};
+use crate::model::{PlanStepStatus, Project, RefineQuestion};
 use crate::ui::mouse::{MouseGesture, MouseInput};
 
 /// Press a key the way `App` does: resolve the table first, then dispatch
