@@ -192,7 +192,8 @@ Ausführliche Liste mit IDs: `.opencode/tasks.md`. Kurzform:
   `audit/rules.rs` (587, 507 rein); Gate grün (1413/1413, Clippy sauber)
 - [x] 1.1 `workspace/glossary/tests.rs` (grün)
 - [x] 1.2 `agents/chunk/tests.rs` (grün nach Flaky-Rerun: `stream_idle_stall_is_replayed` isoliert grün, Voll-Rerun 1413/1413)
-- [ ] 1.3, 1.5 Reine Test-Moves (`client`, `pipeline/tests`)
+- [x] 1.3 `llm/client/tests.rs` (grün; `with_decisions`/`with_provider`-Builder bleiben in `client.rs`)
+- [ ] 1.5 `agents/pipeline/tests.rs`
 - [ ] 2.1–2.7 Leaf-Module (`retry`, `wire_flags`, `sse`, `refine/prompts`, `refine/diff`, `pipeline/repair`, `pipeline/style_refine`)
 - [ ] 3.1–3.8 Mittlere Kopplung (`presync`, `commit`, `refine/session`, `refine/tool_args`, `model/*`)
 - [ ] 4.1–4.6 Kernpfade (`worker`/`lookahead`, `refine/subagent`, `refine/tools`, `audit`-Prod-Split, `app/*`, `app/refine/*`)
