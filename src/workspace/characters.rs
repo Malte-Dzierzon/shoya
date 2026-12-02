@@ -1341,6 +1341,23 @@ honya:data -->
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Klein Moretti → bare "Klein" merges into the same entry: the live
+    /// slip-through case at the CHARACTERS.md storage level.
+    #[test]
+    fn bare_given_name_merges_into_full_entry() {
+        let (base, ws) = temp_ws("klein");
+        let mut full = ch("klein-moretti", "Klein Moretti", "Klein Moretti", None);
+        full.aliases = vec!["Klein".into()];
+        upsert(&ws, full).unwrap();
+
+        let out = upsert(&ws, ch("bare", "Klein", "Klein", None)).unwrap();
+        let chars = load(&ws);
+        assert_eq!(chars.len(), 1, "alias hit must merge, not insert");
+        assert!(matches!(out, CharacterUpsertOutcome::Merged { .. }));
+        assert_eq!(chars[0].jp_name, "Klein Moretti");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 勇 → 有月勇: one unambiguous surname+given pair auto-merges, bare form becomes an alias.
     #[test]
     fn auto_merge_suffix_unambiguous() {

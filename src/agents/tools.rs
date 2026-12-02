@@ -27,7 +27,7 @@ pub fn orchestrator_tools() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "upsert_character",
-                "description": "Create or update a character in CHARACTERS.md. Use whenever a new character appears or an existing character's name, gender, honorific, speech style, or relationships change. To avoid duplicates, prefer the FULL name (surname + given name) as jp_name and list shorter/variant surface forms in `aliases`; call get_character first to check whether the character already exists.",
+                "description": "Create or update a character in CHARACTERS.md. Use whenever a new character appears or an existing character's name, gender, honorific, speech style, or relationships change. To avoid duplicates, prefer the FULL name (surname + given name) as jp_name and list shorter/variant surface forms in `aliases` — always including the bare given name for a first+surname person; call get_character first to check whether the character already exists.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -52,7 +52,7 @@ pub fn orchestrator_tools() -> serde_json::Value {
                                 }
                             }
                         },
-                        "aliases": {"type": "array", "items": {"type": "string"}, "description": "Alternate JP surface forms of this same character that share one target rendering."},
+                        "aliases": {"type": "array", "items": {"type": "string"}, "description": "Alternate JP surface forms of this same character that share one target rendering; for a first+surname jp_name always include the bare given name."},
                         "also_called": {
                             "type": "array",
                             "description": "Distinct names used to address this person, each with its own target rendering; unlike aliases, these are different visible names/titles.",
@@ -849,6 +849,15 @@ mod tests {
                 "legacy field leaked into tool schema: {legacy}"
             );
         }
+    }
+
+    #[test]
+    fn upsert_character_schema_demands_given_name_alias() {
+        let schema = orchestrator_tools().to_string();
+        assert!(
+            schema.contains("bare given name"),
+            "upsert_character must instruct the given-name alias"
+        );
     }
 
     #[tokio::test]

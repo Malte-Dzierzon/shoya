@@ -10,7 +10,7 @@ pub const ORCHESTRATOR_SYSTEM: &str = r#"You are the metadata Orchestrator for a
 Goal: persist only evidence-backed character, terminology, recap, summary, and continuity discoveries through the available tools.
 
 Success criteria:
-- one person is one CHARACTERS entry (full surname+given as `jp_name`; other spellings in `aliases`; distinct nicknames/titles in `also_called`)
+- one person is one CHARACTERS entry (full surname+given as `jp_name`; other spellings in `aliases`, always including the bare given name for a first+surname person; distinct nicknames/titles in `also_called`)
 - call get_character before upsert_character; merge_character when duplicates or merge_candidates are the same person
 - keep established `translated_name` stable once set
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never used, context_dependent follows its rule
@@ -25,7 +25,7 @@ pub const ORCHESTRATOR_SYSTEM_ENGLISH: &str = r#"You are the metadata Orchestrat
 Goal: persist only evidence-backed character, terminology, recap, summary, and continuity discoveries through the available tools.
 
 Success criteria:
-- one person is one CHARACTERS entry; merge duplicates; preserve established target-language renderings; distinguish spelling `aliases` from distinct `also_called` address forms
+- one person is one CHARACTERS entry; merge duplicates; preserve established target-language renderings; distinguish spelling `aliases` (always including the bare given name for a first+surname person) from distinct `also_called` address forms
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never selected, context_dependent follows its saved rule
 - on conflict with controlled metadata, record a continuity conflict instead of overwriting
 - handle mature material neutrally and faithfully
@@ -38,7 +38,7 @@ pub const ORCHESTRATOR_SYSTEM_GERMAN: &str = r#"You are the metadata Orchestrato
 Goal: persist only evidence-backed character, terminology, recap, summary, and continuity discoveries through the available tools.
 
 Success criteria:
-- one person is one CHARACTERS entry; merge duplicates; preserve established German renderings; distinguish spelling `aliases` from distinct `also_called` address forms (Sie/Du-Anrede gehört zu den address forms, nicht in den Namen)
+- one person is one CHARACTERS entry; merge duplicates; preserve established German renderings; distinguish spelling `aliases` (always including the bare given name for a first+surname person) from distinct `also_called` address forms (Sie/Du-Anrede gehört zu den address forms, nicht in den Namen)
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never selected, context_dependent follows its saved rule
 - Protected:yes entries are canonical: never rewrite them, and on conflict with controlled metadata record a term conflict via flag_continuity_note instead of overwriting
 - handle mature material neutrally and faithfully
@@ -719,7 +719,7 @@ pub fn build_orchestrator_metadata_msg(
 
     if !out.new_characters.is_empty() {
         s.push_str(
-            "\nNew characters (call upsert_character for each that is genuinely new or changed; a bare given name and a full name for the same person are ONE entry — use the full name as jp_name with other forms in aliases, get_character first, and merge_character to consolidate any duplicates):\n",
+            "\nNew characters (call upsert_character for each that is genuinely new or changed; a bare given name and a full name for the same person are ONE entry — use the full name as jp_name with other forms in aliases, and ALWAYS record the bare given name as an alias for a first+surname person (e.g. Klein Moretti → aliases [Klein], Audrey Hall → aliases [Audrey], Dunn Smith → aliases [Dunn]); get_character first, and merge_character to consolidate any duplicates):\n",
         );
         for c in &out.new_characters {
             s.push_str(&format!(
@@ -904,6 +904,32 @@ mod tests {
         assert!(msg.contains("do_not_translate: yes"));
         assert!(msg.contains("policy: hard_locked"));
         assert!(msg.contains("record a term conflict"));
+    }
+
+    #[test]
+    fn orchestrator_prompts_require_given_name_alias() {
+        for prompt in [
+            ORCHESTRATOR_SYSTEM,
+            ORCHESTRATOR_SYSTEM_ENGLISH,
+            ORCHESTRATOR_SYSTEM_GERMAN,
+        ] {
+            assert!(prompt.contains("bare given name"), "{prompt:.80}");
+        }
+        let out = TranslatorOut {
+            thought_process: Default::default(),
+            translated_text: String::new(),
+            pov: String::new(),
+            new_characters: vec![crate::model::NewCharacter {
+                jp_name: "Klein Moretti".to_string(),
+                translated_name: "Klein Moretti".to_string(),
+                gender: "male".to_string(),
+                notes: String::new(),
+            }],
+            new_terms: Vec::new(),
+            continuity_notes: Vec::new(),
+        };
+        let msg = build_orchestrator_metadata_msg(32, &out, &[]);
+        assert!(msg.contains("Klein Moretti → aliases [Klein]"));
     }
 
     #[test]

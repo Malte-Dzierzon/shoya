@@ -3642,6 +3642,9 @@ async fn process_chunk_with_lookahead(
             } else {
                 fb_text
             };
+            // Register-hint rejections still carry translator discoveries:
+            // persist them instead of dropping the chunk's new names.
+            sync_lexicon_for_needs_review(ctx, acc, chapter, &out, &chunk.text, &translated).await;
             return commit_chunk_needs_review(ctx, chapter, chunk, &translated, max, reason).await;
         }
     }
@@ -4045,7 +4048,7 @@ fn is_sentence_noise(token: &str) -> bool {
             | "nor"
             | "so"
             | "yet"
-            | "for" | "if"
+            | "for" | "if" | "after" | "before"
             | "then"
             | "than"
             | "when"
@@ -4070,7 +4073,7 @@ fn is_sentence_noise(token: &str) -> bool {
             | "always"
             | "often"
             | "sometimes"
-            | "usually" | "today"
+            | "usually" | "suddenly" | "today"
             | "tonight"
             | "yesterday"
             | "tomorrow" | "once"
@@ -4323,6 +4326,36 @@ async fn run_chapter_presync_inner(
                 ),
             });
             idle()
+        }
+    }
+}
+
+/// Best-effort lexicon sync for needs-review chunks. A chunk rejected over a
+/// light register hint (Sie/Du mix) still carries a usable translation with
+/// the translator's discoveries, so the bundled metadata turn still runs and
+/// new names reach CHARACTERS.md/GLOSSARY.md. Empty/aborted chunks skip the
+/// turn entirely so no LLM call is wasted. Failures never fail the chunk —
+/// its needs-review outcome stands either way.
+async fn sync_lexicon_for_needs_review(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    chapter: u32,
+    out: &TranslatorOut,
+    chunk_text: &str,
+    translated: &str,
+) {
+    if translated.trim().is_empty() {
+        return;
+    }
+    match run_orchestrator_metadata_turn(ctx, chapter, out, chunk_text).await {
+        Ok((o_usage, _)) => {
+            acc.fold(&o_usage);
+        }
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("lexicon sync skipped for needs-review ch{chapter} chunk: {e}"),
+            });
         }
     }
 }
@@ -4793,6 +4826,83 @@ mod tests {
             &actionable_reject,
             &[]
         ));
+    }
+
+    /// A repeated sentence-initial name is a candidate even when it never
+    /// appears mid-sentence — the live Klein case.
+    #[test]
+    fn sentence_initial_repeat_is_a_candidate() {
+        let cands = proper_noun_candidates("Klein opened the door. Klein stepped inside.");
+        assert!(cands.iter().any(|c| c == "Klein"), "got {cands:?}");
+    }
+
+    /// Standard stopwords stay ignored no matter how often they open a
+    /// sentence — including the adverbial openers After/Suddenly.
+    #[test]
+    fn repeated_sentence_initial_stopwords_stay_ignored() {
+        let cands = proper_noun_candidates(
+            "The door opened. The room was dark. The lamp flickered. The floor creaked. The night deepened.",
+        );
+        assert!(
+            !cands.iter().any(|c| c.eq_ignore_ascii_case("the")),
+            "got {cands:?}"
+        );
+        let cands = proper_noun_candidates(
+            "After the storm came. After the silence broke. Suddenly the bell rang. Suddenly the crowd moved.",
+        );
+        assert!(
+            !cands
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("after") || c.eq_ignore_ascii_case("suddenly")),
+            "got {cands:?}"
+        );
+    }
+
+    /// A twice-mentioned bare given name is covered once the full entry
+    /// carries it as an alias — and stays uncovered without the alias, so the
+    /// metadata turn still fires for genuinely new names.
+    #[test]
+    fn repeated_bare_given_name_covered_only_by_alias() {
+        let text = "Klein opened the door. Klein stepped inside.";
+        assert!(
+            proper_noun_candidates(text).iter().any(|c| c == "Klein"),
+            "precondition: bare Klein must be a candidate"
+        );
+
+        let (base, ws) = temp_ws("klein_alias");
+        crate::workspace::characters::upsert(
+            &ws,
+            crate::model::Character {
+                id: "klein-moretti".to_string(),
+                jp_name: "Klein Moretti".to_string(),
+                translated_name: "Klein Moretti".to_string(),
+                aliases: vec!["Klein".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            chunk_proper_nouns_covered(&ws, text),
+            "alias Klein must cover the bare name"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+
+        let (base, ws) = temp_ws("klein_no_alias");
+        crate::workspace::characters::upsert(
+            &ws,
+            crate::model::Character {
+                id: "klein-moretti".to_string(),
+                jp_name: "Klein Moretti".to_string(),
+                translated_name: "Klein Moretti".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !chunk_proper_nouns_covered(&ws, text),
+            "bare Klein without alias must stay uncovered"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
@@ -11005,6 +11115,10 @@ async fn commit_parallel_chunk(
                 chunk.index
             ),
         });
+        // Same lexicon safety as the serial path: a guard-failed chunk with
+        // usable text still contributes its translator discoveries.
+        sync_lexicon_for_needs_review(ctx, acc, chapter, out, &chunk.text, &out.translated_text)
+            .await;
         return commit_chunk_needs_review(
             ctx,
             chapter,
