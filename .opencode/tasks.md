@@ -7,3 +7,5 @@
 - [x] 5. Reconcile: 1 Suite-Failure prüfen, Settings-Toggle runtime-verdrahten, Full-Gates, Commit
 
 - [x] 8. LLM-400/410-Fix: minimal-payload-fallback, keine reasoning-felder bei Effort::Off, volle meldungen, 410-hinweis (52f1c25)
+
+- [x] 9. Live-diagnose ch_032: 400-minimal-retry, 410-modellwechsel, paralleler retry-loop, salvage, budget-eskalation (Kapitel sauber)
