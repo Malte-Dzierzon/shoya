@@ -1,7 +1,9 @@
 //! Refine screen unit tests (moved verbatim from `refine.rs`; behavior unchanged).
 
 use super::*;
+use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use crate::model::RefineQuestion;
+use crate::ui::mouse::{MouseGesture, MouseInput};
 
 /// Press a key the way `App` does: resolve the table first, then dispatch
 /// from it. The screen no longer builds its own.
