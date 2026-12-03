@@ -1,0 +1,13 @@
+[Unit]
+Description=honya shelf watchdog (locks, logs, disk, model rotation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Same shelf directory as honya-worker.service; override with --shelf or
+# the HONYA_SHELF environment if the shelf lives elsewhere.
+WorkingDirectory=%h
+ExecStart=/usr/bin/python3 %h/honya-de/ops/health_watchdog.py --with-rotator
+NoNewPrivileges=true
+# Tiny footprint: short-lived, stdlib only, no background threads left behind.

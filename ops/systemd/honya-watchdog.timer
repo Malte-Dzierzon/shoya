@@ -1,0 +1,13 @@
+[Unit]
+Description=run honya shelf watchdog every 2-3 hours
+
+[Timer]
+# First run shortly after login, then roughly every 2.5h with jitter so
+# the watchdog and model_rotator schedules do not thundering-herd.
+OnBootSec=15min
+OnUnitActiveSec=2h30min
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
