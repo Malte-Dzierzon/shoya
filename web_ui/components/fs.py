@@ -58,6 +58,12 @@ def session_dir() -> Path:
     return honya_config_dir() / "sessions"
 
 
+def config_paths() -> tuple[Path, Path, Path]:
+    """`(config.json, free_models.json, debug.log)` under the honya config dir."""
+    base = honya_config_dir()
+    return base / "config.json", base / "free_models.json", base / "debug.log"
+
+
 def resolve_shelf(explicit: str = "") -> Path:
     """Shelf root: explicit picker value, else HONYA_SHELF, else the cwd."""
     if explicit.strip():
@@ -278,6 +284,12 @@ def scan_shelf(shelf: Path) -> list[dict]:
     return projects
 
 
+def shelf_projects(shelf: Path) -> list[dict]:
+    """View-facing scan: `dir_sig` invalidation, `scan_shelf_cached` does the work."""
+    shelf = Path(shelf)
+    return scan_shelf_cached(str(shelf), dir_sig(shelf))
+
+
 def find_cover(proj_dir: Path) -> str:
     for ext in COVER_EXTS:
         try:
@@ -438,6 +450,11 @@ def split_data_block(text: str) -> tuple[str, str | None]:
     body = text[:idx].strip()
     raw = text[idx + len(DATA_OPEN):end].strip()
     return body, (raw if raw else None)
+
+
+def split_body_data(text: str) -> tuple[str, str | None]:
+    """Body-first alias of `split_data_block` (lexicon view naming)."""
+    return split_data_block(text)
 
 
 def save_body_preserving_data(path: Path, new_body: str) -> None:
