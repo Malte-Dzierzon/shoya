@@ -148,9 +148,11 @@ def _is_image_only(raw: str) -> bool:
 def chapter_status(vol_dir: Path, number: int) -> dict:
     raw = read_text(vol_dir / "raw" / f"ch_{number:03}.md")
     if not raw.strip():
-        return {"status": "Skipped", "kind": "empty", "total": 0, "committed": 0}
+        return {"status": "Skipped", "kind": "empty", "total": 0, "committed": 0,
+                "has_translated": False}
     if _is_image_only(raw):
-        return {"status": "Skipped", "kind": "image-only", "total": 0, "committed": 0}
+        return {"status": "Skipped", "kind": "image-only", "total": 0, "committed": 0,
+                "has_translated": False}
     title = ""
     for line in raw.splitlines():
         s = line.strip()
@@ -189,6 +191,10 @@ def scan_volume(vol_dir: Path) -> dict:
     for n in sorted(set(numbers)):
         info = chapter_status(vol_dir, n)
         info["number"] = n
+        # `chapter_status` predates this flag; derive it from the cached
+        # translated file so the monitor never KeyErrors on old caches.
+        info.setdefault("has_translated", bool(
+            read_text(vol_dir / "translated" / f"ch_{n:03}.md").strip()))
         if not info.get("title"):
             info["title"] = f"Chapter {n:03}"
         # Review-reason sidecar keeps the zero-padded width of the core

@@ -1,9 +1,4 @@
-"""Small presentational helpers: badges, progress, live status.
-
-The only auto-refresh in the whole UI lives here (`live_status_widget`): an
-`st.fragment(run_every="6s")` that is *called* exclusively when an active run
-was detected, so idle pages never poll.
-"""
+"""Small presentational widgets: badges, progress, run actions, live tail."""
 
 from __future__ import annotations
 
@@ -11,26 +6,34 @@ from pathlib import Path
 
 import streamlit as st
 
-from .fs import debug_tail, run_state
-
-STATUS_ICON = {"Running": "🟢", "Idle": "⚪", "NeedsReview": "🟡"}
+STATUS_ICON = {"Running": ":material/sync:", "Idle": ":material/schedule:",
+               "NeedsReview": ":material/warning:", "Done": ":material/check_circle:"}
 
 
 def status_badge(proj: dict) -> str:
-    if proj["run"]["running"]:
-        return "🟢 Running"
-    if proj["needs_review"] or proj["total"] == 0 and proj["volumes"]:
-        return "🟡 NeedsReview" if proj["needs_review"] else "⚪ Idle"
-    return "⚪ Idle"
-
-
-def progress_line(proj: dict) -> str:
-    return f"{proj['done']} / {proj['total']} chapters"
+    run = proj.get("run") or {}
+    if run.get("running"):
+        return f"{STATUS_ICON['Running']} Running"
+    if proj.get("needs_review"):
+        return f"{STATUS_ICON['NeedsReview']} NeedsReview"
+    if (proj.get("total") or 0) > 0 and (proj.get("done") or 0) >= (proj.get("total") or 0):
+        return f"{STATUS_ICON['Done']} Done"
+    return f"{STATUS_ICON['Idle']} Idle"
 
 
 def render_progress(proj: dict) -> None:
-    total = max(proj["total"], 1)
-    st.progress(proj["done"] / total, text=progress_line(proj))
+    done = proj.get("done", 0) or 0
+    total = proj.get("total", 0) or 0
+    needs = proj.get("needs_review", 0) or 0
+    frac = (done / total) if total else 0.0
+    st.progress(min(max(frac, 0.0), 1.0))
+    st.caption(f"Done {done} · NeedsReview {needs} · Total {total}")
+
+
+def progress_line(proj: dict) -> str:
+    return (f"Done {proj.get('done', 0) or 0} · "
+            f"NeedsReview {proj.get('needs_review', 0) or 0} · "
+            f"Total {proj.get('total', 0) or 0}")
 
 
 def watchdog_line(proj: dict) -> str:
@@ -40,31 +43,32 @@ def watchdog_line(proj: dict) -> str:
     for key in ("status", "state", "healthy", "last_check", "last_run", "updated_at"):
         if wd.get(key) is not None:
             return f"watchdog: {wd[key]}"
-    return "watchdog: ok"
+    return f"watchdog: {wd}"
 
 
-def render_run_actions(proj: dict, key_prefix: str, bilingual_default: bool = False) -> None:
-    """Start / Stop / EPUB-export row for one project card."""
+def render_run_actions(proj: dict, key_prefix: str, bilingual_default: bool = True) -> None:
     from . import actions
 
-    running = proj["run"]["running"]
-    cols = st.columns(3)
+    run = proj.get("run") or {}
+    running = bool(run.get("running"))
+    cols = st.columns([1, 1, 1])
     with cols[0]:
-        if running:
-            st.button("⏹ Stop", key=f"{key_prefix}-stop", disabled=not running,
-                      on_click=_stop, args=(proj["dir"],))
-        else:
-            st.button("▶ Start / Resume headless", key=f"{key_prefix}-start",
-                      on_click=_start, args=(proj["dir"],))
+        if st.button("Stop", icon=":material/stop:", key=f"{key_prefix}-stop",
+                      disabled=not running, use_container_width=True):
+            _stop(proj.get("dir", ""))
+            st.rerun()
     with cols[1]:
-        bilingual = st.toggle("bilingual", value=bilingual_default, key=f"{key_prefix}-bi")
-        st.button("📦 EPUB Export", key=f"{key_prefix}-epub",
-                  on_click=_export, args=(proj["dir"], None, bilingual))
+        if st.button("Start / Resume", icon=":material/play_arrow:",
+                      key=f"{key_prefix}-start", disabled=running,
+                      use_container_width=True):
+            _start(proj.get("dir", ""))
+            st.rerun()
     with cols[2]:
-        if not actions.binary_available():
-            st.caption("`honya` CLI not on PATH — actions print the command instead.")
-        if running:
-            st.caption(f"pid {proj['run']['pid']} via {proj['run']['via']}")
+        bilingual = st.toggle("bilingual", value=bilingual_default, key=f"{key_prefix}-bi")
+        if st.button("Export EPUB", icon=":material/download:",
+                      key=f"{key_prefix}-epub", use_container_width=True):
+            ok, msg = actions.export_epub(Path(proj.get("dir", "")), None, bilingual)
+            (st.success if ok else st.warning)(msg)
 
 
 def _start(proj_dir: str) -> None:
@@ -88,28 +92,22 @@ def _export(proj_dir: str, volume: int | None, bilingual: bool) -> None:
     (st.success if ok else st.warning)(msg)
 
 
-# ------------------------------------------------------- live-only refresh ---
-
-try:
-    _fragment = st.fragment(run_every="6s")
-except TypeError:  # older Streamlit without run_every
-    _fragment = st.fragment  # type: ignore[assignment]
-
-
-@_fragment
+@st.fragment(run_every=6)
 def live_status_widget(proj_dir: str) -> None:
-    """Auto-refreshing run snapshot. Call ONLY when a live run is detected."""
-    from . import fs
+    """Auto-refreshing fragment; mounted only while a run is live."""
+    from .fs import debug_tail, read_lock_pid, session_checkpoint
 
-    proj_dir_p = Path(proj_dir)
-    state = run_state(proj_dir_p)
-    cp = fs.session_checkpoint(proj_dir_p) or {}
-    vol = cp.get("vol", "?")
-    chapters = cp.get("chapters", [])
-    st.markdown(f"**Live** — pid `{state['pid']}` · vol `{vol}` · "
+    pid = read_lock_pid(Path(proj_dir))
+    state = session_checkpoint(Path(proj_dir))
+    vol = (state or {}).get("volume", "?")
+    chapters = (state or {}).get("chapters", [])
+    st.markdown(f"**Live** — pid `{pid}` · vol `{vol}` · "
                 f"queue `{len(chapters)} ch`")
-    lines = debug_tail()
-    st.code("\n".join(lines) if lines else "(debug.log empty)", language="text")
-    # The run mutates the tree: drop the shelf snapshot so next render
-    # re-scans. File caches are mtime-keyed, so unchanged files stay cached.
-    fs.bust_scan_cache()
+    lines = debug_tail(12)
+    st.code("\n".join(lines) if lines else "(empty)", language="text")
+    if st.button("Re-scan now", icon=":material/refresh:",
+                 key=f"live-rescan-{Path(proj_dir).name}"):
+        from .fs import bust_scan_cache
+
+        bust_scan_cache()
+        st.rerun()

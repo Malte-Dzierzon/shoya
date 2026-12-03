@@ -12,7 +12,7 @@ FILES = ("GLOSSARY.md", "CHARACTERS.md", "STYLE.md")
 
 
 def render(shelf: Path) -> None:
-    st.header("📖 Lexicon & Style Editor")
+    st.header(":material/dictionary: Lexicon & Style Editor")
     st.caption("Only the Markdown body above the `<!-- honya:data … -->` block is edited — "
                "the machine block at the file end is byte-preserved on save (temp → flush → rename).")
     projects = shelf_projects(shelf)
@@ -34,7 +34,7 @@ def render(shelf: Path) -> None:
     with c1:
         st.caption(f"honya:data block: {'present (preserved)' if data else 'absent'} · {len(raw)} bytes on disk")
     with c2:
-        if st.button(f"💾 Save {name}", key=f"lex-save-{proj['id']}-{name}"):
+        if st.button("Save", icon=":material/save:", key=f"lex-save-{proj['id']}-{name}"):
             try:
                 save_body_preserving_data(path, edited)
             except OSError as exc:

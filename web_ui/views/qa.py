@@ -10,7 +10,7 @@ from components.fs import mtime, read_json_cached, read_text_cached, shelf_proje
 
 
 def render(shelf: Path) -> None:
-    st.header("🔍 QA & Reader")
+    st.header(":material/fact_check: QA & Reader")
     projects = shelf_projects(shelf)
     if not projects:
         st.info("No projects found.")
@@ -19,7 +19,7 @@ def render(shelf: Path) -> None:
                for p in projects for v in p["volumes"] for c in v["chapters"]
                if c["status"] == "NeedsReview"]
     if not flagged:
-        st.success("Nothing flagged — no chapter carries the review-needed marker. 🎉")
+        st.success("Nothing flagged — no chapter carries the review-needed marker.")
         return
 
     st.caption(f"{len(flagged)} chapter(s) with `NeedsReview` flag")
@@ -34,7 +34,7 @@ def _render_case(proj_dir: Path, vol_no: int, ch: dict) -> None:
     reasons_path = vol_dir / f"review-reasons-{ch['number']:02}.json"
     reasons = read_json_cached(str(reasons_path), mtime(reasons_path))
     if isinstance(reasons, dict) and reasons:
-        st.markdown("#### 🩺 Reviewer diagnoses")
+        st.markdown("#### Reviewer diagnoses")
         for idx in sorted(reasons, key=lambda k: int(k) if str(k).isdigit() else str(k)):
             st.warning(f"chunk {idx}: {reasons[idx]}")
     elif reasons is None:

@@ -22,6 +22,66 @@ START_CMD = [HONYA_BIN, "--headless", "--project"]
 EXPORT_CMD = [HONYA_BIN, "export", "--project"]
 RESUME_HINT = "honya --headless --project"
 
+#: Source extensions the Rust importer accepts (`--import <file>`).
+IMPORT_EXTS = (".epub", ".pdf", ".docx", ".html", ".txt", ".md")
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def find_import_binary() -> str | None:
+    """Locate the CLI for `--import`: PATH first, then the repo targets.
+
+    Contract: `<bin> --import <file> [--project <name>]`, exit 0 = project
+    created, exit 1 = error on stderr. The repo binary is `honya`; `shoya`
+    is accepted as a fallback name.
+    """
+    candidates = [os.environ.get("HONYA_BIN"), shutil.which("honya"), shutil.which("shoya")]
+    root = _repo_root()
+    for name in ("honya", "shoya"):
+        candidates.append(str(root / "target" / "release" / name))
+        candidates.append(str(root / "target" / "debug" / name))
+    for cand in candidates:
+        if not cand:
+            continue
+        if shutil.which(cand) is not None:
+            return cand
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def import_args(source: Path, project: str | None) -> list[str]:
+    cmd = [find_import_binary() or "honya", "--import", str(source)]
+    if project and project.strip():
+        cmd += ["--project", project.strip()]
+    return cmd
+
+
+def import_command_text(source: Path, project: str | None) -> str:
+    """Copy-paste equivalent shown when no binary is found."""
+    return " ".join(import_args(source, project))
+
+
+def run_import(source: Path, project: str | None) -> tuple[bool, str]:
+    """Run the Rust importer; exit 0 = project created, else stderr tail."""
+    binary = find_import_binary()
+    if binary is None:
+        return False, ("CLI binary not found — run manually:\n"
+                       f"{import_command_text(source, project)}")
+    args = [binary, "--import", str(source)]
+    if project and project.strip():
+        args += ["--project", project.strip()]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"import failed: {exc}"
+    if out.returncode != 0:
+        tail = (out.stderr or out.stdout or "").strip().splitlines()[-5:]
+        return False, "import failed: " + (" / ".join(tail) if tail else "exit 1")
+    return True, f"import finished (exit 0): {source.name}"
+
 
 def binary_available() -> bool:
     return shutil.which(HONYA_BIN) is not None
