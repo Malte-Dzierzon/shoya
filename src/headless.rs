@@ -244,6 +244,82 @@ async fn run_inner(project_filter: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Non-interactive import: `honya --import <file> [--project <name>]`.
+/// Reuses `import_flow::run_import` with Vol.01 defaults; `--project` overrides
+/// the project title (default: the file stem). Exit `0` = project created.
+pub async fn run_import_headless(source: PathBuf, title_override: Option<String>) -> i32 {
+    match import_inner(source, title_override).await {
+        Ok(slug) => {
+            log_line(&format!("imported project '{slug}'"));
+            0
+        }
+        Err(e) => {
+            eprintln!("honya: import failed: {e:#}");
+            1
+        }
+    }
+}
+
+async fn import_inner(source: PathBuf, title_override: Option<String>) -> anyhow::Result<String> {
+    if !source.is_file() {
+        anyhow::bail!("import source not found: {}", source.display());
+    }
+    let title = match title_override {
+        Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => source
+            .file_stem()
+            .map(|s| s.to_string_lossy().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "project".to_string()),
+    };
+    let slug = crate::app::flows::progress::slugify(&title);
+    let dest = crate::app::flows::progress::working_root().join(&slug);
+    if dest.exists() {
+        anyhow::bail!("project directory already exists: {}", dest.display());
+    }
+
+    let cfg = crate::config::load();
+    let models = cfg.models.clone();
+    let target_language = cfg.preferred_language;
+    let system_one = crate::llm::client::system_one_from_config(&cfg);
+
+    let (raw_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx = crate::model::EventTx(raw_tx);
+    let logger = tokio::spawn(log_import_events(rx));
+    let out = crate::app::flows::import_flow::run_import(
+        source,
+        dest,
+        title,
+        String::new(),
+        1,
+        models,
+        target_language,
+        String::new(),
+        String::new(),
+        false,
+        &tx,
+        system_one,
+    )
+    .await;
+    drop(tx);
+    logger.await.ok();
+    out
+}
+
+/// Import progress as journald-style stdout lines; completion is the return value.
+async fn log_import_events(mut rx: tokio::sync::mpsc::UnboundedReceiver<AppEvent>) {
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AppEvent::ImportProgress { done, total, label } => {
+                log_line(&format!("import {done}/{total} {label}"));
+            }
+            AppEvent::Log { msg, .. } => log_line(&format!("[info] {msg}")),
+            AppEvent::Error { context, msg } => log_line(&format!("[error] {context}: {msg}")),
+            _ => {}
+        }
+    }
+}
+
 /// Drive the pipeline, turning the first SIGTERM/SIGINT into a graceful
 /// stop (finish the current chunk, then halt). A second signal exits hard.
 #[cfg(unix)]

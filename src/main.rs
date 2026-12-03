@@ -89,6 +89,14 @@ async fn main() -> anyhow::Result<()> {
     if headless {
         std::process::exit(headless::run_headless(project).await);
     }
+    if let Some(source) = import_source(&args) {
+        let path = std::path::PathBuf::from(source);
+        std::process::exit(headless::run_import_headless(path, project).await);
+    }
+    if args.iter().any(|a| a == "--import" || a.starts_with("--import=")) {
+        eprintln!("honya: import failed: --import needs a file path");
+        std::process::exit(1);
+    }
 
     // An unambiguously single-column glyph set, for a locale that widens the
     // geometric shapes. `honya doctor` recommends this when it detects one.
@@ -252,12 +260,28 @@ pub(crate) fn build_clients(cfg: &AppConfig) -> anyhow::Result<llm::ClientSet> {
     Ok(llm::ClientSet::build(cfg)?)
 }
 
+fn import_source(args: &[String]) -> Option<String> {
+    args.iter()
+        .position(|a| a == "--import")
+        .and_then(|i| args.get(i + 1).cloned())
+        .filter(|v| !v.is_empty() && !v.starts_with('-'))
+        .or_else(|| {
+            args.iter().find_map(|a| {
+                a.strip_prefix("--import=")
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+        })
+}
+
 fn print_help() {
     println!("honya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
     println!("USAGE:");
     println!("    honya             Launch the TUI in the current directory");
     println!("    honya --headless [--project <name>]");
     println!("                      Run the shelf queue without a terminal, then exit (0 = done, 1 = fatal)");
+    println!("    honya --import <file> [--project <name>]");
+    println!("                      Import <file> as a new project without a terminal, then exit");
     println!("    honya --remote    Launch and enable web remote control for this session");
     println!(
         "    honya update      Update honya to the latest release (aliases: self-update, upgrade)"
