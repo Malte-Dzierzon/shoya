@@ -1,10 +1,10 @@
 //! Single-volume and whole-project translation startup methods on `App` (moved verbatim
 //! from `app/mod.rs`; behavior unchanged).
 
-use super::*;
+use crate::app::*;
 
-impl super::App {
-    pub(super) fn request_translation(&mut self, chapters: Vec<u32>) {
+impl crate::app::App {
+    pub(crate) fn request_translation(&mut self, chapters: Vec<u32>) {
         if self.run_active {
             self.toast = Some(Toast::warn(
                 "a run is in progress — press t to add chapters to the queue",
@@ -47,7 +47,7 @@ impl super::App {
         );
     }
 
-    pub(super) fn request_translation_ids(&mut self, ids: Vec<(u32, u32)>) {
+    pub(crate) fn request_translation_ids(&mut self, ids: Vec<(u32, u32)>) {
         if self.run_active {
             self.toast = Some(Toast::warn(
                 "a run is in progress — press t to add chapters to the queue",
@@ -99,11 +99,11 @@ impl super::App {
         );
     }
 
-    pub(super) fn begin_translation(&mut self, chapters: Vec<u32>, restart: bool) {
+    pub(crate) fn begin_translation(&mut self, chapters: Vec<u32>, restart: bool) {
         self.begin_translation_with_checkpoint(chapters, restart, None);
     }
 
-    pub(super) fn begin_translation_with_checkpoint(
+    pub(crate) fn begin_translation_with_checkpoint(
         &mut self,
         chapters: Vec<u32>,
         restart: bool,
@@ -255,7 +255,7 @@ impl super::App {
     /// screen uses — Done / NeedsReview are skipped, Failed / Pending / interrupted
     /// are (re)queued. Volumes with nothing to do are dropped, so each `VolumePlan`
     /// has at least one chapter.
-    pub(super) fn project_translation_plan(&self) -> Vec<crate::agents::VolumePlan> {
+    pub(crate) fn project_translation_plan(&self) -> Vec<crate::agents::VolumePlan> {
         let Some(active) = self.active.as_ref() else {
             return Vec::new();
         };
@@ -292,7 +292,7 @@ impl super::App {
     /// chapters using the same disk-aware rule as the project plan, so a chapter
     /// whose translated file is partial (even one predating the chunks-total
     /// marker, which scans as Done) is re-queued and resumes at its first gap.
-    pub(super) fn request_volume_translation(&mut self, vol: u32) {
+    pub(crate) fn request_volume_translation(&mut self, vol: u32) {
         if self.run_active {
             self.toast = Some(Toast::warn(
                 "a run is in progress — press t to add chapters to the queue",
@@ -336,7 +336,7 @@ impl super::App {
 
     /// Entry point for the one-click whole-project translate: validate, then raise
     /// a confirm summarizing the queue before [`Self::begin_project_translation`].
-    pub(super) fn request_project_translation(&mut self) {
+    pub(crate) fn request_project_translation(&mut self) {
         if self.run_active {
             self.toast = Some(Toast::warn("a run is already in progress"));
             return;
@@ -370,7 +370,7 @@ impl super::App {
     /// [`crate::agents::run_project_pipeline`] over every volume's queue, under one
     /// recovery checkpoint flagged `whole_project`. The plan is recomputed from the
     /// freshly-scanned project each time, so it is inherently resume-aware.
-    pub(super) fn begin_project_translation(
+    pub(crate) fn begin_project_translation(
         &mut self,
         checkpoint: Option<crate::workspace::session::SessionCheckpoint>,
     ) {

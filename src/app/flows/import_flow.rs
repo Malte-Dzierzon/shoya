@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 use crate::model::{AppEvent, EventTx, LogLevel, ModelSet};
 use crate::workspace::Workspace;
 
-use super::{
+use crate::app::{
     base_name, body_class, collect_img_srcs, count_internal_xhtml_links, insert_metadata,
     markdown_image_basenames, rewrite_markdown_image_file, volume_image_prefix,
 };
-use super::progress::{slugify, working_root};
+use crate::app::progress::{slugify, working_root};
 
 /// Import driver: scaffold the tree, convert the selected source to Markdown,
 /// write raw/ (+ translated/ for image-only), emit ImportProgress. Returns the slug.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_import(
+pub(crate) async fn run_import(
     source: PathBuf,
     dest: PathBuf,
     title: String,
@@ -318,13 +318,13 @@ async fn prepare_epub_import(
 }
 
 #[derive(Default)]
-pub(super) struct RefreshImageReport {
-    pub(super) images: usize,
-    pub(super) raw_files: usize,
-    pub(super) translated_files: usize,
+pub(crate) struct RefreshImageReport {
+    pub(crate) images: usize,
+    pub(crate) raw_files: usize,
+    pub(crate) translated_files: usize,
 }
 
-pub(super) async fn run_volume_image_refresh(
+pub(crate) async fn run_volume_image_refresh(
     source: PathBuf,
     dest: PathBuf,
     vol: u32,
@@ -500,7 +500,7 @@ fn source_file_display(source: &Path) -> String {
         .into_owned()
 }
 
-pub(super) fn volume_source_file(ws: &Workspace) -> Option<PathBuf> {
+pub(crate) fn volume_source_file(ws: &Workspace) -> Option<PathBuf> {
     let data = crate::workspace::volume::load(ws);
     data.source_metadata
         .get(SOURCE_FILE_METADATA_KEY)
@@ -514,6 +514,6 @@ pub(super) fn volume_source_file(ws: &Workspace) -> Option<PathBuf> {
         })
 }
 
-pub(super) fn epub_source_files() -> Vec<(PathBuf, u64)> {
+pub(crate) fn epub_source_files() -> Vec<(PathBuf, u64)> {
     crate::workspace::scan::find_unimported_epubs(&working_root())
 }

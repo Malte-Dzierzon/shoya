@@ -6,7 +6,7 @@
 
 use crate::model::ChapterStatus;
 
-use super::ActiveProject;
+use crate::app::ActiveProject;
 
 /// Severity of a continuity note that rises to a QA issue (info notes are skipped).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

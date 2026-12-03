@@ -1,13 +1,13 @@
 //! `App::apply`: the single mutation funnel for `Action` (moved verbatim
 //! from `app/mod.rs`; behavior unchanged).
 
-use super::import_flow;
-use super::overlay::Overlay;
-use super::progress::working_root;
-use super::{Action, Screen, Toast};
+use crate::app::import_flow;
+use crate::app::overlay::Overlay;
+use crate::app::progress::working_root;
+use crate::app::{Action, Screen, Toast};
 use crate::model::AppEvent;
 
-impl super::App {
+impl crate::app::App {
     /// Apply an `Action` through the single mutation funnel. Used by the TUI
     /// key/mouse router and by the native GUI.
     pub(crate) fn apply(&mut self, a: Action) {

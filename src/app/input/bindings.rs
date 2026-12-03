@@ -10,8 +10,8 @@
 
 use std::sync::OnceLock;
 
-use super::Screen;
-use super::action_table::{Act, Placement};
+use crate::app::Screen;
+use crate::app::action_table::{Act, Placement};
 
 /// Where a binding applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,12 +158,12 @@ fn hand_written() -> Vec<Binding> {
 /// now — so each table is read from a screen in its default state.
 pub fn commands_for(screen: Screen) -> Vec<Act> {
     match screen {
-        Screen::Shelf => super::shelf::ShelfScreen::new().actions(&[]),
-        Screen::Project => super::project::ProjectScreen::default().actions(None),
-        Screen::Translate => super::translate::TranslateScreen::new().actions(),
-        Screen::Reader => super::reader::ReaderScreen::new().actions(),
-        Screen::Lexicon => super::lexicon::LexiconScreen::new().actions(None),
-        Screen::Refine => super::refine::RefineScreen::new().actions(None),
+        Screen::Shelf => crate::app::shelf::ShelfScreen::new().actions(&[]),
+        Screen::Project => crate::app::project::ProjectScreen::default().actions(None),
+        Screen::Translate => crate::app::translate::TranslateScreen::new().actions(),
+        Screen::Reader => crate::app::reader::ReaderScreen::new().actions(),
+        Screen::Lexicon => crate::app::lexicon::LexiconScreen::new().actions(None),
+        Screen::Refine => crate::app::refine::RefineScreen::new().actions(None),
     }
 }
 

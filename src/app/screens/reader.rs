@@ -21,9 +21,9 @@ use crate::theme::{self, Theme};
 use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::workspace::Workspace;
 
-use super::Action;
-use super::action_table::{self, Act};
-use super::overlay::Overlay;
+use crate::app::Action;
+use crate::app::action_table::{self, Act};
+use crate::app::overlay::Overlay;
 
 /// Action ids for this screen's table. Stable within the screen: they are also
 /// the zone index every one of its controls registers under.

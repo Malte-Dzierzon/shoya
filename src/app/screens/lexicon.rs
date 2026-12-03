@@ -18,10 +18,10 @@ use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{col_width, thai_display_safe, truncate_cols};
 use crate::workspace::Workspace;
 
-use super::Action;
-use super::action_table::{self, Act};
-use super::lexicon_defs::{self, Def, DraftEntry, EntryKind, FieldValue, Kind, LexField};
-use super::overlay::Overlay;
+use crate::app::Action;
+use crate::app::action_table::{self, Act};
+use crate::app::lexicon_defs::{self, Def, DraftEntry, EntryKind, FieldValue, Kind, LexField};
+use crate::app::overlay::Overlay;
 
 const SUB_GLOSSARY: u8 = 0;
 const SUB_CHARACTERS: u8 = 1;

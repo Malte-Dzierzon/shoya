@@ -13,9 +13,9 @@ use crate::theme::{Theme, status_glyph};
 use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{col_width, pad_to_cols, thai_display_safe, truncate_cols};
 
-use super::Action;
-use super::action_table::{self, Act};
-use super::overlay::Overlay;
+use crate::app::Action;
+use crate::app::action_table::{self, Act};
+use crate::app::overlay::Overlay;
 
 /// Selection covers `projects.len()` project rows plus the trailing import row.
 pub struct ShelfScreen {

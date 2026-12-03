@@ -1,10 +1,10 @@
 //! Multi-volume/batch translation methods on `App` (moved verbatim
 //! from `app/mod.rs`; behavior unchanged).
 
-use super::*;
+use crate::app::*;
 
-impl super::App {
-    pub(super) fn volume_plan_from_ids(&self, ids: &[(u32, u32)]) -> Vec<crate::agents::VolumePlan> {
+impl crate::app::App {
+    pub(crate) fn volume_plan_from_ids(&self, ids: &[(u32, u32)]) -> Vec<crate::agents::VolumePlan> {
         let Some(active) = self.active.as_ref() else {
             return Vec::new();
         };
@@ -33,7 +33,7 @@ impl super::App {
             .collect()
     }
 
-    pub(super) fn begin_multi_volume_translation(
+    pub(crate) fn begin_multi_volume_translation(
         &mut self,
         ids: Vec<(u32, u32)>,
         restart: bool,
@@ -179,7 +179,7 @@ impl super::App {
         )));
     }
 
-    pub(super) fn chapters_with_translation_progress(&self, chapters: &[u32]) -> Vec<u32> {
+    pub(crate) fn chapters_with_translation_progress(&self, chapters: &[u32]) -> Vec<u32> {
         // Scope to the target volume: at request time there's no run yet, so this
         // resolves to the active (cursor-followed) volume, which is where the marked
         // chapters live. Without scoping, a same-numbered chapter in another volume
@@ -206,7 +206,7 @@ impl super::App {
         out
     }
 
-    pub(super) fn chapters_with_translation_progress_ids(&self, ids: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    pub(crate) fn chapters_with_translation_progress_ids(&self, ids: &[(u32, u32)]) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         for (vol, chapter) in ids {
             if let Some(ch) = self.chapter_in_vol(*vol, *chapter)
@@ -219,7 +219,7 @@ impl super::App {
         out
     }
 
-    pub(super) fn reset_in_memory_translation_progress(&mut self, chapters: &[u32]) {
+    pub(crate) fn reset_in_memory_translation_progress(&mut self, chapters: &[u32]) {
         if let Some(active) = self.active.as_mut() {
             for ch in active
                 .project
@@ -238,7 +238,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn reset_in_memory_translation_progress_ids(&mut self, ids: &[(u32, u32)]) {
+    pub(crate) fn reset_in_memory_translation_progress_ids(&mut self, ids: &[(u32, u32)]) {
         if let Some(active) = self.active.as_mut() {
             for (vol, chapter) in ids {
                 if let Some(ch) = active

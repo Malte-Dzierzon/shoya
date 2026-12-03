@@ -1,10 +1,10 @@
 //! Project/volume management methods on `App` (moved verbatim
 //! from `app/mod.rs`; behavior unchanged).
 
-use super::*;
+use crate::app::*;
 
-impl super::App {
-    pub(super) fn open_project(&mut self, id: String) {
+impl crate::app::App {
+    pub(crate) fn open_project(&mut self, id: String) {
         // Re-scan from disk first: `self.projects` is otherwise only populated at launch,
         // so without this, re-open would clone a stale snapshot and revert done chapters.
         self.refresh_projects();
@@ -20,7 +20,7 @@ impl super::App {
     }
 
     /// Switch active volume without resetting screens.
-    pub(super) fn set_active_volume(&mut self, vol: u32) {
+    pub(crate) fn set_active_volume(&mut self, vol: u32) {
         // Refine is cross-volume, so cursor-following must not wipe the chat.
         if let Some(active) = self.active.as_mut()
             && active.vol != vol
@@ -32,7 +32,7 @@ impl super::App {
     }
 
     /// Move the Project cursor onto `vol` and make it the active volume.
-    pub(super) fn focus_active_volume(&mut self, vol: u32) {
+    pub(crate) fn focus_active_volume(&mut self, vol: u32) {
         if let Some(active) = self.active.as_ref() {
             self.project.focus_volume(active, vol);
         }
@@ -40,7 +40,7 @@ impl super::App {
     }
 
     /// Open the import wizard for adding the open project's next volume.
-    pub(super) fn open_add_volume(&mut self) {
+    pub(crate) fn open_add_volume(&mut self) {
         if self.run_active {
             self.toast = Some(Toast::warn("a run is already in progress"));
             return;
@@ -64,7 +64,7 @@ impl super::App {
     }
 
     /// Open the import wizard in append mode: chapters land after `vol`'s last one.
-    pub(super) fn open_add_chapters(&mut self, vol: u32) {
+    pub(crate) fn open_add_chapters(&mut self, vol: u32) {
         if self.run_active {
             self.toast = Some(Toast::warn("a run is already in progress"));
             return;
@@ -79,7 +79,7 @@ impl super::App {
         self.overlay = Overlay::import_append(files, &self.projects, title, vol, target_language);
     }
 
-    pub(super) fn refresh_volume_images(&mut self, vol: u32) {
+    pub(crate) fn refresh_volume_images(&mut self, vol: u32) {
         if self.run_active {
             self.toast = Some(Toast::warn("a run is already in progress"));
             return;
@@ -96,13 +96,13 @@ impl super::App {
         self.start_volume_image_refresh(vol, source);
     }
 
-    pub(super) fn open_image_source_picker(&mut self, vol: u32) {
+    pub(crate) fn open_image_source_picker(&mut self, vol: u32) {
         let files = import_flow::epub_source_files();
         self.overlay = Overlay::image_source(files, vol);
         self.toast = Some(Toast::info(format!("choose source EPUB for Vol.{vol:02}")));
     }
 
-    pub(super) fn start_volume_image_refresh(&mut self, vol: u32, source: PathBuf) {
+    pub(crate) fn start_volume_image_refresh(&mut self, vol: u32, source: PathBuf) {
         if self.run_active {
             self.toast = Some(Toast::warn("a run is already in progress"));
             return;
@@ -161,7 +161,7 @@ impl super::App {
     /// Remove chapters' raw/translated/reruns files from the active project's `vol`,
     /// then re-scan so the tree reflects the deletion. Scan tolerates the resulting
     /// gaps in chapter numbering, so no renumbering is needed.
-    pub(super) fn delete_chapters(&mut self, vol: u32, chapters: &[u32]) {
+    pub(crate) fn delete_chapters(&mut self, vol: u32, chapters: &[u32]) {
         if self.run_active {
             self.toast = Some(Toast::warn(
                 "can't delete chapters while a run is in progress",
@@ -188,7 +188,7 @@ impl super::App {
 
     /// Re-attach a loose shelf EPUB as `Vol_NN/original.epub` for legacy
     /// volumes. Sync and local; `translated/` is never written.
-    pub(super) fn relink_volume(&mut self, vol: u32) {
+    pub(crate) fn relink_volume(&mut self, vol: u32) {
         if self.run_active {
             self.toast = Some(Toast::warn("a run is already in progress"));
             return;
@@ -245,7 +245,7 @@ impl super::App {
 
     /// Re-scan the open project from disk and swap it into `self.active`, keeping
     /// the active volume and clients. Used after on-disk chapter edits.
-    pub(super) fn rescan_active(&mut self) {
+    pub(crate) fn rescan_active(&mut self) {
         let Some(dir) = self.active.as_ref().map(|a| a.project.dir.clone()) else {
             return;
         };
@@ -259,7 +259,7 @@ impl super::App {
 
     /// Delete a project directory from disk. The shelf is a live scan, so this is
     /// the only removal path; `remove_project_dir` guards the recursive delete.
-    pub(super) fn delete_project(&mut self, id: String) {
+    pub(crate) fn delete_project(&mut self, id: String) {
         if self.run_active {
             self.toast = Some(Toast::warn(
                 "can't delete a project while a run is in progress",
@@ -293,7 +293,7 @@ impl super::App {
 
     /// Open `project` on `vol`, reset per-project screens, and land on Project.
     /// Missing keys disable translation only; browsing still works.
-    pub(super) fn activate_project(&mut self, project: Project, vol: u32) -> bool {
+    pub(crate) fn activate_project(&mut self, project: Project, vol: u32) -> bool {
         // The refine agent is bound to the previous project root + volume.
         self.teardown_refine();
         let models = project
@@ -331,7 +331,7 @@ impl super::App {
     /// Resolve the active project's LLM client, building and caching it from config
     /// if it was opened without a key (the user may have since added one in
     /// Settings). `None` means no key is configured anywhere.
-    pub(super) fn ensure_active_clients(&mut self) -> Option<crate::llm::ClientSet> {
+    pub(crate) fn ensure_active_clients(&mut self) -> Option<crate::llm::ClientSet> {
         let active = self.active.as_mut()?;
         if active.clients.is_none() {
             active.clients = crate::build_clients(&self.cfg).ok();
@@ -345,7 +345,7 @@ impl super::App {
     /// (by absolute path, so a different launch directory still works) and continue
     /// translating its chapter queue. The pipeline's own chunk-level resume then
     /// skips everything already committed to disk.
-    pub(super) fn resume_session(&mut self) {
+    pub(crate) fn resume_session(&mut self) {
         let Some(mut cp) = self.pending_recovery.take() else {
             self.toast = Some(Toast::warn("no run to resume"));
             return;
@@ -385,7 +385,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn open_chapter(&mut self, chapter: u32) {
+    pub(crate) fn open_chapter(&mut self, chapter: u32) {
         if let Some(active) = self.active.as_ref() {
             let vol = active.active_vol();
             let max = active
@@ -408,7 +408,7 @@ impl super::App {
     }
 
     /// Step the Reader one chapter, crossing volume boundaries when needed.
-    pub(super) fn step_reader_chapter(&mut self, forward: bool) {
+    pub(crate) fn step_reader_chapter(&mut self, forward: bool) {
         let cur = self.reader.current_chapter();
         let Some(active) = self.active.as_ref() else {
             self.toast = Some(Toast::warn("no project open"));
@@ -464,12 +464,12 @@ impl super::App {
     }
 
     /// A chapter's display title from the running/active volume (live Translate header).
-    pub(super) fn chapter_title(&self, chapter: u32) -> Option<String> {
+    pub(crate) fn chapter_title(&self, chapter: u32) -> Option<String> {
         self.find_chapter(chapter).map(|c| c.title.clone())
     }
 
     /// A run is live and accepting enqueues (not idle and not already stopping).
-    pub(super) fn is_live_run(&self) -> bool {
+    pub(crate) fn is_live_run(&self) -> bool {
         self.run_active
             && self.run_queue.is_some()
             && !self
@@ -479,7 +479,7 @@ impl super::App {
                 .unwrap_or(false)
     }
 
-    pub(super) fn enqueue_live(&mut self, chapters: Vec<(u32, u32)>) {
+    pub(crate) fn enqueue_live(&mut self, chapters: Vec<(u32, u32)>) {
         let Some(queue) = self.run_queue.clone() else {
             return;
         };
@@ -530,7 +530,7 @@ impl super::App {
         self.tx.send(AppEvent::QueueChanged);
     }
 
-    pub(super) fn chapter_in_vol(&self, vol: u32, chapter: u32) -> Option<&crate::model::Chapter> {
+    pub(crate) fn chapter_in_vol(&self, vol: u32, chapter: u32) -> Option<&crate::model::Chapter> {
         self.active
             .as_ref()?
             .project
@@ -542,7 +542,7 @@ impl super::App {
             .find(|c| c.number == chapter)
     }
 
-    pub(super) fn refresh_queue_panel(&mut self) {
+    pub(crate) fn refresh_queue_panel(&mut self) {
         let Some(queue) = self.run_queue.clone() else {
             self.translate.set_queue(Vec::new());
             return;
@@ -561,7 +561,7 @@ impl super::App {
         self.translate.set_queue(rows);
     }
 
-    pub(super) fn queue_row(&self, vol: u32, chapter: u32, running: bool, est_pos: usize) -> QueueRow {
+    pub(crate) fn queue_row(&self, vol: u32, chapter: u32, running: bool, est_pos: usize) -> QueueRow {
         let ch = self.chapter_in_vol(vol, chapter);
         QueueRow {
             vol,
@@ -577,7 +577,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn resync_run_checkpoint(&mut self) {
+    pub(crate) fn resync_run_checkpoint(&mut self) {
         let Some(queue) = self.run_queue.as_ref() else {
             return;
         };

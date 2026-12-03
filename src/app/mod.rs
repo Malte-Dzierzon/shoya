@@ -3,26 +3,24 @@
 //! Layout invariant (see ui::layout::skeleton): header / tabs / rule / body /
 //! toast / footer; the overlay is drawn LAST over a `Clear` so it always wins.
 
-pub mod action_table;
-pub mod actions;
-pub mod bindings;
-pub mod import_flow;
-pub mod keys;
-pub mod lexicon;
-pub mod lexicon_defs;
+pub mod flows;
+pub mod input;
 pub mod overlay;
-pub mod project;
-pub mod progress;
-pub mod projects;
-pub mod qa;
-pub mod reader;
 pub mod refine;
-pub mod refine_blocks;
-pub mod settings_defs;
-pub mod shelf;
-pub mod translate;
-pub mod translate_batch;
-pub mod translation;
+pub mod screens;
+
+// Compatibility facade: every submodule stays addressable as `crate::app::<modul>`.
+// Some are only reached through `flows::`/`input::`/`screens::` (or future callers),
+// hence the allow.
+#[allow(unused_imports)]
+pub use flows::{import_flow, progress, qa, settings_defs};
+#[allow(unused_imports)]
+pub use input::{action_table, actions, bindings, keys};
+#[allow(unused_imports)]
+pub use screens::{
+    lexicon, lexicon_defs, project, projects, reader, refine_blocks, shelf, translate,
+    translate_batch, translation,
+};
 #[cfg(test)]
 mod tests;
 

@@ -15,9 +15,9 @@ use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{col_width, pad_to_cols, thai_display_safe, truncate_cols};
 use crate::ui::widgets::{render_line_gauge, status_cell};
 
-use super::action_table::{self, Act};
-use super::overlay::Overlay;
-use super::{Action, ActiveProject};
+use crate::app::action_table::{self, Act};
+use crate::app::overlay::Overlay;
+use crate::app::{Action, ActiveProject};
 
 /// A flattened tree row: either a volume header or a chapter.
 enum Row<'a> {

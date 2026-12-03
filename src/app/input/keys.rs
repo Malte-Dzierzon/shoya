@@ -22,8 +22,8 @@
 
 use ratatui::crossterm::event::KeyCode;
 
-use super::Screen;
-use super::action_table::{Accel, Act};
+use crate::app::Screen;
+use crate::app::action_table::{Accel, Act};
 
 /// One user rule. `when` is optional; absent means "wherever the command is".
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]

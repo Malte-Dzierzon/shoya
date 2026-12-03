@@ -22,8 +22,8 @@ use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::ui::text::{col_width, pad_to_cols, truncate_cols, truncate_tail_cols};
 use crate::ui::widgets::render_line_gauge;
 
-use super::action_table::{self, Act};
-use super::{Action, Screen};
+use crate::app::action_table::{self, Act};
+use crate::app::{Action, Screen};
 
 #[derive(Clone)]
 pub struct QueueRow {
@@ -592,7 +592,7 @@ impl TranslateScreen {
         let pc = self.pending_count();
         Some(match id {
             T_PAUSE => Action::PauseRun,
-            T_STOP => Action::show_overlay(super::overlay::Overlay::confirm(
+            T_STOP => Action::show_overlay(crate::app::overlay::Overlay::confirm(
                 "Stop the run?",
                 "The current chunk finishes, then the pipeline halts.".to_string(),
                 Action::StopRun,
