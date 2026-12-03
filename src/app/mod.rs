@@ -199,9 +199,9 @@ pub enum Action {
     RescanImports,
     /// Re-read the shelf from disk: loose source files and the project list.
     ///
-    /// Touches disk, so it belongs on this side of the funnel rather than in a
-    /// render pass — and going through `apply` is what lets the projection see
-    /// that the shelf changed.
+    /// Test-only: no live caller remains since the native GUI went away; the
+    /// remote tests drive it through `apply`.
+    #[cfg(test)]
     RescanShelf,
     /// Clear the toast line.
     ///
@@ -4146,34 +4146,6 @@ impl App {
             Screen::Refine => self
                 .refine
                 .render(&mut ui, body, self.active.is_some(), &acts),
-        }
-    }
-
-    /// Live relay link status + dashboard watcher count (GUI header badge).
-    pub(crate) fn remote_status(&self) -> (crate::remote::protocol::RemoteState, u32) {
-        (self.remote_state, self.remote_watchers)
-    }
-
-    /// The breadcrumb as one string, for the GUI header. The TUI uses
-    /// `crumb_segments`, which keeps the parts separate so each can be clicked.
-    pub(crate) fn crumb(&self) -> String {
-        match (&self.active, self.screen) {
-            (Some(active), Screen::Shelf) => format!("honya   {}", active.project.title),
-            (Some(active), _) => {
-                let vol = active.active_vol();
-                if let Some(label) = active
-                    .project
-                    .volumes
-                    .iter()
-                    .find(|v| v.number == vol)
-                    .and_then(|v| v.label.as_deref())
-                {
-                    format!("honya   {} · Vol.{vol} {label}", active.project.title)
-                } else {
-                    format!("honya   {} · Vol.{vol}", active.project.title)
-                }
-            }
-            (None, _) => "honya".to_string(),
         }
     }
 

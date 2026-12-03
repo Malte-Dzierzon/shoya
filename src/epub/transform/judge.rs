@@ -269,7 +269,6 @@ mod tests {
                 })
                 .collect();
             Ok(DecisionsResponse {
-                model: "typesafe/jev-1.13".to_string(),
                 answers,
                 // Non-zero so the accounting is observable: a response that
                 // reports nothing billed cannot show whether it was.

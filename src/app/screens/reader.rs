@@ -138,16 +138,6 @@ pub struct ReaderScreen {
 }
 
 impl ReaderScreen {
-    #[cfg(test)]
-    pub fn scroll_for_test(&self) -> u16 {
-        self.scroll
-    }
-
-    #[cfg(test)]
-    pub fn set_scroll_for_test(&mut self, scroll: u16) {
-        self.scroll = scroll;
-    }
-
     pub fn new() -> Self {
         Self {
             scroll: 0,
@@ -568,69 +558,6 @@ impl ReaderScreen {
     }
 
     /// The chapter currently loaded (0 = none), for the App's jump-overlay builder.
-    /// The old-versus-new comparison, when this chapter has been retranslated
-    /// and `A_DIFF` is showing it. Per side: label, prose, which lines changed,
-    /// and what that run cost.
-    pub fn diff_view(&self) -> Option<DiffView<'_>> {
-        let c = self.compare.as_ref().filter(|_| self.diff_mode)?;
-        Some(DiffView {
-            old_label: &c.old_label,
-            new_label: &c.new_label,
-            old_translation: &c.old_translation,
-            new_translation: &c.new_translation,
-            old_changed: &c.line.old_changed,
-            new_changed: &c.line.new_changed,
-            removed: c.line.removed,
-            added: c.line.added,
-            old_cost: c.old_cost,
-            new_cost: c.new_cost,
-        })
-    }
-
-    /// Whether the two panes scroll together: what `A_SYNC` toggles.
-    pub fn is_synced(&self) -> bool {
-        self.sync
-    }
-
-    /// Whether long lines wrap or run off the edge: what `A_WRAP` toggles.
-    pub fn is_wrapped(&self) -> bool {
-        self.wrap
-    }
-
-    /// Glossary and character surfaces present in this chapter, tinted when
-    /// `A_HILITE` is on. Empty when it is off, so a caller need not ask twice.
-    pub fn highlights(&self) -> (&[String], &[String]) {
-        if !self.highlight {
-            return (&[], &[]);
-        }
-        (&self.hl_ja, &self.translated_highlights)
-    }
-
-    /// Which panes are showing: what `A_MODE` cycles. A caller that draws its
-    /// own panes has to ask, or the toggle changes nothing it can see.
-    pub fn shows_source(&self) -> bool {
-        self.layout_mode != MODE_TRANSLATION
-    }
-
-    pub fn shows_translation(&self) -> bool {
-        self.layout_mode != MODE_JA
-    }
-
-    /// The active search, as `(query, hit, total)`.
-    pub fn search_status(&self) -> Option<(&str, usize, usize)> {
-        self.search
-            .as_ref()
-            .map(|s| (s.query.as_str(), s.sel + 1, s.hits.len()))
-    }
-
-    pub fn bookmark_count(&self) -> usize {
-        self.bookmark_lines.len()
-    }
-
-    pub fn review_count(&self) -> usize {
-        self.review_lines.len()
-    }
-
     pub fn current_chapter(&self) -> u32 {
         self.chapter
     }
@@ -1580,22 +1507,6 @@ impl QaTrend {
             QaTrend::Same => ("= same", Style::default().fg(theme.ink_faint)),
         }
     }
-}
-
-/// Side-by-side rerun comparison: archived previous translation vs the live new one, plus
-/// the cost / QA / glossary deltas between the two runs that produced them.
-/// One retranslation comparison, for a caller that draws its own panes.
-pub struct DiffView<'a> {
-    pub old_label: &'a str,
-    pub new_label: &'a str,
-    pub old_translation: &'a str,
-    pub new_translation: &'a str,
-    pub old_changed: &'a [bool],
-    pub new_changed: &'a [bool],
-    pub removed: usize,
-    pub added: usize,
-    pub old_cost: Option<f64>,
-    pub new_cost: Option<f64>,
 }
 
 struct RerunCompare {

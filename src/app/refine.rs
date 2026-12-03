@@ -15,18 +15,17 @@ mod panels;
 mod picker;
 #[cfg(test)]
 mod tests;
-pub use self::scope::{COMPACT_SUMMARY_PREFIX, Completion, MentionTarget, accept_completion, completions, parse_scope};
+pub use self::scope::{COMPACT_SUMMARY_PREFIX, MentionTarget, parse_scope};
+#[cfg(test)]
+pub use self::scope::{accept_completion, completions};
 pub use self::screen::RefineScreen;
-pub use self::session_ui::{PendingPromptView, SubagentView};
 #[cfg(test)]
 use self::scope::parse_mention;
 #[cfg(test)]
 use self::scope::SLASH_COMMANDS;
 
 // `Block` here is ratatui's panel; the transcript's is `blocks::Block`.
-pub use super::refine_blocks::{
-    BlockKind, ToolStatus as BlockToolStatus, TurnRole, display_blocks,
-};
+pub use super::refine_blocks::{TurnRole, display_blocks};
 
 // Sibling modules (and `tests`) address the state as `super::Popup`,
 // `super::fmt_tokens`, … — re-exported here so those paths keep resolving.

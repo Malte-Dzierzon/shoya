@@ -26,20 +26,6 @@ impl super::RefineScreen {
         self.picker.is_some()
     }
 
-    /// Which row the picker is on, for a front end that draws its own list.
-    pub fn picker_selection(&self) -> Option<usize> {
-        self.picker
-    }
-
-    pub fn set_picker_selection(&mut self, sel: usize) {
-        if self.picker.is_some() {
-            self.picker = Some(sel);
-        }
-    }
-
-    pub fn close_picker(&mut self) {
-        self.picker = None;
-    }
     pub(super) fn render_no_project(&self, f: &mut Frame, area: Rect, theme: &Theme) {
         let block = Block::default()
             .borders(Borders::ALL)

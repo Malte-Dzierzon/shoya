@@ -148,8 +148,6 @@ impl Answer {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DecisionsResponse {
-    #[serde(default)]
-    pub model: String,
     pub answers: BTreeMap<String, Answer>,
     #[serde(default)]
     pub usage: DecisionsUsage,
@@ -456,7 +454,6 @@ mod tests {
             "id":"gen-dec-1","provider":"TypeSafe"}"#;
         let resp: DecisionsResponse = serde_json::from_str(raw).unwrap();
 
-        assert_eq!(resp.model, "typesafe/jev-1.13-20260917");
         assert_eq!(resp.answers["verdict"].as_choice(), Some("approve"));
         assert_eq!(resp.answers["fluency"].as_score(), Some(1.99));
         assert_eq!(resp.answers["accuracy"].as_noul(), Some(0.97));
@@ -532,7 +529,6 @@ mod tests {
                 });
             }
             Ok(DecisionsResponse {
-                model: "typesafe/jev-1.13".to_string(),
                 answers: req
                     .questions
                     .keys()

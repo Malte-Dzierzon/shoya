@@ -1,6 +1,7 @@
 //! Refine mention scope (from refine.rs; unchanged).
 
 use crate::model::Project;
+#[cfg(test)]
 use crate::ui::input;
 
 /// Structured `@` mention used as both context and default tool scope.
@@ -137,6 +138,7 @@ pub struct MentionCandidate {
 
 
 /// One completion offered for the token under the caret.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
     /// What replaces the token.
@@ -146,6 +148,7 @@ pub struct Completion {
 }
 
 /// Where the token under the caret starts, and what it is.
+#[cfg(test)]
 pub(super) fn token_at(input: &str, cursor: usize) -> (usize, &str) {
     let c = input::clamp_cursor(input, cursor);
     let start = input[..c]
@@ -161,6 +164,7 @@ pub(super) fn token_at(input: &str, cursor: usize) -> (usize, &str) {
 /// completions from the same lists, rather than a second copy of them: `/` at
 /// the start of the line is a command, `@` anywhere is a chapter, a volume or
 /// a piece of reference data.
+#[cfg(test)]
 pub fn completions(input: &str, cursor: usize, project: Option<&Project>) -> Vec<Completion> {
     let (start, token) = token_at(input, cursor);
     if let Some(q) = token.strip_prefix('@') {
@@ -186,6 +190,7 @@ pub fn completions(input: &str, cursor: usize, project: Option<&Project>) -> Vec
 }
 
 /// Replace the token under the caret with `insert`, leaving the caret after it.
+#[cfg(test)]
 pub fn accept_completion(input: &mut String, cursor: &mut usize, insert: &str) {
     let (start, _) = token_at(input, *cursor);
     let c = input::clamp_cursor(input, *cursor);

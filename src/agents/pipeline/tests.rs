@@ -2395,7 +2395,6 @@ impl crate::llm::decisions::DecisionsBackend for FakeGate {
             );
         }
         Ok(DecisionsResponse {
-            model: "typesafe/jev-1.13".to_string(),
             answers,
             usage: DecisionsUsage {
                 input_tokens: 400,
@@ -3052,7 +3051,6 @@ impl crate::llm::decisions::DecisionsBackend for FakePresence {
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(DecisionsResponse {
-            model: "typesafe/jev-1.13".to_string(),
             answers: req
                 .questions
                 .keys()

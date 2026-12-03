@@ -406,7 +406,6 @@ pub struct TitleEditState {
 pub struct ProjectRef {
     /// Stable slug = directory name.
     pub slug: String,
-    pub title: String,
     pub target_language: TargetLanguage,
     /// (volume number, chapter count), ascending.
     pub volumes: Vec<(u32, usize)>,
@@ -416,7 +415,6 @@ impl ProjectRef {
     pub fn of(p: &crate::model::Project) -> Self {
         Self {
             slug: p.id.clone(),
-            title: p.title.clone(),
             target_language: p.target_language,
             volumes: p
                 .volumes
@@ -664,9 +662,9 @@ pub(super) fn provider_model_fallback(
 
 /// Index of the OpenRouter API-key field (callers open Settings focused here).
 ///
-/// A constant because the GUI needs one; a test pins it to
-/// [`settings_defs::key_field`] so inserting a row above it cannot quietly
-/// point this somewhere else.
+/// A constant because tests pin it to [`settings_defs::key_field`] so
+/// inserting a row above it cannot quietly point this somewhere else.
+#[cfg(test)]
 pub const SETTINGS_KEY_FIELD: u8 = 15;
 
 /// Number of focusable settings rows.
@@ -692,16 +690,6 @@ impl SettingsTab {
         SettingsTab::Appearance,
         SettingsTab::Account,
     ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            SettingsTab::Agents => "Agents",
-            SettingsTab::Providers => "Providers",
-            SettingsTab::Pipeline => "Pipeline",
-            SettingsTab::Appearance => "Appearance",
-            SettingsTab::Account => "Account",
-        }
-    }
 
     /// The registry group this tab shows.
     pub(super) fn group(self) -> Group {
@@ -1384,9 +1372,10 @@ impl SettingsState {
     /// The choices a select row offers, in the order the arrows walk them.
     ///
     /// Lives beside [`Self::cycle_field`] because the two have to agree about
-    /// what follows what. The GUI used to keep its own const arrays of
-    /// providers, efforts, tiers and gate modes, which is the same list written
-    /// a second time and nothing keeping it in step.
+    /// what follows what.
+    ///
+    /// Test-only: the TUI renders choice rows through `cycle_field`.
+    #[cfg(test)]
     pub(crate) fn select_domain(&self, f: SField) -> Vec<String> {
         use crate::model::{
             Effort, Provider, ReleaseChannel, ReviewGateMode, ServiceTier, TargetLanguage,
@@ -1540,35 +1529,6 @@ impl SettingsState {
                 ]
             }
             _ => Vec::new(),
-        }
-    }
-
-    /// Where this row's current value sits in [`Self::select_domain`].
-    ///
-    /// `None` when the stored value is not on offer at all — a Codex model
-    /// saved against an account that no longer lists it. Reporting that as
-    /// index 0 would make picking the first option a no-op, leaving the stale
-    /// value configured with the form showing something else.
-    pub(crate) fn select_index(&self, f: SField) -> Option<usize> {
-        let current = self.settings_select_label(f);
-        self.select_domain(f).iter().position(|o| *o == current)
-    }
-
-    /// Move a select row to `target`, by walking the cycle rather than by
-    /// assigning — so there is still exactly one place that knows how each
-    /// domain advances.
-    pub(crate) fn set_select(&mut self, f: SField, target: usize) {
-        let n = self.select_domain(f).len();
-        if n == 0 || target >= n {
-            return;
-        }
-        // `n + 1` because a value that is not in the domain spends the first
-        // step getting into it.
-        for _ in 0..=n {
-            if self.select_index(f) == Some(target) {
-                return;
-            }
-            self.cycle_field(f, true);
         }
     }
 

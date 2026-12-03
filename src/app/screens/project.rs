@@ -124,15 +124,23 @@ impl ProjectScreen {
 
     /// Whether this chapter is in the marked set — what `P_QUEUE` and
     /// `P_DELETE` act on when it is not empty.
+    ///
+    /// Test-only: no live caller remains since the native GUI went away.
+    #[cfg(test)]
     pub fn is_marked(&self, vol: u32, ch: u32) -> bool {
         self.selected.contains(&(vol, ch))
     }
 
+    /// Test-only: no live caller remains since the native GUI went away.
+    #[cfg(test)]
     pub fn marked_count(&self) -> usize {
         self.selected.len()
     }
 
     /// Mark or unmark one chapter. The pointer's equivalent of `Space`.
+    ///
+    /// Test-only: no live caller remains since the native GUI went away.
+    #[cfg(test)]
     pub fn toggle_mark(&mut self, vol: u32, ch: u32) {
         let id = (vol, ch);
         if !self.selected.insert(id) {
@@ -140,6 +148,8 @@ impl ProjectScreen {
         }
     }
 
+    /// Test-only: no live caller remains since the native GUI went away.
+    #[cfg(test)]
     pub fn clear_marks(&mut self) {
         self.selected.clear();
     }

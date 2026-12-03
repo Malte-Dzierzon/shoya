@@ -359,7 +359,6 @@ mod tests {
                 });
             }
             Ok(DecisionsResponse {
-                model: "typesafe/jev-1.13".to_string(),
                 answers: self.answers.clone(),
                 usage: DecisionsUsage {
                     input_tokens: 400,

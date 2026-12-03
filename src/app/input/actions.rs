@@ -9,13 +9,14 @@ use crate::model::AppEvent;
 
 impl crate::app::App {
     /// Apply an `Action` through the single mutation funnel. Used by the TUI
-    /// key/mouse router and by the native GUI.
+    /// key/mouse router and by tests.
     pub(crate) fn apply(&mut self, a: Action) {
         match a {
             Action::None => {}
             Action::Quit => {
                 self.running = false;
             }
+            #[cfg(test)]
             Action::RescanShelf => {
                 let root = working_root();
                 self.shelf.rescan(&root);

@@ -14,7 +14,7 @@ use crate::ui::text::truncate_cols;
 use super::popup::popup_window_start;
 use super::session_ui::SubagentRun;
 use super::transcript::wrapped_line_count;
-use super::{SubagentView, TurnRole, fmt_elapsed, fmt_tokens, short_model};
+use super::{TurnRole, fmt_elapsed, fmt_tokens, short_model};
 
 impl super::RefineScreen {
     pub(super) fn subagent_mut(&mut self, id: &str) -> &mut SubagentRun {
@@ -469,42 +469,6 @@ impl super::RefineScreen {
             .find(|b| b.subagent_id() == Some(id))
             .map(|b| b.detail.clone())
             .unwrap_or_default()
-    }
-
-    /// A read-only view of every run this session started, newest first with
-    /// the running ones ahead of the rest — the order the tasks pane wants and
-    /// the same one the TUI's own pane uses.
-    pub fn subagent_views(&self) -> Vec<SubagentView<'_>> {
-        let mut out: Vec<_> = self.subagents.iter().enumerate().collect();
-        out.sort_by_key(|(i, r)| {
-            (
-                r.status != RefineSubagentStatus::Running,
-                std::cmp::Reverse(*i),
-            )
-        });
-        out.into_iter()
-            .map(|(_, r)| SubagentView {
-                id: &r.id,
-                title: &r.title,
-                role: &r.role,
-                model: &r.model,
-                background: r.background,
-                status: r.status,
-                activity: &r.activity,
-                summary: &r.summary,
-                elapsed: r.elapsed(),
-                plan: &r.plan,
-            })
-            .collect()
-    }
-
-    /// Whether anything is still moving on this screen — a spinner to animate.
-    pub fn has_running_subagents(&self) -> bool {
-        self.running_subagents() > 0
-    }
-
-    pub fn running_subagent_count(&self) -> usize {
-        self.running_subagents()
     }
 
     pub(super) fn running_subagents(&self) -> usize {

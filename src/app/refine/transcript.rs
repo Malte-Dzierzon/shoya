@@ -95,16 +95,6 @@ impl super::RefineScreen {
         }
     }
 
-    /// Which block the cursor is on. `⌃B` copies it, and a front end that
-    /// draws its own transcript has to be able to say where a click landed.
-    pub fn selected_block(&self) -> Option<usize> {
-        self.selected
-    }
-
-    pub fn select_block(&mut self, index: Option<usize>) {
-        self.selected = index.filter(|i| *i < self.blocks.len());
-    }
-
     pub(super) fn copy_selected(&self) -> Option<String> {
         let i = self.selected?;
         Some(self.blocks.get(i)?.to_markdown())

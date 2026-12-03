@@ -32,7 +32,7 @@ pub(super) use self::sse::{
 };
 use self::wire_flags::opencode_session_for_url;
 #[cfg(test)]
-pub use self::retry::{FLEX_EXTRA_ATTEMPTS, RATE_LIMIT_MIN_ATTEMPTS, retry_jitter};
+pub use self::retry::{FLEX_EXTRA_ATTEMPTS, retry_jitter};
 /// Shared network-hold backoff for the pipeline layer: pure infrastructure
 /// faults wait 5s→60s (+jitter) instead of failing a chapter.
 pub use self::retry::network_hold_backoff;
@@ -406,7 +406,8 @@ impl ClientSet {
     }
 
     /// A set with a single client serving the default (OpenRouter) provider.
-    /// Convenient for tests and one-client setups.
+    /// Test-only: production builds wire the full set from the config.
+    #[cfg(test)]
     pub fn single(client: Arc<dyn LlmClient>) -> Self {
         Self {
             openrouter: Some(client),

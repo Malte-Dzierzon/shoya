@@ -99,6 +99,12 @@ impl Drop for RunLock {
 /// second run refuses rather than risking double translation.
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
+    // `kill` gives special meaning to pid 0 (own process group) and negatives
+    // (`u32::MAX as pid_t` is -1: broadcast to all own processes, always 0).
+    // Those can never be a real single-process lock owner — treat as dead.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     // ESRCH = no such process; EPERM = a process we may not signal (alive).
     // SAFETY: `kill` with sig 0 has no side effects.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }

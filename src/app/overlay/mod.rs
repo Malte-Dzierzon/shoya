@@ -2786,7 +2786,6 @@ mod tests {
     fn existing_project_language_overrides_the_wizard_preference() {
         let existing = ProjectRef {
             slug: crate::app::progress::slugify("Cursed Blade"),
-            title: "Cursed Blade".to_string(),
             target_language: TargetLanguage::Thai,
             volumes: vec![(1, 12)],
         };
@@ -3017,7 +3016,6 @@ mod tests {
     fn name_matching_existing_project_suggests_next_volume() {
         let existing = ProjectRef {
             slug: crate::app::progress::slugify("Cursed Blade"),
-            title: "Cursed Blade".to_string(),
             volumes: vec![(1, 12), (2, 9)],
             target_language: TargetLanguage::Thai,
         };
@@ -3042,7 +3040,6 @@ mod tests {
     fn user_chosen_volume_is_not_overridden_by_the_suggestion() {
         let existing = ProjectRef {
             slug: crate::app::progress::slugify("Cursed Blade"),
-            title: "Cursed Blade".to_string(),
             volumes: vec![(1, 12)],
             target_language: TargetLanguage::Thai,
         };
@@ -3146,7 +3143,6 @@ mod tests {
     fn import_wizard_steps_render_without_raw_sara_am() {
         let existing = ProjectRef {
             slug: crate::app::progress::slugify("Cursed Blade"),
-            title: "ดาบคำสาป".to_string(),
             volumes: vec![(1, 3)],
             target_language: TargetLanguage::Thai,
         };

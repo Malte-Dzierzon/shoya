@@ -11,7 +11,6 @@ use crate::workspace::refine_session::SessionMeta;
 
 use super::scope::{CHILD_TRANSCRIPT_CAP, MentionCandidate, MentionTarget};
 use super::session_ui::{AskSession, RefinePending, SubagentRun};
-use super::PendingPromptView;
 use super::transcript::compaction_notice;
 
 pub(crate) enum Popup {
@@ -164,47 +163,6 @@ impl super::RefineScreen {
 
     pub fn is_capturing(&self) -> bool {
         self.focused || self.picker.is_some() || !self.pending.is_empty() || self.owns_keyboard()
-    }
-
-    pub fn approval_mode(&self) -> crate::agents::refine::ApprovalMode {
-        self.approval_mode
-    }
-
-    pub fn active_session_id(&self) -> &str {
-        &self.active_session
-    }
-
-    /// (used, max) context tokens after the last turn (GUI meter).
-    pub fn context_meter(&self) -> (u32, u32) {
-        (self.last_context, self.context_max)
-    }
-
-    /// Read-only projection of the blocking prompt awaiting the user, if any.
-    /// Empty `options` means a free-text answer; `is_approval` prompts carry a
-    /// diff and answer with `"approve"` / `""` (reject).
-    pub fn pending_prompt(&self) -> Option<PendingPromptView> {
-        self.pending.front().map(|p| match p {
-            RefinePending::Approval {
-                id, summary, diff, ..
-            } => PendingPromptView {
-                id: *id,
-                question: summary.clone(),
-                detail: diff.clone(),
-                questions: Vec::new(),
-                is_approval: true,
-            },
-            RefinePending::Ask(s) => PendingPromptView {
-                id: s.id,
-                question: s
-                    .items
-                    .first()
-                    .map(|q| q.question.clone())
-                    .unwrap_or_default(),
-                detail: String::new(),
-                questions: s.items.clone(),
-                is_approval: false,
-            },
-        })
     }
 
     pub fn load_blocks(&mut self, blocks: Vec<blocks::Block>, active_session: String) {

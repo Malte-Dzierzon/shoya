@@ -185,24 +185,6 @@ impl TranslateScreen {
         self.chapter_title = title;
     }
 
-    /// GUI-facing run phase label (Idle / Preparing / Running / Paused).
-    pub(crate) fn phase_label(&self) -> &'static str {
-        match self.phase {
-            RunPhase::Idle => "Idle",
-            RunPhase::Preparing => "Preparing",
-            RunPhase::Running => "Running",
-            RunPhase::Paused => "Paused",
-        }
-    }
-
-    pub(crate) fn is_running(&self) -> bool {
-        matches!(self.phase, RunPhase::Running | RunPhase::Preparing)
-    }
-
-    pub(crate) fn is_paused(&self) -> bool {
-        matches!(self.phase, RunPhase::Paused)
-    }
-
     /// The agent currently doing work, so the tab bar can mirror its spinner.
     pub fn active_agent_role(&self) -> AgentRole {
         match self.active_agent {

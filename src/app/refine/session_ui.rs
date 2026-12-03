@@ -25,20 +25,6 @@ pub(super) fn ask_record(s: &AskSession, answer: &str) -> String {
     out
 }
 
-/// Read-only view of a blocking refine prompt, for the GUI's prompt card.
-#[derive(Debug, Clone)]
-pub struct PendingPromptView {
-    pub id: u64,
-    /// The first question, kept so a caller that only ever showed one still
-    /// compiles and still shows something true.
-    pub question: String,
-    /// Diff text for approval prompts (empty otherwise).
-    pub detail: String,
-    /// Every question on the card, in order. Empty for an approval.
-    pub questions: Vec<RefineQuestion>,
-    pub is_approval: bool,
-}
-
 /// Blocking prompt awaiting user input.
 #[derive(Debug, Clone)]
 pub(super) enum RefinePending {
@@ -189,20 +175,6 @@ impl AskSession {
     pub(super) fn is_last(&self) -> bool {
         self.at + 1 >= self.items.len()
     }
-}
-
-/// One run, as a caller outside this module sees it.
-pub struct SubagentView<'a> {
-    pub id: &'a str,
-    pub title: &'a str,
-    pub role: &'a str,
-    pub model: &'a str,
-    pub background: bool,
-    pub status: RefineSubagentStatus,
-    pub activity: &'a str,
-    pub summary: &'a str,
-    pub elapsed: std::time::Duration,
-    pub plan: &'a [PlanStep],
 }
 
 #[derive(Debug, Clone)]

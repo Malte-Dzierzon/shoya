@@ -191,7 +191,6 @@ mod tests {
                 });
             }
             Ok(DecisionsResponse {
-                model: "typesafe/jev-1.13".to_string(),
                 answers: req
                     .questions
                     .keys()
