@@ -4,21 +4,16 @@
 
 use std::path::PathBuf;
 
-pub mod backlog;
-pub mod characters;
-pub mod consistency;
-pub mod data_block;
-pub mod glossary;
-pub(crate) mod kana;
-pub mod refine_session;
-pub mod sample;
-pub mod scaffold;
-pub mod scan;
-pub mod session;
-pub mod style;
-pub mod translation;
-pub mod volume;
-pub mod volume_bible;
+pub mod domain;
+pub mod io;
+
+pub use domain::{
+    characters, consistency, data_block, glossary, style, volume, volume_bible,
+};
+pub(crate) use domain::kana;
+pub use io::{
+    backlog, refine_session, sample, scaffold, scan, session, translation,
+};
 
 /// Resolves every path honya touches for a single project + active volume.
 #[derive(Debug, Clone)]

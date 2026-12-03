@@ -20,8 +20,8 @@ use crate::llm::structured::strip_fences;
 use crate::llm::{ChatRequest, Message};
 use crate::model::ModelSet;
 
-use super::Workspace;
-use super::data_block;
+use crate::workspace::Workspace;
+use crate::workspace::data_block;
 
 /// Max lines of the written `VOLUME_BIBLE.md`.
 const BIBLE_MAX_LINES: usize = 40;
