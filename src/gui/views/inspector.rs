@@ -10,7 +10,7 @@ use egui::{RichText, Ui};
 use crate::app::{Action, App};
 use crate::model::{Chapter, ChapterStatus, Project, Volume};
 
-use super::theme_map::GuiPalette;
+use crate::gui::kit::theme_map::GuiPalette;
 use super::tree::Selection;
 
 fn row(ui: &mut Ui, pal: &GuiPalette, key: &str, value: impl Into<String>) {
@@ -304,7 +304,7 @@ fn chapter_detail(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(glyph.to_string())
-                .color(super::theme_map::color(color))
+                .color(crate::gui::kit::theme_map::color(color))
                 .monospace(),
         );
         ui.label(

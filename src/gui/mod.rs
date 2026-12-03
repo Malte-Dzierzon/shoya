@@ -4,22 +4,15 @@
 //! dialogs — over the same `App` state, Action funnel, and theme palettes as
 //! the TUI; not a terminal grid in a window.
 
-mod commands;
-mod drawer;
-mod focus;
-mod fonts;
-mod inspector;
-mod keys;
-mod lexicon_form;
-mod markdown;
-mod overlays;
-mod screens;
-mod settings;
-mod shell;
-mod tabs;
-mod theme_map;
-mod tree;
-mod widgets;
+pub mod kit;
+pub mod views;
+
+// Compatibility facade: every submodule stays addressable as `crate::gui::<modul>`.
+// Some are only reached through `kit::`/`views::` (or future callers), hence the allow.
+#[allow(unused_imports)]
+pub use kit::{commands, focus, fonts, keys, markdown, shell, theme_map, widgets};
+#[allow(unused_imports)]
+pub use views::{drawer, inspector, lexicon_form, overlays, screens, settings, tabs, tree};
 
 use std::time::{Duration, Instant};
 

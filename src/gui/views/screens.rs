@@ -11,8 +11,8 @@ use crate::app::{Action, App, Screen};
 use crate::model::{Chapter, ChapterKind, ChapterStatus, PlanStepStatus, Project, Volume};
 use crate::theme;
 
-use super::theme_map::{GuiPalette, card_fill, card_frame, inset_frame};
-use super::widgets::primary_button;
+use crate::gui::kit::theme_map::{GuiPalette, card_fill, card_frame, inset_frame};
+use crate::gui::kit::widgets::primary_button;
 
 /// Vertical scroller that always reserves its bar — avoids content width jiggle
 /// when scrolling becomes necessary (or on hover with floating bars).
@@ -61,13 +61,13 @@ pub struct GuiNav {
     /// The open glossary/character form, if any.
     pub lexicon_form: Option<super::lexicon_form::LexiconForm>,
     /// Parsed markdown per pane, so a redraw is not a re-parse.
-    md_ja: super::markdown::MarkdownCache,
-    md_translated: super::markdown::MarkdownCache,
-    md_style: super::markdown::MarkdownCache,
-    md_preview: super::markdown::MarkdownCache,
+    md_ja: crate::gui::kit::markdown::MarkdownCache,
+    md_translated: crate::gui::kit::markdown::MarkdownCache,
+    md_style: crate::gui::kit::markdown::MarkdownCache,
+    md_preview: crate::gui::kit::markdown::MarkdownCache,
     /// One per transcript block. A single cache would thrash between them, and
     /// a streamed delta would re-parse every message above it.
-    md_blocks: Vec<super::markdown::MarkdownCache>,
+    md_blocks: Vec<crate::gui::kit::markdown::MarkdownCache>,
     /// The source pane's scroll offset, mirrored into the translation pane
     /// while the two are synced.
     reader_offset: f32,
@@ -100,7 +100,7 @@ fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
 
 impl GuiNav {
     /// The cache for transcript block `i`, grown on demand.
-    fn md_block(&mut self, i: usize) -> &mut super::markdown::MarkdownCache {
+    fn md_block(&mut self, i: usize) -> &mut crate::gui::kit::markdown::MarkdownCache {
         if self.md_blocks.len() <= i {
             self.md_blocks.resize_with(i + 1, Default::default);
         }
@@ -476,7 +476,7 @@ fn project(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
             // of these were literals that had to be kept in step by hand, and
             // the ones nobody remembered are why the window was missing
             // commands the terminal had.
-            ran = super::commands::toolbar(ui, app, pal);
+            ran = crate::gui::kit::commands::toolbar(ui, app, pal);
         });
     });
     ui.add_space(6.0);
@@ -939,7 +939,7 @@ fn translate(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
             // Stop now goes through its declared command, which raises the
             // confirm dialog the TUI has always had; this button fired
             // `StopRun` outright.
-            ran = super::commands::toolbar(ui, app, pal);
+            ran = crate::gui::kit::commands::toolbar(ui, app, pal);
         });
     });
     ui.add_space(6.0);
@@ -1194,7 +1194,7 @@ fn translate(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                             .italics(),
                     );
                 } else {
-                    super::markdown::show(
+                    crate::gui::kit::markdown::show(
                         ui,
                         &mut nav.md_preview,
                         &preview,
@@ -1286,7 +1286,7 @@ fn reader(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
             // bookmarks, the review-flag jump, the layout modes, search
             // next/prev — and the copy button stopped duplicating `A_COPY`
             // badly.
-            ran = super::commands::toolbar(ui, app, pal);
+            ran = crate::gui::kit::commands::toolbar(ui, app, pal);
         });
     });
     ui.add_space(8.0);
@@ -1341,13 +1341,13 @@ fn reader(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                 let out = reader_scroll("reader_ja", wrap).show(ui, |ui| {
                     // Rendered rather than printed: ruby, image links and review
                     // banners used to arrive as literal markdown.
-                    super::markdown::show_with(
+                    crate::gui::kit::markdown::show_with(
                         ui,
                         &mut nav.md_ja,
                         &ja,
                         th,
                         pal.ja_text,
-                        &super::markdown::Options {
+                        &crate::gui::kit::markdown::Options {
                             wrap,
                             highlight: &hl_ja,
                             tint: Some(pal.accent),
@@ -1384,13 +1384,13 @@ fn reader(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                             .italics(),
                     );
                 } else {
-                    super::markdown::show_with(
+                    crate::gui::kit::markdown::show_with(
                         ui,
                         &mut nav.md_translated,
                         &translated,
                         th,
                         pal.translated_text,
-                        &super::markdown::Options {
+                        &crate::gui::kit::markdown::Options {
                             wrap,
                             highlight: &hl_tr,
                             tint: Some(pal.accent),
@@ -1634,7 +1634,7 @@ fn lexicon(
                                 .italics(),
                         );
                     } else {
-                        super::markdown::show(ui, &mut nav.md_style, &style_md, th, pal.ink);
+                        crate::gui::kit::markdown::show(ui, &mut nav.md_style, &style_md, th, pal.ink);
                     }
                 });
             });
@@ -1788,7 +1788,7 @@ fn refine(ui: &mut Ui, app: &mut App, nav: &mut GuiNav, pal: &GuiPalette) {
                                     });
                                 }
                                 BlockKind::Assistant => {
-                                    super::markdown::show(
+                                    crate::gui::kit::markdown::show(
                                         ui,
                                         nav.md_block(i),
                                         &body,

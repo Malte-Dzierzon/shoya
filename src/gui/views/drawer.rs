@@ -9,8 +9,8 @@ use egui::{RichText, Ui};
 use crate::app::{Action, App};
 use crate::model::{LogLevel, RefineSubagentStatus};
 
-use super::shell::DrawerTab;
-use super::theme_map::GuiPalette;
+use crate::gui::kit::shell::DrawerTab;
+use crate::gui::kit::theme_map::GuiPalette;
 
 /// The QA report is gathered by walking the volume on disk, so it is taken on
 /// demand and reused until something plausibly changed it.

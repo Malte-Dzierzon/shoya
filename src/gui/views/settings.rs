@@ -14,8 +14,8 @@ use crate::model::ThemeId;
 use crate::remote::protocol::RemoteState;
 use crate::theme::ALL_THEMES;
 
-use super::theme_map::GuiPalette;
-use super::widgets::{hint, numeric_edit, primary_button, secret_edit, section, theme_swatch};
+use crate::gui::kit::theme_map::GuiPalette;
+use crate::gui::kit::widgets::{hint, numeric_edit, primary_button, secret_edit, section, theme_swatch};
 
 /// Render the Settings window. `saved_theme` is the persisted `cfg.theme`;
 /// `codex_signed_in` mirrors `cfg.codex_auth`. Emits deferred actions.

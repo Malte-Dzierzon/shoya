@@ -28,7 +28,7 @@ pub struct Layout {
     pub drawer_tab: DrawerTab,
     /// What was open last time. A tab's live state is not saved — a scroll
     /// position is worth keeping across a switch, not across a restart.
-    pub tabs: Vec<super::tabs::TabId>,
+    pub tabs: Vec<crate::gui::views::tabs::TabId>,
     pub active_tab: usize,
 }
 

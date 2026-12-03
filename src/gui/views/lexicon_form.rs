@@ -16,7 +16,7 @@ use crate::app::lexicon_defs::{self as defs, DraftEntry, FieldValue, Kind, LexFi
 use crate::model::AltName;
 use crate::workspace::Workspace;
 
-use super::theme_map::GuiPalette;
+use crate::gui::kit::theme_map::GuiPalette;
 
 /// An open form. The draft *is* the entry, so committing is a write rather
 /// than a reassembly — which is what lets a cleared field actually clear.
@@ -135,7 +135,7 @@ pub fn show(
 
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        if super::widgets::primary_button(ui, pal, "Save").clicked() {
+        if crate::gui::kit::widgets::primary_button(ui, pal, "Save").clicked() {
             outcome = Outcome::Save;
         }
         // Typed work is not thrown away on one click; an untouched form closes

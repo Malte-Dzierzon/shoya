@@ -18,8 +18,8 @@ use crate::model::{LogLevel, TargetLanguage};
 use crate::theme::ALL_THEMES;
 
 use super::settings;
-use super::theme_map::GuiPalette;
-use super::widgets::{hint, primary_button, section, theme_swatch};
+use crate::gui::kit::theme_map::GuiPalette;
+use crate::gui::kit::widgets::{hint, primary_button, section, theme_swatch};
 
 /// Draw any open overlay as a centered native window / modal.
 /// Returns true if an overlay consumed the frame (dim the background).

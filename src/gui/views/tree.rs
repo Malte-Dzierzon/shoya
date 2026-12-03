@@ -11,7 +11,7 @@ use egui::{RichText, Ui};
 use crate::app::{Action, App};
 use crate::model::{Chapter, ChapterStatus, Project};
 
-use super::theme_map::GuiPalette;
+use crate::gui::kit::theme_map::GuiPalette;
 
 /// What the tree is pointing at. The inspector reads this, so detail follows
 /// the selection rather than following whichever view happens to be showing.
@@ -308,7 +308,7 @@ pub fn show(
                             Row {
                                 depth: 2,
                                 fold: None,
-                                glyph: Some((glyph, super::theme_map::color(color))),
+                                glyph: Some((glyph, crate::gui::kit::theme_map::color(color))),
                                 label: RichText::new(title).color(pal.ink_soft).small(),
                                 selected,
                             },
