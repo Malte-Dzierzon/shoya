@@ -194,6 +194,36 @@ fn headless_plan(
         .collect()
 }
 
+/// Requeue explicitly requested chapters: move each planned
+/// `translated/ch_NNN.md` aside to `ch_NNN.md.bak` (same convention as the
+/// Web lane's requeue), so the pipeline retranslates from scratch instead of
+/// resume-skipping every already-committed chunk. Chapters without translated
+/// output (pending/skipped) are untouched.
+fn requeue_explicit_chapters(
+    project_dir: &std::path::Path,
+    plan: &[VolumePlan],
+) -> anyhow::Result<()> {
+    for entry in plan {
+        for &chapter in &entry.chapters {
+            let src = project_dir
+                .join(format!("Vol_{:02}", entry.vol))
+                .join("translated")
+                .join(format!("ch_{chapter:03}.md"));
+            if !src.is_file() {
+                continue;
+            }
+            let bak = src.with_extension("md.bak");
+            std::fs::rename(&src, &bak)
+                .map_err(|e| anyhow::anyhow!("cannot requeue ch_{chapter:03}: {e}"))?;
+            log_line(&format!(
+                "requeued ch_{chapter:03} (previous translation → {})",
+                bak.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct RunSummary {
     done: u32,
@@ -317,6 +347,13 @@ async fn run_inner(project_filter: Option<String>, sel: HeadlessSelection) -> an
     let _lock = RunLock::acquire(&project.dir, "headless").map_err(|e| anyhow::anyhow!("{e}"))?;
     log_line("lock acquired (.honya.lock)");
 
+    if !sel.chapters.is_empty() {
+        // Explicit `--chapter` runs whatever the status: clear committed
+        // output first so Done/NeedsReview chapters retranslate from scratch
+        // instead of resume-skipping every already-committed chunk.
+        requeue_explicit_chapters(&project.dir, &plan)?;
+    }
+
     let clients = crate::build_clients(&cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
     let models = project.models.clone().unwrap_or_else(|| cfg.models.clone());
     let first_vol = plan.first().map(|v| v.vol).unwrap_or(1);
@@ -360,6 +397,99 @@ async fn run_inner(project_filter: Option<String>, sel: HeadlessSelection) -> an
 /// Non-interactive import: `honya --import <file> [--project <name>]`.
 /// Reuses `import_flow::run_import` with Vol.01 defaults; `--project` overrides
 /// the project title (default: the file stem). Exit `0` = project created.
+/// Non-interactive export: `honya export --project <dir|name> [--volume <n>] [--bilingual]`.
+/// Renders Markdown + EPUB + DOCX under `<project>/exports/`.
+/// Exit `0` = done, `1` = fatal error on stderr.
+pub async fn run_export_headless(
+    project_filter: Option<String>,
+    volume: Option<u32>,
+    bilingual: bool,
+) -> i32 {
+    match export_inner(project_filter, volume, bilingual).await {
+        Ok(paths) => {
+            for p in &paths {
+                log_line(&format!("exported {}", p.display()));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("honya: export failed: {e:#}");
+            1
+        }
+    }
+}
+
+async fn export_inner(
+    project_filter: Option<String>,
+    volume: Option<u32>,
+    bilingual: bool,
+) -> anyhow::Result<Vec<PathBuf>> {
+    // `--project` takes a direct project directory (the Web lane passes one)
+    // or a shelf filter like `--headless` does.
+    let project = match project_filter {
+        Some(ref want) if Path::new(want).is_dir() => {
+            crate::workspace::scan::scan_one_project(Path::new(want))
+                .ok_or_else(|| anyhow::anyhow!("not a honya project: '{want}'"))?
+        }
+        filter => {
+            let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let found = crate::workspace::scan::scan_projects(&root);
+            pick_project(&found, filter.as_deref())?
+        }
+    };
+    // Exports use the translated title when available (same as the TUI).
+    let title = if project.translated_title.trim().is_empty() {
+        project.title.clone()
+    } else {
+        project.translated_title.clone()
+    };
+    let volumes: Vec<&crate::model::Volume> = match volume {
+        Some(n) => vec![
+            project
+                .volumes
+                .iter()
+                .find(|v| v.number == n)
+                .ok_or_else(|| anyhow::anyhow!("Vol.{n:02} not found"))?,
+        ],
+        None => project.volumes.iter().collect(),
+    };
+    if volumes.iter().all(|v| v.chapters.is_empty()) {
+        anyhow::bail!("no chapters to export");
+    }
+    let (raw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let tx = crate::model::EventTx(raw_tx);
+    let mut out = Vec::new();
+    for vol in volumes {
+        if vol.chapters.is_empty() {
+            continue;
+        }
+        let ws = Workspace::new(project.dir.clone(), vol.number);
+        let book = crate::export::gather_for_language(
+            &ws,
+            &title,
+            &project.id,
+            vol.number,
+            vol.label.clone(),
+            &vol.chapters,
+            project.target_language,
+        )
+        .await;
+        let (mut paths, warnings, _telemetry) = crate::export::export_volume(
+            &ws,
+            book,
+            &crate::export::ExportFormat::ALL,
+            &tx,
+            crate::export::EpubOptions { bilingual },
+        )
+        .await?;
+        for w in warnings {
+            log_line(&format!("Vol.{:02} warning: {w}", vol.number));
+        }
+        out.append(&mut paths);
+    }
+    Ok(out)
+}
+
 pub async fn run_import_headless(source: PathBuf, title_override: Option<String>) -> i32 {
     match import_inner(source, title_override).await {
         Ok(slug) => {
@@ -522,6 +652,23 @@ mod tests {
 
         let sel = HeadlessSelection::from_args(&args("honya --headless"));
         assert!(!sel.is_selective());
+    }
+
+    #[test]
+    fn explicit_chapters_move_translated_aside() {
+        let base = std::env::temp_dir().join(format!("honya-req-{}", std::process::id()));
+        let tdir = base.join("Vol_01").join("translated");
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join("ch_005.md"), "<!-- honya:data x -->\n").unwrap();
+        let plan = vec![VolumePlan {
+            vol: 1,
+            label: None,
+            chapters: vec![5, 6],
+        }];
+        requeue_explicit_chapters(&base, &plan).unwrap();
+        assert!(!tdir.join("ch_005.md").exists());
+        assert!(tdir.join("ch_005.md.bak").is_file());
+        std::fs::remove_dir_all(&base).ok();
     }
 
     fn chapter(number: u32, kind: ChapterKind, status: ChapterStatus) -> Chapter {

@@ -97,6 +97,19 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("honya: import failed: --import needs a file path");
         std::process::exit(1);
     }
+    if args.get(1).is_some_and(|first| first == "export") {
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            print_export_help();
+            return Ok(());
+        }
+        let volume = args
+            .iter()
+            .position(|a| a == "--volume")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse::<u32>().ok());
+        let bilingual = args.iter().any(|a| a == "--bilingual");
+        std::process::exit(headless::run_export_headless(project, volume, bilingual).await);
+    }
 
     // An unambiguously single-column glyph set, for a locale that widens the
     // geometric shapes. `honya doctor` recommends this when it detects one.
@@ -265,6 +278,16 @@ fn import_source(args: &[String]) -> Option<String> {
         })
 }
 
+fn print_export_help() {
+    println!("honya export — render a project without a terminal\n");
+    println!("USAGE:");
+    println!("    honya export --project <dir|name> [--volume <n>] [--bilingual]\n");
+    println!("    Renders Markdown + EPUB + DOCX into <project>/exports/.");
+    println!("    --project takes a project directory or a shelf filter;");
+    println!("    without --volume every volume with chapters is exported.");
+    println!("    Exit 0 = done, 1 = fatal error.");
+}
+
 fn print_help() {
     println!("honya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
     println!("USAGE:");
@@ -275,6 +298,8 @@ fn print_help() {
     println!("                      chapters (explicit chapters run whatever their status).");
     println!("    honya --import <file> [--project <name>]");
     println!("                      Import <file> as a new project without a terminal, then exit");
+    println!("    honya export --project <dir|name> [--volume <n>] [--bilingual]");
+    println!("                      Render Markdown + EPUB + DOCX into <project>/exports/ without a terminal");
     println!("    honya --remote    Launch and enable web remote control for this session");
     println!(
         "    honya update      Update honya to the latest release (aliases: self-update, upgrade)"

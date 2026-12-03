@@ -4,7 +4,8 @@
 //! folder before starting a run and drop it when the run ends. A lock whose
 //! PID is still alive refuses the second run with a clear message; a stale
 //! lock (dead PID, crashed run) is removed and the new run proceeds.
-//! The write is atomic (temp file + rename), so two starters cannot both win.
+//! The lock file is created exclusively, so of two racing starters exactly
+//! one wins — the loser sees the winner's lock and refuses.
 
 use std::path::{Path, PathBuf};
 
@@ -51,38 +52,59 @@ impl RunLock {
 
     /// Take the project lock for `mode` (`"headless"` or `"tui"`).
     /// Fails with a human-readable message when a live run holds it.
+    ///
+    /// The lock file is created exclusively (`create_new`): of two racing
+    /// starters exactly one wins; the loser sees the winner's lock and
+    /// refuses instead of clobbering it and paying twice.
     pub fn acquire(project_dir: &Path, mode: &str) -> Result<Self, String> {
-        if let Some(live) = Self::check_live(project_dir) {
-            // A lock we cannot parse is not ours to explain — but `check_live`
-            // only returns `Some` for a parsed, live one.
-            if live.pid == std::process::id() {
-                return Ok(Self {
-                    path: Self::path_for(project_dir),
-                    owned: false,
-                });
+        // Two attempts: the first may find a stale lock that `check_live`
+        // removes, freeing the way for the second.
+        for _ in 0..2 {
+            let info = LockInfo {
+                pid: std::process::id(),
+                mode: mode.to_string(),
+                started_at: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            };
+            let body =
+                serde_json::to_string(&info).map_err(|e| format!("cannot encode lock: {e}"))?;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(Self::path_for(project_dir))
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(body.as_bytes())
+                        .map_err(|e| format!("cannot write lock: {e}"))?;
+                    return Ok(Self {
+                        path: Self::path_for(project_dir),
+                        owned: true,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match Self::check_live(project_dir) {
+                        Some(live) if live.pid == std::process::id() => {
+                            return Ok(Self {
+                                path: Self::path_for(project_dir),
+                                owned: false,
+                            });
+                        }
+                        Some(live) => {
+                            return Err(format!(
+                                "project is already being translated by a live {} run (pid {}, started {}) — refusing to run twice",
+                                live.mode, live.pid, live.started_at
+                            ));
+                        }
+                        // Stale or unreadable: `check_live` already removed
+                        // it — retry the exclusive create once.
+                        None => continue,
+                    }
+                }
+                Err(e) => return Err(format!("cannot write lock: {e}")),
             }
-            return Err(format!(
-                "project is already being translated by a live {mode} run (pid {}, started {}) — refusing to run twice",
-                live.mode, live.started_at
-            ));
         }
-        let info = LockInfo {
-            pid: std::process::id(),
-            mode: mode.to_string(),
-            started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        };
-        let body = serde_json::to_string(&info).map_err(|e| format!("cannot encode lock: {e}"))?;
-        // Temp file + rename: two starters cannot both believe they won.
-        let tmp = project_dir.join(format!(".honya.lock.tmp.{}", info.pid));
-        std::fs::write(&tmp, body).map_err(|e| format!("cannot write lock: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp, Self::path_for(project_dir)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("cannot install lock: {e}"));
-        }
-        Ok(Self {
-            path: Self::path_for(project_dir),
-            owned: true,
-        })
+        Err("cannot acquire lock: raced twice".to_string())
     }
 }
 
