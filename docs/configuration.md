@@ -54,7 +54,7 @@ Every slot sets `provider`, model id, and optional `effort`
 Provider fallbacks when a slot has no explicit model: OpenRouter/Tokenrouter
 → `google/gemini-3.5-flash`, OpenCode Go → `deepseek-v3.2` (`glm-5`
 fallback), Google → `gemini-3.5-flash`, Cloudflare →
-`@cf/meta/llama-3.1-8b-instruct`, Codex → `gpt-5.5`.
+`@cf/meta/llama-3.1-8b-instruct`.
 
 ## Tuning knobs
 

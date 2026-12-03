@@ -276,21 +276,6 @@ pub enum AppEvent {
     RemoteAuthError {
         msg: String,
     },
-    /// Browser URL for Codex OAuth.
-    CodexAuthUrl {
-        url: String,
-    },
-    /// New Codex credentials to persist.
-    CodexSignedIn {
-        auth: Box<crate::codex::CodexAuth>,
-    },
-    CodexAuthError {
-        msg: String,
-    },
-    /// Model ids fetched from the Codex backend for the Settings picker.
-    CodexModels {
-        models: Vec<String>,
-    },
     RemoteStatus {
         state: crate::remote::protocol::RemoteState,
         watchers: u32,

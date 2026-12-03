@@ -11,9 +11,8 @@ use super::{LlmError, Result};
 /// How hard to try again after a transient HTTP fault, and how long to wait
 /// between tries.
 ///
-/// One policy for every transport — chat, streaming chat, Codex's Responses
-/// API and the decisions endpoint — so a run behaves the same whichever agent
-/// hit the fault. Both numbers come from [`AppConfig`], so a flaky provider is
+/// One policy for every transport — chat, streaming chat, and the decisions
+/// endpoint — so a run behaves the same whichever agent hit the fault. Both numbers come from [`AppConfig`], so a flaky provider is
 /// something the user can dial for rather than a constant per client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {

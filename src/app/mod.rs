@@ -420,8 +420,6 @@ pub enum Action {
     DisableRemote,
     /// Sign out: disconnect and forget the linked account.
     RemoteLogout,
-    /// Toggle Codex ("Sign in with ChatGPT"): sign in if signed out, else sign out.
-    ToggleCodexSignIn,
     /// Open the pending GitHub auth URL.
     OpenAuthUrl,
     /// Copy the pending GitHub auth code via OSC-52.
@@ -615,8 +613,6 @@ pub struct App {
     remote_state: crate::remote::protocol::RemoteState,
     remote_watchers: u32,
     remote_auth_code: Option<crate::model::AuthCodePrompt>,
-    /// Live Codex model ids; empty means Settings uses its static fallback.
-    codex_models: Vec<String>,
     /// Dashboard label for the live remote session.
     session_label: Option<String>,
 
@@ -714,7 +710,6 @@ impl App {
             remote_state: crate::remote::protocol::RemoteState::Disconnected,
             remote_watchers: 0,
             remote_auth_code: None,
-            codex_models: Vec::new(),
             session_label: None,
             refine_tx: None,
             refine_cancel: None,
@@ -1230,34 +1225,6 @@ impl App {
                 self.remote_state = crate::remote::protocol::RemoteState::Disconnected;
                 self.toast = Some(Toast::error(format!("GitHub sign-in: {msg}")));
                 self.push_log(LogLevel::Warn, format!("GitHub sign-in failed: {msg}"));
-                self.sync_settings_remote();
-            }
-            AppEvent::CodexAuthUrl { url } => {
-                self.toast = Some(Toast::info(
-                    "Codex: opening browser to sign in…".to_string(),
-                ));
-                self.push_log(LogLevel::Info, format!("Codex sign-in: {url}"));
-            }
-            AppEvent::CodexSignedIn { auth } => {
-                self.cfg.codex_auth = Some((**auth).clone());
-                let _ = crate::config::save(&self.cfg);
-                if let Some(active) = self.active.as_mut() {
-                    active.clients = crate::build_clients(&self.cfg).ok();
-                }
-                crate::codex::models::spawn_fetch_models(*auth.clone(), self.tx.clone());
-                // A refine agent already running holds a client built without
-                // these credentials.
-                self.refine_stale = true;
-                self.sync_settings_remote();
-                self.toast = Some(Toast::info("signed in to Codex".to_string()));
-                self.push_log(LogLevel::Info, "Codex account linked".to_string());
-            }
-            AppEvent::CodexAuthError { msg } => {
-                self.toast = Some(Toast::error(format!("Codex sign-in: {msg}")));
-                self.push_log(LogLevel::Warn, format!("Codex sign-in failed: {msg}"));
-            }
-            AppEvent::CodexModels { models } => {
-                self.codex_models = models.clone();
                 self.sync_settings_remote();
             }
             AppEvent::RemoteStatus { state, watchers } => {
@@ -3257,19 +3224,13 @@ impl App {
         let watchers = self.remote_watchers;
         let code = self.remote_auth_code.clone();
         let session_label = self.session_label.clone();
-        let codex_models = self.codex_models.clone();
-        let codex_account = self.cfg.codex_auth.as_ref().map(|a| a.account_id.clone());
         if let self::overlay::Overlay::Settings(st) = &mut self.overlay {
             st.account_login = login;
-            st.codex_account = codex_account;
             st.remote_enabled = enabled;
             st.remote_state = state;
             st.remote_watchers = watchers;
             st.remote_auth_code = code;
             st.session_label = session_label;
-            if !codex_models.is_empty() {
-                st.codex_models = codex_models;
-            }
         }
     }
 

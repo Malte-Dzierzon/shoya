@@ -9,8 +9,8 @@ use crate::model::AppConfig;
 ///
 /// Under `cargo test`, a test that has not redirected `XDG_CONFIG_HOME` gets a
 /// scratch directory rather than the developer's own. Two tests already
-/// redirected because they knew they persisted; the ones that did not — the
-/// Codex sign-in event writes the config outright (`app/mod.rs`) — were
+/// redirected because they knew they persisted; the ones that did not —
+/// sign-in events write the config outright (`app/mod.rs`) — were
 /// overwriting a real `config.json` with fixture credentials and dropping the
 /// API key with it.
 pub fn config_dir() -> PathBuf {
@@ -349,7 +349,6 @@ pub fn any_provider_key(cfg: &AppConfig) -> bool {
         || resolve_opencode_key(cfg).is_some()
         || resolve_google_key(cfg).is_some()
         || resolve_cloudflare_credentials(cfg).is_some()
-        || cfg.codex_auth.is_some()
 }
 
 /// Truthiness helper for opt-in env flags.

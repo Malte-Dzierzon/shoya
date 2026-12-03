@@ -14,7 +14,7 @@ pub mod providers;
 pub mod structured;
 pub mod tool_loop;
 
-pub use providers::{codex, google};
+pub use providers::google;
 /// Test-only canned-response client for the offline e2e suite (not in the binary).
 #[cfg(test)]
 pub use providers::mock;

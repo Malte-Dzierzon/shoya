@@ -350,9 +350,7 @@ impl Overlay {
             tab: SettingsTab::for_field(field.min(settings_fields() - 1)),
             field: field.min(settings_fields() - 1),
             cursor: 0,
-            codex_models: default_codex_models(),
             account_login: None,
-            codex_account: None,
             remote_enabled: false,
             remote_state: crate::remote::protocol::RemoteState::Disconnected,
             remote_watchers: 0,
@@ -743,7 +741,6 @@ impl Overlay {
                 ZoneKind::Action => match id.index as u16 {
                     state::ACCOUNT_GITHUB if st.account_login.is_some() => Action::RemoteLogout,
                     state::ACCOUNT_GITHUB => Action::StartRemoteLogin,
-                    state::ACCOUNT_CODEX => Action::ToggleCodexSignIn,
                     state::ACCOUNT_REMOTE if st.account_login.is_none() => Action::StartRemoteLogin,
                     state::ACCOUNT_REMOTE if st.remote_enabled => Action::DisableRemote,
                     state::ACCOUNT_REMOTE => Action::EnableRemote,
@@ -1172,11 +1169,6 @@ impl Overlay {
                 st.update_mode = st.update_mode.toggled();
                 Action::None
             }
-            // Ctrl-G toggles the update channel (stable releases ↔ latest git).
-            KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                st.release_channel = st.release_channel.toggled();
-                Action::None
-            }
             // Ctrl-Y cycles the OpenRouter service tier (Off → Flex → Priority).
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 st.service_tier = ServiceTier::cycled(st.service_tier);
@@ -1188,9 +1180,6 @@ impl Overlay {
                 } else {
                     Action::StartRemoteLogin
                 }
-            }
-            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                Action::ToggleCodexSignIn
             }
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if st.account_login.is_none() {
@@ -3318,27 +3307,21 @@ mod tests {
         assert!(system_one.feature(SystemOneFeature::Continuity));
     }
 
-    /// Codex model fields are pickers, not free text.
+    /// Provider cycling ends at OpenCodeGo; model rows stay free text.
     #[test]
-    fn codex_provider_snaps_and_cycles_model() {
+    fn provider_cycle_reaches_opencodego_and_model_stays_free_text() {
         let mut st = SettingsState::for_test(settings_defs::index_of(SField::OrchProvider));
         st.cycle(true); // OpenRouter → Tokenrouter
         st.cycle(true); // Tokenrouter → Google
         st.cycle(true); // Google → Cloudflare
-        st.cycle(true); // Cloudflare → Codex
+        st.cycle(true); // Cloudflare → OpenCodeGo
         assert_eq!(
             st.models.orchestrator.provider,
-            crate::model::Provider::Codex
+            crate::model::Provider::OpenCodeGo
         );
-        assert!(CODEX_MODELS.contains(&st.models.orchestrator.model.as_str()));
 
         st.focus(settings_defs::index_of(SField::OrchModel));
-        assert!(st.is_codex_model());
-        assert!(!st.current_is_editable_text(), "Codex model is a picker");
-        let before = st.models.orchestrator.model.clone();
-        st.cycle(true);
-        assert_ne!(st.models.orchestrator.model, before);
-        assert!(CODEX_MODELS.contains(&st.models.orchestrator.model.as_str()));
+        assert!(st.current_is_editable_text(), "model rows are free text");
     }
 
     #[test]
@@ -3355,8 +3338,7 @@ mod tests {
         st.cycle(true); // Google → Cloudflare
         st.models.orchestrator.set_model("@cf/custom/model");
 
-        st.cycle(true); // Cloudflare → Codex
-        st.cycle(true); // Codex → OpenCodeGo
+        st.cycle(true); // Cloudflare → OpenCodeGo
         st.models.orchestrator.set_model("opencodego/custom");
 
         st.cycle(true); // OpenCodeGo → OpenRouter
@@ -3371,15 +3353,11 @@ mod tests {
         st.cycle(true); // Google → Cloudflare
         assert_eq!(st.models.orchestrator.model, "@cf/custom/model");
 
-        st.cycle(true); // Cloudflare → Codex
-        st.cycle(true); // Codex → OpenCodeGo
+        st.cycle(true); // Cloudflare → OpenCodeGo
         assert_eq!(st.models.orchestrator.model, "opencodego/custom");
 
-        st.cycle(false); // OpenCodeGo → Codex
-        assert_eq!(
-            st.models.orchestrator.provider,
-            crate::model::Provider::Codex
-        );
+        st.cycle(false); // OpenCodeGo → Cloudflare
+        assert_eq!(st.models.orchestrator.model, "@cf/custom/model");
     }
 
     /// The redesigned Settings overlay must render at every focus position

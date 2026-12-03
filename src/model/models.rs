@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// LLM provider an agent routes to. OpenRouter, Tokenrouter, OpenCodeGo, and
 /// Cloudflare Workers AI share the chat/completions client; Google uses the
-/// Gemini Interactions API; Codex uses ChatGPT's Responses API.
+/// Gemini Interactions API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
@@ -15,7 +15,6 @@ pub enum Provider {
     Tokenrouter,
     Google,
     Cloudflare,
-    Codex,
     /// opencode.ai Zen Go (OpenAI-compatible). The serde name is pinned:
     /// kebab-case would render `OpenCodeGo` as `open-code-go`.
     #[serde(rename = "opencode-go")]
@@ -29,7 +28,6 @@ impl Provider {
             Provider::Tokenrouter => "Tokenrouter",
             Provider::Google => "Google",
             Provider::Cloudflare => "Cloudflare",
-            Provider::Codex => "Codex",
             Provider::OpenCodeGo => "OpenCodeGo",
         }
     }
@@ -39,15 +37,13 @@ impl Provider {
             (Provider::OpenRouter, true) => Provider::Tokenrouter,
             (Provider::Tokenrouter, true) => Provider::Google,
             (Provider::Google, true) => Provider::Cloudflare,
-            (Provider::Cloudflare, true) => Provider::Codex,
-            (Provider::Codex, true) => Provider::OpenCodeGo,
+            (Provider::Cloudflare, true) => Provider::OpenCodeGo,
             (Provider::OpenCodeGo, true) => Provider::OpenRouter,
             (Provider::OpenRouter, false) => Provider::OpenCodeGo,
-            (Provider::OpenCodeGo, false) => Provider::Codex,
+            (Provider::OpenCodeGo, false) => Provider::Cloudflare,
             (Provider::Tokenrouter, false) => Provider::OpenRouter,
             (Provider::Google, false) => Provider::Tokenrouter,
             (Provider::Cloudflare, false) => Provider::Google,
-            (Provider::Codex, false) => Provider::Cloudflare,
         }
     }
 
@@ -58,7 +54,6 @@ impl Provider {
             Provider::OpenCodeGo => "deepseek-v3.2",
             Provider::Google => "gemini-3.5-flash",
             Provider::Cloudflare => "@cf/meta/llama-3.1-8b-instruct",
-            Provider::Codex => "gpt-5.5",
         }
     }
 }

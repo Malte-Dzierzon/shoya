@@ -6,7 +6,6 @@
 
 mod agents;
 mod app;
-mod codex;
 mod config;
 mod epub;
 mod error;
@@ -87,7 +86,8 @@ async fn main() -> anyhow::Result<()> {
             })
         });
     if headless {
-        std::process::exit(headless::run_headless(project).await);
+        let sel = headless::HeadlessSelection::from_args(&args);
+        std::process::exit(headless::run_headless(project, sel).await);
     }
     if let Some(source) = import_source(&args) {
         let path = std::path::PathBuf::from(source);
@@ -106,18 +106,9 @@ async fn main() -> anyhow::Result<()> {
         ui::glyphs::set_glyph_set(ui::glyphs::GlyphSet::Ascii);
     }
 
-    let mut cfg = config::load();
-    if cfg.codex_auth.is_none()
-        && let Some(auth) = codex::import_codex_cli_auth()
-    {
-        cfg.codex_auth = Some(auth);
-        let _ = config::save(&cfg);
-    }
+    let cfg = config::load();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
     let etx = EventTx(tx);
-    if let Some(auth) = cfg.codex_auth.clone() {
-        codex::models::spawn_fetch_models(auth, etx.clone());
-    }
     let mut app = App::new(etx, cfg);
     app.bindings = app::keys::Bindings::load();
 
@@ -278,8 +269,10 @@ fn print_help() {
     println!("honya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
     println!("USAGE:");
     println!("    honya             Launch the TUI in the current directory");
-    println!("    honya --headless [--project <name>]");
-    println!("                      Run the shelf queue without a terminal, then exit (0 = done, 1 = fatal)");
+    println!("    honya --headless [--project <name>] [--volume <n>] [--chapter <n>]");
+    println!("                      Run the shelf queue without a terminal, then exit (0 = done, 1 = fatal).");
+    println!("                      --volume / --chapter / --chapters <csv> restrict the run to those");
+    println!("                      chapters (explicit chapters run whatever their status).");
     println!("    honya --import <file> [--project <name>]");
     println!("                      Import <file> as a new project without a terminal, then exit");
     println!("    honya --remote    Launch and enable web remote control for this session");

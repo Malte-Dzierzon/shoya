@@ -18,7 +18,7 @@
 |---|---|
 | Language | Rust 2024, pure (no Python, no SQLite) |
 | Interface | Ratatui TUI + native egui GUI (`--gui`) |
-| LLM | OpenAI-compatible: OpenRouter, Tokenrouter, OpenCode Go, Google, Cloudflare, Codex |
+| LLM | OpenAI-compatible: OpenRouter, Tokenrouter, OpenCode Go, Google, Cloudflare |
 | Import | EPUB (+ Markdown chapters) |
 | Export | Markdown, EPUB3, DOCX (optional bilingual) |
 | Upstream | [altqx/honya](https://github.com/altqx/honya) |

@@ -434,36 +434,6 @@ fn settings_ctrl_u_toggles_update_mode_and_saves_it() {
     }
 }
 
-/// Ctrl-G in Settings toggles the update channel (stable ↔ dev) in place, and
-/// Enter saves the toggled value through `SaveSettings`.
-#[test]
-fn settings_ctrl_g_toggles_release_channel_and_saves_it() {
-    use crate::app::Action;
-    use crate::app::overlay::SettingsState;
-    use crate::model::ReleaseChannel;
-
-    // Focus the OpenRouter key field (a text field) to prove Ctrl-G is a toggle.
-    let mut ov = Overlay::Settings(Box::new(SettingsState::for_test(row(
-        crate::app::settings_defs::SField::OpenRouterKey,
-    ))));
-
-    ov.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
-    match &ov {
-        Overlay::Settings(st) => {
-            assert_eq!(st.release_channel, ReleaseChannel::Dev);
-            assert_eq!(st.openrouter_key, "", "Ctrl-G must not type into the field");
-        }
-        _ => panic!("settings overlay"),
-    }
-
-    match ov.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())) {
-        Action::SaveSettings {
-            release_channel, ..
-        } => assert_eq!(release_channel, ReleaseChannel::Dev),
-        other => panic!("expected SaveSettings, got {other:?}"),
-    }
-}
-
 #[test]
 fn settings_preferred_language_defaults_to_german_and_cycles() {
     use crate::app::Action;

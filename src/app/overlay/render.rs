@@ -999,7 +999,7 @@ impl Overlay {
     /// actions rather than settings, so they have no registry rows and carry
     /// their own controls.
     fn render_settings_account(&self, ui: &mut crate::ui::kit::Ui, area: Rect, st: &SettingsState) {
-        use crate::app::overlay::state::{ACCOUNT_CODEX, ACCOUNT_GITHUB, ACCOUNT_REMOTE};
+        use crate::app::overlay::state::{ACCOUNT_GITHUB, ACCOUNT_REMOTE};
         use crate::remote::protocol::RemoteState;
         use crate::ui::kit::button::Button;
         use crate::ui::kit::ctx::row_at;
@@ -1008,7 +1008,7 @@ impl Overlay {
         let dim = Style::default().fg(ui.theme.ink_faint).bg(bg);
 
         // label · status · the control that changes it, one row each.
-        let rows: [(u16, &str, String, ratatui::style::Color, &str, &str); 3] = [
+        let rows: [(u16, &str, String, ratatui::style::Color, &str, &str); 2] = [
             (
                 ACCOUNT_GITHUB,
                 "GitHub",
@@ -1030,31 +1030,6 @@ impl Overlay {
                 } else {
                     "^A"
                 },
-            ),
-            (
-                ACCOUNT_CODEX,
-                "Codex",
-                match &st.codex_account {
-                    // An older token carries no account id, so being signed in
-                    // is all there is to report.
-                    Some(id) if id.is_empty() => "signed in".into(),
-                    // The account id is a UUID; enough of it to recognise is
-                    // all that earns the room.
-                    Some(id) => {
-                        format!("signed in · {}", id.chars().take(8).collect::<String>())
-                    }
-                    None => "not signed in".into(),
-                },
-                match st.codex_account {
-                    Some(_) => ui.theme.status_done,
-                    None => ui.theme.ink_soft,
-                },
-                if st.codex_account.is_some() {
-                    "sign out"
-                } else {
-                    "sign in"
-                },
-                "^X",
             ),
             (
                 ACCOUNT_REMOTE,

@@ -306,7 +306,6 @@ pub struct ClientSet {
     opencodego: Option<Arc<dyn LlmClient>>,
     google: Option<Arc<dyn LlmClient>>,
     cloudflare: Option<Arc<dyn LlmClient>>,
-    codex: Option<Arc<dyn LlmClient>>,
     /// System One decisions backend. Not an `LlmClient` — a decisions model
     /// answers typed questions and cannot serve an agent — so it sits beside the
     /// provider slots rather than in them.
@@ -351,19 +350,11 @@ impl ClientSet {
             )?) as Arc<dyn LlmClient>),
             None => None,
         };
-        let codex = match &cfg.codex_auth {
-            Some(auth) => Some(Arc::new(super::codex::CodexClient::new(
-                auth.clone(),
-                RetryPolicy::from_app_config(cfg),
-            )?) as Arc<dyn LlmClient>),
-            None => None,
-        };
         Ok(Self {
             openrouter,
             tokenrouter,
             google,
             cloudflare,
-            codex,
             opencodego,
             decisions: build_decisions(cfg)?,
         })
@@ -378,7 +369,6 @@ impl ClientSet {
             Provider::OpenCodeGo => self.opencodego.clone(),
             Provider::Google => self.google.clone(),
             Provider::Cloudflare => self.cloudflare.clone(),
-            Provider::Codex => self.codex.clone(),
         }
     }
 
@@ -402,7 +392,6 @@ impl ClientSet {
             && self.opencodego.is_none()
             && self.google.is_none()
             && self.cloudflare.is_none()
-            && self.codex.is_none()
     }
 
     /// A set with a single client serving the default (OpenRouter) provider.
@@ -415,7 +404,6 @@ impl ClientSet {
             opencodego: None,
             google: None,
             cloudflare: None,
-            codex: None,
             decisions: None,
         }
     }
@@ -437,7 +425,6 @@ impl ClientSet {
             Provider::OpenCodeGo => self.opencodego = Some(client),
             Provider::Google => self.google = Some(client),
             Provider::Cloudflare => self.cloudflare = Some(client),
-            Provider::Codex => self.codex = Some(client),
         }
         self
     }

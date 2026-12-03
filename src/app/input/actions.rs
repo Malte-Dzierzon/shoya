@@ -529,20 +529,6 @@ impl crate::app::App {
             Action::EnableRemote => self.enable_remote(),
             Action::DisableRemote => self.disable_remote(),
             Action::RemoteLogout => self.remote_logout(),
-            Action::ToggleCodexSignIn => {
-                if self.cfg.codex_auth.is_some() {
-                    self.cfg.codex_auth = None;
-                    let _ = crate::config::save(&self.cfg);
-                    if let Some(active) = self.active.as_mut() {
-                        active.clients = crate::build_clients(&self.cfg).ok();
-                    }
-                    self.refine_stale = true;
-                    self.sync_settings_remote();
-                    self.toast = Some(Toast::info("signed out of Codex".to_string()));
-                } else {
-                    crate::codex::auth::spawn_codex_login(self.tx.clone());
-                }
-            }
             Action::OpenAuthUrl => self.open_auth_url(),
             Action::CopyAuthCode => self.copy_auth_code(),
             Action::OpenLexiconEntry { jp } => {

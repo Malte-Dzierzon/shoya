@@ -68,7 +68,6 @@ pub enum SField {
     FeatReferenceScope,
     Theme,
     UpdateModeField,
-    ReleaseChannelField,
 }
 
 /// Which category rail entry a row sits under.
@@ -551,13 +550,6 @@ pub const ORDER: &[Def] = &[
         Group::Appearance,
         Kind::Select,
         "Whether a new release is fetched and staged automatically.",
-    ),
-    def(
-        SField::ReleaseChannelField,
-        "Update channel",
-        Group::Appearance,
-        Kind::Select,
-        "Stable, or pre-release builds.",
     ),
 ];
 

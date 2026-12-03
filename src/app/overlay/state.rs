@@ -626,18 +626,11 @@ impl ImageSourceState {
     }
 }
 
-/// Fallback Codex model ids until the live list arrives.
-pub(super) const CODEX_MODELS: [&str; 3] = ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"];
-
-pub(super) fn default_codex_models() -> Vec<String> {
-    CODEX_MODELS.iter().map(|s| s.to_string()).collect()
-}
-
+/// Fallback model id when cycling a provider row.
 pub(super) fn provider_model_fallback(
     current: crate::model::Provider,
     next: crate::model::Provider,
     current_model: &str,
-    codex_models: &[String],
 ) -> String {
     if matches!(
         (current, next),
@@ -651,11 +644,6 @@ pub(super) fn provider_model_fallback(
     ) && !current_model.trim().is_empty()
     {
         return current_model.to_string();
-    }
-    if next == crate::model::Provider::Codex
-        && let Some(first) = codex_models.first()
-    {
-        return first.clone();
     }
     next.default_model().to_string()
 }
@@ -746,8 +734,7 @@ pub(super) fn step(i: usize, len: usize, forward: bool) -> usize {
 /// The Account section's controls. They ride [`crate::ui::kit::ZoneKind::Action`]
 /// because the form has already claimed `Button` for its stepper arrows.
 pub(super) const ACCOUNT_GITHUB: u16 = 0;
-pub(super) const ACCOUNT_CODEX: u16 = 1;
-pub(super) const ACCOUNT_REMOTE: u16 = 2;
+pub(super) const ACCOUNT_REMOTE: u16 = 1;
 
 /// Settings: per-agent provider/model/effort, provider keys, pipeline limits, and
 /// the appearance + account controls.
@@ -790,7 +777,8 @@ pub struct SettingsState {
     pub theme: ThemeId,
     /// Startup update behavior (cycle field; also Ctrl-U).
     pub update_mode: UpdateMode,
-    /// Update channel (cycle field; also Ctrl-G).
+    /// Saved through untouched on save (no settings row; kept so existing
+    /// `config.json` files stay compatible).
     pub release_channel: ReleaseChannel,
     /// Request tier (cycle field; also Ctrl-Y).
     pub service_tier: Option<ServiceTier>,
@@ -843,12 +831,7 @@ pub struct SettingsState {
     pub field: u8,
     /// Caret byte-offset into the focused text field. Secret fields edit at the end.
     pub cursor: usize,
-    /// Codex model picker options.
-    pub codex_models: Vec<String>,
     pub account_login: Option<String>,
-    /// ChatGPT account id when signed in to Codex, so the Account section can
-    /// say so. `Some("")` still means signed in — an older token carries no id.
-    pub codex_account: Option<String>,
     pub remote_enabled: bool,
     pub remote_state: crate::remote::protocol::RemoteState,
     pub remote_watchers: u32,
@@ -914,9 +897,7 @@ impl SettingsState {
                 }
             }
             SField::UpdateModeField => self.update_mode.label().to_string(),
-            SField::ReleaseChannelField => self.release_channel.label().to_string(),
-            // A Codex model row is picked from the account's list rather than
-            // typed, so it has a current value like any other choice row.
+            // A model row has a current value like any other choice row.
             SField::OrchModel
             | SField::TransModel
             | SField::ReviewModel
@@ -1047,10 +1028,8 @@ impl SettingsState {
             tab: SettingsTab::Agents,
             field: 0,
             cursor: 0,
-            codex_models: default_codex_models(),
             theme: cfg.theme,
             account_login: cfg.account.as_ref().map(|a| a.github_login.clone()),
-            codex_account: cfg.codex_auth.as_ref().map(|a| a.account_id.clone()),
             // App syncs live remote values after opening Settings.
             remote_enabled: false,
             remote_state: crate::remote::protocol::RemoteState::Disconnected,
@@ -1154,46 +1133,9 @@ impl SettingsState {
         })
     }
 
-    pub(crate) fn agent_provider_of(&self, f: SField) -> Option<crate::model::Provider> {
-        Some(match f {
-            SField::OrchProvider | SField::OrchModel | SField::OrchEffort => {
-                self.models.orchestrator.provider
-            }
-            SField::TransProvider | SField::TransModel | SField::TransEffort => {
-                self.models.translator.provider
-            }
-            SField::ReviewProvider | SField::ReviewModel | SField::ReviewEffort => {
-                self.models.reviewer.provider
-            }
-            SField::RefineProvider | SField::RefineModel | SField::RefineEffort => {
-                self.models.refine.provider
-            }
-            SField::RepairProvider | SField::RepairModel | SField::RepairEffort => {
-                return self.repair_provider;
-            }
-            _ => return None,
-        })
-    }
-
-    /// A model field whose provider is Codex — picked from a list, not typed.
-    pub(super) fn is_codex_model(&self) -> bool {
-        self.is_codex_model_of(self.current())
-    }
-
-    pub(crate) fn is_codex_model_of(&self, f: SField) -> bool {
-        matches!(
-            f,
-            SField::OrchModel
-                | SField::TransModel
-                | SField::ReviewModel
-                | SField::RefineModel
-                | SField::RepairModel
-        ) && self.agent_provider_of(f) == Some(crate::model::Provider::Codex)
-    }
-
     /// Whether the focused field accepts typed text (vs. a Left/Right choice).
     pub(super) fn current_is_editable_text(&self) -> bool {
-        self.current().is_text() && !self.is_codex_model()
+        self.current().is_text()
     }
 
     /// Cycle the focused non-text field. `forward` is Right/Space; `false` is Left.
@@ -1207,30 +1149,6 @@ impl SettingsState {
     /// row, which is why [`Self::select_domain`] sits beside it and
     /// [`Self::set_select`] is written in terms of it.
     pub(crate) fn cycle_field(&mut self, cur: SField, forward: bool) {
-        if self.is_codex_model_of(cur) {
-            let models = self.codex_models.clone();
-            if cur == SField::RepairModel {
-                if !models.is_empty() {
-                    let next = match models.iter().position(|m| *m == self.repair_model) {
-                        Some(i) => step(i, models.len(), forward),
-                        None => 0,
-                    };
-                    self.repair_model = models[next].clone();
-                    self.repair_provider_models
-                        .insert(crate::model::Provider::Codex, self.repair_model.clone());
-                }
-            } else if let Some(a) = self.agent_for(cur)
-                && !models.is_empty()
-            {
-                let next = match models.iter().position(|m| *m == a.model) {
-                    Some(i) => step(i, models.len(), forward),
-                    None => 0,
-                };
-                a.set_model(models[next].clone());
-            }
-            return;
-        }
-        let codex_models = self.codex_models.clone();
         match cur {
             SField::OrchProvider
             | SField::TransProvider
@@ -1239,7 +1157,7 @@ impl SettingsState {
                 if let Some(a) = self.agent_for(cur) {
                     let current = a.provider;
                     let next = a.provider.cycled(forward);
-                    let fallback = provider_model_fallback(current, next, &a.model, &codex_models);
+                    let fallback = provider_model_fallback(current, next, &a.model);
                     a.switch_provider(next, Some(&fallback));
                 }
             }
@@ -1277,21 +1195,11 @@ impl SettingsState {
                             .filter(|m| !m.trim().is_empty())
                         {
                             self.repair_model = remembered.clone();
-                        } else if next_p == crate::model::Provider::Codex {
-                            self.repair_model = codex_models.first().cloned().unwrap_or_default();
-                            if !self.repair_model.is_empty() {
-                                self.repair_provider_models
-                                    .insert(next_p, self.repair_model.clone());
-                            }
                         } else if let Some(prev_p) = prev
                             && !self.repair_model.trim().is_empty()
                         {
-                            self.repair_model = provider_model_fallback(
-                                prev_p,
-                                next_p,
-                                &self.repair_model,
-                                &codex_models,
-                            );
+                            self.repair_model =
+                                provider_model_fallback(prev_p, next_p, &self.repair_model);
                         }
                     }
                 }
@@ -1364,7 +1272,6 @@ impl SettingsState {
                 self.theme = ALL_THEMES[step(i, n, forward)];
             }
             SField::UpdateModeField => self.update_mode = self.update_mode.toggled(),
-            SField::ReleaseChannelField => self.release_channel = self.release_channel.toggled(),
             _ => {}
         }
     }
@@ -1378,24 +1285,16 @@ impl SettingsState {
     #[cfg(test)]
     pub(crate) fn select_domain(&self, f: SField) -> Vec<String> {
         use crate::model::{
-            Effort, Provider, ReleaseChannel, ReviewGateMode, ServiceTier, TargetLanguage,
+            Effort, Provider, ReviewGateMode, ServiceTier, TargetLanguage,
             UpdateMode,
         };
 
         match f {
-            // A Codex model row is a pick from the account's model list, not a
-            // free choice from a fixed domain.
             SField::OrchModel
             | SField::TransModel
             | SField::ReviewModel
             | SField::RefineModel
-            | SField::RepairModel => {
-                if self.is_codex_model_of(f) {
-                    self.codex_models.clone()
-                } else {
-                    Vec::new()
-                }
-            }
+            | SField::RepairModel => Vec::new(),
             SField::OrchProvider
             | SField::TransProvider
             | SField::ReviewProvider
@@ -1516,13 +1415,6 @@ impl SettingsState {
                 .collect(),
             SField::UpdateModeField => {
                 let first = UpdateMode::default();
-                vec![
-                    first.label().to_string(),
-                    first.toggled().label().to_string(),
-                ]
-            }
-            SField::ReleaseChannelField => {
-                let first = ReleaseChannel::default();
                 vec![
                     first.label().to_string(),
                     first.toggled().label().to_string(),

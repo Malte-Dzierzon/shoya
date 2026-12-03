@@ -69,34 +69,122 @@ fn modified(dir: &Path) -> Option<SystemTime> {
     std::fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
 
+/// Explicit chapter/volume selection for `--headless`.
+///
+/// `--volume <n>` narrows the run to one volume; `--chapter <n>`,
+/// `--chapters <csv>` or `--chapters-csv <csv>` pick chapters. An explicit
+/// chapter list bypasses the queue-status filter (Pending/NeedsReview/Done
+/// all run); a bare `--volume` keeps it. Used by the Web lane, which calls
+/// `shoya --headless --project <id> --chapter <ch>` per chapter.
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessSelection {
+    pub volume: Option<u32>,
+    pub chapters: Vec<u32>,
+}
+
+impl HeadlessSelection {
+    /// True when `--volume` and/or `--chapter(s)` narrowed the run.
+    pub fn is_selective(&self) -> bool {
+        self.volume.is_some() || !self.chapters.is_empty()
+    }
+
+    /// Parse `--volume`, `--chapter`, `--chapters`, `--chapters-csv` from the
+    /// raw CLI args (both `--flag value` and `--flag=value` forms).
+    pub fn from_args(args: &[String]) -> Self {
+        let value_of = |name: &str| -> Option<String> {
+            let flag = format!("--{name}");
+            let prefixed = format!("--{name}=");
+            let mut iter = args.iter().peekable();
+            while let Some(a) = iter.next() {
+                if *a == flag {
+                    if let Some(v) = iter.peek() {
+                        let v = v.to_string();
+                        if !v.starts_with("--") {
+                            return Some(v);
+                        }
+                    }
+                    return None;
+                }
+                if let Some(v) = a.strip_prefix(&prefixed) {
+                    return Some(v.to_string());
+                }
+            }
+            None
+        };
+        let volume = value_of("volume").and_then(|v| v.parse::<u32>().ok());
+        let mut chapters = Vec::new();
+        if let Some(v) = value_of("chapter") {
+            chapters.extend(parse_chapter_list(&v));
+        }
+        // `--chapters` and `--chapters-csv` are aliases (`3,4,5`).
+        for name in ["chapters", "chapters-csv"] {
+            if let Some(v) = value_of(name) {
+                chapters.extend(parse_chapter_list(&v));
+            }
+        }
+        chapters.sort_unstable();
+        chapters.dedup();
+        Self { volume, chapters }
+    }
+}
+
+/// Parse a chapter list like `3,4,5` (whitespace tolerated); non-numeric or
+/// zero entries are dropped.
+pub fn parse_chapter_list(raw: &str) -> Vec<u32> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .collect()
+}
+
 /// The same disk-aware queue rule as the TUI project plan: prose chapters
 /// that are not terminal, failed, or incomplete on disk.
 fn headless_plan(
     project: &crate::model::Project,
     cfg: &crate::model::AppConfig,
+    sel: &HeadlessSelection,
 ) -> Vec<VolumePlan> {
     project
         .volumes
         .iter()
+        // `--volume <n>` narrows the run to that single volume.
+        .filter(|v| sel.volume.is_none_or(|want| v.number == want))
         .filter_map(|v| {
             let ws = Workspace::new(project.dir.clone(), v.number);
-            let chapters: Vec<u32> = v
-                .chapters
-                .iter()
-                .filter(|c| {
-                    if !matches!(c.kind, ChapterKind::Prose) {
-                        return false;
-                    }
-                    !c.status.is_terminal()
-                        || c.status == ChapterStatus::Failed
-                        || !crate::app::flows::progress::chapter_complete_on_disk(
-                            &ws,
-                            c.number,
-                            cfg,
-                        )
-                })
-                .map(|c| c.number)
-                .collect();
+            // An explicit `--chapter` list runs those prose chapters as-is,
+            // regardless of Pending/NeedsReview/Done status.
+            let chapters: Vec<u32> = if sel.chapters.is_empty() {
+                v.chapters
+                    .iter()
+                    .filter(|c| {
+                        if !matches!(c.kind, ChapterKind::Prose) {
+                            return false;
+                        }
+                        !c.status.is_terminal()
+                            || c.status == ChapterStatus::Failed
+                            || !crate::app::flows::progress::chapter_complete_on_disk(
+                                &ws,
+                                c.number,
+                                cfg,
+                            )
+                    })
+                    .map(|c| c.number)
+                    .collect()
+            } else {
+                let mut picked: Vec<u32> = v
+                    .chapters
+                    .iter()
+                    .filter(|c| {
+                        matches!(c.kind, ChapterKind::Prose)
+                            && sel.chapters.contains(&c.number)
+                    })
+                    .map(|c| c.number)
+                    .collect();
+                picked.sort_unstable();
+                picked
+            };
             (!chapters.is_empty()).then(|| VolumePlan {
                 vol: v.number,
                 label: v.label.clone(),
@@ -168,8 +256,8 @@ async fn log_events(
     }
 }
 
-pub async fn run_headless(project_filter: Option<String>) -> i32 {
-    match run_inner(project_filter).await {
+pub async fn run_headless(project_filter: Option<String>, sel: HeadlessSelection) -> i32 {
+    match run_inner(project_filter, sel).await {
         Ok(()) => 0,
         Err(e) => {
             log_line(&format!("fatal: {e:#}"));
@@ -178,7 +266,7 @@ pub async fn run_headless(project_filter: Option<String>) -> i32 {
     }
 }
 
-async fn run_inner(project_filter: Option<String>) -> anyhow::Result<()> {
+async fn run_inner(project_filter: Option<String>, sel: HeadlessSelection) -> anyhow::Result<()> {
     let cfg = crate::config::load();
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let projects = crate::workspace::scan::scan_projects(&root);
@@ -189,9 +277,34 @@ async fn run_inner(project_filter: Option<String>) -> anyhow::Result<()> {
         project.dir.display()
     ));
 
-    let plan = headless_plan(&project, &cfg);
+    let plan = headless_plan(&project, &cfg, &sel);
+    if sel.is_selective() {
+        // Report requested-but-missing chapters so callers (e.g. the Web
+        // lane) fail loudly instead of silently translating nothing.
+        let have: Vec<u32> = plan
+            .iter()
+            .flat_map(|v| v.chapters.iter().copied())
+            .collect();
+        let missing: Vec<u32> = sel
+            .chapters
+            .iter()
+            .copied()
+            .filter(|c| !have.contains(c))
+            .collect();
+        if !missing.is_empty() {
+            let list = missing
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            anyhow::bail!("no such prose chapter(s) in scope: {list}");
+        }
+    }
     let total: usize = plan.iter().map(|v| v.chapters.len()).sum();
     if total == 0 {
+        if sel.is_selective() {
+            anyhow::bail!("selection matched no chapters");
+        }
         log_line("queue empty — nothing to translate");
         return Ok(());
     }
@@ -372,4 +485,147 @@ async fn run_until_done_or_signalled(
     let _ = ctl;
     run_project_pipeline(ctx, plan.to_vec()).await?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Chapter, ChapterKind, ChapterStatus, Project, Volume};
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn chapter_list_parses_csv_and_drops_junk() {
+        assert_eq!(parse_chapter_list("3,4,5"), vec![3, 4, 5]);
+        assert_eq!(parse_chapter_list(" 2 , 4 "), vec![2, 4]);
+        assert_eq!(parse_chapter_list("a,0,,7"), vec![7]);
+        assert!(parse_chapter_list("").is_empty());
+    }
+
+    #[test]
+    fn selection_parses_space_and_equals_forms() {
+        let sel = HeadlessSelection::from_args(&args("honya --headless --volume 2 --chapter 5"));
+        assert_eq!(sel.volume, Some(2));
+        assert_eq!(sel.chapters, vec![5]);
+
+        let sel =
+            HeadlessSelection::from_args(&args("honya --volume=2 --chapters=3,4,5"));
+        assert_eq!(sel.volume, Some(2));
+        assert_eq!(sel.chapters, vec![3, 4, 5]);
+
+        let sel =
+            HeadlessSelection::from_args(&args("honya --chapters-csv 6,6,7"));
+        assert_eq!(sel.volume, None);
+        assert_eq!(sel.chapters, vec![6, 7]);
+
+        let sel = HeadlessSelection::from_args(&args("honya --headless"));
+        assert!(!sel.is_selective());
+    }
+
+    fn chapter(number: u32, kind: ChapterKind, status: ChapterStatus) -> Chapter {
+        Chapter {
+            number,
+            title: format!("ch {number}"),
+            kind,
+            status,
+            source_segments: 0,
+            total_chunks: 0,
+            committed_chunks: 0,
+            skipped_chunks: 0,
+            last_run: None,
+            usage: Default::default(),
+            spine_hrefs: Vec::new(),
+        }
+    }
+
+    fn project() -> Project {
+        // Points at a directory that is never created, so every chapter
+        // reads as complete-on-disk (missing raw counts as complete) and
+        // the default plan follows the pure status rule.
+        let base = std::env::temp_dir().join(format!("honya-no-such-proj-{}", std::process::id()));
+        Project {
+            id: "p".to_string(),
+            dir: base.clone(),
+            title: "P".to_string(),
+            translated_title: String::new(),
+            target_language: Default::default(),
+            source_language: Default::default(),
+            created: None,
+            touched: None,
+            volumes: vec![
+                Volume {
+                    number: 1,
+                    dir: base.join("Vol_01"),
+                    label: None,
+                    chapters: vec![
+                        chapter(1, ChapterKind::Prose, ChapterStatus::Done),
+                        chapter(2, ChapterKind::Prose, ChapterStatus::Pending),
+                        chapter(3, ChapterKind::ImageOnly, ChapterStatus::Pending),
+                    ],
+                },
+                Volume {
+                    number: 2,
+                    dir: base.join("Vol_02"),
+                    label: None,
+                    chapters: vec![
+                        chapter(1, ChapterKind::Prose, ChapterStatus::NeedsReview),
+                        chapter(2, ChapterKind::Prose, ChapterStatus::Pending),
+                    ],
+                },
+            ],
+            models: None,
+        }
+    }
+
+    #[test]
+    fn default_plan_keeps_the_queue_rule() {
+        let plan = headless_plan(&project(), &crate::model::AppConfig::default(), &HeadlessSelection::default());
+        // Pending chapters only: Done/NeedsReview are terminal and complete
+        // on an empty disk; the image-only chapter never queues.
+        let flat: Vec<(u32, u32)> = plan
+            .iter()
+            .flat_map(|v| v.chapters.iter().map(|&c| (v.vol, c)))
+            .collect();
+        assert_eq!(flat, vec![(1, 2), (2, 2)]);
+    }
+
+    #[test]
+    fn explicit_chapters_run_regardless_of_status() {
+        let sel = HeadlessSelection {
+            volume: None,
+            chapters: vec![1],
+        };
+        let plan = headless_plan(&project(), &crate::model::AppConfig::default(), &sel);
+        let flat: Vec<(u32, u32)> = plan
+            .iter()
+            .flat_map(|v| v.chapters.iter().map(|&c| (v.vol, c)))
+            .collect();
+        // Ch 1 of both volumes, although Done (vol 1) / NeedsReview (vol 2).
+        assert_eq!(flat, vec![(1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn volume_narrows_both_default_and_explicit_plans() {
+        let cfg = crate::model::AppConfig::default();
+        let sel = HeadlessSelection {
+            volume: Some(2),
+            chapters: Vec::new(),
+        };
+        let plan = headless_plan(&project(), &cfg, &sel);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].vol, 2);
+
+        let sel = HeadlessSelection {
+            volume: Some(2),
+            chapters: vec![1],
+        };
+        let plan = headless_plan(&project(), &cfg, &sel);
+        let flat: Vec<(u32, u32)> = plan
+            .iter()
+            .flat_map(|v| v.chapters.iter().map(|&c| (v.vol, c)))
+            .collect();
+        assert_eq!(flat, vec![(2, 1)]);
+    }
 }

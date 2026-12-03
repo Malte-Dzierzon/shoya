@@ -155,9 +155,6 @@ pub struct AppConfig {
     /// Remote enablement is per-session, not persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<RemoteAccount>,
-    /// Codex OAuth tokens; config.json is written 0600.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codex_auth: Option<crate::codex::CodexAuth>,
 }
 
 /// Linked GitHub identity and relay credentials.
@@ -279,7 +276,6 @@ impl Default for AppConfig {
             coherence_check: false,
             bilingual_epub: false,
             account: None,
-            codex_auth: None,
         }
     }
 }

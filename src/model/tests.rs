@@ -320,7 +320,7 @@ fn object_defaults_provider_and_effort_when_omitted() {
 #[test]
 fn reasoning_param_maps_effort_or_is_none() {
     assert!(AgentModel::openrouter("x").reasoning_param().is_none());
-    let p = AgentModel::new(Provider::Codex, "x", Some(Effort::Xhigh))
+    let p = AgentModel::new(Provider::OpenRouter, "x", Some(Effort::Xhigh))
         .reasoning_param()
         .unwrap();
     assert_eq!(p, serde_json::json!({"effort": "xhigh"}));

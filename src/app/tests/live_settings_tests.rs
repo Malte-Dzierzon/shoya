@@ -21,7 +21,7 @@ fn form(app: &App) -> Box<SettingsState> {
 }
 
 /// Pins global-config writes into a throwaway dir for the whole test.
-/// `save_action`/`CodexSignedIn` persist via `config::save`, which resolves
+/// `save_action` persists via `config::save`, which resolves
 /// the real user config unless `XDG_CONFIG_HOME` is redirected — without
 /// this pin a green suite nukes `~/.config/honya/config.json`.
 /// Shares the e2e env lock: env vars are process-global, so concurrent
@@ -89,38 +89,6 @@ fn saving_an_unchanged_form_leaves_the_agent_alone() {
     let st = form(&app);
     app.apply(st.save_action());
     assert!(!app.refine_stale);
-}
-
-/// The Account rows are a snapshot taken when the form opened, so a sign-in
-/// that lands afterwards — Codex's is a browser round-trip — has to be
-/// pushed into it, or the row still reads "not signed in".
-// The handler spawns a background model fetch, so this needs a runtime.
-#[tokio::test]
-async fn signing_in_to_codex_updates_an_open_settings_form() {
-    let _home = PinnedHome::pin();
-    let mut app = app();
-    app.apply(Action::show_overlay(Overlay::settings_with_field(
-        &app.cfg, 0,
-    )));
-
-    app.on_app_event(AppEvent::CodexSignedIn {
-        auth: Box::new(crate::codex::CodexAuth {
-            access_token: "a".into(),
-            refresh_token: "r".into(),
-            account_id: "acct-1234".into(),
-            expires_at: 0,
-        }),
-    });
-
-    match &app.overlay {
-        Overlay::Settings(st) => assert_eq!(
-            st.codex_account.as_deref(),
-            Some("acct-1234"),
-            "the open form must show the sign-in that just landed"
-        ),
-        _ => panic!("settings overlay"),
-    }
-    assert!(app.refine_stale, "new credentials outdate a running agent");
 }
 
 /// A new key changes which client the agent should be holding, even though

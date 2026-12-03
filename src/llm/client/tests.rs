@@ -368,10 +368,6 @@ fn client_set_routes_by_provider() {
     let set = ClientSet::default().with_provider(Provider::Tokenrouter, mock);
     assert!(set.for_provider(Provider::Tokenrouter).is_some());
     assert!(set.for_provider(Provider::OpenRouter).is_none());
-    assert!(
-        set.for_provider(Provider::Codex).is_none(),
-        "Codex unwired in phase 1"
-    );
     assert!(!set.is_empty());
     // for_agent dispatches on the agent's configured provider.
     let agent = AgentModel::new(Provider::Tokenrouter, "m", None);
