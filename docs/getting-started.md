@@ -24,7 +24,7 @@ shelf (all projects live beneath it). No installer, no database.
 
 Special cases:
 
-- Native desktop window instead of the terminal UI: `shoya --gui` (or `-g`).
+- Headless server mode: `shoya --headless [--project <name>] [--volume <n>] [--chapter <n>]` translates the shelf queue with no TTY.
 - Web remote control for the session: `shoya --remote`.
 - No key yet: just launch — the in-app Welcome guides provider setup, or open
   the bundled sample project to explore offline.

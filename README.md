@@ -2,7 +2,7 @@
 
 # shoya
 
-**Rust TUI/GUI · EN→DE novel translation · deterministic guards · lossless EPUB export**
+**Rust TUI · EN→DE novel translation · deterministic guards · lossless EPUB export**
 
 ![](https://img.shields.io/github/last-commit/Malte-Dzierzon/shoya?style=flat-square&color=16242d&labelColor=070e15)
 ![](https://img.shields.io/badge/license-Apache--2.0-3A5078?style=flat-square&logo=apache&logoColor=ffffff&labelColor=070e15)
@@ -16,11 +16,12 @@
 
 | Layer | Software |
 |---|---|
-| Language | Rust 2024, pure (no Python, no SQLite) |
-| Interface | Ratatui TUI + native egui GUI (`--gui`) |
+| Language | Rust 2024 core (Streamlit dashboard + ops helpers in Python) |
+| Interface | Ratatui TUI (+ Streamlit dashboard in `web_ui/`) |
 | LLM | OpenAI-compatible: OpenRouter, Tokenrouter, OpenCode Go, Google, Cloudflare |
 | Import | EPUB (+ Markdown chapters) |
 | Export | Markdown, EPUB3, DOCX (optional bilingual) |
+| Ops | `ops/` model rotation + shelf watchdog (Python stdlib) + systemd units |
 | Upstream | [altqx/honya](https://github.com/altqx/honya) |
 
 ---
@@ -37,7 +38,7 @@ cargo build --release --locked
 Special cases:
 
 - First run without a key: the in-app Welcome guides setup, or open the bundled sample project to explore offline.
-- `shoya --gui` launches the desktop UI; `shoya doctor` runs diagnostics; `shoya update` self-updates.
+- `shoya --headless [--project <name>] [--volume <n>] [--chapter <n>]` runs the shelf queue with no TTY; `shoya --import <file>` imports offline; `shoya export --project <dir|name> [--volume <n>] [--bilingual]` exports offline; `shoya doctor` runs diagnostics; `shoya update` self-updates.
 - Full manual: [docs/](docs/README.md).
 
 ---
@@ -48,17 +49,17 @@ Special cases:
 <summary><b>Translation pipeline</b></summary>
 
 - `src/agents/pipeline.rs` — ChapterPreSync terminology sync, ~2500-token chunks, parallel JoinSet workers, streaming Ordered Commit.
-- `src/workspace/volume_bible.rs` — map/reduce prescan into `digests.json` + 40-line `VOLUME_BIBLE.md`; static KV-cache prefix with `STYLE.md`.
-- `src/agents/prompts.rs` — EN→DE literary prompts with glossary locks and a bare-given-name alias rule.
+- `src/workspace/domain/volume_bible.rs` — map/reduce prescan into `digests.json` + 40-line `VOLUME_BIBLE.md`; static KV-cache prefix with `STYLE.md`.
+- `src/agents/lexicon/prompts.rs` — EN→DE literary prompts with glossary locks and a bare-given-name alias rule.
 
 </details>
 
 <details>
 <summary><b>Quality guards</b></summary>
 
-- `src/agents/audit.rs` — deterministic in-process guard (< 1 ms): paragraph parity, glossary stems, Sie/Du register.
+- `src/agents/guard/audit.rs` — deterministic in-process guard (< 1 ms): paragraph parity, glossary stems, Sie/Du register.
 - `src/model.rs` — asymmetric `repair` slot: 1-turn paragraph span-repair, full-draft fallback, loop watchdog with whole-chapter retranslate.
-- `src/agents/tools.rs` — Orchestrator tools that persist characters, terms, and register notes atomically.
+- `src/agents/lexicon/tools.rs` — Orchestrator tools that persist characters, terms, and register notes atomically.
 
 </details>
 

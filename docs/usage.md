@@ -1,8 +1,9 @@
 # Usage
 
 Daily workflows: shelf management, EPUB import, translation runs, export, and
-what each TUI screen does. CLI reference is included — the CLI is tiny on
-purpose, everything interactive lives in the TUI/GUI.
+what each TUI screen does. CLI reference is included — the CLI covers
+headless/import/export/remote on purpose, everything interactive lives in the
+TUI.
 
 ## Contents
 
@@ -13,7 +14,9 @@ purpose, everything interactive lives in the TUI/GUI.
 5. [Export a volume](#export-a-volume)
 6. [TUI screens](#tui-screens)
 7. [CLI commands](#cli-commands)
-8. [Remote control](#remote-control)
+8. [Headless runs](#headless-runs)
+9. [Remote control](#remote-control)
+10. [Dashboard and ops](#dashboard-and-ops)
 
 ## Shelf and projects
 
@@ -29,6 +32,8 @@ Drop an `.epub` (or supported Markdown) file into the shelf and rescan.
 `shoya` parses it spine-ordered, relocates illustrations, cleanses HTML to
 Markdown, and scaffolds the workspace (`PROJECT.md` + chapter files under
 `raw/`). Progress and failures surface as app events, not silent logs.
+Non-interactive form: `shoya --import <file> [--project <name>]` (default
+title is the file stem).
 
 ## Translate a project
 
@@ -58,6 +63,8 @@ Export from the project as merged Markdown, EPUB3, and/or DOCX. The
 `Bilingual EPUB` toggle (Settings → Pipeline) mirrors every translated
 paragraph with its source paragraph in EPUB exports. The style bible and
 volume bible travel with the project so exports stay consistent across runs.
+Non-interactive form: `shoya export --project <dir|name> [--volume <n>]
+[--bilingual]` renders Markdown + EPUB + DOCX under `<project>/exports/`.
 
 ## TUI screens
 
@@ -78,7 +85,9 @@ toggles).
 
 ```bash
 shoya                 # TUI in the current directory (the shelf)
-shoya --gui, -g       # native desktop UI
+shoya --headless [--project <name>] [--volume <n>] [--chapter <n> | --chapters 3,4,5]
+shoya --import <file> [--project <name>]
+shoya export --project <dir|name> [--volume <n>] [--bilingual]
 shoya --remote        # enable web remote control for this session
 shoya update          # self-update (aliases: self-update, upgrade)
 shoya --version, -V   # print the version
@@ -86,8 +95,31 @@ shoya --help, -h      # show help
 shoya doctor          # environment and config diagnostics
 ```
 
+## Headless runs
+
+`--headless` translates the shelf queue with no TTY and exits: `--project`
+picks one shelf entry (otherwise the most recently modified project runs),
+`--volume <n>` narrows to one volume, `--chapter <n>` / `--chapters a,b` /
+`--chapters-csv a,b` narrow to chapters. Explicit `--chapter` runs requeue
+committed output first, so they retranslate from scratch; anything else
+resumes (clean chunks are skipped). One run per project: a live TUI/headless
+run holds `.honya.lock`, a second run refuses.
+
 ## Remote control
 
 `--remote` enables web remote control for the session: a relay pairs the
 running app with a browser via GitHub account linking (`src/remote/`). Keys
 never leave the machine except through the authenticated relay channel.
+
+## Dashboard and ops
+
+`web_ui/` is a Streamlit dashboard (indigo theme, sidebar nav) over the same
+shelf: Overview, Project, Monitor, Lexicon, QA & Reader, Settings. The live
+worker count and pool health show in the sidebar; zero idle overhead.
+
+`ops/` holds the Python-stdlib shelf tooling: `model_rotator.py` (free-model
+pool: `status`, `check-and-rotate`, `rotate-next`, `reset-cooldowns`) and
+`health_watchdog.py` (locks, log, disk, optional rotator hook, per-project +
+global status JSON), plus `systemd/` units (`honya-worker.service` for
+`--headless`, `honya-watchdog.service`/`.timer` every ~2.5h). Details in
+`ops/README.md`.

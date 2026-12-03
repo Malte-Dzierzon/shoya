@@ -1,7 +1,7 @@
 # Development
 
-Build, test, and contribution rules for `shoya`. Pure Rust — no Python, no
-SQLite, no heavy new dependencies.
+Build, test, and contribution rules for `shoya`. Rust core (TUI + pipeline);
+the Streamlit dashboard (`web_ui/`) and shelf tooling (`ops/`) are Python.
 
 ## Contents
 
@@ -33,7 +33,7 @@ a `CRATES_IO_TOKEN` repo secret. The publish step is idempotent.
 ## Repo layout
 
 - `src/main.rs` — CLI (`update`, `--version`, `--help`, `doctor`,
-  `--gui`, `--remote`) then TUI/GUI startup.
+  `--headless`, `--import`, `export`, `--remote`) then TUI startup.
 - `src/agents/` — pipeline, translator, reviewer, repair, audit (deterministic
   guard), prompts, tools, chunking, AIMD limiter.
 - `src/llm/` — OpenAI-compatible clients per provider, mock, structured
@@ -44,9 +44,13 @@ a `CRATES_IO_TOKEN` repo secret. The publish step is idempotent.
   cleanse, chapter split, document import.
 - `src/export/` — Markdown, EPUB3, DOCX writers.
 - `src/app/` — TUI screens, settings, shelf/project state.
-- `src/gui/` — native desktop UI. `src/remote/` — web remote control.
-  `src/model.rs` — config, ModelSet, events. `src/config.rs` — load/save,
+- `src/remote/` — web remote control. `src/headless.rs` — headless queue
+  runner, `--import`, `export`. `src/model.rs` (+ `src/model/`) — config,
+  ModelSet, events. `src/config.rs` — load/save,
   key resolution. `src/ops/` (`doctor`, `update`), `src/theme/`, `src/ui/`.
+- `web_ui/` — Streamlit dashboard (Overview, Project, Monitor, Lexicon,
+  QA & Reader, Settings). `ops/` — model rotation, shelf watchdog, systemd
+  units (see `ops/README.md`).
 
 ## Agent guardrails
 

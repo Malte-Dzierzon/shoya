@@ -1,6 +1,6 @@
 # shoya documentation
 
-Compact manual for `shoya`, the Rust TUI/GUI app for consistent book and
+Compact manual for `shoya`, the Rust TUI app for consistent book and
 web-novel translation. Start here, then follow one page per topic.
 
 ## Contents
