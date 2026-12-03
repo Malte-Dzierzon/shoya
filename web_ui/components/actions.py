@@ -1,8 +1,9 @@
 """Headless-run / export / requeue actions.
 
-Everything shells out to the `honya` CLI (override via `HONYA_BIN`) or edits
-the filesystem — no threads, no daemons. When the binary is missing, callers
-show the exact command for copy-paste instead of failing silently.
+Everything shells out to the `shoya` CLI (`honya` fallback; override via
+`SHOYA_BIN`/`HONYA_BIN`) or edits the filesystem — no threads, no daemons.
+When no binary is found, callers show the exact command for copy-paste
+instead of failing silently.
 """
 
 from __future__ import annotations
@@ -15,19 +16,37 @@ from pathlib import Path
 
 from .fs import pid_alive, read_lock_pid
 
-HONYA_BIN = os.environ.get("HONYA_BIN") or shutil.which("honya") or "honya"
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def find_cli_binary() -> str | None:
+    """`shoya` first, `honya` fallback: env, PATH, then repo targets (mirrors runner)."""
+    candidates = [os.environ.get("SHOYA_BIN"), os.environ.get("HONYA_BIN"),
+                  shutil.which("shoya"), shutil.which("honya")]
+    root = _repo_root()
+    for name in ("shoya", "honya"):
+        candidates.append(str(root / "target" / "release" / name))
+        candidates.append(str(root / "target" / "debug" / name))
+    for cand in candidates:
+        if not cand:
+            continue
+        if shutil.which(cand) is not None:
+            return cand
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+HONYA_BIN = find_cli_binary() or "shoya"
 
 # Flag shapes are centralized here so a CLI rename touches one place.
 START_CMD = [HONYA_BIN, "--headless", "--project"]
 EXPORT_CMD = [HONYA_BIN, "export", "--project"]
-RESUME_HINT = "honya --headless --project"
+RESUME_HINT = f"{HONYA_BIN} --headless --project"
 
 #: Source extensions the Rust importer accepts (`--import <file>`).
 IMPORT_EXTS = (".epub", ".pdf", ".docx", ".html", ".txt", ".md")
-
-
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[2]
 
 
 def find_import_binary() -> str | None:
@@ -84,13 +103,15 @@ def run_import(source: Path, project: str | None) -> tuple[bool, str]:
 
 
 def binary_available() -> bool:
-    return shutil.which(HONYA_BIN) is not None
+    if shutil.which(HONYA_BIN) is not None:
+        return True
+    return os.path.isfile(HONYA_BIN) and os.access(HONYA_BIN, os.X_OK)
 
 
 def start_headless(proj_dir: Path) -> tuple[bool, str]:
-    """Launch `honya --headless --project <dir>` detached; report or no-op."""
+    """Launch `<bin> --headless --project <dir>` detached; report or no-op."""
     if not binary_available():
-        return False, f"honya binary not found — run manually: {RESUME_HINT} {proj_dir}"
+        return False, f"CLI binary not found — run manually: {RESUME_HINT} {proj_dir}"
     try:
         proc = subprocess.Popen(
             START_CMD + [str(proj_dir)],
@@ -127,7 +148,7 @@ def stop_run(proj_dir: Path) -> tuple[bool, str]:
 def export_epub(proj_dir: Path, volume: int | None, bilingual: bool) -> tuple[bool, str]:
     """Export one volume (or the whole project) to EPUB via the CLI."""
     if not binary_available():
-        return False, f"honya binary not found — run manually: {' '.join(export_args(proj_dir, volume, bilingual))}"
+        return False, f"CLI binary not found — run manually: {' '.join(export_args(proj_dir, volume, bilingual))}"
     try:
         out = subprocess.run(
             export_args(proj_dir, volume, bilingual),

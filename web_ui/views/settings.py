@@ -7,6 +7,7 @@ Every save is read -> merge -> atomic write, so unknown/existing fields in
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import time
@@ -80,7 +81,19 @@ def _run_rotator(args: list[str]) -> tuple[bool, str]:
 
 
 def render(_shelf: Path) -> None:
-    st.header(":material/tune: Settings")
+    head_l, head_r = st.columns([4, 1])
+    with head_l:
+        st.header(":material/tune: Settings")
+    with head_r:
+        st.write("")
+        if st.button("Save Settings", icon=":material/save:",
+                     key="settings-save-top", use_container_width=True,
+                     help="Saves Agents & Models without scrolling down."):
+            cfg = load_config()
+            models = cfg.get("models")
+            if not isinstance(models, dict):
+                models = {}
+            _save_agents(cfg, models, _agents_picks_from_state(models))
     cfg = load_config()
     tabs = st.tabs([":material/smart_toy: Agents & Models", ":material/key: Providers & Keys",
                     ":material/settings_suggest: Pipeline & Retries",
@@ -98,6 +111,47 @@ def render(_shelf: Path) -> None:
 
 
 # ------------------------------------------------------- 1: agents/models ---
+
+
+def _agents_picks_from_state(models: dict) -> dict:
+    """Agent picks from widget state (falling back to stored config)."""
+    picks: dict = {}
+    for role in ROLES:
+        entry = models.get(role)
+        if not isinstance(entry, dict):
+            entry = {}
+        picks[role] = (
+            str(st.session_state.get(f"ag-prov-{role}", entry.get("provider") or "opencode-go")).strip(),
+            str(st.session_state.get(f"ag-model-{role}", entry.get("model") or "")).strip(),
+            str(st.session_state.get(f"ag-eff-{role}", entry.get("effort") or "off")),
+        )
+    return picks
+
+
+def _save_agents(cfg: dict, models: dict, picks: dict) -> None:
+    new_models = dict(models)
+    for role, (prov, model, eff) in picks.items():
+        if role == "repair" and not model:
+            new_models.pop(role, None)
+            continue
+        if not model and role not in new_models:
+            continue
+        entry = dict(new_models.get(role) or {})
+        entry["provider"] = prov
+        if model:
+            entry["model"] = model
+        if eff == "off":
+            entry.pop("effort", None)
+        else:
+            entry["effort"] = eff
+        new_models[role] = entry
+    try:
+        save_config({"models": new_models})
+    except OSError as exc:
+        st.error(f"save failed: {exc}")
+    else:
+        st.success("agents saved")
+        st.rerun()
 
 
 def _agents_tab(cfg: dict) -> None:
@@ -132,29 +186,7 @@ def _agents_tab(cfg: dict) -> None:
                     st.caption("Empty model id saves `repair` as None (falls back to reviewer).")
                 picks[role] = (prov.strip(), model.strip(), eff)
         if st.form_submit_button("Save agents", icon=":material/save:"):
-            new_models = dict(models)
-            for role, (prov, model, eff) in picks.items():
-                if role == "repair" and not model:
-                    new_models.pop(role, None)
-                    continue
-                if not model and role not in new_models:
-                    continue
-                entry = dict(new_models.get(role) or {})
-                entry["provider"] = prov
-                if model:
-                    entry["model"] = model
-                if eff == "off":
-                    entry.pop("effort", None)
-                else:
-                    entry["effort"] = eff
-                new_models[role] = entry
-            try:
-                save_config({"models": new_models})
-            except OSError as exc:
-                st.error(f"save failed: {exc}")
-            else:
-                st.success("agents saved")
-                st.rerun()
+            _save_agents(cfg, models, picks)
 
 
 # ------------------------------------------------------ 2: providers/keys ---
@@ -318,22 +350,25 @@ def _rotation_tab() -> None:
             state = "Healthy" if healthy else \
                 f"Cooldown until {datetime.fromtimestamp(cd).strftime('%Y-%m-%d %H:%M:%S')}"
             icon = ":material/check_circle:" if healthy else ":material/schedule:"
-            c1, c2, c3, c4, c5 = st.columns([4, 2, 1, 1, 1])
+            c1, cbtn = st.columns([5, 5])
             c1.markdown(f"{icon} `{e.get('provider', '?')}:{e.get('model', '?')}` — {state}")
             if e.get("last_error"):
                 c1.caption(str(e["last_error"])[:120])
-            if c2.button("Up", icon=":material/arrow_upward:", key=f"pool-up-{i}",
-                         disabled=i == 0):
+            bc = cbtn.columns(4)
+            if bc[0].button("Up", icon=":material/arrow_upward:", key=f"pool-up-{i}",
+                            disabled=i == 0, use_container_width=True):
                 entries[i - 1], entries[i] = entries[i], entries[i - 1]
                 _persist_pool(entries, default_cd, raw)
-            if c3.button("Down", icon=":material/arrow_downward:", key=f"pool-dn-{i}",
-                         disabled=i == len(entries) - 1):
+            if bc[1].button("Down", icon=":material/arrow_downward:", key=f"pool-dn-{i}",
+                            disabled=i == len(entries) - 1, use_container_width=True):
                 entries[i + 1], entries[i] = entries[i], entries[i + 1]
                 _persist_pool(entries, default_cd, raw)
-            if c4.button("Remove", icon=":material/delete:", key=f"pool-rm-{i}"):
+            if bc[2].button("Remove", icon=":material/delete:", key=f"pool-rm-{i}",
+                            use_container_width=True):
                 entries.pop(i)
                 _persist_pool(entries, default_cd, raw)
-            if c5.button("Reset", icon=":material/restart_alt:", key=f"pool-rs-{i}"):
+            if bc[3].button("Reset", icon=":material/restart_alt:", key=f"pool-rs-{i}",
+                            use_container_width=True):
                 entries[i]["cooldown_until"] = 0
                 entries[i]["last_error"] = ""
                 _persist_pool(entries, default_cd, raw)
@@ -361,16 +396,19 @@ def _rotation_tab() -> None:
                                                      icon=":material/save:",
                                                      key="pool-cd-save"):
             _persist_pool(entries, int(new_cd), raw)
-        a1, a2, a3 = st.columns(3)
-        if a1.button("Probe active model", icon=":material/network_check:", key="pool-probe"):
+        a1, a2, a3, _sp = st.columns([2, 2, 2, 5])
+        if a1.button("Probe active model", icon=":material/network_check:", key="pool-probe",
+                     use_container_width=True):
             ok, msg = _run_rotator(["--probe", "status"])
             (st.success if ok else st.warning)(msg)
             st.rerun()
-        if a2.button("Rotate next now", icon=":material/skip_next:", key="pool-rotate"):
+        if a2.button("Rotate next now", icon=":material/skip_next:", key="pool-rotate",
+                     use_container_width=True):
             ok, msg = _run_rotator(["rotate-next"])
             (st.success if ok else st.warning)(msg)
             st.rerun()
-        if a3.button("Reset cooldowns", icon=":material/restart_alt:", key="pool-reset"):
+        if a3.button("Reset cooldowns", icon=":material/restart_alt:", key="pool-reset",
+                     use_container_width=True):
             ok, msg = _run_rotator(["reset-cooldowns"])
             (st.success if ok else st.warning)(msg)
             st.rerun()
@@ -386,6 +424,50 @@ def _persist_pool(entries: list, default_cd: int, raw: dict) -> None:
     else:
         st.success("pool saved")
         st.rerun()
+
+
+def _doctor_block() -> None:
+    """Compact `honya doctor` runner: click-to-run, output in an expander.
+
+    Zero idle overhead — the binary runs only on button click, the result
+    is cached in session state across reruns."""
+    if st.button("Run Diagnostics (honya doctor)",
+                 icon=":material/health_and_safety:", key="gen-doctor",
+                 use_container_width=True):
+        cands = [shutil.which("honya"), shutil.which("shoya"),
+                 str(Path(__file__).resolve().parents[2]
+                     / "target" / "release" / "honya"),
+                 str(Path(__file__).resolve().parents[2]
+                     / "target" / "debug" / "honya")]
+        exe = next((c for c in cands
+                    if c and (shutil.which(c) is not None or Path(c).is_file())),
+                   None)
+        if exe is None:
+            st.session_state["_doctor_out"] = (False, "honya binary not found")
+        else:
+            try:
+                out = subprocess.run([exe, "doctor"], capture_output=True,
+                                     text=True, timeout=60)
+                body = (out.stdout or "") + (
+                    f"\n{out.stderr}" if out.stderr else "")
+                st.session_state["_doctor_out"] = (
+                    out.returncode == 0, body.strip() or "(no output)")
+            except OSError as exc:
+                st.session_state["_doctor_out"] = (False, f"doctor failed: {exc}")
+            except subprocess.TimeoutExpired:
+                st.session_state["_doctor_out"] = (False, "doctor timed out")
+        st.rerun()
+    res = st.session_state.get("_doctor_out")
+    if res is not None:
+        ok, body = res
+        (st.success if ok else st.warning)(
+            "diagnostics passed" if ok else "diagnostics found issues")
+        with st.expander("Diagnostics output (system / config / keys)",
+                         icon=":material/visibility:", expanded=not ok):
+            st.code(body, language="text")
+            cfg = load_config()
+            keys = [k for k in KEY_FIELDS if (cfg.get(k) or env_override(k))]
+            st.caption(f"keys present: {', '.join(keys) if keys else 'none'}")
 
 
 # ------------------------------------------------------ 5: general --------
@@ -411,6 +493,9 @@ def _general_tab(cfg: dict) -> None:
             else:
                 st.success("general saved")
                 st.rerun()
+    with st.container(border=True):
+        st.markdown("**Diagnostics**")
+        _doctor_block()
     with st.expander("Read-only JSON inspector (keys masked)", icon=":material/visibility:"):
         st.markdown("**config.json**")
         st.json(redacted_view(load_config()))

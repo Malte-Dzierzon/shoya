@@ -103,7 +103,7 @@ def dir_sig(root: Path, cap: int = 4000) -> str:
 
 
 @st.cache_data(show_spinner=False)
-def read_text_cached(path_str: str, _mtime: float) -> str:
+def read_text_cached(path_str: str, mtime_key: float) -> str:
     try:
         return Path(path_str).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -111,7 +111,7 @@ def read_text_cached(path_str: str, _mtime: float) -> str:
 
 
 @st.cache_data(show_spinner=False)
-def read_json_cached(path_str: str, _mtime: float):
+def read_json_cached(path_str: str, mtime_key: float):
     try:
         return json.loads(Path(path_str).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -119,8 +119,8 @@ def read_json_cached(path_str: str, _mtime: float):
 
 
 @st.cache_data(show_spinner=False)
-def scan_shelf_cached(shelf_str: str, _sig: str) -> list[dict]:
-    """Full shelf scan; `_sig` (see `dir_sig`) is the only invalidation key."""
+def scan_shelf_cached(shelf_str: str, sig_key: str) -> list[dict]:
+    """Full shelf scan; `sig_key` (see `dir_sig`) is the only invalidation key."""
     return scan_shelf(Path(shelf_str))
 
 
@@ -461,6 +461,32 @@ def split_data_block(text: str) -> tuple[str, str | None]:
 def split_body_data(text: str) -> tuple[str, str | None]:
     """Body-first alias of `split_data_block` (lexicon view naming)."""
     return split_data_block(text)
+
+
+# Scaffold lines the importer writes into PROJECT.md — never a real synopsis.
+_BIO_SKIP_PREFIXES = (
+    "- **Translated title:**",
+    "- **Created:**",
+    "- **Status:**",
+    "- **Translation language:**",
+    "- **CHARACTERS.md**",
+    "- **GLOSSARY.md**",
+    "- **STYLE.md**",
+)
+_BIO_PLACEHOLDER = "No synopsis yet"
+
+
+def clean_bio_body(body: str) -> str:
+    """Drop scaffold metadata lines + placeholder from a PROJECT.md body."""
+    out: list[str] = []
+    for line in (body or "").splitlines():
+        stripped = line.strip()
+        if any(stripped.startswith(p) for p in _BIO_SKIP_PREFIXES):
+            continue
+        if _BIO_PLACEHOLDER in stripped:
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
 
 
 def save_body_preserving_data(path: Path, new_body: str) -> None:
@@ -861,3 +887,92 @@ def _import_character(cells: list[str]) -> dict:
     while len(p) < 3:
         p.append("")
     return _character_row("", p[0], p[1], "", "", "", "", "", "", "", p[2])
+
+
+# --------------------------------------- reader highlights (QA & Reader) ---
+# Blue glossary/character inline highlights for `QA & Reader`, mirroring the
+# reader rules (`src/app/screens/reader.rs`, `src/ui/markdown.rs`): source
+# terms left (Raw), target terms + aliases right (Translated),
+# case-insensitive and stem-based (German inflections, genitive `'s`) with a
+# native `title` tooltip. Read-only: the `honya:data` trailer stays untouched.
+
+HIGHLIGHT_STYLE = ("background: rgba(59, 130, 246, 0.18); color: #93C5FD; "
+                   "border-bottom: 1px solid #3B82F6; border-radius: 3px; "
+                   "padding: 0 3px;")
+_CJK_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿]")
+_LATIN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]")
+# Hand-edited tables sometimes carry an English header row the `日本語`-based
+# parser skip misses (`| ID | Character | Target | …`); never highlight those.
+_HEADER_TOKENS = {"id", "日本語", "source", "character"}
+_HIGHLIGHT_TERM_CAP = 1500
+
+
+def _lexicon_paths(proj_dir: Path, vol_no) -> tuple:
+    if vol_no is None:
+        return (proj_dir / "GLOSSARY.md", proj_dir / "CHARACTERS.md")
+    vol = proj_dir / f"Vol_{vol_no:02}"
+    return (proj_dir / "GLOSSARY.md", vol / "GLOSSARY.md",
+            proj_dir / "CHARACTERS.md", vol / "CHARACTERS.md")
+
+
+@st.cache_data(show_spinner=False)
+def lexicon_highlights_cached(proj_str: str, vol_no, mtimes: tuple) -> dict:
+    """`(raw/tra_terms)` as `(term, tooltip)` pairs; `mtimes` is the only
+    invalidation key (see `mtime`). Project root + volume files merge."""
+    proj_dir = Path(proj_str)
+    raw: dict = {}
+    tra: dict = {}
+
+    def _add(side: dict, term: str, tip: str) -> None:
+        t = (term or "").strip()
+        if not t or (_LATIN_RE.search(t) and len(t) < 2):
+            return
+        side.setdefault(t.lower(), (t, tip))
+
+    for path in _lexicon_paths(proj_dir, vol_no):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        body, _ = split_data_block(text)
+        if path.name == "GLOSSARY.md":
+            for row in parse_glossary_body(body):
+                if str(row.get("Source") or "").strip().lower() in _HEADER_TOKENS:
+                    continue
+                tip = "{} · {} · {}".format(
+                    (row.get("Target") or row.get("Source") or "").strip(),
+                    (row.get("Category") or "").strip() or DASH,
+                    "Protected" if row.get("Protected") else DASH)
+                _add(raw, row.get("Source", ""), tip)
+                _add(tra, row.get("Target", ""), tip)
+        else:
+            for row in parse_characters_body(body):
+                first_cell = (str(row.get("ID") or "")
+                              or str(row.get("Character") or ""))
+                if first_cell.strip().lower() in _HEADER_TOKENS:
+                    continue
+                char = (row.get("Character") or "").strip()
+                tgt = (row.get("Target") or "").strip()
+                reg = undash(row.get("Register", ""))
+                tip = "{} · {} · {}".format(tgt or char, reg or DASH, DASH)
+                _add(raw, char, tip)
+                _add(tra, tgt, tip)
+                for alias in (row.get("Aliases") or "").split(","):
+                    alias = alias.strip()
+                    if alias:
+                        _add(raw if _CJK_RE.search(alias) else tra, alias, tip)
+
+    def _longest(side: dict) -> list:
+        return sorted(side.values(), key=lambda e: len(e[0]),
+                      reverse=True)[:_HIGHLIGHT_TERM_CAP]
+
+    return {"raw": _longest(raw), "tra": _longest(tra)}
+
+
+def lexicon_highlights(proj_dir: Path, vol_no=None) -> tuple:
+    """`(raw_terms, tra_terms)` — mtime-cached `(term, tooltip)` pairs."""
+    proj_dir = Path(proj_dir)
+    paths = _lexicon_paths(proj_dir, vol_no)
+    cached = lexicon_highlights_cached(
+        str(proj_dir), vol_no, tuple(mtime(p) for p in paths))
+    return cached["raw"], cached["tra"]

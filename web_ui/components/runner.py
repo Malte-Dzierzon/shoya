@@ -4,9 +4,12 @@ Contract: `<bin> --headless --project <id> [--volume <nn>] [--chapter <ch>]`
 — no other flags are ever invented here. The binary resolves like
 `actions.find_import_binary` (`shoya` preferred, `honya` fallback).
 
-Zero idle overhead: fire-and-forget `Popen`, no threads, no polling. Liveness
-is read from the lock/session files (`fs.run_state`); the queue lives in
-`st.session_state` and is only consumed on explicit button clicks.
+Zero idle overhead: fire-and-forget `Popen` (no threads, no polling;
+liveness stays in the lock/session files via `fs.run_state`). The child runs
+with `cwd` = the shelf, inherits our environment, and logs everything to
+`~/.config/honya/runner-<id>.log`; a process that dies within the first
+seconds is reported with exit code + log tail instead of a fake "started".
+The queue lives in `st.session_state` and is only consumed on button clicks.
 """
 
 from __future__ import annotations
@@ -56,10 +59,39 @@ def run_command_text(project_id: str, volume: int | None = None,
     return " ".join(run_argv(project_id, volume, chapter))
 
 
+def _log_tail(log_path: Path, n: int = 8) -> str:
+    """Last `n` lines of a runner log (bounded read from the end)."""
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size, data = fh.tell(), b""
+            while len(data.splitlines()) <= n and size > 0:
+                step = min(4096, size)
+                size -= step
+                fh.seek(size)
+                data = fh.read() + data
+                if size == 0:
+                    break
+    except OSError:
+        return ""
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    return " / ".join(lines[-n:]) if n else ""
+
+
 def start_run(project_id: str, proj_dir: Path, volume: int | None = None,
               chapter: int | None = None) -> tuple[bool, str]:
-    """Launch a detached headless run; refuse while a run is live."""
-    from .fs import run_state
+    """Launch a detached headless run; refuse while a run is live.
+
+    `cwd` is the shelf (`proj_dir.parent`): the backend discovers projects
+    one level under its working directory, so inheriting the Streamlit cwd
+    would resolve `--project` against the wrong tree. The child inherits our
+    environment (`PATH`/`HOME`/`XDG_CONFIG_HOME`/`OPENCODE_API_KEY` pass
+    through) and appends all output to
+    `~/.config/honya/runner-<project>.log`. A stale `.honya.lock` (dead pid)
+    is cleared first; a process that exits within seconds is reported with
+    its exit code and log tail instead of a fake "started".
+    """
+    from .fs import LOCK_NAME, honya_config_dir, pid_alive, read_lock_pid, run_state
 
     state = run_state(proj_dir)
     if state.get("running"):
@@ -67,15 +99,33 @@ def start_run(project_id: str, proj_dir: Path, volume: int | None = None,
     if find_run_binary() is None:
         return False, ("run binary not found — run manually:\n"
                        f"{run_command_text(project_id, volume, chapter)}")
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in project_id) or "project"
+    log_path = honya_config_dir() / f"runner-{safe}.log"
     try:
-        proc = subprocess.Popen(
-            run_argv(project_id, volume, chapter),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return True, f"headless run started (pid {proc.pid})"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    argv = run_argv(project_id, volume, chapter)
+    try:
+        with open(log_path, "a", encoding="utf-8") as log_fh:
+            log_fh.write(f"\n$ {' '.join(argv)}\n")
+            log_fh.flush()
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(proj_dir.parent),
+                stdout=log_fh, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
     except OSError as exc:
         return False, f"start failed: {exc}"
+    try:
+        code = proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        return True, f"headless run started (pid {proc.pid}) — log: {log_path}"
+    tail = _log_tail(log_path) or "(empty log)"
+    if code == 0:
+        return False, f"headless exited at once (nothing to do?) — {tail} — log: {log_path}"
+    return False, f"headless failed fast (exit {code}) — {tail} — log: {log_path}"
 
 
 def requeue_needs_review(proj_dir: Path, vol: dict) -> tuple[int, str]:

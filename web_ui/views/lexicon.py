@@ -139,7 +139,13 @@ def _match_query(r: dict, q: str) -> bool:
 
 # ------------------------------------------------------------------ glossary ---
 def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None:
-    if st.toggle("Raw Markdown Mode", key=f"lex-raw-{skey}"):
+    m1, m2 = st.columns(2)
+    with m1:
+        raw_mode = st.toggle("Raw Markdown Mode", key=f"lex-raw-{skey}")
+    with m2:
+        adv = st.toggle("Show advanced columns (Romaji, Forbidden, First Ch)",
+                        key=f"lex-adv-{skey}")
+    if raw_mode:
         edited = st.text_area("GLOSSARY.md (raw)", value=body, height=420,
                               key=f"lex-rawtext-{skey}")
         if st.button("Save GLOSSARY.md", key=f"lex-rawsave-{skey}",
@@ -150,7 +156,7 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
     slot = _slot(skey, body, parse_glossary_body)
     full = slot["rows"]
 
-    fq1, fq2, fq3 = st.columns([3, 2, 2])
+    fq1, fq2, fq3, fq4 = st.columns([3, 2, 2, 1])
     with fq1:
         q = st.text_input("Search", key=f"lex-q-{skey}",
                           placeholder="Source, Target, Notes …")
@@ -161,6 +167,32 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
         cats = sorted({str(r.get("Category", "") or "")
                        for r in full} - {""})
         catf = st.selectbox("Category", ["All", *cats], key=f"lex-catf-{skey}")
+    with fq4:
+        st.write("")
+        with st.popover(":material/add: Term", use_container_width=True):
+            ns = st.text_input("Source *", key=f"lex-add-s-{skey}")
+            nt = st.text_input("Target", key=f"lex-add-t-{skey}")
+            nc = st.selectbox("Category", list(CATEGORY_OPTIONS),
+                              key=f"lex-add-c-{skey}")
+            np_ = st.selectbox("Policy", list(GLOSSARY_POLICIES),
+                               key=f"lex-add-p-{skey}")
+            nprot = st.checkbox("Protected", key=f"lex-add-prot-{skey}")
+            nn = st.text_input("Context / Notes", key=f"lex-add-n-{skey}")
+            if st.button("Add term", key=f"lex-add-go-{skey}",
+                         icon=":material/add:", use_container_width=True):
+                if not ns.strip():
+                    st.error("Source is required.")
+                else:
+                    slot["rows"] = [{"Source": ns.strip(), "Target": nt.strip(),
+                                     "Romaji": "", "Category": nc, "Policy": np_,
+                                     "Protected": bool(nprot),
+                                     "DoNotTranslate": np_ == "do-not-translate",
+                                     "Forbidden": "", "FirstCh": "",
+                                     "Notes": nn.strip(),
+                                     "_key": slot["next"]}, *slot["rows"]]
+                    slot["next"] += 1
+                    _bump(skey)
+                    st.rerun()
     filtered = bool(q.strip()) or scope != "All" or catf != "All"
     shown = [r for r in full
              if _match_query(r, q.strip())
@@ -168,36 +200,6 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
              and (catf == "All" or str(r.get("Category", "")) == catf)]
     slot["shown"] = [r.get("_key") for r in shown]
 
-    with st.expander("+ Add Term"):
-        a1, a2 = st.columns(2)
-        with a1:
-            ns = st.text_input("Source *", key=f"lex-add-s-{skey}")
-            nt = st.text_input("Target", key=f"lex-add-t-{skey}")
-            nc = st.selectbox("Category", list(CATEGORY_OPTIONS),
-                              key=f"lex-add-c-{skey}")
-        with a2:
-            np = st.selectbox("Policy", list(GLOSSARY_POLICIES),
-                              key=f"lex-add-p-{skey}")
-            nprot = st.checkbox("Protected", key=f"lex-add-prot-{skey}")
-            nn = st.text_input("Context / Notes", key=f"lex-add-n-{skey}")
-        if st.button("Add term", key=f"lex-add-go-{skey}",
-                     icon=":material/add:"):
-            if not ns.strip():
-                st.error("Source is required.")
-            else:
-                slot["rows"] = [{"Source": ns.strip(), "Target": nt.strip(),
-                                 "Romaji": "", "Category": nc, "Policy": np,
-                                 "Protected": bool(nprot),
-                                 "DoNotTranslate": np == "do-not-translate",
-                                 "Forbidden": "", "FirstCh": "",
-                                 "Notes": nn.strip(),
-                                 "_key": slot["next"]}, *slot["rows"]]
-                slot["next"] += 1
-                _bump(skey)
-                st.rerun()
-
-    adv = st.toggle("Show advanced columns (Romaji, Forbidden, First Ch)",
-                    key=f"lex-adv-{skey}")
     # Legacy categories outside the fixed list stay selectable (no data loss).
     cat_opts = list(CATEGORY_OPTIONS) + sorted(
         {c for c in cats if c not in CATEGORY_OPTIONS})
@@ -209,15 +211,15 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
         "Category": st.column_config.SelectboxColumn(
             "Category", width="small", options=cat_opts),
         "Protected": st.column_config.CheckboxColumn(
-            "Protected", help="Sperrt den Eintrag gegen automatisches Überschreiben."),
+            "Protected", help="Locks the entry against automatic overwriting."),
         "Policy": st.column_config.SelectboxColumn(
             "Policy", width="small", options=list(GLOSSARY_POLICIES),
-            help="strict = hart gesperrt; do-not-translate = nicht übersetzen."),
+            help="strict = hard-locked; do-not-translate = never translate."),
         "Notes": st.column_config.TextColumn("Context / Notes", width="large"),
         "Romaji": st.column_config.TextColumn("Romaji", width="small"),
         "DoNotTranslate": st.column_config.CheckboxColumn("Do-not-translate"),
         "Forbidden": st.column_config.TextColumn("Forbidden", width="medium",
-                                                 help="Kommagetrennt."),
+                                                 help="Comma-separated."),
         "FirstCh": st.column_config.TextColumn("First Ch", width="small"),
     }
     order = list(GLOSSARY_MAIN) + (list(GLOSSARY_ADV) if adv else [])
@@ -230,8 +232,8 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
     if merged is not None:
         slot["rows"] = merged
     elif filtered:
-        st.error("Filter aktiv und Zeilen-Identität verloren — "
-                 "Save verweigert, damit keine Zeilen verloren gehen.")
+        st.error("Filter is active and row identity was lost — "
+                 "save refused so no rows are lost.")
 
     with st.expander("Import / Paste Entries"):
         pasted = st.text_area("Paste entries",
@@ -247,7 +249,7 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
             slot["rows"] = [*base, *added]
             _bump(skey)
             st.rerun()
-        st.caption("Format: `Source | Target | Category` oder Markdown-Tabellenzeilen.")
+        st.caption("Format: `Source | Target | Category` or Markdown table rows.")
 
     c1, c2 = st.columns([1, 3])
     with c1:
@@ -257,12 +259,15 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
             _save_body(path, skey, render_glossary_body(kept))
     with c2:
         st.caption("honya:data: " + ("present" if data else "missing")
-                   + (" · Filter aktiv — versteckte Zeilen bleiben erhalten"
+                   + (" · filter active — hidden rows are kept"
                       if filtered else ""))
 
 
 # ---------------------------------------------------------------- characters ---
 def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> None:
+    st.info("Tip: list every reading in **Aliases** (comma-separated, e.g. "
+            "`Klein, Herr Klein`) — bare first names there are highlighted "
+            "blue in the QA reader.")
     if st.toggle("Raw Markdown Mode", key=f"lex-raw-{skey}"):
         edited = st.text_area("CHARACTERS.md (raw)", value=body, height=420,
                               key=f"lex-rawtext-{skey}")
@@ -274,45 +279,47 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
     slot = _slot(skey, body, parse_characters_body)
     full = slot["rows"]
 
-    q = st.text_input("Search", key=f"lex-q-{skey}",
-                      placeholder="Character, target name, notes …")
-    filtered = bool(q.strip())
-    shown = [r for r in full if _match_query(r, q.strip())]
-    slot["shown"] = [r.get("_key") for r in shown]
-
-    with st.expander("+ Add Character"):
-        a1, a2 = st.columns(2)
-        with a1:
+    cq1, cq2 = st.columns([4, 1])
+    with cq1:
+        q = st.text_input("Search", key=f"lex-q-{skey}",
+                          placeholder="Character, target name, notes …")
+    with cq2:
+        st.write("")
+        with st.popover(":material/add: Character", use_container_width=True):
             nc = st.text_input("Character *", key=f"lex-add-c-{skey}")
             nt = st.text_input("Target Name", key=f"lex-add-t-{skey}")
-        with a2:
-            na = st.text_input("Aliases (kommagetrennt)",
-                               key=f"lex-add-a-{skey}")
+            na = st.text_input("Aliases (comma-separated)",
+                               key=f"lex-add-a-{skey}",
+                               help="Add bare first names here (e.g. Klein) "
+                                    "so the reader highlights them blue.")
             nr = st.selectbox("Register", list(REGISTERS),
                               key=f"lex-add-r-{skey}")
             nn = st.text_input("Role / Notes", key=f"lex-add-n-{skey}")
-        if st.button("Add character", key=f"lex-add-go-{skey}",
-                     icon=":material/add:"):
-            if not nc.strip():
-                st.error("Character is required.")
-            else:
-                slot["rows"] = [{"ID": "", "Character": nc.strip(),
-                                 "Target": nt.strip(), "Romaji": "",
-                                 "Gender": "", "Honorific": "",
-                                 "Register": "" if nr == "—" else nr,
-                                 "Relations": "", "FirstCh": "",
-                                 "Notes": nn.strip(), "Aliases": na.strip(),
-                                 "_key": slot["next"]}, *slot["rows"]]
-                slot["next"] += 1
-                _bump(skey)
-                st.rerun()
+            if st.button("Add character", key=f"lex-add-go-{skey}",
+                         icon=":material/add:", use_container_width=True):
+                if not nc.strip():
+                    st.error("Character is required.")
+                else:
+                    slot["rows"] = [{"ID": "", "Character": nc.strip(),
+                                     "Target": nt.strip(), "Romaji": "",
+                                     "Gender": "", "Honorific": "",
+                                     "Register": "" if nr == "—" else nr,
+                                     "Relations": "", "FirstCh": "",
+                                     "Notes": nn.strip(), "Aliases": na.strip(),
+                                     "_key": slot["next"]}, *slot["rows"]]
+                    slot["next"] += 1
+                    _bump(skey)
+                    st.rerun()
+    filtered = bool(q.strip())
+    shown = [r for r in full if _match_query(r, q.strip())]
+    slot["shown"] = [r.get("_key") for r in shown]
 
     exotic = {str(r.get("Register", "") or "")
               for r in full} - {"", "Du", "Sie", "—"}
     if exotic:
         reg_col = st.column_config.TextColumn(
             "Register", width="small",
-            help="Fremdwerte vorhanden — als Text editierbar.")
+            help="Non-standard values present — editable as text.")
     else:
         reg_col = st.column_config.SelectboxColumn(
             "Register", width="small", options=list(REGISTERS))
@@ -322,7 +329,8 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
         "Target": st.column_config.TextColumn("Target Name", width="medium"),
         "Aliases": st.column_config.TextColumn(
             "Aliases", width="medium",
-            help="Kommagetrennt; bloßer Vorname für Namens-Matching."),
+            help="Comma-separated readings — add bare first names (e.g. "
+                 "Klein) so the reader highlights them blue."),
         "Register": reg_col,
         "Notes": st.column_config.TextColumn("Role / Notes", width="large"),
     }
@@ -335,8 +343,8 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
     if merged is not None:
         slot["rows"] = merged
     elif filtered:
-        st.error("Filter aktiv und Zeilen-Identität verloren — "
-                 "Save verweigert, damit keine Zeilen verloren gehen.")
+        st.error("Filter is active and row identity was lost — "
+                 "save refused so no rows are lost.")
 
     with st.expander("Import / Paste Entries"):
         pasted = st.text_area("Paste entries",
@@ -361,7 +369,7 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
             _save_body(path, skey, render_characters_body(kept))
     with c2:
         st.caption("honya:data: " + ("present" if data else "missing")
-                   + (" · Filter aktiv — versteckte Zeilen bleiben erhalten"
+                   + (" · filter active — hidden rows are kept"
                       if filtered else ""))
 
 
@@ -397,38 +405,65 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
     blocks, ver = slot["blocks"], _ver(skey)
 
     fixed = [t for k, t in blocks if k == "fixed"]
-    with st.expander(f"Header & Struktur ({len(fixed)} Zeilen, wird erhalten)"):
+    with st.expander(f"Header & structure ({len(fixed)} lines, preserved)"):
         st.markdown("\n".join(fixed) if [t for t in fixed if t.strip()]
-                    else "_Kein Header vorhanden._")
+                    else "_No header present._")
 
     current = _harvest_style(skey, slot["rules"])
     preview = render_style_blocks(blocks, [r for r in current if r.strip()])
     total = style_line_count(preview)
-    if total < STYLE_LINE_CAP - 7:
-        st.markdown(f":green[{total} / {STYLE_LINE_CAP} lines used]")
-    elif total <= STYLE_LINE_CAP:
-        st.markdown(f":orange[{total} / {STYLE_LINE_CAP} lines used]")
-    else:
-        st.markdown(f":red[{total} / {STYLE_LINE_CAP} lines used — "
-                    "über dem Limit, honya kappt den KV-Präfix!]")
+    top_l, top_a, top_r = st.columns([3, 1, 1])
+    with top_l:
+        if total < STYLE_LINE_CAP - 7:
+            st.markdown(f":green[{total} / {STYLE_LINE_CAP} lines used]")
+        elif total <= STYLE_LINE_CAP:
+            st.markdown(f":orange[{total} / {STYLE_LINE_CAP} lines used]")
+        else:
+            st.markdown(f":red[{total} / {STYLE_LINE_CAP} lines used — "
+                        "over the limit, honya truncates the KV prefix!]")
+    with top_a:
+        new_key = f"{skey}-new-v{ver}"
+        with st.popover("+ Add Rule", use_container_width=True):
+            for name, tpl in STYLE_TEMPLATES.items():
+                if st.button(name, key=f"{skey}-tpl-{ver}-{name}",
+                             use_container_width=True):
+                    st.session_state[new_key] = tpl
+                    st.rerun()
+            st.text_area("New rule", key=new_key, height=100,
+                         placeholder="Rule text … (multi-line allowed)")
+            if st.button("Add rule", key=f"{skey}-add-go",
+                         icon=":material/add:", use_container_width=True):
+                addition = str(st.session_state.get(new_key, "") or "").rstrip()
+                if not addition.strip():
+                    st.error("Rule text is empty.")
+                else:
+                    slot["rules"] = _harvest_style(skey, slot["rules"]) + [addition]
+                    st.session_state[new_key] = ""
+                    _bump(skey)
+                    st.rerun()
+    with top_r:
+        if st.button("Save", icon=":material/save:", key=f"{skey}-save-top",
+                     use_container_width=True):
+            _save_style(path, slot["blocks"], skey)
     st.progress(min(total / STYLE_LINE_CAP, 1.0))
 
     for i, text in enumerate(slot["rules"]):
         key = f"{skey}-rule-v{ver}-{i}"
         with st.container(border=True):
-            h1, h2, h3, h4 = st.columns([6, 1, 1, 1])
+            h1, hbtn = st.columns([3, 5])
             with h1:
                 st.markdown(f"**#{i + 1}**")
-            with h2:
-                up = st.button("↑", key=f"{key}-up", disabled=i == 0,
-                              help="Nach oben verschieben")
-            with h3:
-                down = st.button("↓", key=f"{key}-dn",
-                                 disabled=i == len(slot["rules"]) - 1,
-                                 help="Nach unten verschieben")
-            with h4:
-                delete = st.button("", icon=":material/delete:", key=f"{key}-del",
-                                   help="Regel entfernen")
+            with hbtn:
+                b1, b2, b3 = st.columns(3)
+                up = b1.button("Up", icon=":material/arrow_upward:",
+                               key=f"{key}-up", disabled=i == 0,
+                               use_container_width=True)
+                down = b2.button("Down", icon=":material/arrow_downward:",
+                                  key=f"{key}-dn",
+                                  disabled=i == len(slot["rules"]) - 1,
+                                  use_container_width=True)
+                delete = b3.button("Delete", icon=":material/delete:",
+                                   key=f"{key}-del", use_container_width=True)
             if up or down or delete:
                 rules = _harvest_style(skey, slot["rules"])
                 if up:
@@ -441,31 +476,9 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
                 _bump(skey)
                 st.rerun()
             lines = max(len(str(st.session_state.get(key, text)).splitlines()), 1)
-            st.text_area(f"Regel #{i + 1}", value=text, key=key,
+            st.text_area(f"Rule #{i + 1}", value=text, key=key,
                          label_visibility="collapsed",
                          height=min(max(96, 28 * lines + 24), 320))
-
-    with st.container(border=True):
-        st.markdown("**+ Add Style Rule**")
-        new_key = f"{skey}-new-v{ver}"
-        tcols = st.columns(len(STYLE_TEMPLATES))
-        for (name, tpl), col in zip(STYLE_TEMPLATES.items(), tcols):
-            with col:
-                if st.button(name, key=f"{skey}-tpl-{ver}-{name}"):
-                    st.session_state[new_key] = tpl
-                    st.rerun()
-        st.text_area("Neue Regel", key=new_key, height=100,
-                     placeholder="Regeltext … (mehrzeilig möglich)")
-        if st.button("Add rule", key=f"{skey}-add-go",
-                     icon=":material/add:"):
-            addition = str(st.session_state.get(new_key, "") or "").rstrip()
-            if not addition.strip():
-                st.error("Regeltext ist leer.")
-            else:
-                slot["rules"] = _harvest_style(skey, slot["rules"]) + [addition]
-                st.session_state[new_key] = ""
-                _bump(skey)
-                st.rerun()
 
     c1, c2 = st.columns([1, 3])
     with c1:
@@ -481,25 +494,29 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
 # ------------------------------------------------------------------------ view ---
 def render(shelf: Path) -> None:
     st.header(":material/dictionary: Lexicon & Style Editor")
-    st.caption("Tabellen und Stilregeln — der `honya:data`-Block bleibt "
-               "byte-identisch, Writes sind atomar.")
+    st.caption("Tables and style rules — the `honya:data` block stays "
+               "byte-identical, writes are atomic.")
 
     projects = shelf_projects(shelf)
     if not projects:
         st.warning("no projects on this shelf yet")
         return
+    c1, c2, c3 = st.columns(3)
     labels = [p.get("label") or p.get("id") for p in projects]
-    sel = st.selectbox("Project", labels, key="lex-proj")
+    with c1:
+        sel = st.selectbox("Project", labels, key="lex-proj")
     proj = next(p for p in projects
                 if (p.get("label") or p.get("id")) == sel)
     vol_dirs = sorted((shelf / proj["id"]).glob("Vol_*"))
     vlabel = [f"Project root ({proj['id']})",
               *[f"Vol_{d.name.split('_', 1)[1]}" for d in vol_dirs]]
-    vsel = st.selectbox("Volume", vlabel, key="lex-vol")
+    with c2:
+        vsel = st.selectbox("Volume", vlabel, key="lex-vol")
     base = shelf / proj["id"] if vsel.startswith("Project") \
         else shelf / proj["id"] / f"Vol_{vsel.split('_', 1)[1]}"
 
-    name = st.selectbox("File", FILES, key="lex-file")
+    with c3:
+        name = st.selectbox("File", FILES, key="lex-file")
     skey = f"{proj['id']}/{vsel}/{name}"
     path = base / name
     raw = read_text_cached(str(path), mtime(path))
@@ -514,5 +531,3 @@ def render(shelf: Path) -> None:
         _characters_editor(path, body, data, skey)
     else:
         _style_editor(path, body, data, skey)
-
-    st.caption(f"mtime: {mtime(path):.0f}")

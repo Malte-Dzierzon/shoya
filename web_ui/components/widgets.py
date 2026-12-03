@@ -46,52 +46,6 @@ def watchdog_line(proj: dict) -> str:
     return f"watchdog: {wd}"
 
 
-def render_run_actions(proj: dict, key_prefix: str, bilingual_default: bool = True) -> None:
-    from . import actions
-
-    run = proj.get("run") or {}
-    running = bool(run.get("running"))
-    cols = st.columns([1, 1, 1])
-    with cols[0]:
-        if st.button("Stop", icon=":material/stop:", key=f"{key_prefix}-stop",
-                      disabled=not running, use_container_width=True):
-            _stop(proj.get("dir", ""))
-            st.rerun()
-    with cols[1]:
-        if st.button("Start / Resume", icon=":material/play_arrow:",
-                      key=f"{key_prefix}-start", disabled=running,
-                      use_container_width=True):
-            _start(proj.get("dir", ""))
-            st.rerun()
-    with cols[2]:
-        bilingual = st.toggle("bilingual", value=bilingual_default, key=f"{key_prefix}-bi")
-        if st.button("Export EPUB", icon=":material/download:",
-                      key=f"{key_prefix}-epub", use_container_width=True):
-            ok, msg = actions.export_epub(Path(proj.get("dir", "")), None, bilingual)
-            (st.success if ok else st.warning)(msg)
-
-
-def _start(proj_dir: str) -> None:
-    from . import actions
-
-    ok, msg = actions.start_headless(Path(proj_dir))
-    (st.success if ok else st.warning)(msg)
-
-
-def _stop(proj_dir: str) -> None:
-    from . import actions
-
-    ok, msg = actions.stop_run(Path(proj_dir))
-    (st.success if ok else st.warning)(msg)
-
-
-def _export(proj_dir: str, volume: int | None, bilingual: bool) -> None:
-    from . import actions
-
-    ok, msg = actions.export_epub(Path(proj_dir), volume, bilingual)
-    (st.success if ok else st.warning)(msg)
-
-
 @st.fragment(run_every=6)
 def live_status_widget(proj_dir: str) -> None:
     """Auto-refreshing fragment; mounted only while a run is live."""
