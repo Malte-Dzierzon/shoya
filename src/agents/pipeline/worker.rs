@@ -6,7 +6,7 @@ use super::{Acc, ChunkOutcome, PipelineCtx, ReviewerAttemptRun, bible_for, note_
 use super::attempt::{build_scoped_reference_ctx, effective_feedback_text, fresh_translator_input, length_reason, refusal_retry_feedback, reviewer_rejected_without_actionable_feedback, run_translator_attempt, target_characters, to_tokens, translator_input, LENGTH_RETRY_FEEDBACK, PARTIAL_STREAM_RETRY_FEEDBACK, REFUSAL_RETRY_FEEDBACK, REPETITION_RETRY_FEEDBACK, STALL_RETRY_FEEDBACK};
 use super::lookahead::{LookaheadOwner, LookaheadState, PreparedLookahead, TranslatorAttemptRun, TranslatorEventSink, discard_prepared_lookahead, resolve_prepared_lookahead, spawn_lookahead};
 use super::presync::{MAX_CHARACTERS_IN_CTX, characters_for_chunk, run_orchestrator_metadata_turn, sync_lexicon_for_needs_review};
-use super::review::{abort_on_rate_limit, assess_draft, combine_review_feedback, commit_chunk_needs_review, emit_attempt_failed_retry, error_is_rate_limited, retry_feedback_preserving_reviews};
+use super::review::{abort_on_rate_limit, assess_draft, combine_review_feedback, commit_chunk_needs_review, emit_attempt_failed_retry, error_is_infra_hold, error_is_rate_limited, hold_for_network, retry_feedback_preserving_reviews};
 use super::watchdog::Watchdog;
 use crate::agents::audit::{normalize_japanese_punctuation_residue, strip_copied_continuity_for_language};
 use crate::agents::chunk::Chunk;
@@ -67,6 +67,10 @@ pub(super) async fn process_chunk_with_lookahead(
 
     let max = ctx.cfg.max_attempts.max(1);
     let mut feedback: Option<String> = None;
+    // Network-hold probes so far this chunk (translator + reviewer + metadata
+    // turns share it): the 5s→60s backoff escalates across attempts instead of
+    // restarting while the endpoint stays down.
+    let mut hold_failures = 0u32;
     // Keep the best non-refusal Thai so later hard errors can still yield NeedsReview.
     let mut candidate: Option<String> = None;
     // Every reviewer rejection so far, so retry 2+ sees the whole critique history
@@ -147,7 +151,30 @@ pub(super) async fn process_chunk_with_lookahead(
                     });
                     // Transport already retried rate limits up to its budget; do not
                     // salvage or burn review attempts — abort without writing.
-                    if e.is_rate_limited() {
+                    // Pure infrastructure faults hold first instead: a stream
+                    // that broke after deltas went out cannot replay inside
+                    // the transport, so wait here (stop-aware) and retry.
+                    if e.is_infra_hold() {
+                        hold_failures += 1;
+                        if !hold_for_network(
+                            ctx,
+                            wd,
+                            "translator",
+                            chapter,
+                            chunk.index,
+                            hold_failures,
+                            &e,
+                        )
+                        .await
+                        {
+                            return Ok(ChunkOutcome::Aborted {
+                                reason: format!(
+                                    "translator ch{chapter} chunk{}: run stopped during network hold",
+                                    chunk.index
+                                ),
+                            });
+                        }
+                    } else if e.is_rate_limited() {
                         return Ok(abort_on_rate_limit(ctx, chapter, chunk, "translator", &e));
                     }
                     if !partial.is_empty() {
@@ -643,7 +670,29 @@ pub(super) async fn process_chunk_with_lookahead(
                                 context: format!("reviewer ch{chapter} chunk{}", chunk.index),
                                 msg: e.to_string(),
                             });
-                            if e.is_rate_limited() {
+                            // Pure infrastructure faults hold (stop-aware) and
+                            // retry the reviewer instead of aborting the run.
+                            if e.is_infra_hold() {
+                                hold_failures += 1;
+                                if !hold_for_network(
+                                    ctx,
+                                    wd,
+                                    "reviewer",
+                                    chapter,
+                                    chunk.index,
+                                    hold_failures,
+                                    &e,
+                                )
+                                .await
+                                {
+                                    return Ok(ChunkOutcome::Aborted {
+                                        reason: format!(
+                                            "reviewer ch{chapter} chunk{}: run stopped during network hold",
+                                            chunk.index
+                                        ),
+                                    });
+                                }
+                            } else if e.is_rate_limited() {
                                 return Ok(abort_on_rate_limit(
                                     ctx, chapter, chunk, "reviewer", &e,
                                 ));
@@ -796,6 +845,31 @@ pub(super) async fn process_chunk_with_lookahead(
                         run: acc.run,
                         chapter: acc.chapter,
                     });
+                }
+                // Infrastructure faults hold (stop-aware) rather than abort;
+                // other metadata failures stay best-effort so an approved
+                // chunk is never rolled back.
+                Err(e) if error_is_infra_hold(&e) => {
+                    hold_failures += 1;
+                    if !hold_for_network(
+                        ctx,
+                        wd,
+                        "orchestrator",
+                        chapter,
+                        chunk.index,
+                        hold_failures,
+                        &e,
+                    )
+                    .await
+                    {
+                        return Ok(ChunkOutcome::Aborted {
+                            reason: format!(
+                                "orchestrator ch{chapter} chunk{}: run stopped during network hold",
+                                chunk.index
+                            ),
+                        });
+                    }
+                    continue;
                 }
                 // Rate-limit exhaustion aborts the run; other metadata failures
                 // stay best-effort so an approved chunk is never rolled back.

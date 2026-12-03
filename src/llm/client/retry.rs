@@ -29,6 +29,32 @@ pub struct RetryPolicy {
 /// asked for more than this.
 pub const RATE_LIMIT_MIN_ATTEMPTS: u32 = 10;
 
+/// Network-hold backoff floor: pure infrastructure faults (DNS, timeout,
+/// reset/refused, HTTP 408/429/502/503/504/529) wait at least this long before
+/// the next probe, so a dead endpoint is not hammered.
+pub const NETWORK_HOLD_MIN: Duration = Duration::from_secs(5);
+
+/// Network-hold backoff ceiling: one hold step never waits longer than this
+/// (`Retry-After` hints are capped here too).
+pub const NETWORK_HOLD_MAX: Duration = Duration::from_secs(60);
+
+/// Wait before the `failures`-th network-hold probe (1-based): exponential
+/// from 5s, capped at 60s, plus sub-second jitter. A `Retry-After` hint raises
+/// the wait but never past the ceiling, so one hold step stays bounded while
+/// the hold itself is unbounded.
+pub fn network_hold_backoff(failures: u32, retry_after: Option<u64>) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    let exp = NETWORK_HOLD_MIN
+        .as_secs()
+        .saturating_mul(1u64.checked_shl(shift).unwrap_or(16))
+        .min(NETWORK_HOLD_MAX.as_secs());
+    let secs = match retry_after {
+        Some(hint) => exp.max(hint.min(NETWORK_HOLD_MAX.as_secs())),
+        None => exp,
+    };
+    Duration::from_secs(secs) + retry_jitter()
+}
+
 /// Flex runs on spare, deprioritised capacity and faults far more often, so it
 /// gets a couple of extra tries before a chunk is given up on.
 pub const FLEX_EXTRA_ATTEMPTS: u32 = 2;
@@ -122,9 +148,24 @@ impl RetryPolicy {
         may_replay: impl Fn() -> bool,
     ) -> Result<T> {
         let mut sent = 0u32;
+        let mut hold_failures = 0u32;
         loop {
             sent += 1;
             match send_once().await {
+                // Infrastructure faults never burn the attempt budget: the
+                // endpoint is down, not the request. Hold here — bounded
+                // steps, unbounded total — until it answers again, so a
+                // chapter can never fail on DNS/timeout/reset or HTTP
+                // 408/429/502/503/504/529. Only a stream that already handed
+                // deltas out (no longer replayable) still surfaces the error.
+                Err(e) if e.is_infra_hold() && may_replay() => {
+                    hold_failures += 1;
+                    tokio::time::sleep(network_hold_backoff(
+                        hold_failures,
+                        retry_after_hint(&e),
+                    ))
+                    .await;
+                }
                 Err(e) if self.should_retry(&e, sent) && may_replay() => {
                     let base = self.backoff(sent, retry_after_hint(&e));
                     // A zero backoff (tests, `retry_after: 0`) stays instant.

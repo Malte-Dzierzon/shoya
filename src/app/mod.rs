@@ -547,6 +547,10 @@ pub struct App {
     /// Shared pause/stop control for the in-flight pipeline run (None when idle).
     pub run_ctl: Option<crate::agents::pipeline::RunControl>,
     pub run_queue: Option<crate::agents::pipeline::ChapterQueue>,
+    /// This process's `.honya.lock` guard for the running project (None when
+    /// idle). Held while a run is live so `--headless` and other windows
+    /// refuse the same project; dropped (lock file removed) when the run ends.
+    pub(crate) run_lock: Option<crate::lockfile::RunLock>,
     /// Rolling activity log shown in the Log overlay.
     pub log: Vec<(LogLevel, String)>,
     /// Set when a newer release is detected at startup (drives a footer hint).
@@ -686,6 +690,7 @@ impl App {
             export_active: false,
             run_ctl: None,
             run_queue: None,
+            run_lock: None,
             log: Vec::new(),
             update_available: None,
             update_installed: None,
@@ -1032,6 +1037,8 @@ impl App {
                 self.run_active = false;
                 self.run_ctl = None;
                 self.run_queue = None;
+                // Release `.honya.lock` so the project is startable again.
+                self.run_lock = None;
                 self.running_vol = None;
                 self.refresh_queue_panel();
                 // A chapter interrupted by Stop never reaches a terminal state event,

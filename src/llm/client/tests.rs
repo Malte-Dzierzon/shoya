@@ -756,8 +756,10 @@ fn clearing_the_tier_drops_the_tier_bump() {
 /// be exercised by standing one up. Driving it directly is the point of
 /// moving it onto the policy.
 ///
-/// A `Retry-After: 0` keeps the backoff at zero, so this asserts the
-/// attempt budget without waiting for one.
+/// A bounded retryable fault (HTTP 500 is retried, not held) exhausts the
+/// budget through the driver. Pure infrastructure faults (429 and friends)
+/// hold indefinitely instead, so they cannot be asserted with an
+/// always-failing send — see the hold-backoff test below.
 #[tokio::test]
 async fn the_policy_drives_the_send_and_declines_to_replay_when_told() {
     use std::sync::atomic::AtomicU32;
@@ -766,9 +768,9 @@ async fn the_policy_drives_the_send_and_declines_to_replay_when_told() {
         max_attempts: 3,
         cooldown_cap: Duration::from_secs(20),
     };
-    let throttled = || LlmError::RateLimited {
-        retry_after: 0,
-        message: "slow down".into(),
+    let fault = || LlmError::Api {
+        status: 500,
+        message: "upstream hiccup".into(),
     };
 
     let sent = AtomicU32::new(0);
@@ -776,19 +778,24 @@ async fn the_policy_drives_the_send_and_declines_to_replay_when_told() {
         .drive(|| {
             Box::pin(async {
                 sent.fetch_add(1, Ordering::Relaxed);
-                Err(throttled())
+                Err(fault())
             })
         })
         .await;
     assert!(out.is_err());
     assert_eq!(
         sent.load(Ordering::Relaxed),
-        RATE_LIMIT_MIN_ATTEMPTS,
-        "a rate limit gets its deeper budget through the driver"
+        3,
+        "a bounded fault exhausts its budget through the driver"
     );
 
     // A stream that already handed deltas to its caller cannot be replayed,
-    // and the policy asks rather than assuming.
+    // and the policy asks rather than assuming. Infrastructure holds respect
+    // the answer too, so even a hold-classified fault returns at once here.
+    let throttled = || LlmError::RateLimited {
+        retry_after: 0,
+        message: "slow down".into(),
+    };
     let sent = AtomicU32::new(0);
     let out: Result<()> = policy
         .drive_while(
@@ -838,6 +845,57 @@ fn rate_limits_get_a_deeper_send_budget_than_other_faults() {
     assert_eq!(at(15).attempts_for(&rate_limited), 15);
     assert!(rate_limited.is_rate_limited());
     assert!(!transport.is_rate_limited());
+}
+
+/// Pure infrastructure faults hold instead of failing: DNS, timeouts,
+/// refused/reset connections and the HTTP statuses that mean "try again
+/// later" (408/429/502/503/504/529). Everything else keeps its budget.
+#[test]
+fn infrastructure_faults_hold_while_other_faults_keep_a_budget() {
+    let api = |status| LlmError::Api {
+        status,
+        message: "x".into(),
+    };
+    for status in [408u16, 429, 502, 503, 504, 529] {
+        assert!(api(status).is_infra_hold(), "HTTP {status} holds");
+    }
+    for status in [400u16, 401, 404, 425, 500, 520, 524] {
+        assert!(
+            !api(status).is_infra_hold(),
+            "HTTP {status} keeps its budget"
+        );
+    }
+    assert!(
+        LlmError::RateLimited {
+            retry_after: 2,
+            message: "slow".into(),
+        }
+        .is_infra_hold()
+    );
+    assert!(!LlmError::EmptyChoices.is_infra_hold());
+    assert!(!LlmError::Canceled.is_infra_hold());
+}
+
+/// The network hold waits 5s, doubling to a 60s ceiling, plus sub-second
+/// jitter — and a Retry-After hint raises the floor without breaking the
+/// ceiling. Pure function, no sleeping, so this asserts the whole curve.
+#[test]
+fn network_hold_backoff_ramps_five_to_sixty_with_jitter() {
+    let within = |failures: u32, hint: Option<u64>, secs: u64| {
+        let wait = network_hold_backoff(failures, hint);
+        assert!(
+            wait >= Duration::from_secs(secs) && wait < Duration::from_secs(secs) + retry_jitter() + Duration::from_millis(250),
+            "hold {failures} (hint {hint:?}) waits ~{secs}s, got {wait:?}"
+        );
+    };
+    within(1, None, 5);
+    within(2, None, 10);
+    within(3, None, 20);
+    within(4, None, 40);
+    within(5, None, 60);
+    within(9, None, 60);
+    within(1, Some(30), 30);
+    within(2, Some(600), 60);
 }
 
 #[test]

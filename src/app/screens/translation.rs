@@ -139,6 +139,16 @@ impl crate::app::App {
         if checkpoint.is_none() && self.foreign_run_blocks_start(&project_dir) {
             return;
         }
+        // Refuse when a live `--headless`/TUI run holds this project's
+        // `.honya.lock`, and take the lock for this run (released on
+        // `PipelineFinished`, or with the process on crash/quit).
+        match crate::lockfile::RunLock::acquire(&project_dir, "tui") {
+            Ok(guard) => self.run_lock = Some(guard),
+            Err(e) => {
+                self.toast = Some(Toast::warn(e));
+                return;
+            }
+        }
         if chapters.is_empty() {
             self.toast = Some(Toast::warn("nothing selected"));
             return;
@@ -420,6 +430,15 @@ impl crate::app::App {
         };
         if checkpoint.is_none() && self.foreign_run_blocks_start(&project_dir) {
             return;
+        }
+        // Same `.honya.lock` guard as single-chapter runs: one live run per
+        // project across TUI windows and `--headless`.
+        match crate::lockfile::RunLock::acquire(&project_dir, "tui") {
+            Ok(guard) => self.run_lock = Some(guard),
+            Err(e) => {
+                self.toast = Some(Toast::warn(e));
+                return;
+            }
         }
         let Some(clients) = self.ensure_active_clients() else {
             self.toast = Some(if !crate::config::any_provider_key(&self.cfg) {

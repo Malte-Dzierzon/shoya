@@ -1340,8 +1340,11 @@ impl LlmClient for AlwaysRateLimitedClient {
 }
 
 #[tokio::test]
-async fn exhausted_rate_limits_abort_without_saving_chunk() {
-    let (base, ws) = temp_ws("rate_limit_abort");
+async fn network_hold_stops_promptly_without_saving_chunk() {
+    // Pure infrastructure faults (here: an always-429 endpoint) must hold
+    // instead of aborting the run — but the hold stays stop-aware, so a Stop
+    // request still ends the chunk without writing anything.
+    let (base, ws) = temp_ws("network_hold_stop");
     let client = Arc::new(AlwaysRateLimitedClient);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let cfg = AppConfig {
@@ -1351,6 +1354,14 @@ async fn exhausted_rate_limits_abort_without_saving_chunk() {
         coherence_check: false,
         ..AppConfig::default()
     };
+    let ctl = RunControl::new();
+    // Stop mid-hold: the 5s first backoff step gives the stopper task a wide,
+    // deterministic window (stop checked every second while waiting).
+    let stopper = ctl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        stopper.stop();
+    });
     let ctx = PipelineCtx {
         clients: ClientSet::single(client as Arc<dyn LlmClient>),
         ws: ws.clone(),
@@ -1359,7 +1370,7 @@ async fn exhausted_rate_limits_abort_without_saving_chunk() {
         target_language: TargetLanguage::Thai,
         source_language: SourceLanguage::Auto,
         tx: EventTx(tx),
-        ctl: RunControl::new(),
+        ctl: ctl.clone(),
         queue: ChapterQueue::default(),
     };
     let chunk = Chunk {
@@ -1393,11 +1404,13 @@ async fn exhausted_rate_limits_abort_without_saving_chunk() {
 
     match outcome {
         ChunkOutcome::Aborted { reason } => {
-            assert!(reason.contains("rate limited"));
-            assert!(reason.contains("aborting run"));
+            assert!(
+                reason.contains("stopped during network hold"),
+                "stop must end the hold, got: {reason}"
+            );
         }
         ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {
-            panic!("rate-limit exhaustion must abort without committing")
+            panic!("a stopped network hold must abort without committing")
         }
     }
 
@@ -1414,7 +1427,7 @@ async fn exhausted_rate_limits_abort_without_saving_chunk() {
     }
     assert!(events.iter().any(|event| matches!(
         event,
-        AppEvent::Log { level: LogLevel::Error, msg, .. } if msg.contains("rate limited")
+        AppEvent::Log { level: LogLevel::Warn, msg, .. } if msg.contains("network hold")
     )));
     assert!(
         !events

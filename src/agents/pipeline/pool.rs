@@ -324,7 +324,10 @@ pub(super) async fn translate_chunk_parallel_worker(
             return result;
         }
         Err(e) => {
-            if e.is_rate_limited() {
+            // Rate limits and pure infrastructure faults retire the lookahead:
+            // the serial path holds (network hold) until the endpoint answers,
+            // so speculation just stands down instead of burning budget.
+            if e.is_rate_limited() || e.is_infra_hold() {
                 result.aborted = Some(format!("translator rate-limited: {e}"));
                 return result;
             }

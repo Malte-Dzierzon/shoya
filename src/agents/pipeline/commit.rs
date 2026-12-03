@@ -10,7 +10,10 @@ use super::pool::{
 };
 use super::flow::gate;
 use super::presync::{run_orchestrator_metadata_turn, sync_lexicon_for_needs_review};
-use super::review::{abort_on_rate_limit, commit_chunk_needs_review, error_is_rate_limited};
+use super::review::{
+    abort_on_rate_limit, commit_chunk_needs_review, error_is_infra_hold, error_is_rate_limited,
+    hold_for_network,
+};
 use super::watchdog::Watchdog;
 use crate::agents::chunk::Chunk;
 use crate::agents::{aimd::AimdLimiter, continuity};
@@ -98,18 +101,45 @@ pub(super) async fn commit_parallel_chunk(
     ) {
         return Ok(ChunkOutcome::Committed);
     }
-    let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
-    tokio::pin!(turn);
+    // Infrastructure faults hold (stop-aware) and retry the turn instead of
+    // aborting: the endpoint is down, not the request. Other metadata
+    // failures stay best-effort so an approved chunk is never rolled back.
+    let mut hold_failures = 0u32;
     let orch = loop {
-        tokio::select! {
-            biased;
-            r = &mut turn => break r,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
-                commit_wd.ping();
-                if ctx.ctl.is_stopped() {
-                    break Err(anyhow::anyhow!("orchestrator metadata turn stopped"));
+        let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
+        tokio::pin!(turn);
+        let one = loop {
+            tokio::select! {
+                biased;
+                r = &mut turn => break r,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
+                    commit_wd.ping();
+                    if ctx.ctl.is_stopped() {
+                        break Err(anyhow::anyhow!("orchestrator metadata turn stopped"));
+                    }
                 }
             }
+        };
+        match one {
+            Err(e) if error_is_infra_hold(&e) => {
+                hold_failures += 1;
+                if !hold_for_network(
+                    ctx,
+                    commit_wd,
+                    "orchestrator",
+                    chapter,
+                    chunk.index,
+                    hold_failures,
+                    &e,
+                )
+                .await
+                {
+                    break Err(anyhow::anyhow!(
+                        "orchestrator metadata turn stopped during network hold"
+                    ));
+                }
+            }
+            other => break other,
         }
     };
     match orch {

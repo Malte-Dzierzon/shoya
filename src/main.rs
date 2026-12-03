@@ -11,9 +11,10 @@ mod config;
 mod epub;
 mod error;
 mod export;
-mod gui;
+mod headless;
 mod ingest;
 mod llm;
+mod lockfile;
 mod model;
 mod ops;
 mod remote;
@@ -68,8 +69,26 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    let want_gui =
-        std::env::args().any(|a| a == "--gui" || a == "-g") || config::env_truthy("HONYA_GUI");
+    // Long-lived server mode: no TTY init, translate the shelf queue, then exit.
+    // `--project <name>` selects one shelf entry; without it the most recently
+    // modified project runs. Checked before remote/TUI setup so a daemon never
+    // touches the terminal or the relay.
+    let args: Vec<String> = std::env::args().collect();
+    let headless = args.iter().any(|a| a == "--headless");
+    let project = args
+        .iter()
+        .position(|a| a == "--project")
+        .and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| {
+            args.iter().find_map(|a| {
+                a.strip_prefix("--project=")
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+        });
+    if headless {
+        std::process::exit(headless::run_headless(project).await);
+    }
 
     // An unambiguously single-column glyph set, for a locale that widens the
     // geometric shapes. `honya doctor` recommends this when it detects one.
@@ -104,15 +123,6 @@ async fn main() -> anyhow::Result<()> {
     let remote_opt_in =
         std::env::args().any(|a| a == "--remote") || config::env_truthy("HONYA_REMOTE");
     app.init_remote(remote_opt_in);
-
-    if want_gui {
-        // Native window: same App / themes / Action funnel, no terminal setup.
-        let result = gui::run(app, rx);
-        if let Err(err) = &result {
-            eprintln!("honya: fatal error: {err:?}");
-        }
-        return result;
-    }
 
     // Restore the terminal before panic output; normal teardown does not run on panic.
     let prev_hook = std::panic::take_hook();
@@ -238,7 +248,7 @@ pub fn build_client(cfg: &AppConfig) -> anyhow::Result<Arc<dyn LlmClient>> {
     Ok(Arc::new(client))
 }
 
-pub fn build_clients(cfg: &AppConfig) -> anyhow::Result<llm::ClientSet> {
+pub(crate) fn build_clients(cfg: &AppConfig) -> anyhow::Result<llm::ClientSet> {
     Ok(llm::ClientSet::build(cfg)?)
 }
 
@@ -246,7 +256,8 @@ fn print_help() {
     println!("honya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
     println!("USAGE:");
     println!("    honya             Launch the TUI in the current directory");
-    println!("    honya --gui, -g   Launch the native desktop UI (themes, every OS)");
+    println!("    honya --headless [--project <name>]");
+    println!("                      Run the shelf queue without a terminal, then exit (0 = done, 1 = fatal)");
     println!("    honya --remote    Launch and enable web remote control for this session");
     println!(
         "    honya update      Update honya to the latest release (aliases: self-update, upgrade)"
@@ -281,7 +292,6 @@ fn print_help() {
     println!(
         "    HONYA_REMOTE                         Enable web remote control for this session (= --remote)"
     );
-    println!("    HONYA_GUI                            Launch the native GUI window (= --gui)");
     println!(
         "    HONYA_SESSION_DIR                    Override the crash-recovery checkpoint directory"
     );

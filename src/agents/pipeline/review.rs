@@ -224,6 +224,58 @@ pub(super) fn error_is_rate_limited(err: &anyhow::Error) -> bool {
     })
 }
 
+/// True when any error in the chain is a pure infrastructure/network fault
+/// (DNS, timeout, reset/refused, HTTP 408/429/502/503/504/529): the endpoint
+/// is down, not the request. Callers hold instead of failing or aborting.
+/// Matches on [`LlmError`](crate::llm::client::LlmError) only — string
+/// matching would misclassify provider prose that merely mentions a reset.
+pub(super) fn error_is_infra_hold(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::llm::client::LlmError>()
+            .is_some_and(crate::llm::client::LlmError::is_infra_hold)
+    })
+}
+
+/// One network-hold step for a pure infrastructure fault: log a warning and
+/// wait with the shared 5s→60s backoff instead of burning a chunk attempt or
+/// aborting the run. The wait is sliced so a stop request lands promptly and
+/// the stall watchdog sees progress. Returns `false` when the run was stopped
+/// while waiting — the caller must stop the chunk/run then, not retry.
+pub(super) async fn hold_for_network(
+    ctx: &PipelineCtx,
+    wd: &Watchdog,
+    agent: &str,
+    chapter: u32,
+    chunk_idx: usize,
+    failures: u32,
+    err: &impl std::fmt::Display,
+) -> bool {
+    // Already stopped: skip the wait entirely so shutdown stays prompt.
+    if ctx.ctl.is_stopped() {
+        return false;
+    }
+    let wait = crate::llm::client::network_hold_backoff(failures, None);
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Warn,
+        msg: format!(
+            "{agent} ch{chapter} chunk{chunk_idx}: endpoint unreachable ({err}) — network hold, probing again in {}s",
+            wait.as_secs()
+        ),
+    });
+    let mut waited = Duration::ZERO;
+    while waited < wait {
+        let step = (wait - waited).min(Duration::from_secs(1));
+        tokio::time::sleep(step).await;
+        waited += step;
+        wd.ping();
+        if ctx.ctl.is_stopped() {
+            return false;
+        }
+    }
+    !ctx.ctl.is_stopped()
+}
+
 /// Commit a chunk's best-available translation flagged for manual review, emitting
 /// the same event sequence whether we got here by exhausting review rejections or
 /// by hitting a transient Translator/Reviewer error we couldn't recover from. The

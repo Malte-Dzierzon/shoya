@@ -33,6 +33,9 @@ pub(super) use self::sse::{
 use self::wire_flags::opencode_session_for_url;
 #[cfg(test)]
 pub use self::retry::{FLEX_EXTRA_ATTEMPTS, RATE_LIMIT_MIN_ATTEMPTS, retry_jitter};
+/// Shared network-hold backoff for the pipeline layer: pure infrastructure
+/// faults wait 5s→60s (+jitter) instead of failing a chapter.
+pub use self::retry::network_hold_backoff;
 
 use super::{ChatRequest, ChatResponse};
 
@@ -166,6 +169,22 @@ impl LlmError {
     /// True for an HTTP 429 / explicit rate-limit fault.
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, LlmError::RateLimited { .. })
+    }
+
+    /// True for a pure infrastructure/network fault — DNS failure, timeout,
+    /// connection reset/refused, or HTTP `408`/`429`/`502`/`503`/`504`/`529`.
+    /// The request is fine; the endpoint (or the path to it) is down. These
+    /// must hold (wait with backoff) rather than fail a chapter, so the
+    /// transport retry loop treats them as an unbounded wait, and the
+    /// pipeline treats them as a reason to pause rather than abort.
+    pub fn is_infra_hold(&self) -> bool {
+        match self {
+            LlmError::Transport(_) | LlmError::RateLimited { .. } => true,
+            LlmError::Api { status, .. } => {
+                matches!(status, 408 | 429 | 502 | 503 | 504 | 529)
+            }
+            _ => false,
+        }
     }
 
     /// True for a fault a verbatim replay might clear — the classifier the

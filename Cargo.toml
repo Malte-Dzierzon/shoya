@@ -2,12 +2,12 @@
 name = "shoya"
 version = "0.7.0"
 edition = "2024"
-description = "A terminal app for AI-assisted Japanese→Thai/English light-novel translation (EPUB import + a three-agent LLM pipeline over OpenAI-compatible providers)."
+description = "A terminal app for AI-assisted English→German light-novel translation (EPUB import + a three-agent LLM pipeline over OpenAI-compatible providers)."
 license = "Apache-2.0"
 repository = "https://github.com/altqx/honya"
 homepage = "https://honya.altqx.com"
 readme = "README.md"
-keywords = ["epub", "translation", "tui", "japanese", "light-novel"]
+keywords = ["epub", "translation", "tui", "german", "light-novel"]
 categories = ["command-line-utilities", "text-processing", "localization"]
 # Keep the published crate lean: ship only what a `cargo install shoya` build needs.
 exclude = ["web/", "CLAUDE.md", "AGENTS.md", ".github/", ".remember/"]
@@ -74,10 +74,6 @@ chrono = { version = "0.4.45", features = [
   "clock",
   "serde",
 ] } # timestamps in PROJECT.md/run logs
-
-# --- GUI (`honya --gui`): native desktop window (egui/eframe), every OS ---
-eframe = { version = "0.34", default-features = true }
-egui = "0.34"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # kill(pid, 0) for live-run detection across honya windows

@@ -68,6 +68,12 @@ impl TranslatorStreamError {
         self.source.is_rate_limited()
     }
 
+    /// True for a pure infrastructure fault (DNS/timeout/reset/refused, HTTP
+    /// 408/429/502/503/504/529): wait it out instead of failing the chunk.
+    pub fn is_infra_hold(&self) -> bool {
+        self.source.is_infra_hold()
+    }
+
     pub fn is_provider_pressure(&self) -> bool {
         matches!(
             self.source,
