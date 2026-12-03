@@ -12,6 +12,19 @@ from views import lexicon, monitor, overview, qa, settings
 
 st.set_page_config(page_title="honya", layout="wide")
 
+st.markdown(
+    """<style>
+html { font-size: 17px; }
+section.main .block-container { padding-top: 2rem; }
+.stDataFrame, table, .stTable { font-size: 1rem; line-height: 1.5; }
+.stTextInput input, .stSelectbox div[data-baseweb="select"],
+.stTextArea textarea { font-size: 1rem; }
+[data-testid="stSidebarNav"] a span { font-size: 1.05rem; }
+.stButton > button { padding: 0.55rem 1.1rem; margin: 0.15rem 0; }
+</style>""",
+    unsafe_allow_html=True,
+)
+
 
 def _shelf_str() -> str:
     qp = st.query_params
@@ -52,7 +65,8 @@ pg_qa = st.Page(_qa_page, title="QA & Reader", icon=":material/fact_check:",
 pg_settings = st.Page(_settings_page, title="Settings", icon=":material/tune:",
                       url_path="settings")
 
-st.session_state["_pages"] = {"monitor": pg_monitor, "overview": pg_overview}
+st.session_state["_pages"] = {"monitor": pg_monitor, "overview": pg_overview,
+                               "qa": pg_qa}
 
 st.sidebar.markdown("# :material/auto_stories: honya")
 

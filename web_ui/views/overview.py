@@ -19,9 +19,41 @@ from components.widgets import (
     progress_line,
     render_progress,
     render_run_actions,
-    status_badge,
     watchdog_line,
 )
+
+_PILL_COLORS = {
+    "Done": ("#166534", "#4ade80"),
+    "NeedsReview": ("#78350f", "#fbbf24"),
+    "Running": ("#155e75", "#38bdf8"),
+    "Pending": ("#1e293b", "#93c5fd"),
+    "Idle": ("#1e293b", "#93c5fd"),
+    "Skipped": ("#27272a", "#a1a1aa"),
+}
+_PILL_ICONS = {
+    "Done": ":material/check_circle:",
+    "NeedsReview": ":material/warning:",
+    "Running": ":material/sync:",
+    "Idle": ":material/schedule:",
+    "Skipped": ":material/skip_next:",
+}
+
+
+def _project_pill(proj: dict) -> str:
+    """Colored status pill (same canonical states as `widgets.status_badge`)."""
+    run = proj.get("run") or {}
+    if run.get("running"):
+        status = "Running"
+    elif proj.get("needs_review"):
+        status = "NeedsReview"
+    elif (proj.get("total") or 0) > 0 and (proj.get("done") or 0) >= (proj.get("total") or 0):
+        status = "Done"
+    else:
+        status = "Idle"
+    bg, fg = _PILL_COLORS[status]
+    return (f"{_PILL_ICONS[status]} <span style=\"background:{bg};color:{fg};"
+            f"border:1px solid {fg};border-radius:999px;padding:1px 12px;"
+            f"font-weight:600;white-space:nowrap;\">{status}</span>")
 
 _SOURCE_KEYS = ("source_language", "sourceLanguage", "source_lang")
 
@@ -29,7 +61,7 @@ _SOURCE_KEYS = ("source_language", "sourceLanguage", "source_lang")
 def _direction(proj: dict) -> str:
     """`source -> target` with a clean fallback; never raises KeyError."""
     target = (proj.get("target_language") or "?").strip() or "?"
-    src = "?"
+    src = "auto"
     try:
         _, data = split_data_block(read_text(Path(proj.get("dir", "")) / "PROJECT.md"))
     except OSError:
@@ -37,7 +69,7 @@ def _direction(proj: dict) -> str:
     if isinstance(data, dict):
         for key in _SOURCE_KEYS:
             if data.get(key):
-                src = str(data[key]).strip() or "?"
+                src = str(data[key]).strip() or "auto"
                 break
     return f"{src} → {target}"
 
@@ -116,7 +148,7 @@ def _card(proj: dict) -> None:
         with cols[1]:
             st.subheader(proj.get("title") or pid)
             st.caption(f"`{pid}` · {_direction(proj)}")
-            st.markdown(status_badge(proj))
+            st.markdown(_project_pill(proj), unsafe_allow_html=True)
             render_progress(proj)
             vols = proj.get("volumes") or []
             st.caption(f"{len(vols)} volumes · {progress_line(proj)} · {watchdog_line(proj)}")

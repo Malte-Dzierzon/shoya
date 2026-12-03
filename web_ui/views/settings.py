@@ -30,16 +30,15 @@ from components.config_store import (
 )
 
 # Wire values exactly as the Rust core (de)serializes them.
-PROVIDERS = ["opencode-go", "open-router", "tokenrouter", "google", "cloudflare", "codex"]
+PROVIDERS = ["opencode-go", "open-router", "tokenrouter", "google", "cloudflare"]
 PROVIDER_LABELS = {"opencode-go": "opencode-go (Zen Go)", "open-router": "OpenRouter",
                    "tokenrouter": "Tokenrouter", "google": "Google Gemini",
-                   "cloudflare": "Cloudflare Workers AI", "codex": "Codex"}
+                   "cloudflare": "Cloudflare Workers AI"}
 MODEL_PLACEHOLDERS = {"opencode-go": "deepseek-v3.2",
                       "open-router": "google/gemini-3.5-flash",
                       "tokenrouter": "google/gemini-3.5-flash",
                       "google": "gemini-3.5-flash",
-                      "cloudflare": "@cf/meta/llama-3.1-8b-instruct",
-                      "codex": "gpt-5.5"}
+                      "cloudflare": "@cf/meta/llama-3.1-8b-instruct"}
 EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh"]
 ROLES = ("orchestrator", "translator", "reviewer", "refine", "repair")
 REVIEW_MODES = ("guard-fallback", "always")
@@ -47,7 +46,6 @@ ORCH_MODES = ("chapter-pre-sync", "per-chunk")
 SERVICE_TIERS = ("off", "flex", "priority")
 REVIEW_GATES = ("off", "gate", "standalone")
 LANGUAGES = ("thai", "english", "german")
-CHANNELS = ("stable", "dev")
 
 
 def _pool_state() -> tuple[list, int, dict]:
@@ -404,13 +402,10 @@ def _general_tab(cfg: dict) -> None:
                                 index=_idx(LANGUAGES, str(cfg.get("preferred_language",
                                                                  "english"))),
                                 help="default target language for new projects")
-            channel = st.selectbox("release_channel", CHANNELS,
-                                   index=_idx(CHANNELS, str(cfg.get("release_channel",
-                                                                   "stable"))))
         if st.form_submit_button("Save general", icon=":material/save:"):
             try:
                 save_config({"bilingual_epub": bool(bilingual),
-                                   "preferred_language": lang, "release_channel": channel})
+                                   "preferred_language": lang})
             except OSError as exc:
                 st.error(f"save failed: {exc}")
             else:

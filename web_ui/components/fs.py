@@ -478,3 +478,386 @@ def save_body_preserving_data(path: Path, new_body: str) -> None:
 
 def bust_scan_cache() -> None:
     scan_shelf_cached.clear()
+
+
+# --------------------------------------- lexicon tables (Rust mirrors) ---
+# Byte-exact mirrors of `render_table` in `src/workspace/domain/glossary.rs`
+# and `src/workspace/domain/characters.rs`. The Markdown tables are a rendered
+# view only — the JSON `honya:data` trailer is the source of truth and is
+# never touched here; `save_body_preserving_data` keeps it byte-identical.
+
+DASH = "—"
+GLOSSARY_TITLE = "# คลังคำศัพท์ / Glossary"
+GLOSSARY_HEAD = ("| 日本語 | เป้าหมาย / Target | Romaji | หมวด | นโยบาย | "
+                 "ห้ามแปล | ห้ามใช้ | บทแรก | บริบท/คำอธิบาย |")
+GLOSSARY_SEP = ("|--------|-----|--------|------|--------|---------|---------|"
+                "-------|----------------|")
+GLOSSARY_EMPTY = ("_ยังไม่มีคำศัพท์ที่บันทึกไว้ — เพิ่มได้ผ่านเครื่องมือของ "
+                  "Orchestrator หรือหน้าจอ Lexicon_")
+CHARACTERS_TITLE = "# ตัวละคร / Characters"
+CHARACTERS_HEAD = ("| ID | 日本語 | เป้าหมาย / Target | Romaji | เพศ | คำลงท้าย | "
+                   "สรรพนาม/น้ำเสียง | ความสัมพันธ์ | บทแรก | หมายเหตุ |")
+CHARACTERS_SEP = ("|----|--------|-----|--------|-----|----------|------------------|"
+                  "---------------|-------|----------|")
+CHARACTERS_EMPTY = ("_ยังไม่มีตัวละครที่บันทึกไว้ — เพิ่มได้ผ่านเครื่องมือของ "
+                    "Orchestrator หรือหน้าจอ Lexicon_")
+STYLE_LINE_CAP = 45
+
+GLOSSARY_POLICIES = ("preferred", "strict", "do-not-translate")
+CATEGORY_OPTIONS = ("character", "title", "skill", "potion", "item", "location",
+                    "organization", "concept", "honorific", "other")
+POLICY_ALIASES = {
+    "strict": "strict", "hard locked": "strict", "hard-locked": "strict",
+    "hardlocked": "strict",
+    "do-not-translate": "do-not-translate", "do not translate": "do-not-translate",
+    "forbidden": "do-not-translate",
+    "preferred": "preferred", "context dependent": "preferred",
+    "context-dependent": "preferred", "": "preferred",
+}
+YES_NO = ("yes", "no")
+REGISTERS = ("Du", "Sie", DASH)
+
+GLOSSARY_COLS = ("Source", "Target", "Romaji", "Category", "Policy",
+                 "Protected", "DoNotTranslate", "Forbidden", "FirstCh", "Notes")
+CHARACTER_COLS = ("ID", "Character", "Target", "Romaji", "Gender", "Honorific",
+                  "Register", "Relations", "FirstCh", "Notes", "Aliases")
+CHARACTER_VIEW = ("Character", "Target", "Aliases", "Register", "Notes")
+
+
+def md_cell(s: object) -> str:
+    """Rust `cell()`: trim, empty -> em-dash, escape `|`, flatten newlines."""
+    t = str(s or "").strip()
+    if not t:
+        return DASH
+    return t.replace("|", "\\|").replace("\n", " ")
+
+
+def md_opt(s: object) -> str:
+    return md_cell(s) if str(s or "").strip() else DASH
+
+
+def normalize_policy(s: object) -> str:
+    """UI-level policy: preferred | strict | do-not-translate (Rust `hard locked`
+    reads back as strict, Rust `forbidden` as do-not-translate)."""
+    t = str(s or "").strip().lower()
+    if t in POLICY_ALIASES:
+        return POLICY_ALIASES[t]
+    if "hard" in t or t == "strict":
+        return "strict"
+    if "forbid" in t or "not translate" in t.replace("-", " "):
+        return "do-not-translate"
+    return "preferred"
+
+
+def normalize_flag(s: object) -> bool:
+    """Loose bool: True/yes/✓/... -> True; False/no/—/\"\"/None -> False."""
+    if isinstance(s, bool):
+        return s
+    return str(s or "").strip().lower() in ("yes", "y", "true", "1", "x", "✓", "on")
+
+
+def undash(s: object) -> str:
+    t = str(s or "").strip()
+    return "" if t in ("", DASH) else t
+
+
+def is_blank_row(row: dict) -> bool:
+    """All text cells empty and no flag set (`_`-keys are view-local ids)."""
+    for k, v in row.items():
+        if k.startswith("_"):
+            continue
+        if isinstance(v, bool):
+            if v:
+                return False
+            continue
+        if str(v or "").strip() not in ("", DASH):
+            return False
+    return True
+
+
+def _split_md_row(line: str) -> list[str]:
+    """Split a `| a | b |` row on unescaped pipes; `\\|` -> literal `|`."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    cells, cur, esc = [], [], False
+    for ch in s:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == "|":
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if esc:  # dangling backslash kept literally
+        cur.append("\\")
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _is_sep_line(line: str) -> bool:
+    s = line.strip()
+    if not (s.startswith("|") and s.endswith("|")):
+        return False
+    inner = s.replace("|", "").replace(" ", "").replace(":", "")
+    return bool(inner) and set(inner) <= {"-"}
+
+
+def _glossary_row(src: str = "", tgt: str = "", romaji: str = "", cat: str = "",
+                  policy: str = "preferred", prot: object = False,
+                  dnt: object = False, forb: str = "", first: str = "",
+                  notes: str = "") -> dict:
+    return {"Source": src, "Target": tgt, "Romaji": romaji, "Category": cat,
+            "Policy": normalize_policy(policy), "Protected": normalize_flag(prot),
+            "DoNotTranslate": normalize_flag(dnt), "Forbidden": forb,
+            "FirstCh": undash(first), "Notes": notes}
+
+
+def _policy_cell(row: dict) -> tuple[str, str]:
+    """UI triple -> Rust cells: strict -> `hard locked`; do-not-translate ->
+    `forbidden` + ✓; Protected pins `preferred` to `hard locked` (the body has
+    no protected column; the JSON data block stays authoritative either way)."""
+    pol = normalize_policy(row.get("Policy", ""))
+    prot = normalize_flag(row.get("Protected", False))
+    dnt = normalize_flag(row.get("DoNotTranslate", False))
+    if pol == "do-not-translate":
+        return "forbidden", "✓"
+    if pol == "strict" or prot:
+        return "hard locked", "✓" if dnt else DASH
+    return "preferred", "✓" if dnt else DASH
+
+
+def parse_glossary_body(body: str) -> list[dict]:
+    """Body table -> row dicts. Protected is derived (the Rust table only shows
+    the effective policy, so `hard locked` reads back as strict + protected)."""
+    rows = []
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        if _is_sep_line(s) or ("日本語" in s and "Target" in s):
+            continue
+        cells = _split_md_row(s)
+        if len(cells) != 9:
+            continue
+        jp, tgt, romaji, cat, pol, dnt, forb, first, notes = cells
+        pol = normalize_policy(pol)
+        rows.append(_glossary_row(jp if jp != DASH else "", tgt if tgt != DASH else "",
+                                 undash(romaji), undash(cat), pol,
+                                 pol == "strict", dnt,
+                                 undash(forb), undash(first), undash(notes)))
+    return rows
+
+
+def render_glossary_body(rows: list[dict]) -> str:
+    """Row dicts -> exact Rust `render_table` format (header/separator/escapes)."""
+    out = [GLOSSARY_TITLE, ""]
+    if not rows:
+        out.append(GLOSSARY_EMPTY)
+        return "\n".join(out) + "\n"
+    out += [GLOSSARY_HEAD, GLOSSARY_SEP]
+    for r in rows:
+        if is_blank_row(r):
+            continue
+        policy, dnt = _policy_cell(r)
+        first = str(r.get("FirstCh", "") or "").strip() or DASH
+        out.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            md_cell(r.get("Source", "")), md_cell(r.get("Target", "")),
+            md_opt(r.get("Romaji", "")), md_opt(r.get("Category", "")),
+            policy, dnt, md_cell(r.get("Forbidden", "")),
+            first, md_cell(r.get("Notes", ""))))
+    return "\n".join(out) + "\n"
+
+
+def _split_jp_aliases(cellv: str) -> tuple[str, list[str]]:
+    """`Name (a, b)` -> (Name, [a, b]); also accepts full-width parens."""
+    t = undash(cellv)
+    for op, cl in (("(", ")"), ("（", "）")):
+        if t.endswith(cl) and op in t:
+            name, _, inside = t[:-len(cl)].rpartition(op)
+            if name.strip():
+                aliases = [a.strip() for a in inside.split(",") if a.strip()]
+                return name.strip(), aliases
+    return t, []
+
+
+def _split_translated(cellv: str) -> tuple[str, list[str]]:
+    """`Target [jp→tr, ...]` -> (Target, [jp, ...]); bracket is display-only."""
+    t = undash(cellv)
+    if t.endswith("]") and " [" in t:
+        name, _, inside = t[:-1].rpartition(" [")
+        if name.strip():
+            jps = [e.split("→", 1)[0].strip() for e in inside.split(",")]
+            return name.strip(), [j for j in jps if j]
+    return t, []
+
+
+def _character_row(cid: str = "", char: str = "", tgt: str = "", romaji: str = "",
+                   gender: str = "", honor: str = "", reg: str = "", rel: str = "",
+                   first: str = "", notes: str = "", aliases: str = "") -> dict:
+    return {"ID": cid, "Character": char, "Target": tgt, "Romaji": romaji,
+            "Gender": gender, "Honorific": honor, "Register": reg,
+            "Relations": rel, "FirstCh": undash(first), "Notes": notes,
+            "Aliases": aliases}
+
+
+def parse_characters_body(body: str) -> list[dict]:
+    """Body table -> row dicts (all 10 Rust cols + derived `Aliases`).
+    shortcut: `also_called` bracket mappings fold into `Aliases` as plain
+    names (the bracket form cannot be rebuilt from the view alone)."""
+    rows = []
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        if _is_sep_line(s) or ("日本語" in s and "Target" in s):
+            continue
+        cells = _split_md_row(s)
+        if len(cells) != 10:
+            continue
+        cid, jp, tr, romaji, gender, honor, reg, rel, first, notes = cells
+        char, a0 = _split_jp_aliases(jp)
+        tgt, a1 = _split_translated(tr)
+        seen = list(dict.fromkeys([*a0, *a1]))
+        rows.append(_character_row(undash(cid), char, tgt, undash(romaji),
+                                   undash(gender), undash(honor),
+                                   "" if undash(reg) == DASH else undash(reg),
+                                   undash(rel), undash(first), undash(notes),
+                                   ", ".join(seen)))
+    return rows
+
+
+def render_characters_body(rows: list[dict]) -> str:
+    """Row dicts -> exact Rust `render_table` format."""
+    out = [CHARACTERS_TITLE, ""]
+    if not rows:
+        out.append(CHARACTERS_EMPTY)
+        return "\n".join(out) + "\n"
+    out += [CHARACTERS_HEAD, CHARACTERS_SEP]
+    for r in rows:
+        if is_blank_row(r):
+            continue
+        aliases = [a.strip() for a in str(r.get("Aliases", "") or "").split(",")
+                   if a.strip()]
+        jp = str(r.get("Character", "") or "").strip()
+        if aliases:
+            jp = f"{jp} ({', '.join(aliases)})" if jp else ", ".join(aliases)
+        reg = undash(r.get("Register", ""))
+        first = str(r.get("FirstCh", "") or "").strip() or DASH
+        out.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            md_cell(r.get("ID", "")), md_cell(jp), md_cell(r.get("Target", "")),
+            md_opt(r.get("Romaji", "")), md_opt(r.get("Gender", "")),
+            md_opt(r.get("Honorific", "")), md_cell(reg) if reg else DASH,
+            md_cell(r.get("Relations", "")), first, md_opt(r.get("Notes", ""))))
+    return "\n".join(out) + "\n"
+
+
+STYLE_META_RE = re.compile(
+    r"^-\s+\*\*(Created|Status|Target language|Zielsprache|Erstellt)\b[^*]*\*\*")
+
+
+def _is_style_fixed(line: str) -> bool:
+    """Structural lines: blank, `#` headings, `- **Created/Status/…:**` meta,
+    `_placeholder_` notes. Everything else is an editable rule block."""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return True
+    if STYLE_META_RE.match(s):
+        return True
+    return len(s) > 1 and s.startswith("_") and s.endswith("_")
+
+
+def _is_rule_line(line: str) -> bool:
+    return bool(line.strip()) and not _is_style_fixed(line)
+
+
+def parse_style_blocks(body: str) -> list[tuple[str, str]]:
+    """STYLE body -> `[("fixed"|"rule", line)]`; fixed lines (headings, meta,
+    placeholders) are preserved byte-identically, rules become cards."""
+    return [("fixed" if _is_style_fixed(line) else "rule", line.rstrip())
+            for line in (body or "").splitlines()]
+
+
+def parse_style_rules(body: str) -> list[dict]:
+    """STYLE body -> one `Rule` row per rule block (fixed lines skipped)."""
+    return [{"Rule": text} for kind, text in parse_style_blocks(body)
+            if kind == "rule"]
+
+
+def render_style_blocks(blocks: list[tuple[str, str]], rules: list[str]) -> str:
+    """Merge edited rules back into the block skeleton: fixed lines stay in
+    place, deleted rules vanish, appended rules land at the end."""
+    clean = [str(r or "").rstrip() for r in rules if str(r or "").strip()]
+    out, idx = [], 0
+    for kind, text in blocks:
+        if kind == "rule":
+            if idx < len(clean):
+                out.append(clean[idx])
+                idx += 1
+            # else: rule deleted -> drop the line
+        else:
+            out.append(text)
+    out.extend(clean[idx:])
+    return "\n".join(out).rstrip() + "\n" if out else ""
+
+
+def render_style_rules(original_body: str, rules: list[str]) -> str:
+    """Merge edited rules back into the original structure (blocks API)."""
+    return render_style_blocks(parse_style_blocks(original_body), rules)
+
+
+def style_line_count(body: str) -> int:
+    """Body line count against the 45-line cap (`style_refine` stops there)."""
+    s = (body or "").strip()
+    return len(s.splitlines()) if s else 0
+
+
+def parse_import_lines(text: str, kind: str) -> list[dict]:
+    """Pasted lines -> row dicts. Accepts `A | B | C` triples and full
+    Markdown table rows (glossary: 9 cells, characters: 10 cells)."""
+    rows: list[dict] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or _is_sep_line(line) or "日本語" in line:
+            continue
+        if kind == "style":
+            if line.startswith("#"):
+                continue
+            rows.append({"Rule": line})
+            continue
+        cells = _split_md_row(line) if "|" in line else [line]
+        if kind == "characters":
+            rows.append(_import_character(cells))
+        else:
+            rows.append(_import_glossary(cells))
+    return [r for r in rows if r and not is_blank_row(r)]
+
+
+def _import_glossary(cells: list[str]) -> dict:
+    p = [undash(c) for c in cells]
+    if len(p) >= 9:  # full Markdown row: policy/dnt positions as rendered
+        pol = normalize_policy(p[4])
+        return _glossary_row(p[0], p[1], p[2], p[3], pol,
+                             pol == "strict", p[5], p[6], p[7], p[8])
+    while len(p) < 4:
+        p.append("")
+    return _glossary_row(p[0], p[1], "", p[2], "preferred", False, False,
+                         "", "", p[3])
+
+
+def _import_character(cells: list[str]) -> dict:
+    p = [undash(c) for c in cells]
+    if len(p) >= 10:  # full Markdown row
+        char, a0 = _split_jp_aliases(cells[1])
+        tgt, a1 = _split_translated(cells[2])
+        seen = list(dict.fromkeys([*a0, *a1]))
+        return _character_row(p[0], char, tgt, p[3], p[4], p[5], p[6], p[7],
+                              p[8], p[9], ", ".join(seen))
+    while len(p) < 3:
+        p.append("")
+    return _character_row("", p[0], p[1], "", "", "", "", "", "", "", p[2])
