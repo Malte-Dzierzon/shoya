@@ -71,7 +71,7 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
 ### 2.2 Module size (≤ 700 pure LOC)
 
 - **When:** new `.rs` files or touching `[MONOLITH]`
-  (`app/mod.rs`, `app/overlay/*`, `gui/screens.rs`, `tests_e2e.rs` —
+  (`app/mod.rs`, `app/overlay/*`, `gui/views/screens.rs`, `tests_e2e.rs` —
   `agents/pipeline.rs`, `agents/refine.rs`, `app/refine.rs`, `model.rs`
   and `llm/client.rs` are thin facades since the 2026-12 modular
   refactoring, see `docs/refactor-plan.md`).
@@ -107,16 +107,16 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
 
 | Domain | Files | Symbols |
 |---|---|---|
-| Pipeline/repair | `agents/pipeline.rs` (facade) + `agents/pipeline/{presync,watchdog,lookahead,attempt,review,flow,commit,pool,worker,repair,style_refine}.rs`, `agents/aimd.rs`, `agents/chunk.rs`, `agents/review_gate.rs`, `agents/prepass.rs`, `agents/subagent.rs` | `run_pipeline`, `run_project_pipeline`, `run_chapter_presync`, `maybe_refine_style`, `span_repair_target`, `splice_span_repair`, `AimdConcurrency`, `chunk_chapter` |
-| Audit/prompts/tools | `agents/audit.rs` (facade) + `agents/audit/{span,rules}.rs`, `agents/prompts.rs`, `agents/tools.rs`, `agents/translator.rs`, `agents/reviewer.rs` | `audit_translation_mechanical`, `SpanViolation.p_idx`, `build_orchestrator_metadata_msg`, `build_span_repair_user_for_draft`, `upsert_character`, `upsert_term` |
+| Pipeline/repair | `agents/pipeline.rs` (facade) + `agents/pipeline/{presync,watchdog,lookahead,attempt,review,flow,commit,pool,worker,repair,style_refine}.rs`, `agents/runtime/aimd.rs`, `agents/context/chunk.rs` (+`chunk/`), `agents/guard/review_gate.rs`, `agents/context/prepass.rs`, `agents/runtime/subagent.rs` | `run_pipeline`, `run_project_pipeline`, `run_chapter_presync`, `maybe_refine_style`, `span_repair_target`, `splice_span_repair`, `AimdConcurrency`, `chunk_chapter` |
+| Audit/prompts/tools | `agents/guard/audit.rs` (facade) + `agents/guard/audit/{span,rules}.rs`, `agents/lexicon/{prompts,tools}.rs`, `agents/runtime/translator.rs`, `agents/guard/reviewer.rs` | `audit_translation_mechanical`, `SpanViolation.p_idx`, `build_orchestrator_metadata_msg`, `build_span_repair_user_for_draft`, `upsert_character`, `upsert_term` |
 | Refine agent | `agents/refine.rs` (facade) + `agents/refine/{session,turns,subagent,tools,executor,schema,prompts,diff,tool_args}.rs` | `RefineCtx`, `RefineInteract`, `ApprovalMode`, `refine_tools_vec` |
 
-| LLM/telemetry | `llm/client.rs` (facade) + `llm/client/{retry,wire_flags,sse}.rs`, `llm/debug_log.rs`, `llm/{google,codex,structured,tool_loop,mock}.rs` | `ClientConfig::for_endpoint`, `RetryPolicy`, `Effort::Off`, `debug.log` (0600, 5 MiB rotation, `HONYA_DEBUG=0` off) |
+| LLM/telemetry | `llm/client.rs` (facade) + `llm/client/{retry,wire_flags,sse}.rs`, `llm/debug_log.rs`, `llm/providers/{google,codex,mock}.rs`, `llm/{structured,tool_loop,decisions}.rs` | `ClientConfig::for_endpoint`, `RetryPolicy`, `Effort::Off`, `debug.log` (0600, 5 MiB rotation, `HONYA_DEBUG=0` off) |
 | Domain/config | `model.rs` (facade) + `model/{project,models,settings,config,types,events}.rs`, `config.rs`, `main.rs` | `ModelSet` (orchestrator/translator/repair?/reviewer/refine), `AppConfig`, `AppEvent`, `TargetLanguage`, `SourceLanguage`, `resolve_opencode_key`, `live_opencode_key` |
-| Workspace | `workspace/{volume_bible,glossary,characters,translation,data_block,volume,scan,scaffold,session}.rs` | `read_body`, `BLOCK_OPEN/CLOSE`, `(source, persona)`, `Protected: yes` guard, `review-reasons-{ch:02}.json` |
+| Workspace | `workspace/domain/{volume_bible,glossary(+glossary/),characters,kana,style,volume,consistency,data_block}.rs`, `workspace/io/{translation,scan,scaffold,session,sample,backlog,refine_session}.rs` | `read_body`, `BLOCK_OPEN/CLOSE`, `(source, persona)`, `Protected: yes` guard, `review-reasons-{ch:02}.json` |
 
-| EPUB/import/export | `export/{epub,book,markdown,html}.rs`, `epub/{patch,relink,opf,toc,segment,extract,import}.rs`, `document_import.rs`, `cleanse.rs` | `EpubOptions{bilingual}`, Path A, `is_supported_import_path`, `split_markdown_chapters` |
-| TUI/GUI/remote | `app/mod.rs` (App-Kern: Events/Render) + `app/{projects,translation,translate_batch,actions,import_flow,progress}.rs`, `app/tests/`, `app/settings_defs.rs`, `app/overlay/{mod,state,render}.rs`, `app/{translate,reader,lexicon,project,shelf}.rs`, `app/refine.rs` (facade) + `app/refine/{screen,scope,session_ui,input,popup,transcript,chrome,panels,picker}.rs`, `gui/screens.rs`, `remote/{auth,protocol,relay}.rs` | `SField`, `settings_toggle`, `save_action`, `cfg.bilingual_epub` |
+| EPUB/import/export | `export/{epub,book,markdown,html}.rs`, `epub/parse/{import,extract,opf,toc,segment,media,paths}.rs`, `epub/transform/{patch,judge,relink(+relink/)}.rs`, `ingest/{document_import,cleanse}.rs` | `EpubOptions{bilingual}`, Path A, `is_supported_import_path`, `split_markdown_chapters` |
+| TUI/GUI/remote | `app/mod.rs` (App-Kern: Events/Render) + `app/screens/{shelf,project,projects,reader,translate,translate_batch,translation,lexicon,lexicon_defs,refine_blocks}.rs`, `app/input/{action_table,actions,bindings,keys}.rs`, `app/flows/{import_flow,progress,qa,settings_defs}.rs`, `app/tests/`, `app/overlay/{mod,state,render}.rs`, `app/refine.rs` (facade) + `app/refine/{screen,scope,session_ui,input,popup,transcript,chrome,panels,picker}.rs`, `gui/views/{screens,overlays,settings,inspector,lexicon_form,drawer,tree,tabs}.rs`, `gui/kit/{shell,widgets,markdown,fonts,theme_map,focus,keys,commands}.rs`, `remote/{auth,protocol,relay}.rs` | `SField`, `settings_toggle`, `save_action`, `cfg.bilingual_epub` |
 
 Layout: root `PROJECT/STYLE(≤45)/GLOSSARY/CHARACTERS.md`, `images/`;
 `Vol_NN/`: `VOLUME.md`, `VOLUME_BIBLE.md`(≤40), `digests.json`,

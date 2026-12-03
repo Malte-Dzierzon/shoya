@@ -6,22 +6,24 @@
 
 mod agents;
 mod app;
-mod cleanse;
 mod codex;
 mod config;
-mod doctor;
-mod document_import;
 mod epub;
 mod error;
 mod export;
 mod gui;
+mod ingest;
 mod llm;
 mod model;
+mod ops;
 mod remote;
 mod theme;
 mod ui;
-mod update;
 mod workspace;
+
+// Compatibility re-exports: moved root modules stay addressable as `crate::<modul>`.
+pub use ingest::{cleanse, document_import};
+pub use ops::{doctor, update};
 
 #[cfg(test)]
 mod tests_e2e;
