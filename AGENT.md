@@ -116,7 +116,7 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
 | Workspace | `workspace/{volume_bible,glossary,characters,translation,data_block,volume,scan,scaffold,session}.rs` | `read_body`, `BLOCK_OPEN/CLOSE`, `(source, persona)`, `Protected: yes` guard, `review-reasons-{ch:02}.json` |
 
 | EPUB/import/export | `export/{epub,book,markdown,html}.rs`, `epub/{patch,relink,opf,toc,segment,extract,import}.rs`, `document_import.rs`, `cleanse.rs` | `EpubOptions{bilingual}`, Path A, `is_supported_import_path`, `split_markdown_chapters` |
-| TUI/GUI/remote | `app/mod.rs`, `app/settings_defs.rs`, `app/overlay/{mod,state,render}.rs`, `app/{translate,reader,lexicon,project,shelf}.rs`, `app/refine.rs` (facade) + `app/refine/{screen,scope,session_ui,input,popup,transcript,chrome,panels,picker}.rs`, `gui/screens.rs`, `remote/{auth,protocol,relay}.rs` | `SField`, `settings_toggle`, `save_action`, `cfg.bilingual_epub` |
+| TUI/GUI/remote | `app/mod.rs` (App-Kern: Events/Render) + `app/{projects,translation,translate_batch,actions,import_flow,progress}.rs`, `app/tests/`, `app/settings_defs.rs`, `app/overlay/{mod,state,render}.rs`, `app/{translate,reader,lexicon,project,shelf}.rs`, `app/refine.rs` (facade) + `app/refine/{screen,scope,session_ui,input,popup,transcript,chrome,panels,picker}.rs`, `gui/screens.rs`, `remote/{auth,protocol,relay}.rs` | `SField`, `settings_toggle`, `save_action`, `cfg.bilingual_epub` |
 
 Layout: root `PROJECT/STYLE(≤45)/GLOSSARY/CHARACTERS.md`, `images/`;
 `Vol_NN/`: `VOLUME.md`, `VOLUME_BIBLE.md`(≤40), `digests.json`,
