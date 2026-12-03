@@ -40,12 +40,13 @@ a `CRATES_IO_TOKEN` repo secret. The publish step is idempotent.
   output, retry/backoff policy.
 - `src/workspace/` — shelf layout, characters, glossary, style, volume
   bible, translation state, refine sessions.
-- `src/epub/` + `src/document_import.rs` — EPUB parse, cleanse, chapter split.
+- `src/epub/` (`parse/`, `transform/`) + `src/ingest/` — EPUB parse,
+  cleanse, chapter split, document import.
 - `src/export/` — Markdown, EPUB3, DOCX writers.
 - `src/app/` — TUI screens, settings, shelf/project state.
 - `src/gui/` — native desktop UI. `src/remote/` — web remote control.
   `src/model.rs` — config, ModelSet, events. `src/config.rs` — load/save,
-  key resolution. `src/update.rs`, `src/doctor.rs`, `src/theme/`, `src/ui/`.
+  key resolution. `src/ops/` (`doctor`, `update`), `src/theme/`, `src/ui/`.
 
 ## Agent guardrails
 

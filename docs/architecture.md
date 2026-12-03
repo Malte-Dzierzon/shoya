@@ -10,6 +10,7 @@ invariants that keep parallel translation ordered and lossless.
 3. [Quality guards](#quality-guards)
 4. [Concurrency and ordering](#concurrency-and-ordering)
 5. [Observed timings](#observed-timings)
+6. [Pipeline diagram](#pipeline-diagram)
 
 ## Pipeline stages
 
@@ -24,9 +25,9 @@ One chapter, in order:
    with continuity sentences carried between chunks.
 3. **Translation** — parallel `JoinSet` workers translate chunks; each chunk
    gets `max_attempts` Translator↔Reviewer rounds.
-4. **Guard** — the deterministic Rust guard in `agents/audit.rs` screens
-   every chunk in-process (< 1 ms): paragraph parity, glossary stems,
-   register (`Sie`/`Du`) consistency.
+4. **Guard** — the deterministic Rust guard in `agents/guard/audit.rs`
+   screens every chunk in-process (< 1 ms): paragraph parity, glossary
+   stems, register (`Sie`/`Du`) consistency.
 5. **Repair** — on guard FAIL, the asymmetric `repair` slot fixes exactly one
    paragraph per turn (1-turn limit for span repair); multi-span failures
    fall back to a full-draft repair.
@@ -34,10 +35,21 @@ One chapter, in order:
    `translated/` in chunk order. Exhausted chunks are committed with a review
    marker instead of blocking the run.
 
-The volume bible path runs beside this: chapter digests accumulate in
-`Vol_NN/digests.json`, and the map/reduce prescan merges them into the
-40-line `VOLUME_BIBLE.md`, which together with `STYLE.md` forms a static
-prefix the provider can cache.
+## Pipeline diagram
+
+```mermaid
+flowchart LR
+    P[Presync<br/>ChapterPreSync] --> C[Chunking<br/>~2500 tokens]
+    C --> T[Translation<br/>JoinSet workers]
+    T --> G{Guard<br/>audit}
+    G -->|PASS| M[Commit<br/>ordered]
+    G -->|FAIL| R[Repair<br/>1 span/turn]
+    R --> M
+    V[(Volume bible<br/>digests → map/reduce)] -. static prefix .-> T
+```
+
+The volume bible path runs beside the main flow: digests accumulate per
+chapter and merge into a static prefix the provider can cache.
 
 ## Agents and model slots
 

@@ -99,6 +99,14 @@ Full reference (every key + default): [docs/configuration.md](docs/configuration
 
 Start at [docs/](docs/README.md): getting started, usage, architecture, configuration, troubleshooting, development.
 
+Searchable offline manual: install [mdBook](https://rust-lang.github.io/mdBook/) plus `mdbook-mermaid`, then from the repo root:
+
+```bash
+mdbook-mermaid install .
+mdbook build   # HTML lands in book/ (gitignored)
+mdbook serve   # live preview
+```
+
 ---
 
 ## License
