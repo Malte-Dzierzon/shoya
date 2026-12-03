@@ -8,7 +8,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 use super::paths::percent_decode;
-use super::{EpubError, Result, ns};
+use crate::epub::{EpubError, Result, ns};
 
 pub fn open_archive(epub_path: &Path) -> Result<ZipArchive<File>> {
     let file = File::open(epub_path)?;

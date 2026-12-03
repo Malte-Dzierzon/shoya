@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{ManifestItem, Result};
+use crate::epub::{ManifestItem, Result};
 
 /// Maps that let the importer rewrite image references.
 #[derive(Debug, Clone, Default)]

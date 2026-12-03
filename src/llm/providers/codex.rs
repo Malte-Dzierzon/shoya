@@ -10,10 +10,10 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use super::client::{
+use crate::llm::client::{
     LlmClient, LlmError, Result, RetryPolicy, StreamDelta, delta_sink, parse_retry_after, tracking,
 };
-use super::{
+use crate::llm::{
     ChatRequest, ChatResponse, Choice, FunctionCall, ResponseFormat, ResponseMessage, Role,
     ToolCall, Usage,
 };

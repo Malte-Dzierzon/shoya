@@ -7,7 +7,7 @@ use super::extract::{extract_all, locate_opf_from_dir, open_archive, read_entry_
 use super::media::{MediaRelocation, relocate_images, relocate_images_with_prefix};
 use super::opf::{ParsedOpf, parse_opf};
 use super::toc::{parse_nav_xhtml, parse_ncx};
-use super::{EpubBook, Result, TocEntry};
+use crate::epub::{EpubBook, Result, TocEntry};
 
 /// Import an EPUB into `work_dir`, returning the parsed book (no media relocation).
 #[allow(dead_code)]

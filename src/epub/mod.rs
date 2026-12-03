@@ -3,16 +3,15 @@
 //! `EpubError` must NOT depend on `crate::model`: `error.rs` does
 //! `#[from] crate::epub::EpubError`, so a back-dependency would create a cycle.
 
-pub mod extract;
-pub mod import;
-pub mod judge;
-pub mod media;
-pub mod opf;
-pub mod patch;
-pub mod paths;
-pub mod relink;
-pub mod segment;
-pub mod toc;
+pub mod parse;
+pub mod transform;
+
+// Compatibility facade: every submodule stays addressable as `crate::epub::<modul>`.
+// Some are only reached through `parse::`/`transform::` (or future callers), hence the allow.
+#[allow(unused_imports)]
+pub use parse::{extract, import, media, opf, paths, segment, toc};
+#[allow(unused_imports)]
+pub use transform::{judge, patch, relink};
 
 use std::collections::HashMap;
 use std::path::PathBuf;

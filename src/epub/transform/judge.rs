@@ -17,7 +17,7 @@
 use crate::llm::decisions::{Question, SystemOneHandle};
 use crate::model::SystemOneFeature;
 
-use super::segment::{DocInput, DocRole};
+use crate::epub::segment::{DocInput, DocRole};
 
 /// Questions per request. The spine table is the same for all of them and
 /// dominates the cost, so batching is what makes this affordable; the batch size

@@ -6,8 +6,8 @@
 
 use async_trait::async_trait;
 
-use super::client::{LlmClient, Result};
-use super::{
+use crate::llm::client::{LlmClient, Result};
+use crate::llm::{
     ChatRequest, ChatResponse, Choice, CostDetails, ResponseFormat, ResponseMessage, Usage,
 };
 

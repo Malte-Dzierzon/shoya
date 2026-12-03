@@ -5,7 +5,7 @@ use roxmltree::Node;
 
 use super::opf::element_text;
 use super::paths::{dir_of, resolve_href, split_fragment};
-use super::{Result, TocEntry, ns, parse_xml_document};
+use crate::epub::{Result, TocEntry, ns, parse_xml_document};
 
 /// Parse an EPUB2 NCX; `ncx_path` resolves `content/@src` against the NCX's dir.
 pub fn parse_ncx(ncx_xml: &str, ncx_path: &str) -> Result<Vec<TocEntry>> {

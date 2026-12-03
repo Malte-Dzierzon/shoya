@@ -10,10 +10,10 @@ use serde_json::{Map, Value, json};
 
 use crate::model::ServiceTier;
 
-use super::client::{
+use crate::llm::client::{
     ClientConfig, LlmClient, LlmError, Result, StreamDelta, delta_sink, parse_retry_after, tracking,
 };
-use super::{
+use crate::llm::{
     ChatRequest, ChatResponse, Choice, FunctionCall, Message, ResponseFormat, ResponseMessage,
     Role, Tool, ToolCall, Usage,
 };
@@ -459,11 +459,11 @@ fn interaction_to_chat(interaction: InteractionResponse) -> Result<ChatResponse>
     })
 }
 
-fn served_tier(value: Option<&str>) -> Option<super::ServedTier> {
+fn served_tier(value: Option<&str>) -> Option<crate::llm::ServedTier> {
     match value {
-        Some("flex") => Some(super::ServedTier::Flex),
-        Some("priority") => Some(super::ServedTier::Priority),
-        Some("standard" | "default") => Some(super::ServedTier::Default),
+        Some("flex") => Some(crate::llm::ServedTier::Flex),
+        Some("priority") => Some(crate::llm::ServedTier::Priority),
+        Some("standard" | "default") => Some(crate::llm::ServedTier::Default),
         _ => None,
     }
 }
@@ -758,7 +758,7 @@ mod tests {
         assert_eq!(call.function.name, "write");
         assert_eq!(call.function.arguments, r#"{"ok":true}"#);
         assert_eq!(chat.usage.unwrap().total_tokens, 15);
-        assert_eq!(chat.service_tier, Some(super::super::ServedTier::Priority));
+        assert_eq!(chat.service_tier, Some(crate::llm::ServedTier::Priority));
     }
 
     #[test]

@@ -8,15 +8,16 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub mod client;
-pub mod codex;
 pub mod debug_log;
 pub mod decisions;
-pub mod google;
-/// Test-only canned-response client for the offline e2e suite (not in the binary).
-#[cfg(test)]
-pub mod mock;
+pub mod providers;
 pub mod structured;
 pub mod tool_loop;
+
+pub use providers::{codex, google};
+/// Test-only canned-response client for the offline e2e suite (not in the binary).
+#[cfg(test)]
+pub use providers::mock;
 
 pub use client::{ClientSet, LlmError, StreamDelta};
 

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use roxmltree::Node;
 
 use super::paths::{dir_of, resolve_href};
-use super::{EpubError, ManifestItem, Metadata, Result, SpineEntry, ns};
+use crate::epub::{EpubError, ManifestItem, Metadata, Result, SpineEntry, ns};
 
 /// Result of parsing the OPF: everything `import.rs` needs to build an `EpubBook`.
 #[derive(Debug, Clone)]
