@@ -4,25 +4,23 @@
 //! and the idempotent append to `translated/`. The Orchestrator LLM runs once
 //! per committed chunk as a metadata turn that persists discoveries via tools.
 
-pub mod audit;
-pub mod audit_judge;
-pub mod aimd;
-pub mod chunk;
-pub mod coherence;
-pub mod continuity;
-pub mod entity_align;
-pub mod entity_candidates;
+pub mod context;
+pub mod guard;
+pub mod lexicon;
 pub mod pipeline;
-pub mod prepass;
-pub mod prompts;
-pub mod reference_scope;
 pub mod refine;
-pub mod review_gate;
-pub mod reviewer;
-pub mod subagent;
-pub mod synopsis;
-pub mod tokenize;
-pub mod tools;
-pub mod translator;
+pub mod runtime;
+
+// Compatibility facade: every submodule stays addressable as `crate::agents::<modul>`.
+// Some are only reached through `context::`/`guard::`/`lexicon::`/`runtime::`
+// (or future callers), hence the allow.
+#[allow(unused_imports)]
+pub use context::{chunk, coherence, continuity, prepass, synopsis, tokenize};
+#[allow(unused_imports)]
+pub use guard::{audit, audit_judge, review_gate, reviewer};
+#[allow(unused_imports)]
+pub use lexicon::{entity_align, entity_candidates, prompts, reference_scope, tools};
+#[allow(unused_imports)]
+pub use runtime::{aimd, subagent, translator};
 
 pub use pipeline::{VolumePlan, run_pipeline, run_project_pipeline};

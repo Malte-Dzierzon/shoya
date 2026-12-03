@@ -121,7 +121,7 @@ impl SubagentRole {
 
     /// The child's advertised tool list.
     pub fn tools(self) -> Vec<Tool> {
-        super::refine::refine_tools_vec()
+        crate::agents::refine::refine_tools_vec()
             .into_iter()
             .filter(|t| self.allows(&t.function.name))
             .collect()
