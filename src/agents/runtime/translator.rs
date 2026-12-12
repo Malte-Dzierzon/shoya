@@ -1,0 +1,664 @@
+//! Run the Translator agent (Thai, json_schema `translation_result`) for one chunk.
+
+use crate::agents::context::budget::adaptive_max_tokens;
+use crate::agents::continuity::{SourceWindow, build_translator_user_msg_for_source};
+use crate::agents::prompts::{translator_system_for_source, with_style_bible_block};
+use crate::agents::tokenize::estimate_tokens;
+use crate::llm::client::{LlmClient, LlmError};
+use crate::llm::structured::{
+    StructuredStreamDelta, chat_structured_stream_fields, translator_schema,
+};
+use crate::llm::{ChatRequest, Message, Usage};
+use crate::model::{
+    AgentModel, SourceLanguage, TargetLanguage, ThoughtProcessField, TranslatorOut,
+};
+
+/// Every value that can change a Translator request. Lookahead drafts are reusable
+/// only when this complete value still matches after the preceding metadata turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslatorInput {
+    pub model: AgentModel,
+    pub target_language: TargetLanguage,
+    /// Detected language of `raw_chunk` (Auto behaves like Japanese).
+    pub source_language: SourceLanguage,
+    /// Complete project STYLE.md for the system prompt (KV-Ordnung).
+    pub style_md: std::sync::Arc<str>,
+    /// Volume bible text for the volume (`Vol_NN/volume_bible.md`, may be
+    /// empty): static system-prefix block alongside `style_md`.
+    pub bible_md: std::sync::Arc<str>,
+    pub reference_ctx: std::sync::Arc<str>,
+    pub previous_translation: Vec<String>,
+    pub current_pov: Option<String>,
+    /// Previous chunk's tail sentences (read-only pronoun/flow anchor).
+    pub prev_source_tail: std::sync::Arc<str>,
+    /// Next chunk's head sentence (read-only direction cue).
+    pub next_source_head: std::sync::Arc<str>,
+    pub raw_chunk: std::sync::Arc<str>,
+    pub feedback: Option<String>,
+    pub attempt: u32,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct TranslatorStreamError {
+    #[source]
+    source: LlmError,
+    partial_translated_text: String,
+}
+
+impl TranslatorStreamError {
+    pub fn partial_translated_text(&self) -> &str {
+        &self.partial_translated_text
+    }
+
+    /// True when the underlying failure is a provider content-policy block (e.g.
+    /// Gemini `PROHIBITED_CONTENT`), which a verbatim retry can't clear.
+    pub fn is_content_policy_block(&self) -> bool {
+        self.source.is_content_policy_block()
+    }
+
+    /// True for `finish_reason=length`, which needs a tighten-output retry.
+    pub fn is_length_truncation(&self) -> bool {
+        self.source.is_length_truncation()
+    }
+
+    /// True for an HTTP 429 / explicit rate-limit fault after transport retries.
+    pub fn is_rate_limited(&self) -> bool {
+        self.source.is_rate_limited()
+    }
+
+    /// Server's `Retry-After` hint (seconds) behind the wrapped fault, if any.
+    /// Feeds the pipeline network-hold so a 429 waits the requested window.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        self.source.retry_after_secs()
+    }
+
+    /// True for a pure infrastructure fault (DNS/timeout/reset/refused, HTTP
+    /// 408/429/502/503/504/529): wait it out instead of failing the chunk.
+    pub fn is_infra_hold(&self) -> bool {
+        self.source.is_infra_hold()
+    }
+
+    pub fn is_provider_pressure(&self) -> bool {
+        matches!(
+            self.source,
+            LlmError::RateLimited { .. } | LlmError::Transport(_)
+        ) || self.source.is_retryable()
+    }
+
+    /// HTTP status behind the wrapped fault, if any (M1 5xx accounting).
+    pub fn api_status(&self) -> Option<u16> {
+        self.source.api_status()
+    }
+
+    /// The wrapped transport fault (M3 egress routing classifies it).
+    pub fn llm_error(&self) -> &LlmError {
+        &self.source
+    }
+}
+
+pub async fn translate_chunk_streaming<F>(
+    client: &dyn LlmClient,
+    input: &TranslatorInput,
+    on_delta: F,
+    on_reasoning_delta: impl for<'a> FnMut(&'a str) + Send,
+    on_thought_delta: impl for<'a> FnMut(ThoughtProcessField, &'a str) + Send,
+    scope: Option<crate::debug_bus::DebugScope>,
+) -> std::result::Result<(TranslatorOut, Usage, bool), TranslatorStreamError>
+where
+    F: for<'a> FnMut(&'a str) + Send,
+{
+    let mut req = translator_request_for_language(
+        &input.model,
+        input.target_language,
+        input.source_language,
+        &input.style_md,
+        &input.bible_md,
+        &input.reference_ctx,
+        &input.previous_translation,
+        input.current_pov.as_deref(),
+        &SourceWindow::new(
+            input.prev_source_tail.clone(),
+            input.next_source_head.clone(),
+        ),
+        &input.raw_chunk,
+        input.feedback.as_deref(),
+        input.attempt,
+    );
+    req.debug_scope = scope;
+    let mut partial_translated_text = String::new();
+    let mut on_delta = on_delta;
+    let mut on_reasoning_delta = on_reasoning_delta;
+    let mut on_thought_delta = on_thought_delta;
+    let mut streamed_translated_text = false;
+    let mut relay_delta = |stream_delta: StructuredStreamDelta<'_>| match stream_delta {
+        StructuredStreamDelta::Reasoning(delta) => on_reasoning_delta(delta),
+        StructuredStreamDelta::Field(field, delta) => match field {
+            "scene_analysis" => on_thought_delta(ThoughtProcessField::SceneAnalysis, delta),
+            "glossary_check" => on_thought_delta(ThoughtProcessField::GlossaryCheck, delta),
+            "translated_text" => {
+                streamed_translated_text = true;
+                partial_translated_text.push_str(delta);
+                on_delta(delta);
+            }
+            _ => {}
+        },
+    };
+
+    // The pipeline owns Translator retries so it can react to partial streamed
+    // `translated_text` instead of silently replaying the same prompt here.
+    let res = chat_structured_stream_fields::<TranslatorOut, _>(
+        client,
+        req,
+        "translation_result",
+        translator_schema(),
+        0,
+        &["scene_analysis", "glossary_check", "translated_text"],
+        &mut relay_delta,
+    )
+    .await;
+
+    match res {
+        Ok((out, usage, _)) => Ok((out, usage, streamed_translated_text)),
+        Err(source) => {
+            // The model sometimes returns a valid translation with a missing
+            // or malformed analysis block (e.g. after a be-concise retry).
+            // A missing `thought_process` must never void a good translation.
+            if let Some(raw) = source.parse_raw()
+                && let Some(out) = salvage_translator_out(raw)
+            {
+                return Ok((out, Usage::default(), streamed_translated_text));
+            }
+            Err(TranslatorStreamError {
+                source,
+                partial_translated_text,
+            })
+        }
+    }
+}
+
+/// Lenient fallback for a `translation_result` payload that failed strict
+/// parsing: extract `translated_text` (plus `pov` when present) and fill the
+/// rest with defaults.
+fn salvage_translator_out(raw: &str) -> Option<TranslatorOut> {
+    let cleaned = strip_json_fences(raw);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(cleaned)
+        && let Some(text) = value.get("translated_text").and_then(|v| v.as_str())
+        && !text.trim().is_empty()
+    {
+        return Some(TranslatorOut {
+            thought_process: crate::model::ThoughtProcess::default(),
+            translated_text: text.to_string(),
+            pov: value
+                .get("pov")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            ..Default::default()
+        });
+    }
+    // Truncated mid-string (length cutoff): decode what arrived so the
+    // guard/repair flow can redo the chunk instead of failing outright.
+    let text = extract_truncated_json_string(cleaned, "translated_text")?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(TranslatorOut {
+        thought_process: crate::model::ThoughtProcess::default(),
+        translated_text: text,
+        ..Default::default()
+    })
+}
+
+fn strip_json_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed)
+        .trim_end_matches("```")
+        .trim()
+}
+
+/// Best-effort decode of a `"key": "value"` string that may end mid-escape
+/// (truncated stream). Returns the decoded prefix, or `None` when the key
+/// has no string value.
+fn extract_truncated_json_string(raw: &str, key: &str) -> Option<String> {
+    let quoted = format!("\"{key}\"");
+    let mut search = raw;
+    let value_start = loop {
+        let kpos = search.find(quoted.as_str())?;
+        let after = &search[kpos + quoted.len()..];
+        let colon = after.find(':')?;
+        let candidate = after[colon + 1..].trim_start_matches([' ', '\t', '\n', '\r']);
+        if candidate.starts_with('"') {
+            break kpos
+                + quoted.len()
+                + colon
+                + 1
+                + (after[colon + 1..].len() - candidate.len())
+                + 1;
+        }
+        search = &after[colon + 1..];
+    };
+    let mut out = String::new();
+    let mut chars = raw[value_start..].chars();
+    loop {
+        match chars.next() {
+            None => break, // truncated: keep the decoded prefix
+            Some('"') => break,
+            Some('\\') => match chars.next() {
+                None => break,
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(c) = char::from_u32(code)
+                    {
+                        out.push(c);
+                        continue;
+                    }
+                    out.push_str(&format!("\\u{hex}"));
+                }
+                Some(other) => out.push(other),
+            },
+            Some(c) => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn translator_request(
+    model: &AgentModel,
+    reference_ctx: &str,
+    previous_translation: &[String],
+    current_pov: Option<&str>,
+    window: &SourceWindow,
+    raw_chunk: &str,
+    feedback: Option<&str>,
+    attempt: u32,
+) -> ChatRequest {
+    translator_request_for_language(
+        model,
+        TargetLanguage::Thai,
+        SourceLanguage::Auto,
+        "",
+        "",
+        reference_ctx,
+        previous_translation,
+        current_pov,
+        window,
+        raw_chunk,
+        feedback,
+        attempt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translator_request_for_language(
+    model: &AgentModel,
+    target_language: TargetLanguage,
+    source_language: SourceLanguage,
+    style_md: &str,
+    bible_md: &str,
+    reference_ctx: &str,
+    previous_translation: &[String],
+    current_pov: Option<&str>,
+    window: &SourceWindow,
+    raw_chunk: &str,
+    feedback: Option<&str>,
+    attempt: u32,
+) -> ChatRequest {
+    let mut user = String::new();
+    let retry_feedback = feedback.map(str::trim).filter(|fb| !fb.is_empty());
+
+    let rctx = reference_ctx.trim();
+    if !rctx.is_empty() {
+        user.push_str(rctx);
+        user.push_str("\n\n");
+    }
+
+    user.push_str(&build_translator_user_msg_for_source(
+        target_language,
+        source_language,
+        previous_translation,
+        current_pov,
+        window,
+        raw_chunk,
+        retry_feedback,
+        attempt,
+    ));
+
+    let mut messages = vec![
+        Message::system(with_style_bible_block(
+            &translator_system_for_source(target_language, source_language),
+            style_md,
+            bible_md,
+        )),
+        Message::user(user),
+    ];
+    if retry_feedback.is_some() {
+        messages.push(Message::user(format_retry_feedback_reminder(
+            target_language,
+            attempt,
+        )));
+    }
+
+    let prompt_estimate = prompt_estimate_tokens(&messages);
+    ChatRequest {
+        model: model.model.clone(),
+        messages,
+        temperature: Some(translator_temperature(feedback)),
+        reasoning: model.reasoning_param(),
+        // Proportional output cap so hidden-thinking models can't burn 10k+
+        // tokens on a short paragraph; explicit overrides only raise it.
+        // Retries scale the budget: a length cutoff proved the estimate too
+        // small for this model's thinking + answer. M8: the heuristic stays
+        // the ceiling, tightened only by real context headroom after the
+        // measured prompt (which already holds the M4 snapshot overhead).
+        max_tokens: Some(adaptive_max_tokens(
+            &model.model,
+            estimate_tokens(raw_chunk).saturating_mul(attempt.max(1) as usize),
+            None,
+            prompt_estimate,
+            None,
+        )),
+        ..ChatRequest::default()
+    }
+}
+
+/// Measured prompt size (system + user + retry reminder): the M4 snapshot
+/// overhead (style/bible/reference ctx) and the continuity tail are in here,
+/// so the M8 context cap accounts for them instead of guessing.
+fn prompt_estimate_tokens(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .map(estimate_tokens)
+        .sum()
+}
+
+fn translator_temperature(feedback: Option<&str>) -> f32 {
+    if feedback.is_some_and(|fb| !fb.trim().is_empty()) {
+        0.15
+    } else {
+        0.3
+    }
+}
+
+fn format_retry_feedback_reminder(target: TargetLanguage, attempt: u32) -> String {
+    match target {
+        TargetLanguage::Thai => format!(
+            "<<RETRY_CONFIRMATION: RETRY {attempt}>>\n\
+             ก่อนตอบ JSON ให้ตรวจ translated_text กับ REVIEWER_FEEDBACK ในข้อความก่อนหน้าอีกครั้ง: \
+             ทุกข้อที่ถูกตีกลับต้องถูกแก้จริง ห้ามปล่อยความผิดเดิมค้าง และห้ามเขียนคำอธิบายการแก้\n\
+             <<END_RETRY_CONFIRMATION>>"
+        ),
+        TargetLanguage::English | TargetLanguage::German => format!(
+            "<<RETRY_CONFIRMATION: RETRY {attempt}>>\nBefore returning JSON, verify that translated_text actually fixes every item in REVIEWER_FEEDBACK. Leave no rejected error in place and add no explanation of your edits.\n<<END_RETRY_CONFIRMATION>>"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AgentModel;
+
+    #[test]
+    fn salvage_accepts_translation_without_thought_process() {
+        // Live shape (beam-contributor after a be-concise retry): valid
+        // translation, analysis block omitted.
+        let raw = "{\n  \"translated_text\": \"# Kapitel 243\\n\\nKlein saß auf einer Bank.\",\n  \"pov\": \"\"\n}";
+        let out = salvage_translator_out(raw).expect("salvage must accept it");
+        assert!(out.translated_text.starts_with("# Kapitel 243"));
+    }
+
+    #[test]
+    fn salvage_rejects_unusable_payloads() {
+        assert!(salvage_translator_out("not json").is_none());
+        assert!(salvage_translator_out("{\"translated_text\": \"  \"}").is_none());
+        assert!(salvage_translator_out("{\"thought_process\": {}}").is_none());
+    }
+
+    #[test]
+    fn salvage_accepts_truncated_translated_text() {
+        // Length cutoff mid-string: decoded prefix survives so the
+        // guard/repair flow can redo the chunk.
+        let raw = "{\"translated_text\": \"# Kapitel 243\\n\\nKlein saß auf einer Bank und aß Kuchen, der nach\"";
+        let out = salvage_translator_out(raw).expect("truncated text must salvage");
+        assert!(out.translated_text.contains("Kuchen"));
+    }
+
+    #[test]
+    fn retry_feedback_is_in_primary_payload_and_reminder_is_last() {
+        let req = translator_request(
+            &AgentModel::openrouter("test/model"),
+            "",
+            &[],
+            None,
+            &SourceWindow::empty(),
+            "俺は笑った。",
+            Some("POV pronoun wrong"),
+            3,
+        );
+
+        assert_eq!(req.messages.len(), 3);
+        let payload = req.messages[1].content.as_deref().expect("user payload");
+        assert!(payload.contains("<<SOURCE_JP>>"));
+        assert!(payload.contains("<<REVIEWER_FEEDBACK: RETRY 3"));
+        assert!(payload.contains("POV pronoun wrong"));
+        assert!(
+            payload
+                .find("<<REVIEWER_FEEDBACK")
+                .expect("feedback marker")
+                < payload.find("<<SOURCE_JP>>").expect("source marker")
+        );
+
+        let reminder = req.messages[2].content.as_deref().expect("retry reminder");
+        assert!(reminder.contains("RETRY_CONFIRMATION"));
+        assert!(reminder.contains("RETRY 3"));
+        assert!(!reminder.contains("POV pronoun wrong"));
+        assert_eq!(req.temperature, Some(0.15));
+    }
+
+    #[test]
+    fn translator_request_sets_proportional_max_tokens() {
+        let raw = "彼女は笑った。".repeat(50);
+        let req = translator_request(
+            &AgentModel::openrouter("test/model"),
+            "",
+            &[],
+            None,
+            &SourceWindow::empty(),
+            &raw,
+            None,
+            1,
+        );
+        let expected = crate::llm::client::translator_max_tokens(estimate_tokens(&raw), None);
+        assert_eq!(req.max_tokens, Some(expected));
+        assert!((4096..=16384).contains(&expected));
+    }
+
+    #[test]
+    fn first_attempt_has_no_retry_feedback_message() {
+        let req = translator_request(
+            &AgentModel::openrouter("test/model"),
+            "",
+            &[],
+            None,
+            &SourceWindow::empty(),
+            "彼女は笑った。",
+            None,
+            1,
+        );
+
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.temperature, Some(0.3));
+    }
+
+    #[test]
+    fn english_request_uses_english_system_and_retry_reminder() {
+        let req = translator_request_for_language(
+            &AgentModel::openrouter("test/model"),
+            TargetLanguage::English,
+            SourceLanguage::Japanese,
+            "",
+            "",
+            "",
+            &[],
+            None,
+            &SourceWindow::empty(),
+            "彼女は笑った。",
+            Some("Use idiomatic dialogue."),
+            2,
+        );
+        let system = req.messages[0].content.as_deref().unwrap();
+        let payload = req.messages[1].content.as_deref().unwrap();
+        let reminder = req.messages[2].content.as_deref().unwrap();
+
+        assert!(system.contains("publication-ready English"));
+        assert!(payload.contains("final English Markdown"));
+        assert!(reminder.contains("fixes every item"));
+        assert!(!reminder.contains("ก่อนตอบ"));
+    }
+
+    #[test]
+    fn volume_bible_text_lands_in_the_system_prompt() {
+        let req = translator_request_for_language(
+            &AgentModel::openrouter("test/model"),
+            TargetLanguage::German,
+            SourceLanguage::Japanese,
+            "STYLE-MARKER",
+            "BIBLE-MARKER",
+            "",
+            &[],
+            None,
+            &SourceWindow::empty(),
+            "彼女は笑った。",
+            None,
+            1,
+        );
+        let system = req.messages[0].content.as_deref().unwrap();
+        assert!(system.contains("<<STYLE>>"));
+        assert!(system.contains("STYLE-MARKER"));
+        assert!(system.contains("<<VOLUME_BIBLE>>"));
+        assert!(system.contains("BIBLE-MARKER"));
+        assert!(system.find("BIBLE-MARKER") > system.find("STYLE-MARKER"));
+    }
+
+    fn canonical_input() -> TranslatorInput {
+        TranslatorInput {
+            model: AgentModel::openrouter("test/model"),
+            target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
+            style_md: std::sync::Arc::from(""),
+            bible_md: std::sync::Arc::from(""),
+            reference_ctx: "reference".into(),
+            previous_translation: vec!["continuity".into()],
+            current_pov: Some("POV".into()),
+            prev_source_tail: std::sync::Arc::from(""),
+            next_source_head: std::sync::Arc::from(""),
+            raw_chunk: "source".into(),
+            feedback: None,
+            attempt: 1,
+        }
+    }
+
+    #[test]
+    fn canonical_input_compares_every_translator_request_value() {
+        let base = canonical_input();
+        assert_eq!(base, canonical_input());
+
+        let variants = [
+            TranslatorInput {
+                model: AgentModel::openrouter("other/model"),
+                ..base.clone()
+            },
+            TranslatorInput {
+                target_language: TargetLanguage::English,
+                ..base.clone()
+            },
+            TranslatorInput {
+                reference_ctx: "changed reference".into(),
+                ..base.clone()
+            },
+            TranslatorInput {
+                previous_translation: vec!["changed continuity".into()],
+                ..base.clone()
+            },
+            TranslatorInput {
+                current_pov: Some("changed POV".into()),
+                ..base.clone()
+            },
+            TranslatorInput {
+                prev_source_tail: "前の文。".into(),
+                ..base.clone()
+            },
+            TranslatorInput {
+                next_source_head: "次の文。".into(),
+                ..base.clone()
+            },
+            TranslatorInput {
+                raw_chunk: "changed source".into(),
+                ..base.clone()
+            },
+            TranslatorInput {
+                feedback: Some("review feedback".into()),
+                ..base.clone()
+            },
+            TranslatorInput {
+                attempt: 2,
+                ..base.clone()
+            },
+            TranslatorInput {
+                source_language: SourceLanguage::Japanese,
+                ..base.clone()
+            },
+            TranslatorInput {
+                bible_md: "bible".into(),
+                ..base.clone()
+            },
+        ];
+
+        for variant in variants {
+            assert_ne!(base, variant);
+        }
+    }
+
+    #[test]
+    fn provider_pressure_classifier_covers_rate_limits_and_transient_servers() {
+        let rate_limited = TranslatorStreamError {
+            source: LlmError::RateLimited {
+                retry_after: 1,
+                message: "busy".into(),
+                limit_source: None,
+                reset_after_secs: None,
+            },
+            partial_translated_text: String::new(),
+        };
+        assert!(rate_limited.is_provider_pressure());
+
+        let unavailable = TranslatorStreamError {
+            source: LlmError::Api {
+                status: 503,
+                message: "unavailable".into(),
+            },
+            partial_translated_text: String::new(),
+        };
+        assert!(unavailable.is_provider_pressure());
+
+        let bad_request = TranslatorStreamError {
+            source: LlmError::Api {
+                status: 400,
+                message: "bad request".into(),
+            },
+            partial_translated_text: String::new(),
+        };
+        assert!(!bad_request.is_provider_pressure());
+    }
+}

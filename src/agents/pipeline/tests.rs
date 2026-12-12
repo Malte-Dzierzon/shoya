@@ -1,0 +1,7046 @@
+//! Pipeline unit tests (moved verbatim from `pipeline.rs`; behavior unchanged).
+//!
+//! `queue_tests` keeps its submodule; the big `mod tests` became this file's top level.
+
+use super::*;
+use crate::model::{Character, GlossaryTerm, ReviewMode};
+
+#[test]
+fn strip_translation_markers_removes_wrapped_review_banner() {
+    let text = "<!-- honya:chunk 0 -->\n\
+        <!-- honya:review-needed -->\n\
+        > ⚠️ **[REVIEW NEEDED]** chunk 1 — แปลไม่ผ่าน\n\
+        >\n\
+        > เหตุผลจากผู้ตรวจ: ประโยคแรกยังผิด\n\
+        > บริบทต่อท้ายที่ห้ามส่งกลับเข้าโมเดล\n\
+        \n\
+        เนื้อหาไทย\n\
+        \n\
+        <!-- honya:chunk 1 -->\n\
+        คำแปลสอง\n";
+
+    let stripped = strip_translation_markers(text);
+
+    assert!(!stripped.contains("[REVIEW NEEDED]"));
+    assert!(!stripped.contains("เหตุผลจากผู้ตรวจ"));
+    assert!(!stripped.contains("บริบทต่อท้าย"));
+    assert!(stripped.contains("เนื้อหาไทย"));
+    assert!(stripped.contains("คำแปลสอง"));
+}
+
+#[test]
+fn combine_review_feedback_wraps_first_rejection() {
+    let out = combine_review_feedback(&[], "fix tone");
+    assert!(out.contains("retry #2"));
+    assert!(out.contains("[ข้อที่ต้องแก้ล่าสุด]"));
+    assert!(out.contains("fix tone"));
+    assert!(out.contains("non-issue"));
+    assert!(out.contains("SOURCE_JP/REFERENCE"));
+}
+
+#[test]
+fn combine_review_feedback_prioritizes_latest_and_caps_history() {
+    let past = vec![
+        "round 1".into(),
+        "round 2".into(),
+        "round 3".into(),
+        "round 4".into(),
+    ];
+    let out = combine_review_feedback(&past, "still off");
+    assert!(out.contains("retry #6"));
+    assert!(out.contains("still off"));
+    assert!(out.contains("round 2"));
+    assert!(out.contains("round 4"));
+    assert!(!out.contains("round 1"));
+    assert!(out.find("still off") < out.find("round 2"));
+    assert!(out.contains("ถูกตีกลับหลายรอบ"));
+}
+
+#[test]
+fn generic_retry_feedback_preserves_pending_review_context() {
+    assert_eq!(
+        retry_feedback_preserving_reviews(&[], LENGTH_RETRY_FEEDBACK),
+        LENGTH_RETRY_FEEDBACK
+    );
+
+    let past = vec![
+        "round 1".into(),
+        "round 2".into(),
+        "round 3".into(),
+        "Reviewer says use คุณอากุริ".into(),
+    ];
+    let out = retry_feedback_preserving_reviews(&past, REPETITION_RETRY_FEEDBACK);
+
+    assert!(out.contains("started repeating inside this chunk"));
+    assert!(out.contains("Reviewer says use คุณอากุริ"));
+    assert!(out.contains("round 2"));
+    assert!(!out.contains("round 1"));
+    assert!(out.contains("ไม่ผิด"));
+    assert!(out.contains("non-issue"));
+}
+
+#[test]
+fn empty_reviewer_reject_is_not_actionable_without_audit_feedback() {
+    let empty_reject = ReviewerOut {
+        status: ReviewVerdict::Reject,
+        feedback: Vec::new(),
+    };
+    assert!(reviewer_rejected_without_actionable_feedback(
+        &empty_reject,
+        &[]
+    ));
+    assert!(!reviewer_rejected_without_actionable_feedback(
+        &empty_reject,
+        &["Local audit: fix punctuation".to_string()]
+    ));
+
+    let whitespace_reject = ReviewerOut {
+        status: ReviewVerdict::Reject,
+        feedback: vec![String::new(), "   ".to_string()],
+    };
+    assert!(reviewer_rejected_without_actionable_feedback(
+        &whitespace_reject,
+        &[]
+    ));
+
+    let actionable_reject = ReviewerOut {
+        status: ReviewVerdict::Reject,
+        feedback: vec!["fix honorific".to_string()],
+    };
+    assert!(!reviewer_rejected_without_actionable_feedback(
+        &actionable_reject,
+        &[]
+    ));
+}
+
+/// A repeated sentence-initial name is a candidate even when it never
+/// appears mid-sentence — the live Klein case.
+#[test]
+fn sentence_initial_repeat_is_a_candidate() {
+    let cands = proper_noun_candidates("Klein opened the door. Klein stepped inside.");
+    assert!(cands.iter().any(|c| c == "Klein"), "got {cands:?}");
+}
+
+/// Standard stopwords stay ignored no matter how often they open a
+/// sentence — including the adverbial openers After/Suddenly.
+#[test]
+fn repeated_sentence_initial_stopwords_stay_ignored() {
+    let cands = proper_noun_candidates(
+        "The door opened. The room was dark. The lamp flickered. The floor creaked. The night deepened.",
+    );
+    assert!(
+        !cands.iter().any(|c| c.eq_ignore_ascii_case("the")),
+        "got {cands:?}"
+    );
+    let cands = proper_noun_candidates(
+        "After the storm came. After the silence broke. Suddenly the bell rang. Suddenly the crowd moved.",
+    );
+    assert!(
+        !cands
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("after") || c.eq_ignore_ascii_case("suddenly")),
+        "got {cands:?}"
+    );
+}
+
+/// A twice-mentioned bare given name is covered once the full entry
+/// carries it as an alias — and stays uncovered without the alias, so the
+/// metadata turn still fires for genuinely new names.
+#[test]
+fn repeated_bare_given_name_covered_only_by_alias() {
+    let text = "Klein opened the door. Klein stepped inside.";
+    assert!(
+        proper_noun_candidates(text).iter().any(|c| c == "Klein"),
+        "precondition: bare Klein must be a candidate"
+    );
+
+    let (base, ws) = temp_ws("klein_alias");
+    crate::workspace::characters::upsert(
+        &ws,
+        crate::model::Character {
+            id: "klein-moretti".to_string(),
+            jp_name: "Klein Moretti".to_string(),
+            translated_name: "Klein Moretti".to_string(),
+            aliases: vec!["Klein".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        chunk_proper_nouns_covered(&ws, text),
+        "alias Klein must cover the bare name"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+
+    let (base, ws) = temp_ws("klein_no_alias");
+    crate::workspace::characters::upsert(
+        &ws,
+        crate::model::Character {
+            id: "klein-moretti".to_string(),
+            jp_name: "Klein Moretti".to_string(),
+            translated_name: "Klein Moretti".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !chunk_proper_nouns_covered(&ws, text),
+        "bare Klein without alias must stay uncovered"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
+    let base = std::env::temp_dir().join(format!("honya_ctx_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let ws = Workspace::new(base.clone(), 1);
+    (base, ws)
+}
+
+/// A context with no clients at all, to make the point that assessing a
+/// draft asks nobody anything.
+fn audit_only_ctx(ws: &Workspace) -> (PipelineCtx, tokio::sync::mpsc::UnboundedReceiver<AppEvent>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (
+        PipelineCtx {
+            clients: ClientSet::default(),
+            ws: ws.clone(),
+            models: ModelSet::default(),
+            cfg: AppConfig::default(),
+            target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Auto,
+            tx: EventTx(tx),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::default(),
+        },
+        rx,
+    )
+}
+
+fn chunk_of(text: &str) -> Chunk {
+    Chunk {
+        index: 0,
+        text: text.to_string(),
+        est_tokens: 8,
+    }
+}
+
+/// M4 test seam: the chapter snapshot the production workers share, built
+/// from the fixture workspace exactly like `process_chapter` builds it.
+fn chapter_snapshot(ws: &Workspace, target: TargetLanguage) -> snapshot::ChapterContextSnapshot {
+    snapshot::ChapterContextSnapshot::load(ws, target, snapshot::volume_number(ws))
+}
+
+/// M4 test seam: chunk-filtered glossary terms, exactly as the guard receives
+/// them from the snapshot on the production path.
+fn guard_terms_for(ws: &Workspace, target: TargetLanguage, source: &str) -> Vec<GlossaryTerm> {
+    chapter_snapshot(ws, target).glossary_terms_for_chunk(source, presync::MAX_GLOSSARY_IN_CTX)
+}
+
+/// The audit had no seam of its own: the only way to ask what it made of a
+/// draft was to run a chunk through the whole pipeline and read the verdict
+/// back out of the event stream as a string.
+#[tokio::test]
+async fn a_draft_can_be_assessed_without_a_run() {
+    let (dir, ws) = temp_ws("assess_draft");
+    let (ctx, _rx) = audit_only_ctx(&ws);
+    let wd = Watchdog::new(&ctx.cfg);
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+
+    let clean = assess_draft(
+        &ctx,
+        &snap,
+        &chunk_of("猫が窓辺で眠っている。"),
+        "แมวกำลังนอนอยู่ริมหน้าต่าง",
+        &[],
+        &[],
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        clean.blocking.is_empty(),
+        "a clean draft blocks nothing: {:?}",
+        clean.blocking
+    );
+
+    // Raw markup carried through from the source is a mechanical catch.
+    let residue = assess_draft(
+        &ctx,
+        &snap,
+        &chunk_of("猫が窓辺で眠っている。"),
+        "แมวกำลังนอน&nbsp;<b>อยู่</b>",
+        &[],
+        &[],
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        !residue.blocking.is_empty(),
+        "markup left in the target text must force a retry"
+    );
+
+    // With no System One configured the heuristics decide, so the
+    // assessment costs nothing and has nothing to say to the log.
+    assert_eq!(residue.usage.total_tokens, 0);
+    assert!(residue.summary.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn term(jp: &str, translated: &str) -> GlossaryTerm {
+    GlossaryTerm {
+        jp_term: jp.into(),
+        translated_term: translated.into(),
+        romaji: None,
+        category: None,
+        gloss: None,
+        policy: None,
+        forbidden_translations: Vec::new(),
+        context_rule: None,
+        protected: None,
+        do_not_translate: None,
+        first_seen_chapter: None,
+    }
+}
+
+fn character(id: &str, jp: &str, translated: &str) -> Character {
+    Character {
+        id: id.into(),
+        jp_name: jp.into(),
+        translated_name: translated.into(),
+        romaji: None,
+        gender: None,
+        honorific: None,
+        speech_style: None,
+        relationships: Vec::new(),
+        aliases: Vec::new(),
+        also_called: Vec::new(),
+        notes: None,
+        first_seen_chapter: None,
+    }
+}
+
+#[test]
+fn coherence_character_resolution_keeps_canonical_translated_name() {
+    let (base, ws) = temp_ws("coherence_character_name");
+    characters::upsert(&ws, character("ai", "清水愛", "ชิมิซุ ไอ")).unwrap();
+
+    let issue = coherence::CoherenceIssue {
+        severity: "warning".into(),
+        note: "context form drift".into(),
+        resolve_kind: "character".into(),
+        resolve_jp: "清水愛".into(),
+        resolve_canonical_translation: "คุณไอ".into(),
+    };
+    let msg = reconcile_coherence_issue(&ws, &issue).unwrap();
+
+    let chars = characters::load(&ws);
+    assert_eq!(chars.len(), 1);
+    assert_eq!(chars[0].translated_name, "ชิมิซุ ไอ");
+    assert!(
+        msg.contains("unchanged"),
+        "coherence should report without mutating: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[derive(Default)]
+struct CountingClient {
+    schemas: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl CountingClient {
+    fn schema_calls(&self, name: &str) -> usize {
+        self.schemas
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|schema| schema.as_deref() == Some(name))
+            .count()
+    }
+}
+
+struct AuditRetryClient {
+    schemas: std::sync::Mutex<Vec<Option<String>>>,
+    translations: std::sync::Mutex<Vec<String>>,
+}
+
+impl AuditRetryClient {
+    fn new(translations: Vec<&str>) -> Self {
+        Self {
+            schemas: std::sync::Mutex::new(Vec::new()),
+            translations: std::sync::Mutex::new(
+                translations.into_iter().map(str::to_string).collect(),
+            ),
+        }
+    }
+
+    fn schema_calls(&self, name: &str) -> usize {
+        self.schemas
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|schema| schema.as_deref() == Some(name))
+            .count()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for AuditRetryClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema_name = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.clone())
+            }
+            _ => None,
+        };
+        self.schemas.lock().unwrap().push(schema_name.clone());
+
+        let content = match schema_name.as_deref() {
+            Some("translation_result") => {
+                let next = self.translations.lock().unwrap().remove(0);
+                serde_json::json!({
+                    "thought_process": {
+                        "scene_analysis": "(test)",
+                        "glossary_check": "(test)"
+                    },
+                    "translated_text": next,
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                })
+                .to_string()
+            }
+            Some("review_result") => serde_json::json!({
+                "status": "approve",
+                "feedback": []
+            })
+            .to_string(),
+            _ => "(test orchestrator: no tools)".to_string(),
+        };
+
+        Ok(crate::llm::ChatResponse {
+            id: Some("audit-retry-client".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                cost: 0.0,
+                cost_details: None,
+                ..Default::default()
+            }),
+            service_tier: None,
+        })
+    }
+}
+
+struct ReviewRetryContextClient {
+    schemas: std::sync::Mutex<Vec<Option<String>>>,
+    translations: std::sync::Mutex<Vec<String>>,
+    translator_prompts: std::sync::Mutex<Vec<String>>,
+    reviewer_responses: std::sync::Mutex<std::collections::VecDeque<Option<Vec<String>>>>,
+}
+
+impl ReviewRetryContextClient {
+    fn new(translations: Vec<&str>) -> Self {
+        Self::with_review_responses(translations, vec![Some(vec!["Reviewer says use คุณอากุริ"])])
+    }
+
+    fn with_review_responses(
+        translations: Vec<&str>,
+        reviewer_responses: Vec<Option<Vec<&str>>>,
+    ) -> Self {
+        Self {
+            schemas: std::sync::Mutex::new(Vec::new()),
+            translations: std::sync::Mutex::new(
+                translations.into_iter().map(str::to_string).collect(),
+            ),
+            translator_prompts: std::sync::Mutex::new(Vec::new()),
+            reviewer_responses: std::sync::Mutex::new(
+                reviewer_responses
+                    .into_iter()
+                    .map(|response| {
+                        response.map(|feedback| feedback.into_iter().map(str::to_string).collect())
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn schema_calls(&self, name: &str) -> usize {
+        self.schemas
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|schema| schema.as_deref() == Some(name))
+            .count()
+    }
+
+    fn translator_prompt(&self, index: usize) -> String {
+        self.translator_prompts.lock().unwrap()[index].clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for ReviewRetryContextClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema_name = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.clone())
+            }
+            _ => None,
+        };
+        self.schemas.lock().unwrap().push(schema_name.clone());
+
+        let content = match schema_name.as_deref() {
+            Some("translation_result") => {
+                let prompt = req
+                    .messages
+                    .iter()
+                    .filter_map(|message| message.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n--- message ---\n");
+                self.translator_prompts.lock().unwrap().push(prompt);
+
+                let next = self.translations.lock().unwrap().remove(0);
+                serde_json::json!({
+                    "thought_process": {
+                        "scene_analysis": "(test)",
+                        "glossary_check": "(test)"
+                    },
+                    "translated_text": next,
+                    "pov": "",
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                })
+                .to_string()
+            }
+            Some("review_result") => {
+                let next = self
+                    .reviewer_responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(None);
+                match next {
+                    Some(feedback) => serde_json::json!({
+                        "status": "reject",
+                        "feedback": feedback
+                    })
+                    .to_string(),
+                    None => serde_json::json!({
+                        "status": "approve",
+                        "feedback": []
+                    })
+                    .to_string(),
+                }
+            }
+            _ => "(test orchestrator: no tools)".to_string(),
+        };
+
+        Ok(crate::llm::ChatResponse {
+            id: Some("review-retry-context-client".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                cost: 0.0,
+                cost_details: None,
+                ..Default::default()
+            }),
+            service_tier: None,
+        })
+    }
+}
+
+fn mock_translate_preserving_blocks(req: &crate::llm::ChatRequest) -> String {
+    let source = req
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .find_map(|c| {
+            let (_, after) = c.split_once("<<SOURCE_JP>>\n")?;
+            let (body, _) = after.split_once("\n<<END_SOURCE_JP>>")?;
+            Some(body)
+        });
+    let Some(source) = source else {
+        return "ข้อความแปลต่อ".to_string();
+    };
+    let mut blocks = Vec::new();
+    let mut cur = Vec::new();
+    for line in source.split('\n') {
+        if line.trim().is_empty() {
+            if !cur.is_empty() {
+                blocks.push(cur.join("\n"));
+                cur.clear();
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(cur.join("\n"));
+    }
+    if blocks.is_empty() {
+        return "ข้อความแปลต่อ".to_string();
+    }
+    blocks
+        .into_iter()
+        .map(|block| {
+            let trimmed = block.trim_start();
+            if trimmed == "---" {
+                "---".to_string()
+            } else if trimmed.starts_with('#') {
+                let hashes: String = trimmed.chars().take_while(|c| *c == '#').collect();
+                format!("{hashes} หัวข้อจำลอง")
+            } else {
+                "ข้อความแปลต่อ".to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for CountingClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema_name = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.clone())
+            }
+            _ => None,
+        };
+        self.schemas.lock().unwrap().push(schema_name.clone());
+
+        let content = match schema_name.as_deref() {
+            Some("translation_result") => serde_json::json!({
+                "thought_process": {
+                    "scene_analysis": "(test)",
+                    "glossary_check": "(test)"
+                },
+                "translated_text": mock_translate_preserving_blocks(req),
+                "new_characters": [],
+                "new_terms": [],
+                "continuity_notes": []
+            })
+            .to_string(),
+            Some("review_result") => serde_json::json!({
+                "status": "approve",
+                "feedback": []
+            })
+            .to_string(),
+            _ => "(test orchestrator: no tools)".to_string(),
+        };
+
+        Ok(crate::llm::ChatResponse {
+            id: Some("counting-client".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                cost: 0.0,
+                cost_details: None,
+                ..Default::default()
+            }),
+            service_tier: None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MetadataMutation {
+    None,
+    RelevantGlossary,
+    IrrelevantGlossary,
+}
+
+struct LookaheadTestClient {
+    ws: Workspace,
+    mutation: MetadataMutation,
+    translator_calls: AtomicU32,
+    reviewer_calls: AtomicU32,
+    orchestrator_calls: AtomicU32,
+    orchestrator_active: AtomicBool,
+    overlapped: AtomicBool,
+}
+
+impl LookaheadTestClient {
+    fn new(ws: Workspace, mutation: MetadataMutation) -> Self {
+        Self {
+            ws,
+            mutation,
+            translator_calls: AtomicU32::new(0),
+            reviewer_calls: AtomicU32::new(0),
+            orchestrator_calls: AtomicU32::new(0),
+            orchestrator_active: AtomicBool::new(false),
+            overlapped: AtomicBool::new(false),
+        }
+    }
+
+    fn response(content: String, usage: Usage) -> crate::llm::ChatResponse {
+        crate::llm::ChatResponse {
+            id: Some("lookahead-test".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(usage),
+            service_tier: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for LookaheadTestClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                self.translator_calls.fetch_add(1, Ordering::Relaxed);
+                let prompt = req
+                    .messages
+                    .iter()
+                    .filter_map(|message| message.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if self.orchestrator_active.load(Ordering::Relaxed) {
+                    self.overlapped.store(true, Ordering::Relaxed);
+                }
+                if prompt.contains("魔剣") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if self.orchestrator_active.load(Ordering::Relaxed) {
+                        self.overlapped.store(true, Ordering::Relaxed);
+                    }
+                }
+                let source_jp = prompt
+                    .split("<<SOURCE_JP>>")
+                    .nth(1)
+                    .unwrap_or("")
+                    .split("<<END_SOURCE_JP>>")
+                    .next()
+                    .unwrap_or("");
+                // Match on the translated chunk only: the source window
+                // carries neighbouring chunks for pronoun flow.
+                let translated = if !source_jp.contains("魔剣") {
+                    "ข้อความแปลแรก"
+                } else if prompt.contains("ดาบมาร") {
+                    "เขาชักดาบมารออกมา"
+                } else {
+                    "ร่างเก่าที่ห้ามแสดง"
+                };
+                Ok(Self::response(
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "วิเคราะห์",
+                            "glossary_check": "ตรวจศัพท์"
+                        },
+                        "translated_text": translated,
+                        "pov": "",
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                    .to_string(),
+                    Usage {
+                        prompt_tokens: 4,
+                        completion_tokens: 6,
+                        total_tokens: 10,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            Some("review_result") => {
+                self.reviewer_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Self::response(
+                    serde_json::json!({
+                        "status": "approve",
+                        "feedback": []
+                    })
+                    .to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        total_tokens: 2,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            _ => {
+                let call = self.orchestrator_calls.fetch_add(1, Ordering::Relaxed);
+                self.orchestrator_active.store(true, Ordering::Relaxed);
+                if call == 0 {
+                    match self.mutation {
+                        MetadataMutation::None => {}
+                        MetadataMutation::RelevantGlossary => {
+                            glossary::upsert(&self.ws, term("魔剣", "ดาบมาร")).unwrap();
+                        }
+                        MetadataMutation::IrrelevantGlossary => {
+                            glossary::upsert(&self.ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.orchestrator_active.store(false, Ordering::Relaxed);
+                Ok(Self::response(
+                    "metadata complete".to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 2,
+                        total_tokens: 3,
+                        ..Usage::default()
+                    },
+                ))
+            }
+        }
+    }
+}
+
+struct TwoChunkRun {
+    translated: String,
+    events: Vec<AppEvent>,
+    translator_calls: u32,
+    reviewer_calls: u32,
+    orchestrator_calls: u32,
+    usage: UsageStats,
+    overlapped: bool,
+}
+
+async fn run_two_chunks(
+    tag: &str,
+    parallel_lookahead: bool,
+    mutation: MetadataMutation,
+) -> TwoChunkRun {
+    let (base, ws) = temp_ws(tag);
+    let client = Arc::new(LookaheadTestClient::new(ws.clone(), mutation));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunks = [
+        Chunk {
+            index: 0,
+            // Unknown katakana name: the metadata turn must run so the
+            // Orchestrator can index it (see the prefilter).
+            text: "彼はナイトホークを抜いた。".to_string(),
+            est_tokens: 8,
+        },
+        Chunk {
+            index: 1,
+            text: "彼は魔剣を抜いた。".to_string(),
+            est_tokens: 9,
+        },
+    ];
+    let wd = Watchdog::new(&cfg);
+    let mut acc = Acc::default();
+    let mut state = LookaheadState::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut prepared = None;
+    let mut pov = None;
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+
+    process_chunk_with_lookahead(
+        &ctx,
+        &snap,
+        1,
+        &chunks[0],
+        &mut acc,
+        &wd,
+        &mut pov,
+        None,
+        None,
+        Some(&chunks[1]),
+        None,
+        &mut state,
+        &mut prepared,
+        &owner,
+    )
+    .await
+    .unwrap();
+    process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunks[1],
+        &mut acc,
+        &wd,
+        &mut pov,
+        Some(&chunks[0].text),
+        prepared.take(),
+        None,
+        None,
+        &mut state,
+        &mut prepared,
+        &owner,
+    )
+    .await
+    .unwrap();
+    abort_owned_lookahead(&ctx, &owner, &mut acc, &mut state, "test cleanup").await;
+
+    let translated = translation::read_translated(&ws, 1).await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    let result = TwoChunkRun {
+        translated,
+        events,
+        translator_calls: client.translator_calls.load(Ordering::Relaxed),
+        reviewer_calls: client.reviewer_calls.load(Ordering::Relaxed),
+        orchestrator_calls: client.orchestrator_calls.load(Ordering::Relaxed),
+        usage: acc.run,
+        overlapped: client.overlapped.load(Ordering::Relaxed),
+    };
+    let _ = std::fs::remove_dir_all(&base);
+    result
+}
+
+fn non_log_event_trace(events: &[AppEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| !matches!(event, AppEvent::Log { .. }))
+        .map(|event| format!("{event:?}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn lookahead_matches_sequential_output_and_authoritative_events() {
+    let sequential = run_two_chunks("lookahead_parity_off", false, MetadataMutation::None).await;
+    let parallel = run_two_chunks("lookahead_parity_on", true, MetadataMutation::None).await;
+
+    assert_eq!(parallel.translated, sequential.translated);
+    assert_eq!(
+        non_log_event_trace(&parallel.events),
+        non_log_event_trace(&sequential.events)
+    );
+    assert_eq!(parallel.usage.tokens.total, sequential.usage.tokens.total);
+    assert_eq!(parallel.usage.tool_calls, sequential.usage.tool_calls);
+    assert_eq!(parallel.usage.cost_usd, sequential.usage.cost_usd);
+    assert_eq!(parallel.translator_calls, 2);
+    assert!(
+        parallel.overlapped,
+        "next Translator should overlap metadata"
+    );
+    assert!(parallel.events.iter().any(|event| matches!(
+        event,
+        AppEvent::Log { msg, .. } if msg.contains("lookahead reused")
+    )));
+}
+
+#[tokio::test]
+async fn relevant_metadata_invalidates_and_hides_completed_draft() {
+    let run = run_two_chunks(
+        "lookahead_relevant_metadata",
+        true,
+        MetadataMutation::RelevantGlossary,
+    )
+    .await;
+
+    assert_eq!(run.translator_calls, 3, "stale draft must be replaced");
+    assert_eq!(run.reviewer_calls, 2);
+    // Chunk 1 names nothing new, so its metadata turn is skipped.
+    assert_eq!(run.orchestrator_calls, 1);
+    assert_eq!(
+        run.usage.tokens.total, 37,
+        "discarded completed usage counts"
+    );
+    assert!(run.translated.contains("เขาชักดาบมารออกมา"));
+    assert!(!run.translated.contains("ร่างเก่าที่ห้ามแสดง"));
+    assert!(!run.events.iter().any(|event| match event {
+        AppEvent::StreamDelta { delta, .. } => delta.contains("ร่างเก่าที่ห้ามแสดง"),
+        AppEvent::TranslatorReturned {
+            translated_preview, ..
+        } => translated_preview.contains("ร่างเก่าที่ห้ามแสดง"),
+        _ => false,
+    }));
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        AppEvent::Log { msg, .. } if msg.contains("canonical Translator input changed")
+    )));
+}
+
+#[tokio::test]
+async fn irrelevant_metadata_keeps_exact_draft_and_replays_once() {
+    let run = run_two_chunks(
+        "lookahead_irrelevant_metadata",
+        true,
+        MetadataMutation::IrrelevantGlossary,
+    )
+    .await;
+
+    assert_eq!(run.translator_calls, 2);
+    assert_eq!(run.usage.tokens.total, 27);
+    assert!(run.translated.contains("ร่างเก่าที่ห้ามแสดง"));
+    let stream_events = run
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AppEvent::StreamDelta { chunk: 1, delta, .. }
+                    if delta.contains("ร่างเก่าที่ห้ามแสดง")
+            )
+        })
+        .count();
+    assert_eq!(
+        stream_events, 1,
+        "promoted stream must not duplicate preview"
+    );
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        AppEvent::TranslatorReturned {
+            chunk: 1,
+            translated_preview,
+            ..
+        } if translated_preview.is_empty()
+    )));
+}
+
+#[tokio::test]
+async fn canonical_input_tracks_prompt_relevant_workspace_metadata_only() {
+    let (base, ws) = temp_ws("lookahead_canonical_metadata");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::default(),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig::default(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 1,
+        text: "アリスは魔剣を抜いた。".to_string(),
+        est_tokens: 10,
+    };
+
+    let baseline = fresh_translator_input(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+    let irrelevant_term = fresh_translator_input(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    assert_eq!(baseline, irrelevant_term);
+
+    glossary::upsert(&ws, term("魔剣", "ดาบมาร")).unwrap();
+    let glossary_changed = fresh_translator_input(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    assert_ne!(irrelevant_term, glossary_changed);
+
+    characters::upsert(&ws, character("alice", "アリス", "อลิซ")).unwrap();
+    let character_changed = fresh_translator_input(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    assert_ne!(glossary_changed, character_changed);
+
+    crate::workspace::style::append_note(&ws, "Use clipped action prose.").unwrap();
+    let style_changed = fresh_translator_input(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    assert_ne!(character_changed, style_changed);
+
+    volume::set_synopsis(&ws, "剣の物語", "เรื่องราวของดาบ").unwrap();
+    let synopsis_changed = fresh_translator_input(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    assert_ne!(style_changed, synopsis_changed);
+
+    volume::set_recap(&ws, "metadata not injected into Translator reference").unwrap();
+    let recap_changed = fresh_translator_input(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        None,
+        None,
+        None,
+    )
+    .await
+    .0;
+    assert_eq!(synopsis_changed, recap_changed);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[derive(Clone, Copy)]
+enum SpeculativeMode {
+    RateLimited,
+    Refusal,
+    Repetition,
+    Panic,
+}
+
+struct SpeculativeFailureClient {
+    mode: SpeculativeMode,
+    translator_calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for SpeculativeFailureClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let call = self.translator_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                let speculative_failure = match self.mode {
+                    SpeculativeMode::RateLimited => call == 2 || call == 4,
+                    _ => call == 2,
+                };
+                if speculative_failure {
+                    match self.mode {
+                        SpeculativeMode::RateLimited => {
+                            return Err(crate::llm::client::LlmError::RateLimited {
+                                retry_after: 0,
+                                message: "test pressure".to_string(),
+                                limit_source: None,
+                                reset_after_secs: None,
+                            });
+                        }
+                        SpeculativeMode::Panic => panic!("speculative task panic"),
+                        SpeculativeMode::Refusal | SpeculativeMode::Repetition => {}
+                    }
+                }
+                let translated = if speculative_failure {
+                    match self.mode {
+                        SpeculativeMode::Refusal => {
+                            "I'm sorry, but I cannot translate this due to content policy."
+                                .to_string()
+                        }
+                        SpeculativeMode::Repetition => "ก็ได้ครับ".repeat(20),
+                        SpeculativeMode::RateLimited | SpeculativeMode::Panic => unreachable!(),
+                    }
+                } else {
+                    "ข้อความแปลที่สะอาด".to_string()
+                };
+                Ok(LookaheadTestClient::response(
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "วิเคราะห์",
+                            "glossary_check": "ตรวจศัพท์"
+                        },
+                        "translated_text": translated,
+                        "pov": "",
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                    .to_string(),
+                    Usage {
+                        prompt_tokens: 4,
+                        completion_tokens: 6,
+                        total_tokens: 10,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            Some("review_result") => Ok(LookaheadTestClient::response(
+                serde_json::json!({"status": "approve", "feedback": []}).to_string(),
+                Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                    ..Usage::default()
+                },
+            )),
+            _ => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(LookaheadTestClient::response(
+                    "metadata complete".to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 2,
+                        total_tokens: 3,
+                        ..Usage::default()
+                    },
+                ))
+            }
+        }
+    }
+}
+
+struct FailureRun {
+    events: Vec<AppEvent>,
+    translated: String,
+    translator_calls: u32,
+    usage: UsageStats,
+    lookahead_enabled: bool,
+}
+
+async fn run_speculative_mode(
+    tag: &str,
+    mode: SpeculativeMode,
+    chunk_count: usize,
+    max_attempts: u32,
+) -> FailureRun {
+    let (base, ws) = temp_ws(tag);
+    let client = Arc::new(SpeculativeFailureClient {
+        mode,
+        translator_calls: AtomicU32::new(0),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts,
+        parallel_lookahead: true,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunks: Vec<Chunk> = (0..chunk_count)
+        .map(|index| Chunk {
+            index,
+            text: format!("これは第{}の文です。", index + 1),
+            est_tokens: 8,
+        })
+        .collect();
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut prepared = None;
+    let mut pov = None;
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        let mut next_prepared = None;
+        process_chunk_with_lookahead(
+            &ctx,
+            &chapter_snapshot(&ctx.ws, ctx.target_language),
+            1,
+            chunk,
+            &mut acc,
+            &wd,
+            &mut pov,
+            index
+                .checked_sub(1)
+                .map(|previous| chunks[previous].text.as_str()),
+            prepared.take(),
+            chunks.get(index + 1),
+            chunks.get(index + 2).map(|next| next.text.as_str()),
+            &mut state,
+            &mut next_prepared,
+            &owner,
+        )
+        .await
+        .unwrap();
+        prepared = next_prepared;
+    }
+    if let Some(draft) = prepared.take() {
+        discard_prepared_lookahead(&ctx, draft, &mut acc, &mut state, "test cleanup").await;
+    }
+    abort_owned_lookahead(&ctx, &owner, &mut acc, &mut state, "test cleanup").await;
+
+    let translated = translation::read_translated(&ws, 1).await;
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    let result = FailureRun {
+        events,
+        translated,
+        translator_calls: client.translator_calls.load(Ordering::Relaxed),
+        usage: acc.run,
+        lookahead_enabled: state.enabled,
+    };
+    let _ = std::fs::remove_dir_all(&base);
+    result
+}
+
+#[tokio::test]
+async fn repeated_rate_limits_disable_lookahead_and_fall_back() {
+    let run =
+        run_speculative_mode("lookahead_rate_limit", SpeculativeMode::RateLimited, 3, 1).await;
+
+    assert_eq!(run.translator_calls, 5);
+    assert!(!run.lookahead_enabled);
+    // Three metadata turns are skipped by the prefilter (no discoveries,
+    // nothing new to index), so 9 usage tokens never happen.
+    assert_eq!(run.usage.tokens.total, 36);
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        AppEvent::Log { msg, .. } if msg.contains("disabled for this run")
+    )));
+}
+
+struct AlwaysRateLimitedClient;
+
+#[async_trait::async_trait]
+impl LlmClient for AlwaysRateLimitedClient {
+    async fn chat(
+        &self,
+        _req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        Err(crate::llm::client::LlmError::RateLimited {
+            retry_after: 0,
+            message: "persistent limit".to_string(),
+            limit_source: None,
+            reset_after_secs: None,
+        })
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &crate::llm::ChatRequest,
+        _on_delta: &mut (dyn for<'a> FnMut(crate::llm::StreamDelta<'a>) + Send),
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        self.chat(req).await
+    }
+}
+
+#[tokio::test]
+async fn network_hold_stops_promptly_without_saving_chunk() {
+    // Pure infrastructure faults (here: an always-429 endpoint) must hold
+    // instead of aborting the run — but the hold stays stop-aware, so a Stop
+    // request still ends the chunk without writing anything.
+    let (base, ws) = temp_ws("network_hold_stop");
+    let client = Arc::new(AlwaysRateLimitedClient);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 3,
+        parallel_lookahead: false,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctl = RunControl::new();
+    // Stop mid-hold: the 5s first backoff step gives the stopper task a wide,
+    // deterministic window (stop checked every second while waiting).
+    let stopper = ctl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        stopper.stop();
+    });
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: ctl.clone(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "これはテストです。".to_string(),
+        est_tokens: 8,
+    };
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut next_prepared = None;
+
+    let outcome = process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+        None,
+        None,
+        None,
+        &mut state,
+        &mut next_prepared,
+        &owner,
+    )
+    .await
+    .expect("process_chunk");
+
+    match outcome {
+        ChunkOutcome::Aborted { reason } => {
+            assert!(
+                reason.contains("stopped during network hold"),
+                "stop must end the hold, got: {reason}"
+            );
+        }
+        ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {
+            panic!("a stopped network hold must abort without committing")
+        }
+    }
+
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(
+        translated.trim().is_empty(),
+        "must not save a NeedsReview stub: {translated}"
+    );
+    assert!(!translated.contains(translation::REVIEW_NEEDED_MARKER));
+
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AppEvent::Log { level: LogLevel::Warn, msg, .. } if msg.contains("network hold")
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppEvent::ChunkNeedsReview { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppEvent::ChunkCommitted { .. }))
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn m10_storm_503_degrades_to_needs_review_after_bounded_hold() {
+    // M10: a 503 storm must not hang the run. The worker holds (stop-aware,
+    // Retry-After-capped) instead of burning the attempt, then the bounded
+    // attempt budget degrades the chunk to a flagged NeedsReview commit.
+    let (base, ws) = temp_ws("m10_storm_503");
+    let client = Arc::new(AlwaysUnavailableClient);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead: false,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctl = RunControl::new();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: ctl.clone(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "これはテストです。".to_string(),
+        est_tokens: 8,
+    };
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut next_prepared = None;
+
+    let t0 = std::time::Instant::now();
+    let outcome = process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+        None,
+        None,
+        None,
+        &mut state,
+        &mut next_prepared,
+        &owner,
+    )
+    .await
+    .expect("process_chunk");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "storm must terminate via the bounded budget, took {elapsed:?}"
+    );
+
+    match outcome {
+        ChunkOutcome::NeedsReview => {}
+        _ => panic!("a 503 storm must degrade to NeedsReview"),
+    }
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(
+        translated.contains("honya:chunk 0"),
+        "chunk marker committed"
+    );
+    assert!(
+        translated.contains(translation::REVIEW_NEEDED_MARKER),
+        "flagged, never silently dropped: {translated}"
+    );
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AppEvent::ChunkNeedsReview {
+            salvaged: false,
+            ..
+        }
+    )));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn m10_storm_429_degrades_to_needs_review_after_bounded_hold() {
+    // M10: same bound for a 429 storm — one stop-aware hold honoring the
+    // (zero) Retry-After, then a flagged NeedsReview commit, never a loop.
+    let (base, ws) = temp_ws("m10_storm_429");
+    let client = Arc::new(AlwaysRateLimitedClient);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead: false,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctl = RunControl::new();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: ctl.clone(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "これはテストです。".to_string(),
+        est_tokens: 8,
+    };
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut next_prepared = None;
+
+    let t0 = std::time::Instant::now();
+    let outcome = process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+        None,
+        None,
+        None,
+        &mut state,
+        &mut next_prepared,
+        &owner,
+    )
+    .await
+    .expect("process_chunk");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(30),
+        "429 storm must terminate via the bounded budget"
+    );
+
+    match outcome {
+        ChunkOutcome::NeedsReview => {}
+        _ => panic!("a 429 storm must degrade to NeedsReview"),
+    }
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains(translation::REVIEW_NEEDED_MARKER));
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::ChunkNeedsReview { .. }))
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn m10_partial_stream_is_salvaged_and_flagged_never_dropped() {
+    // M10: a stream that dies mid-chunk after emitting Thai must keep that
+    // Thai in a flagged commit (`salvaged: true`), never drop it.
+    let (base, ws) = temp_ws("m10_partial_salvage");
+    let client = Arc::new(PartialThenUnavailableClient);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead: false,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctl = RunControl::new();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: ctl.clone(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "これはテストです。".to_string(),
+        est_tokens: 8,
+    };
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut next_prepared = None;
+
+    let outcome = process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+        None,
+        None,
+        None,
+        &mut state,
+        &mut next_prepared,
+        &owner,
+    )
+    .await
+    .expect("process_chunk");
+
+    match outcome {
+        ChunkOutcome::NeedsReview => {}
+        _ => panic!("partial stream must salvage to NeedsReview"),
+    }
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(
+        translated.contains("ร่างบางส่วนที่รอดมาได้"),
+        "partial Thai salvaged into the file: {translated}"
+    );
+    assert!(translated.contains(translation::REVIEW_NEEDED_MARKER));
+    let reason = translation::read_review_reason(&ws, 1, 0);
+    assert!(
+        reason.contains("salvaged"),
+        "flag carries the salvage note: {reason}"
+    );
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::ChunkNeedsReview { salvaged: true, .. }))
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn m10_cancel_keeps_prior_commits() {
+    // M10: stopping mid-chapter aborts the in-flight chunk without writing it,
+    // and chunks already committed stay byte-identical on disk.
+    let (base, ws) = temp_ws("m10_cancel_commits");
+    translation::append_chunk(&ws, 1, 0, "committed zero")
+        .await
+        .expect("seed chunk 0");
+    let client = Arc::new(AlwaysRateLimitedClient);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 3,
+        parallel_lookahead: false,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctl = RunControl::new();
+    let stopper = ctl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        stopper.stop();
+    });
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: ctl.clone(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 1,
+        text: "これはテストです。".to_string(),
+        est_tokens: 8,
+    };
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut next_prepared = None;
+
+    let outcome = process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+        None,
+        None,
+        None,
+        &mut state,
+        &mut next_prepared,
+        &owner,
+    )
+    .await
+    .expect("process_chunk");
+
+    match outcome {
+        ChunkOutcome::Aborted { .. } => {}
+        _ => panic!("a stopped hold must abort"),
+    }
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(
+        translated.contains("committed zero"),
+        "prior commit survives the abort: {translated}"
+    );
+    assert!(
+        !translated.contains("honya:chunk 1"),
+        "in-flight chunk writes nothing: {translated}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+struct AlwaysUnavailableClient;
+
+#[async_trait::async_trait]
+impl LlmClient for AlwaysUnavailableClient {
+    async fn chat(
+        &self,
+        _req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        Err(crate::llm::client::LlmError::Api {
+            status: 503,
+            message: "unavailable".to_string(),
+        })
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &crate::llm::ChatRequest,
+        _on_delta: &mut (dyn for<'a> FnMut(crate::llm::StreamDelta<'a>) + Send),
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        self.chat(req).await
+    }
+}
+
+struct PartialThenUnavailableClient;
+
+#[async_trait::async_trait]
+impl LlmClient for PartialThenUnavailableClient {
+    async fn chat(
+        &self,
+        _req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        Err(crate::llm::client::LlmError::Api {
+            status: 503,
+            message: "unavailable".to_string(),
+        })
+    }
+
+    async fn chat_stream(
+        &self,
+        _req: &crate::llm::ChatRequest,
+        on_delta: &mut (dyn for<'a> FnMut(crate::llm::StreamDelta<'a>) + Send),
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        on_delta(crate::llm::StreamDelta::Content(
+            r#"{"thought_process":{"scene_analysis":"","glossary_check":""},"translated_text":"ร่างบางส่วนที่รอดมาได้"#,
+        ));
+        Err(crate::llm::client::LlmError::Api {
+            status: 503,
+            message: "unavailable".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn promoted_refusal_uses_the_authoritative_retry_loop() {
+    let run = run_speculative_mode("lookahead_refusal", SpeculativeMode::Refusal, 2, 2).await;
+
+    assert_eq!(run.translator_calls, 3);
+    assert!(run.lookahead_enabled);
+    assert!(!run.translated.contains("content policy"));
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        AppEvent::ChunkRetry { feedback, .. }
+            if feedback.contains("previous output was a refusal")
+    )));
+}
+
+#[tokio::test]
+async fn speculative_repetition_is_discarded_before_preview_or_review() {
+    let run = run_speculative_mode("lookahead_repetition", SpeculativeMode::Repetition, 2, 1).await;
+
+    assert_eq!(run.translator_calls, 3);
+    // Both metadata turns are skipped by the prefilter (no discoveries),
+    // so 6 usage tokens never happen.
+    assert_eq!(run.usage.tokens.total, 34);
+    assert!(!run.events.iter().any(|event| matches!(
+        event,
+        AppEvent::StreamDelta { delta, .. } if delta.contains("ก็ได้ครับก็ได้ครับ")
+    )));
+}
+
+#[tokio::test]
+async fn speculative_task_panic_falls_back_without_failing_the_chunk() {
+    let run = run_speculative_mode("lookahead_panic", SpeculativeMode::Panic, 2, 1).await;
+
+    assert_eq!(run.translator_calls, 3);
+    assert!(run.translated.contains("ข้อความแปลที่สะอาด"));
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        AppEvent::Log { msg, .. } if msg.contains("task failed")
+    )));
+}
+
+struct CancellationGuard(Arc<AtomicBool>);
+
+impl Drop for CancellationGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+struct HangingLookaheadClient {
+    translator_calls: AtomicU32,
+    speculative_started: Arc<AtomicBool>,
+    speculative_cancelled: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for HangingLookaheadClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let call = self.translator_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if call == 2 {
+                    self.speculative_started.store(true, Ordering::Relaxed);
+                    let _guard = CancellationGuard(Arc::clone(&self.speculative_cancelled));
+                    std::future::pending::<()>().await;
+                    unreachable!();
+                }
+                Ok(LookaheadTestClient::response(
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "วิเคราะห์",
+                            "glossary_check": "ตรวจศัพท์"
+                        },
+                        "translated_text": "ข้อความแปลแรก",
+                        "pov": "",
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                    .to_string(),
+                    Usage {
+                        prompt_tokens: 4,
+                        completion_tokens: 6,
+                        total_tokens: 10,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            Some("review_result") => Ok(LookaheadTestClient::response(
+                serde_json::json!({"status": "approve", "feedback": []}).to_string(),
+                Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                    ..Usage::default()
+                },
+            )),
+            _ => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(LookaheadTestClient::response(
+                    "metadata complete".to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 2,
+                        total_tokens: 3,
+                        ..Usage::default()
+                    },
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CancellationKind {
+    Pause,
+    Stop,
+    WatchdogReset,
+}
+
+async fn assert_lookahead_cancellation(kind: CancellationKind) {
+    let tag = match kind {
+        CancellationKind::Pause => "lookahead_cancel_pause",
+        CancellationKind::Stop => "lookahead_cancel_stop",
+        CancellationKind::WatchdogReset => "lookahead_cancel_watchdog",
+    };
+    let (base, ws) = temp_ws(tag);
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let client = Arc::new(HangingLookaheadClient {
+        translator_calls: AtomicU32::new(0),
+        speculative_started: Arc::clone(&started),
+        speculative_cancelled: Arc::clone(&cancelled),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead: true,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client as Arc<dyn LlmClient>),
+        ws,
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let first = Chunk {
+        index: 0,
+        text: "最初の文。".to_string(),
+        est_tokens: 5,
+    };
+    let second = Chunk {
+        index: 1,
+        text: "次の文。".to_string(),
+        est_tokens: 5,
+    };
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut prepared = None;
+    process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &first,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+        None,
+        Some(&second),
+        None,
+        &mut state,
+        &mut prepared,
+        &owner,
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..50 {
+        if started.load(Ordering::Relaxed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(started.load(Ordering::Relaxed));
+
+    match kind {
+        CancellationKind::Pause => {
+            ctx.ctl.toggle_pause();
+            discard_prepared_lookahead(
+                &ctx,
+                prepared.take().unwrap(),
+                &mut acc,
+                &mut state,
+                "the run paused",
+            )
+            .await;
+        }
+        CancellationKind::Stop => {
+            ctx.ctl.stop();
+            discard_prepared_lookahead(
+                &ctx,
+                prepared.take().unwrap(),
+                &mut acc,
+                &mut state,
+                "the run stopped",
+            )
+            .await;
+        }
+        CancellationKind::WatchdogReset => {
+            abort_owned_lookahead(
+                &ctx,
+                &owner,
+                &mut acc,
+                &mut state,
+                "the chapter watchdog reset the attempt",
+            )
+            .await;
+            drop(prepared.take());
+        }
+    }
+
+    assert!(cancelled.load(Ordering::Relaxed), "task future was dropped");
+    assert!(owner.take().is_none(), "JoinHandle owner must be empty");
+    let mut saw_cancelled = false;
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, AppEvent::Log { msg, .. } if msg.contains("lookahead cancelled")) {
+            saw_cancelled = true;
+        }
+    }
+    assert!(saw_cancelled);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn pause_stop_and_watchdog_reset_abort_and_await_lookahead() {
+    assert_lookahead_cancellation(CancellationKind::Pause).await;
+    assert_lookahead_cancellation(CancellationKind::Stop).await;
+    assert_lookahead_cancellation(CancellationKind::WatchdogReset).await;
+}
+
+struct PartialLookaheadClient {
+    translator_calls: AtomicU32,
+}
+
+impl PartialLookaheadClient {
+    fn schema(req: &crate::llm::ChatRequest) -> Option<&str> {
+        match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for PartialLookaheadClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        match Self::schema(req) {
+            Some("translation_result") => {
+                self.translator_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(LookaheadTestClient::response(
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "วิเคราะห์",
+                            "glossary_check": "ตรวจศัพท์"
+                        },
+                        "translated_text": "ข้อความสมบูรณ์",
+                        "pov": "",
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                    .to_string(),
+                    Usage {
+                        prompt_tokens: 4,
+                        completion_tokens: 6,
+                        total_tokens: 10,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            Some("review_result") => Ok(LookaheadTestClient::response(
+                serde_json::json!({"status": "approve", "feedback": []}).to_string(),
+                Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                    ..Usage::default()
+                },
+            )),
+            _ => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(LookaheadTestClient::response(
+                    "metadata complete".to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 2,
+                        total_tokens: 3,
+                        ..Usage::default()
+                    },
+                ))
+            }
+        }
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &crate::llm::ChatRequest,
+        on_delta: &mut (dyn for<'a> FnMut(crate::llm::StreamDelta<'a>) + Send),
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        if Self::schema(req) == Some("translation_result")
+            && self.translator_calls.load(Ordering::Relaxed) == 1
+        {
+            self.translator_calls.fetch_add(1, Ordering::Relaxed);
+            on_delta(crate::llm::StreamDelta::Content(
+                r#"{"thought_process":{"scene_analysis":"","glossary_check":""},"translated_text":"ร่างบางส่วน"#,
+            ));
+            return Err(crate::llm::client::LlmError::Api {
+                status: 0,
+                message: "stream interrupted".to_string(),
+            });
+        }
+
+        let response = self.chat(req).await?;
+        if let Some(content) = response
+            .choices
+            .first()
+            .and_then(|choice| choice.message.content.as_deref())
+        {
+            on_delta(crate::llm::StreamDelta::Content(content));
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn partial_speculative_stream_is_hidden_and_rerun_sequentially() {
+    let (base, ws) = temp_ws("lookahead_partial_stream");
+    let client = Arc::new(PartialLookaheadClient {
+        translator_calls: AtomicU32::new(0),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead: true,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunks = [
+        Chunk {
+            index: 0,
+            text: "最初の文。".to_string(),
+            est_tokens: 5,
+        },
+        Chunk {
+            index: 1,
+            text: "次の文。".to_string(),
+            est_tokens: 5,
+        },
+    ];
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut prepared = None;
+    let mut pov = None;
+    process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunks[0],
+        &mut acc,
+        &wd,
+        &mut pov,
+        None,
+        None,
+        Some(&chunks[1]),
+        None,
+        &mut state,
+        &mut prepared,
+        &owner,
+    )
+    .await
+    .unwrap();
+    process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunks[1],
+        &mut acc,
+        &wd,
+        &mut pov,
+        Some(&chunks[0].text),
+        prepared.take(),
+        None,
+        None,
+        &mut state,
+        &mut prepared,
+        &owner,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(client.translator_calls.load(Ordering::Relaxed), 3);
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("ข้อความสมบูรณ์"));
+    assert!(!translated.contains("ร่างบางส่วน"));
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(
+            event,
+            AppEvent::StreamDelta { delta, .. } if delta.contains("ร่างบางส่วน")
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[derive(Default)]
+struct BenchmarkClient {
+    translator_prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for BenchmarkClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                self.translator_prompts.lock().unwrap().push(
+                    req.messages
+                        .iter()
+                        .filter_map(|message| message.content.as_deref())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(LookaheadTestClient::response(
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "วิเคราะห์",
+                            "glossary_check": "ตรวจศัพท์"
+                        },
+                        "translated_text": "ข้อความแปลสำหรับวัดเวลา",
+                        "pov": "",
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                    .to_string(),
+                    Usage {
+                        prompt_tokens: 4,
+                        completion_tokens: 6,
+                        total_tokens: 10,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            Some("review_result") => {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                Ok(LookaheadTestClient::response(
+                    serde_json::json!({"status": "approve", "feedback": []}).to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        total_tokens: 2,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            _ => {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(LookaheadTestClient::response(
+                    "metadata complete".to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 2,
+                        total_tokens: 3,
+                        ..Usage::default()
+                    },
+                ))
+            }
+        }
+    }
+}
+
+struct BenchmarkRun {
+    elapsed: Duration,
+    prompts: Vec<String>,
+    translated: String,
+}
+
+async fn benchmark_run(tag: &str, parallel_lookahead: bool) -> BenchmarkRun {
+    let (base, ws) = temp_ws(tag);
+    let client = Arc::new(BenchmarkClient::default());
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunks: Vec<Chunk> = (0..5)
+        .map(|index| Chunk {
+            index,
+            text: format!("ベンチマーク用の第{}文。", index + 1),
+            est_tokens: 8,
+        })
+        .collect();
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut prepared = None;
+    let mut pov = None;
+    let started = Instant::now();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let mut next_prepared = None;
+        process_chunk_with_lookahead(
+            &ctx,
+            &chapter_snapshot(&ctx.ws, ctx.target_language),
+            1,
+            chunk,
+            &mut acc,
+            &wd,
+            &mut pov,
+            index
+                .checked_sub(1)
+                .map(|previous| chunks[previous].text.as_str()),
+            prepared.take(),
+            chunks.get(index + 1),
+            chunks.get(index + 2).map(|next| next.text.as_str()),
+            &mut state,
+            &mut next_prepared,
+            &owner,
+        )
+        .await
+        .unwrap();
+        prepared = next_prepared;
+    }
+    let elapsed = started.elapsed();
+    abort_owned_lookahead(&ctx, &owner, &mut acc, &mut state, "benchmark cleanup").await;
+    let translated = translation::read_translated(&ws, 1).await;
+    let prompts = client.translator_prompts.lock().unwrap().clone();
+    let _ = std::fs::remove_dir_all(&base);
+    BenchmarkRun {
+        elapsed,
+        prompts,
+        translated,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_client_lookahead_median_improves_at_least_twenty_percent() {
+    let mut sequential_times = Vec::new();
+    let mut parallel_times = Vec::new();
+    for run in 0..5 {
+        let sequential = benchmark_run(&format!("benchmark_seq_{run}"), false).await;
+        let parallel = benchmark_run(&format!("benchmark_parallel_{run}"), true).await;
+        assert_eq!(parallel.prompts, sequential.prompts);
+        assert_eq!(parallel.translated, sequential.translated);
+        sequential_times.push(sequential.elapsed);
+        parallel_times.push(parallel.elapsed);
+    }
+    sequential_times.sort_unstable();
+    parallel_times.sort_unstable();
+    let sequential_median = sequential_times[sequential_times.len() / 2];
+    let parallel_median = parallel_times[parallel_times.len() / 2];
+
+    assert!(
+        parallel_median.as_nanos() * 100 <= sequential_median.as_nanos() * 80,
+        "median lookahead time {parallel_median:?} must improve at least 20% over {sequential_median:?}"
+    );
+}
+
+#[tokio::test]
+async fn local_audit_forces_retry_even_if_reviewer_approves() {
+    let (base, ws) = temp_ws("audit_retry");
+    let raw = "一文目。\n\n---\n\n二文目。";
+    translation::write_raw(&ws, 1, raw).unwrap();
+
+    let client = std::sync::Arc::new(AuditRetryClient::new(vec![
+        "<div>一文目。</div>\n\n二文目。",
+        "ประโยคแรก\n\n---\n\nประโยคที่สอง",
+    ]));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 2,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let mut acc = Acc::default();
+    let chunk = Chunk {
+        index: 0,
+        text: raw.to_string(),
+        est_tokens: 1,
+    };
+
+    let wd = Watchdog::new(&ctx.cfg);
+    match process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk")
+    {
+        ChunkOutcome::Committed => {}
+        ChunkOutcome::NeedsReview | ChunkOutcome::Aborted { .. } => {
+            panic!("clean retry should be approved")
+        }
+    }
+
+    assert_eq!(
+        client.schema_calls("translation_result"),
+        2,
+        "audit findings should route back to the Translator"
+    );
+    assert_eq!(
+        client.schema_calls("review_result"),
+        2,
+        "both attempts still pass through the Reviewer"
+    );
+
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("ประโยคแรก"));
+    assert!(!translated.contains("<div>"));
+
+    let mut saw_audit_feedback = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::ChunkRetry { feedback, .. } = ev
+            && feedback.contains("Local audit")
+        {
+            saw_audit_feedback = true;
+        }
+    }
+    assert!(
+        saw_audit_feedback,
+        "retry feedback should include local audit findings"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn punctuation_residue_is_normalized_before_audit_retry() {
+    let (base, ws) = temp_ws("punctuation_residue");
+    let raw = "彼女は小さく（本当に小さく）頷いた。";
+    translation::write_raw(&ws, 1, raw).unwrap();
+
+    let client = std::sync::Arc::new(AuditRetryClient::new(vec!["เธอพยักหน้า（เบาจริง ๆ）อย่างลังเล"]));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 1,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let mut acc = Acc::default();
+    let chunk = Chunk {
+        index: 0,
+        text: raw.to_string(),
+        est_tokens: 1,
+    };
+
+    let wd = Watchdog::new(&ctx.cfg);
+    match process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk")
+    {
+        ChunkOutcome::Committed => {}
+        ChunkOutcome::NeedsReview | ChunkOutcome::Aborted { .. } => {
+            panic!("normalized punctuation should be approved")
+        }
+    }
+
+    assert_eq!(client.schema_calls("translation_result"), 1);
+    assert_eq!(client.schema_calls("review_result"), 1);
+
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("(เบาจริง ๆ)"));
+    assert!(!translated.contains('（'));
+    assert!(!translated.contains('）'));
+
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::ChunkRetry { feedback, .. } = ev {
+            assert!(
+                !feedback.contains("Japanese punctuation"),
+                "normalization should not spend a retry on punctuation residue: {feedback}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn repeated_stream_retries_only_the_active_chunk() {
+    let (base, ws) = temp_ws("chunk_repeat_retry");
+    let looped = "ก็ได้ครับ".repeat(20);
+    let client = std::sync::Arc::new(AuditRetryClient::new(vec![&looped, "ข้อความแปลที่สะอาด"]));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 2,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "これは短い文です。".to_string(),
+        est_tokens: 1,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    match process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk")
+    {
+        ChunkOutcome::Committed => {}
+        ChunkOutcome::NeedsReview | ChunkOutcome::Aborted { .. } => {
+            panic!("clean retry should be approved")
+        }
+    }
+
+    assert_eq!(
+        client.schema_calls("translation_result"),
+        2,
+        "the repeated stream should spend one chunk retry"
+    );
+    assert_eq!(
+        client.schema_calls("review_result"),
+        1,
+        "the repeated attempt should not reach the Reviewer"
+    );
+
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("ข้อความแปลที่สะอาด"));
+    assert!(!translated.contains(&looped));
+
+    let mut saw_chunk_retry = false;
+    let mut saw_chapter_loop = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::ChunkRetry { feedback, .. }
+                if feedback.contains("started repeating inside this chunk") =>
+            {
+                saw_chunk_retry = true;
+            }
+            AppEvent::ChapterLooping { .. } => saw_chapter_loop = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_chunk_retry,
+        "repetition should surface as a chunk retry"
+    );
+    assert!(
+        !saw_chapter_loop,
+        "repetition must not wipe and retranslate the whole chapter"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn translator_retry_keeps_review_feedback_after_generic_retry() {
+    let (base, ws) = temp_ws("review_feedback_after_repeat");
+    let looped = "ก็ได้ครับ".repeat(20);
+    let client = std::sync::Arc::new(ReviewRetryContextClient::new(vec![
+        "อากุริยิ้ม",
+        &looped,
+        "คุณอากุริยิ้ม",
+    ]));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 3,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "亜玖璃さんは笑った。".to_string(),
+        est_tokens: 1,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    match process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk")
+    {
+        ChunkOutcome::Committed => {}
+        ChunkOutcome::NeedsReview | ChunkOutcome::Aborted { .. } => {
+            panic!("final retry should be approved")
+        }
+    }
+
+    assert_eq!(client.schema_calls("translation_result"), 3);
+    assert_eq!(client.schema_calls("review_result"), 2);
+
+    let third_prompt = client.translator_prompt(2);
+    assert!(third_prompt.contains("started repeating inside this chunk"));
+    assert!(third_prompt.contains("Reviewer says use คุณอากุริ"));
+    assert!(third_prompt.contains("<<REVIEWER_FEEDBACK: RETRY 3"));
+
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("คุณอากุริยิ้ม"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Canned System One backend. Answers every key the gate can ask for, so it
+/// works whether or not a reference bundle made the glossary axis appear.
+struct FakeGate {
+    approve: bool,
+    confidence: f64,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeGate {
+    fn new(approve: bool, confidence: f64) -> Self {
+        Self {
+            approve,
+            confidence,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::decisions::DecisionsBackend for FakeGate {
+    async fn decide(
+        &self,
+        _req: &crate::llm::decisions::DecisionsRequest,
+    ) -> crate::llm::client::Result<crate::llm::decisions::DecisionsResponse> {
+        use crate::llm::decisions::{Answer, DecisionsResponse, DecisionsUsage};
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut answers = std::collections::BTreeMap::new();
+        answers.insert(
+            "verdict".to_string(),
+            Answer::Choice {
+                choice: if self.approve { "approve" } else { "revise" }.to_string(),
+                confidence: Some(self.confidence),
+            },
+        );
+        answers.insert("completeness".to_string(), Answer::Noul { noul: 0.99 });
+        answers.insert("glossary".to_string(), Answer::Noul { noul: 0.99 });
+        answers.insert("residue".to_string(), Answer::Noul { noul: 0.01 });
+        for k in ["accuracy", "fluency"] {
+            answers.insert(
+                k.to_string(),
+                Answer::Score {
+                    score: 1.95,
+                    confidence: Some(0.95),
+                },
+            );
+        }
+        Ok(DecisionsResponse {
+            answers,
+            usage: DecisionsUsage {
+                input_tokens: 400,
+                output_tokens: 60,
+                cost: Some(0.000018),
+                ..DecisionsUsage::default()
+            },
+        })
+    }
+}
+
+fn gate_cfg(mode: crate::model::ReviewGateMode) -> crate::model::AppConfig {
+    crate::model::AppConfig {
+        max_attempts: 2,
+        system_one: crate::model::SystemOne {
+            enabled: true,
+            review_gate: mode,
+            ..crate::model::SystemOne::default()
+        },
+        ..crate::model::AppConfig::default()
+    }
+}
+
+/// The whole point of the gate: a confident clean pass costs no reviewer call.
+#[tokio::test]
+async fn review_gate_approval_skips_the_reviewer_call() {
+    let (base, ws) = temp_ws("review_gate_approves");
+    // `None` is an approve in this mock; `Some(..)` would be a reject.
+    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
+        vec!["คุณอากุริยิ้ม"],
+        vec![None],
+    ));
+    let gate = std::sync::Arc::new(FakeGate::new(true, 0.97));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients:
+            ClientSet::single(client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>)
+                .with_decisions(
+                    gate.clone() as std::sync::Arc<dyn crate::llm::decisions::DecisionsBackend>
+                ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: gate_cfg(crate::model::ReviewGateMode::Gate),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "亜玖璃さんは笑った。".to_string(),
+        est_tokens: 1,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    let outcome = process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk");
+    assert!(matches!(outcome, ChunkOutcome::Committed));
+
+    assert_eq!(gate.calls(), 1, "the gate should screen the chunk once");
+    assert_eq!(
+        client.schema_calls("review_result"),
+        0,
+        "a confident clean gate pass must skip the LLM reviewer entirely"
+    );
+    assert_eq!(client.schema_calls("translation_result"), 1);
+    assert!(
+        translation::read_translated(&ws, 1)
+            .await
+            .contains("คุณอากุริยิ้ม")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A gate that is not confident must change nothing about today's behaviour.
+#[tokio::test]
+async fn review_gate_deferral_falls_through_to_the_reviewer() {
+    let (base, ws) = temp_ws("review_gate_defers");
+    // `None` is an approve in this mock; `Some(..)` would be a reject.
+    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
+        vec!["คุณอากุริยิ้ม"],
+        vec![None],
+    ));
+    let gate = std::sync::Arc::new(FakeGate::new(true, 0.20));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients:
+            ClientSet::single(client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>)
+                .with_decisions(
+                    gate.clone() as std::sync::Arc<dyn crate::llm::decisions::DecisionsBackend>
+                ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: gate_cfg(crate::model::ReviewGateMode::Gate),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "亜玖璃さんは笑った。".to_string(),
+        est_tokens: 1,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    let outcome = process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk");
+    assert!(matches!(outcome, ChunkOutcome::Committed));
+
+    assert_eq!(gate.calls(), 1);
+    assert_eq!(
+        client.schema_calls("review_result"),
+        1,
+        "a low-confidence gate result must still get a real review"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// M5: a clean low-risk draft in Selective mode skips the LLM reviewer call.
+#[tokio::test]
+async fn selective_clean_draft_bypasses_reviewer() {
+    let (base, ws) = temp_ws("selective_bypass");
+    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
+        vec!["คุณอากุริยิ้ม"],
+        vec![None],
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 2,
+            review_mode: ReviewMode::Selective,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "亜玖璃さんは笑った。".to_string(),
+        est_tokens: 1,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    let outcome = process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk");
+    assert!(matches!(outcome, ChunkOutcome::Committed));
+
+    assert_eq!(
+        client.schema_calls("review_result"),
+        0,
+        "a clean low-risk draft must skip the LLM reviewer entirely"
+    );
+    assert_eq!(client.schema_calls("translation_result"), 1);
+
+    let mut bypass_logged = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::Log { msg, .. } = ev
+            && msg.contains("selective review: bypassed reviewer")
+        {
+            bypass_logged = true;
+        }
+    }
+    assert!(
+        bypass_logged,
+        "every bypass must be logged with its risk score"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// M5: a draft with a paragraph-count mismatch routes to the LLM reviewer.
+#[tokio::test]
+async fn selective_risky_draft_routes_to_reviewer() {
+    let (base, ws) = temp_ws("selective_risky");
+    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
+        vec!["แมวนอนอยู่ริมหน้าต่าง"],
+        vec![None],
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 2,
+            review_mode: ReviewMode::Selective,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "猫が窓辺で眠っている。今日はとても静かな午後だった。\n\n鳥が鳴いている。明日も晴れるだろうと思う。"
+            .to_string(),
+        est_tokens: 8,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    let outcome = process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk");
+    assert!(matches!(outcome, ChunkOutcome::Committed));
+
+    assert_eq!(
+        client.schema_calls("review_result"),
+        1,
+        "a paragraph-mismatched draft must get a real review"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// M5 fail-open: an empty translation never bypasses — it goes to the
+/// reviewer and lands as NeedsReview, never as a silent commit.
+#[tokio::test]
+async fn selective_empty_draft_never_bypasses() {
+    let (base, ws) = temp_ws("selective_empty");
+    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
+        vec!["", ""],
+        vec![None, None],
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 2,
+            review_mode: ReviewMode::Selective,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "亜玖璃さんは笑った。今日はとても静かな午後だった。".to_string(),
+        est_tokens: 4,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    let outcome = process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk");
+    assert!(
+        matches!(outcome, ChunkOutcome::NeedsReview),
+        "uncertain input must fail open to review, never bypass"
+    );
+    assert!(
+        client.schema_calls("review_result") >= 1,
+        "uncertain input must route to the reviewer"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn empty_reviewer_reject_retries_reviewer_not_translator() {
+    let (base, ws) = temp_ws("empty_reviewer_reject");
+    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
+        vec!["คุณอากุริยิ้ม"],
+        vec![Some(vec![]), None],
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 2,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "亜玖璃さんは笑った。".to_string(),
+        est_tokens: 1,
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let mut acc = Acc::default();
+
+    match process_chunk(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunk,
+        &mut acc,
+        &wd,
+        &mut None,
+        None,
+    )
+    .await
+    .expect("process_chunk")
+    {
+        ChunkOutcome::Committed => {}
+        ChunkOutcome::NeedsReview | ChunkOutcome::Aborted { .. } => {
+            panic!("reviewer retry should approve")
+        }
+    }
+
+    assert_eq!(client.schema_calls("translation_result"), 1);
+    assert_eq!(client.schema_calls("review_result"), 2);
+
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("คุณอากุริยิ้ม"));
+
+    let mut saw_empty_reject_retry = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::ChunkRetry { feedback, .. } = ev
+            && feedback.contains("rejected without feedback")
+        {
+            saw_empty_reject_retry = true;
+        }
+    }
+    assert!(
+        saw_empty_reject_retry,
+        "empty reviewer reject should be retried as a reviewer problem"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn pipeline_resumes_from_committed_chunk_markers() {
+    let (base, ws) = temp_ws("resume");
+    // Eight distinct ~300-token paragraphs: above the short-chapter
+    // rule (≤2200 tokens or ≤6 paragraphs stays whole) so resume spans
+    // several chunks.
+    let raw = format!(
+        "# 第一章\n\n{}",
+        (1..=8)
+            .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let cfg = crate::model::AppConfig {
+        chunk_target_tokens: 4,
+        chunk_hard_cap_tokens: 8,
+        ..crate::model::AppConfig::default()
+    };
+    let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+    assert!(
+        chunks.len() >= 3,
+        "test raw should create multiple chunks: {chunks:?}"
+    );
+
+    translation::write_raw(&ws, 1, &raw).unwrap();
+    let h0 = translation::source_chunk_hash(
+        &chunks[0].text,
+        cfg.chunk_target_tokens,
+        cfg.chunk_hard_cap_tokens,
+        TargetLanguage::Thai,
+    );
+    translation::append_chunk_with_hash(&ws, 1, 0, "ข้อความเดิม", &h0)
+        .await
+        .unwrap();
+    translation::append_chunk_needs_review(&ws, 1, 1, "คำแปลที่ต้องตรวจ", 3, TargetLanguage::German)
+        .await
+        .unwrap();
+
+    let client = std::sync::Arc::new(CountingClient::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg,
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+
+    assert_eq!(
+        client.schema_calls("translation_result"),
+        chunks.len() - 1,
+        "only the clean existing marker should be skipped; review-needed chunks rerun"
+    );
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("ข้อความเดิม"));
+    assert!(
+        !translated.contains(translation::REVIEW_NEEDED_MARKER),
+        "approved retranslation should remove stale review-needed markers"
+    );
+    assert!(translation::review_needed_chunk_indices_in(&translated).is_empty());
+    let committed = translation::committed_chunk_indices_in(&translated);
+    assert_eq!(
+        committed.len(),
+        chunks.len(),
+        "all chunks should be present after resume"
+    );
+
+    let mut saw_resume_log = false;
+    let mut saw_recheck_log = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::Log { msg, .. } = ev {
+            if msg.contains("resuming from translated file") {
+                saw_resume_log = true;
+            }
+            if msg.contains("rechecking") {
+                saw_recheck_log = true;
+            }
+        }
+    }
+    assert!(saw_resume_log, "resume should be visible in the run log");
+    assert!(
+        saw_recheck_log,
+        "review-needed chunks should be visibly rerun"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Delegates to `CountingClient` but stamps a served tier onto the usage,
+/// mimicking the OpenRouter `service_tier` response echo.
+struct TierEchoClient {
+    inner: CountingClient,
+    tier: Option<crate::llm::ServedTier>,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for TierEchoClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let mut resp = self.inner.chat(req).await?;
+        if let Some(u) = resp.usage.as_mut() {
+            u.served_tier = self.tier;
+        }
+        Ok(resp)
+    }
+}
+
+async fn run_with_tier_echo(
+    tag: &str,
+    served: Option<crate::llm::ServedTier>,
+) -> Vec<(LogLevel, String)> {
+    let (base, ws) = temp_ws(tag);
+    // Eight distinct paragraphs (~2800 tokens): above the short-chapter
+    // rule so the run spans several chunks. No katakana names, so the
+    // orchestrator prefilter still skips its turn.
+    let raw: String = (1..=8)
+        .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    translation::write_raw(&ws, 1, &raw).unwrap();
+
+    let cfg = crate::model::AppConfig {
+        chunk_target_tokens: 4,
+        chunk_hard_cap_tokens: 8,
+        service_tier: Some(ServiceTier::Flex),
+        // Tier matching is asserted on the serial translator+reviewer
+        // turns, so pin the Always review mode here.
+        review_mode: crate::model::ReviewMode::Always,
+        ..crate::model::AppConfig::default()
+    };
+    let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+    assert!(
+        chunks.len() >= 2,
+        "need several chunks to prove per-model dedup"
+    );
+
+    let client = std::sync::Arc::new(TierEchoClient {
+        inner: CountingClient::default(),
+        tier: served,
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client as std::sync::Arc<dyn crate::llm::client::LlmClient>),
+        ws,
+        models: crate::model::ModelSet::default(),
+        cfg,
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+
+    let mut tier_logs = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::Log { level, msg } = ev
+            && msg.starts_with("service tier")
+        {
+            tier_logs.push((level, msg));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    tier_logs
+}
+
+#[tokio::test]
+async fn service_tier_fallback_warns_once_per_model() {
+    let logs = run_with_tier_echo("tier_fallback", None).await;
+    // One notice per called model (translator/reviewer — the Orchestrator
+    // turn is skipped by the prefilter, so it never logs), not per chunk.
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    assert!(
+        logs.iter()
+            .all(|(level, msg)| matches!(level, LogLevel::Warn)
+                && msg.contains("flex not applied")
+                && msg.contains("standard rate")),
+        "{logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn service_tier_match_confirms_once_per_model() {
+    let logs = run_with_tier_echo("tier_match", Some(crate::llm::ServedTier::Flex)).await;
+    // Translator + reviewer only; the Orchestrator turn is skipped by the
+    // prefilter and logs nothing.
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    assert!(
+        logs.iter()
+            .all(|(level, msg)| matches!(level, LogLevel::Info) && msg.contains("flex active")),
+        "{logs:?}"
+    );
+}
+
+/// The reference context injected per chunk must scope to terms/characters the
+/// chunk actually uses — otherwise it balloons with the whole accumulated
+/// roster as a volume progresses.
+#[test]
+fn orchestrator_prefilter_skips_fully_indexed_chunks() {
+    let (base, ws) = temp_ws("orch_prefilter");
+    glossary::upsert(&ws, term("Nighthawk", "Nachtschwinge")).unwrap();
+    characters::upsert(&ws, character("klein", "Klein", "Klein")).unwrap();
+
+    // Every name-like token already indexed -> covered.
+    assert!(chunk_proper_nouns_covered(&ws, "Klein met the Nighthawks."));
+    // One unknown proper noun -> orchestrator turn stays necessary.
+    assert!(!chunk_proper_nouns_covered(
+        &ws,
+        "Klein met the Nighthawks and Lyra."
+    ));
+    // No name-like tokens at all -> nothing to record.
+    assert!(chunk_proper_nouns_covered(&ws, "the rain kept falling."));
+    // Katakana names route through the same cover check.
+    assert!(!chunk_proper_nouns_covered(&ws, "アリスが笑った。"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Sentence-initial English function words are capitalization noise, not
+/// new names: they must not trigger an Orchestrator turn on their own.
+#[test]
+fn orchestrator_prefilter_ignores_sentence_initial_stopwords() {
+    let (base, ws) = temp_ws("orch_stopwords");
+    // No roster at all: pure function-word sentences need no turn.
+    assert!(chunk_proper_nouns_covered(&ws, "The rain kept falling."));
+    assert!(chunk_proper_nouns_covered(
+        &ws,
+        "He walked home. She smiled."
+    ));
+    // A mid-sentence capitalized new name still triggers.
+    assert!(!chunk_proper_nouns_covered(
+        &ws,
+        "He met Lyra by the river."
+    ));
+    assert!(!chunk_proper_nouns_covered(
+        &ws,
+        "Then Klein drew his sword."
+    ));
+    // A stopword that is genuinely on the roster stays covered either way.
+    glossary::upsert(&ws, term("They", "Sie")).unwrap();
+    assert!(chunk_proper_nouns_covered(&ws, "They marched at dawn."));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn reference_ctx_scopes_to_chunk() {
+    let (base, ws) = temp_ws("ref");
+    glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+    glossary::upsert(&ws, term("王都", "ราชธานี")).unwrap();
+    characters::upsert(
+        &ws,
+        Character {
+            id: "subaru".into(),
+            jp_name: "スバル".into(),
+            translated_name: "สบารุ".into(),
+            romaji: None,
+            gender: None,
+            honorific: None,
+            speech_style: None,
+            relationships: Vec::new(),
+            aliases: Vec::new(),
+            also_called: Vec::new(),
+            notes: None,
+            first_seen_chapter: None,
+        },
+    )
+    .unwrap();
+
+    // The chunk references 聖剣 and スバル, but never 王都.
+    let ctx = build_reference_ctx(&ws, "スバルは聖剣を抜いた。", None);
+    assert!(
+        ctx.contains("聖剣"),
+        "in-chunk term must be injected:\n{ctx}"
+    );
+    assert!(
+        ctx.contains("スバル"),
+        "in-chunk character must be injected"
+    );
+    assert!(
+        !ctx.contains("王都") && !ctx.contains("ราชธานี"),
+        "absent term must NOT balloon the context:\n{ctx}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// English term matching is case-insensitive and tolerates inflections, so a
+/// glossary entry for "sword" also fires on "Swords", "swords" or "drawing".
+#[test]
+fn reference_ctx_matches_case_and_inflections() {
+    let (base, ws) = temp_ws("ref_infl");
+    glossary::upsert(&ws, term("sword", "Schwert")).unwrap();
+
+    for chunk in [
+        "He drew his SWORD.",
+        "The swords clashed.",
+        "The sword's hilt broke.",
+    ] {
+        let ctx = build_reference_ctx(&ws, chunk, None);
+        assert!(
+            ctx.contains("sword"),
+            "inflected/cased mention must inject the term ({chunk}):\n{ctx}"
+        );
+    }
+    let ctx = build_reference_ctx(&ws, "He drew his knife.", None);
+    assert!(
+        !ctx.contains("sword"),
+        "unrelated chunk must not inject the term:\n{ctx}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn streaming_flush_commits_contiguous_prefix_only() {
+    use std::collections::BTreeMap;
+    let mut buf: BTreeMap<usize, &str> = BTreeMap::from([(0, "a"), (3, "d")]);
+    let expected = [0usize, 2, 3];
+    let mut next = 0usize;
+    let first = pop_contiguous_ready(&mut buf, &expected, &mut next);
+    assert_eq!(first, vec!["a"]);
+    assert_eq!(next, 1);
+    assert!(buf.contains_key(&3));
+    buf.insert(2, "c");
+    let second = pop_contiguous_ready(&mut buf, &expected, &mut next);
+    assert_eq!(second, vec!["c", "d"]);
+    assert_eq!(next, 3);
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn streaming_flush_skips_clean_committed_middle_hole() {
+    use std::collections::BTreeMap;
+    // Chunk 1 already clean-committed on disk, so the pending set is
+    // [0, 2, 3] and index-ordered popping must not stall at the hole.
+    let mut buf: BTreeMap<usize, &str> = BTreeMap::from([(2, "c"), (3, "d")]);
+    let expected = [0usize, 2, 3];
+    let mut next = 0usize;
+    assert!(pop_contiguous_ready(&mut buf, &expected, &mut next).is_empty());
+    assert_eq!(next, 0);
+    buf.insert(0, "a");
+    let ready = pop_contiguous_ready(&mut buf, &expected, &mut next);
+    assert_eq!(ready, vec!["a", "c", "d"]);
+    assert_eq!(next, 3);
+    assert!(buf.is_empty());
+    // Leading hole: chunk 0 clean-committed, pending starts at 1.
+    let mut buf: BTreeMap<usize, &str> = BTreeMap::from([(1, "b"), (2, "c")]);
+    let expected = [1usize, 2];
+    let mut next = 0usize;
+    assert_eq!(
+        pop_contiguous_ready(&mut buf, &expected, &mut next),
+        vec!["b", "c"]
+    );
+    assert_eq!(next, 2);
+    assert!(buf.is_empty());
+}
+
+fn predecessor_result(translated: Option<&str>, guard_errors: Vec<String>) -> ParallelChunkResult {
+    ParallelChunkResult {
+        chunk: std::sync::Arc::new(Chunk {
+            index: 0,
+            text: "source".to_string(),
+            est_tokens: 1,
+        }),
+        out: translated.map(|t| TranslatorOut {
+            thought_process: ThoughtProcess::default(),
+            translated_text: t.to_string(),
+            pov: String::new(),
+            new_characters: Vec::new(),
+            new_terms: Vec::new(),
+            continuity_notes: Vec::new(),
+        }),
+        usage: Usage::default(),
+        translator_model: ModelSet::default().translator.clone(),
+        guard_errors,
+        aborted: None,
+        pressure: None,
+    }
+}
+
+#[test]
+fn approved_predecessor_tail_only_chains_finished_approved_results() {
+    let text = "Eins. Zwei. Drei. Vier. Fünf.";
+    let approved = predecessor_result(Some(text), Vec::new());
+    assert_eq!(
+        approved_predecessor_tail(&approved, 3),
+        Some(vec![
+            "Drei.".to_string(),
+            "Vier.".to_string(),
+            "Fünf.".to_string()
+        ]),
+        "last continuity_sentences sentences of the predecessor"
+    );
+    // Guard-failed drafts land as needs-review, never chapter text: no chain.
+    let failed = predecessor_result(Some(text), vec!["paragraphs mismatch".to_string()]);
+    assert_eq!(approved_predecessor_tail(&failed, 3), None);
+    // Nothing usable came back: no chain.
+    let empty = predecessor_result(None, Vec::new());
+    assert_eq!(approved_predecessor_tail(&empty, 3), None);
+    // Continuity off or empty text: no chain (snapshot fallback stays empty too).
+    assert_eq!(approved_predecessor_tail(&approved, 0), None);
+    let blank = predecessor_result(Some(""), Vec::new());
+    assert_eq!(approved_predecessor_tail(&blank, 3), None);
+}
+
+#[test]
+fn predecessor_continuity_chains_direct_predecessor_only() {
+    use std::collections::BTreeMap;
+    // Chunk 1 is clean-committed (hole in pending index space).
+    let chunks: Vec<Chunk> = [0usize, 2, 3]
+        .into_iter()
+        .map(|index| Chunk {
+            index,
+            text: "source".to_string(),
+            est_tokens: 1,
+        })
+        .collect();
+    let tail0 = vec!["Tail von Chunk null.".to_string()];
+    let tails: BTreeMap<usize, Vec<String>> = BTreeMap::from([(0, tail0.clone())]);
+    // No predecessor at position 0.
+    assert_eq!(predecessor_continuity(&chunks, 0, &tails), None);
+    // Direct predecessor (chunk 0) finished: chain its tail.
+    assert_eq!(
+        predecessor_continuity(&chunks, 1, &tails),
+        Some(tail0.clone())
+    );
+    // Direct predecessor (chunk 2) unfinished: no skipping ahead to chunk 0.
+    assert_eq!(predecessor_continuity(&chunks, 2, &tails), None);
+    let tail2 = vec!["Tail von Chunk zwei.".to_string()];
+    let tails: BTreeMap<usize, Vec<String>> = BTreeMap::from([(0, tail0), (2, tail2.clone())]);
+    assert_eq!(predecessor_continuity(&chunks, 2, &tails), Some(tail2));
+}
+
+#[test]
+fn zero_call_commit_skips_presync_and_empty_discoveries() {
+    use crate::model::OrchestratorMode;
+    assert!(should_skip_orchestrator_turn(
+        OrchestratorMode::PerChunk,
+        false
+    ));
+    assert!(should_skip_orchestrator_turn(
+        OrchestratorMode::ChapterPreSync,
+        true
+    ));
+    assert!(should_skip_orchestrator_turn(
+        OrchestratorMode::ChapterPreSync,
+        false
+    ));
+    assert!(!should_skip_orchestrator_turn(
+        OrchestratorMode::PerChunk,
+        true
+    ));
+}
+
+#[test]
+fn term_in_chunk_covers_case_and_inflections() {
+    assert!(term_in_chunk(&"he drew his SWORD".to_lowercase(), "sword"));
+    assert!(term_in_chunk(&"they walked home".to_lowercase(), "walk"));
+    assert!(term_in_chunk(&"he makes bread".to_lowercase(), "make"));
+    assert!(term_in_chunk(&"she is making tea".to_lowercase(), "make"));
+    assert!(term_in_chunk(&"the boxes are full".to_lowercase(), "box"));
+    // Spec probes: genitive and plural of known names.
+    assert!(term_in_chunk(&"klein's decision".to_lowercase(), "klein"));
+    assert!(term_in_chunk(&"klein’s decision".to_lowercase(), "klein"));
+    assert!(term_in_chunk(
+        &"the nighthawks gather".to_lowercase(),
+        "nighthawk"
+    ));
+    assert!(!term_in_chunk(&"he drew his knife".to_lowercase(), "sword"));
+    // Short needles stay plain substrings (as before): "ox" fires on "oxen".
+    assert!(term_in_chunk(&"oxen graze".to_lowercase(), "ox"));
+    assert!(term_in_chunk(&"スバルは立った".to_lowercase(), "スバル"));
+}
+
+/// A chunk that uses only a character's alias (bare given name) must still pull
+/// in the one canonical entry, so the agents don't see them as a new person.
+#[test]
+fn reference_ctx_matches_alias() {
+    let (base, ws) = temp_ws("ref_alias");
+    let yuu = Character {
+        id: "yuu".into(),
+        jp_name: "有月勇".into(),
+        translated_name: "อาริทสึกิ ยู".into(),
+        romaji: Some("Aritsuki Yuu".into()),
+        gender: None,
+        honorific: None,
+        speech_style: None,
+        relationships: Vec::new(),
+        aliases: vec!["勇".into()],
+        also_called: Vec::new(),
+        notes: None,
+        first_seen_chapter: None,
+    };
+    // Persist the canonical entry with its alias.
+    characters::upsert(&ws, yuu).unwrap();
+
+    // The chunk only ever says 勇, never the full 有月勇.
+    let ctx = build_reference_ctx(&ws, "勇は立ち上がった。", None);
+    assert!(
+        ctx.contains("อาริทสึกิ ยู"),
+        "alias match must inject the canonical character:\n{ctx}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Carry-forward: a character present only in the PREVIOUS chunk (referred to in
+/// this chunk by pronoun only) must stay in the injected roster, so POV/pronoun
+/// guidance doesn't silently drop across a chunk boundary.
+#[test]
+fn reference_ctx_carries_previous_chunk_character() {
+    let (base, ws) = temp_ws("ref_carry");
+    characters::upsert(
+        &ws,
+        Character {
+            id: "hikari".into(),
+            jp_name: "ひかり".into(),
+            translated_name: "ฮิคาริ".into(),
+            romaji: None,
+            gender: None,
+            honorific: None,
+            speech_style: Some("สรรพนามตัวเอง: ฉัน".into()),
+            relationships: Vec::new(),
+            aliases: Vec::new(),
+            also_called: Vec::new(),
+            notes: None,
+            first_seen_chapter: None,
+        },
+    )
+    .unwrap();
+
+    // The current chunk never names ひかり; only the previous chunk did.
+    let without = build_reference_ctx(&ws, "そして彼女は歩き出した。", None);
+    assert!(
+        !without.contains("ฮิคาริ"),
+        "no carry → not injected:\n{without}"
+    );
+
+    let with = build_reference_ctx(
+        &ws,
+        "そして彼女は歩き出した。",
+        Some("ひかりは振り返った。"),
+    );
+    assert!(
+        with.contains("ฮิคาริ"),
+        "previous-chunk character carried into scope:\n{with}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Answers every presence Noul with `present`, so the scoped bundle can be
+/// compared against the string test on the same roster.
+struct FakePresence {
+    present: bool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::decisions::DecisionsBackend for FakePresence {
+    async fn decide(
+        &self,
+        req: &crate::llm::decisions::DecisionsRequest,
+    ) -> crate::llm::client::Result<crate::llm::decisions::DecisionsResponse> {
+        use crate::llm::decisions::{Answer, DecisionsResponse, DecisionsUsage};
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(DecisionsResponse {
+            answers: req
+                .questions
+                .keys()
+                .map(|k| {
+                    (
+                        k.clone(),
+                        Answer::Noul {
+                            noul: if self.present { 0.95 } else { 0.02 },
+                        },
+                    )
+                })
+                .collect(),
+            usage: DecisionsUsage::default(),
+        })
+    }
+}
+
+fn presence_handle(
+    present: bool,
+) -> (
+    crate::llm::decisions::SystemOneHandle,
+    std::sync::Arc<FakePresence>,
+) {
+    let backend = std::sync::Arc::new(FakePresence {
+        present,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let handle = crate::llm::decisions::SystemOneHandle {
+        backend: backend.clone(),
+        config: crate::model::SystemOne {
+            enabled: true,
+            reference_scope: true,
+            ..crate::model::SystemOne::default()
+        },
+    };
+    (handle, backend)
+}
+
+/// The gap `contains` cannot close: the chunk carries ひかり only as 彼女,
+/// and there is no previous chunk to fall back on.
+#[tokio::test]
+async fn scoped_ctx_injects_a_character_the_chunk_only_implies() {
+    let (base, ws) = temp_ws("ref_scope_implied");
+    std::fs::create_dir_all(&ws.vol_dir).unwrap();
+    characters::upsert(
+        &ws,
+        crate::model::Character {
+            id: "hikari".into(),
+            jp_name: "ひかり".into(),
+            translated_name: "ฮิคาริ".into(),
+            romaji: None,
+            gender: Some("female".into()),
+            honorific: None,
+            speech_style: Some("สรรพนามตัวเอง: ฉัน".into()),
+            relationships: Vec::new(),
+            aliases: Vec::new(),
+            also_called: Vec::new(),
+            notes: None,
+            first_seen_chapter: None,
+        },
+    )
+    .unwrap();
+
+    let chunk = "そして彼女は歩き出した。";
+    assert!(
+        !build_reference_ctx(&ws, chunk, None).contains("ฮิคาริ"),
+        "precondition: the string test cannot see a pronoun reference"
+    );
+    // M4: one snapshot serves every scoped call below (live-file and
+    // snapshot views must agree byte for byte — see the last assertion).
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+
+    let (handle, backend) = presence_handle(true);
+    let scoped = build_scoped_reference_ctx(
+        &snap,
+        chunk,
+        None,
+        TargetLanguage::Thai,
+        Some(&handle),
+        None,
+    )
+    .await
+    .0;
+    assert!(
+        scoped.contains("ฮิคาริ"),
+        "implied character must reach the Translator:\n{scoped}"
+    );
+    assert_eq!(backend.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // A "not present" answer leaves the bundle exactly as the string test had it.
+    let (handle, _) = presence_handle(false);
+    let scoped = build_scoped_reference_ctx(
+        &snap,
+        chunk,
+        None,
+        TargetLanguage::Thai,
+        Some(&handle),
+        None,
+    )
+    .await
+    .0;
+    assert!(!scoped.contains("ฮิคาริ"));
+
+    // No handle at all: the string test is in charge, byte for byte.
+    let unscoped = build_scoped_reference_ctx(&snap, chunk, None, TargetLanguage::Thai, None, None)
+        .await
+        .0;
+    assert_eq!(unscoped, build_reference_ctx(&ws, chunk, None));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Everyone on the roster is already named in the chunk, so there is nothing
+/// to add and nothing overflowing — the judgement is not worth a round trip.
+#[tokio::test]
+async fn scoped_ctx_skips_the_call_when_it_could_not_change_anything() {
+    let (base, ws) = temp_ws("ref_scope_skip");
+    std::fs::create_dir_all(&ws.vol_dir).unwrap();
+    characters::upsert(
+        &ws,
+        crate::model::Character {
+            id: "hikari".into(),
+            jp_name: "ひかり".into(),
+            translated_name: "ฮิคาริ".into(),
+            romaji: None,
+            gender: None,
+            honorific: None,
+            speech_style: None,
+            relationships: Vec::new(),
+            aliases: Vec::new(),
+            also_called: Vec::new(),
+            notes: None,
+            first_seen_chapter: None,
+        },
+    )
+    .unwrap();
+
+    let (handle, backend) = presence_handle(true);
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+    let (scoped, _) = build_scoped_reference_ctx(
+        &snap,
+        "ひかりは振り返った。",
+        None,
+        TargetLanguage::Thai,
+        Some(&handle),
+        None,
+    )
+    .await;
+    assert!(scoped.contains("ฮิคาริ"));
+    assert_eq!(
+        backend.calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no absent roster member and no overflow means no call"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Volume style exemplars are injected as a few-shot block into every chunk's
+/// reference context.
+#[test]
+fn reference_ctx_injects_style_examples() {
+    use crate::model::StyleExample;
+    let (base, ws) = temp_ws("ref_style");
+    std::fs::create_dir_all(&ws.vol_dir).unwrap();
+    volume::add_style_examples(
+        &ws,
+        vec![StyleExample {
+            jp: "彼は笑った。".into(),
+            translated_text: "เขาหัวเราะออกมา".into(),
+            note: Some("น้ำเสียงสบาย ๆ".into()),
+        }],
+    )
+    .unwrap();
+
+    let ctx = build_reference_ctx(&ws, "無関係なテキスト", None);
+    assert!(
+        ctx.contains("STYLE_EXAMPLES"),
+        "exemplar section present:\n{ctx}"
+    );
+    assert!(
+        ctx.contains("เขาหัวเราะออกมา"),
+        "exemplar Thai injected:\n{ctx}"
+    );
+    // KV-Ordnung: the full STYLE.md lives in the system prompt, never in
+    // the user-side reference context.
+    for marker in ["<<STYLE>>", "<<STYLE:", "<<END_STYLE>>"] {
+        assert!(!ctx.contains(marker), "no {marker} in user ctx:\n{ctx}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn english_target_neutralizes_stale_thai_reference_values() {
+    let mut locked = term("聖剣", "ดาบศักดิ์สิทธิ์");
+    locked.romaji = Some("Seiken".to_string());
+    locked.policy = Some(crate::model::TermPolicy::HardLocked);
+    locked.forbidden_translations = vec!["ดาบเทพ".to_string()];
+    let terms = target_glossary_terms(vec![locked], TargetLanguage::English);
+    assert_eq!(terms[0].translated_term, "Seiken");
+    assert_eq!(terms[0].policy, Some(crate::model::TermPolicy::Preferred));
+    assert!(terms[0].forbidden_translations.is_empty());
+
+    let mut character = character("amana", "天野", "อามาโนะ");
+    character.romaji = Some("Amano".to_string());
+    character.speech_style = Some("ใช้สรรพนาม ผม".to_string());
+    let characters = target_characters(vec![character], TargetLanguage::English);
+    assert_eq!(characters[0].translated_name, "Amano");
+    assert!(characters[0].speech_style.is_none());
+
+    let (base, ws) = temp_ws("english_style_override");
+    std::fs::write(
+        ws.style_md(),
+        "# Style\n2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ\n",
+    )
+    .unwrap();
+    let style = target_style_context(&ws, TargetLanguage::English);
+    assert!(style.contains("publication-ready English"));
+    assert!(!style.contains("เรียบเรียงให้เป็นภาษาไทย"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A client whose translator always succeeds but whose reviewer always errors
+/// (a transient hard failure), to exercise the resilience path.
+struct ReviewerErrorClient;
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for ReviewerErrorClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema_name = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        // The reviewer hard-errors every time (e.g. transport / empty choices).
+        if schema_name == Some("review_result") {
+            return Err(crate::llm::client::LlmError::EmptyChoices);
+        }
+        let content = match schema_name {
+            Some("translation_result") => serde_json::json!({
+                "thought_process": {"scene_analysis": "(t)", "glossary_check": "(t)"},
+                "translated_text": "ข้อความแปลภาษาไทย",
+                "new_characters": [],
+                "new_terms": [],
+                "continuity_notes": []
+            })
+            .to_string(),
+            _ => "(orchestrator: no tools)".to_string(),
+        };
+        Ok(crate::llm::ChatResponse {
+            id: Some("reviewer-error-client".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                cost: 0.0,
+                cost_details: None,
+                ..Default::default()
+            }),
+            service_tier: None,
+        })
+    }
+}
+
+/// Regression: a single-chunk chapter whose only chunk hits a transient hard
+/// Reviewer error must NOT fail the whole chapter. The translation we already
+/// produced is committed flagged `NeedsReview` so the chapter completes (and
+/// the Thai is on disk) instead of showing ✗ Failed.
+#[tokio::test]
+async fn reviewer_hard_error_degrades_to_needs_review_not_failed() {
+    let (base, ws) = temp_ws("reviewer_err");
+    let raw = "# 第一章\n\nこれは短い章です。";
+    translation::write_raw(&ws, 1, raw).unwrap();
+    // Sanity: this raw really is a single chunk.
+    let cfg = crate::model::AppConfig::default();
+    assert_eq!(
+        chunk_chapter(raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens).len(),
+        1,
+        "test fixture must produce exactly one chunk"
+    );
+    // The reviewer-error path only runs in the serial review loop.
+    let cfg = crate::model::AppConfig {
+        review_mode: crate::model::ReviewMode::Always,
+        ..cfg
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(std::sync::Arc::new(ReviewerErrorClient)
+            as std::sync::Arc<dyn crate::llm::client::LlmClient>),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg,
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+
+    let mut saw_failed = false;
+    let mut final_state = None;
+    let mut finished = None;
+    let mut retries = 0u32;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::ChapterFailed { .. } => saw_failed = true,
+            AppEvent::ChapterStateChanged { state, .. } => final_state = Some(state),
+            AppEvent::ChunkRetry { .. } => retries += 1,
+            AppEvent::PipelineFinished {
+                chapters_done,
+                chapters_failed,
+                chapters_need_review,
+                ..
+            } => finished = Some((chapters_done, chapters_failed, chapters_need_review)),
+            _ => {}
+        }
+    }
+
+    assert!(
+        !saw_failed,
+        "a transient reviewer error must not fail the chapter"
+    );
+    assert_eq!(
+        final_state,
+        Some(ChapterStatus::NeedsReview),
+        "chapter should complete flagged NeedsReview"
+    );
+    assert_eq!(
+        finished,
+        Some((1, 0, 1)),
+        "1 done (completed), 0 failed, 1 needs review"
+    );
+    assert!(
+        retries >= 1,
+        "the reviewer error should be retried before degrading (got {retries})"
+    );
+
+    // The translation we produced is on disk, flagged for manual review.
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(
+        translated.contains("ข้อความแปลภาษาไทย"),
+        "the produced translation must be committed, not discarded"
+    );
+    assert!(
+        translated.contains(translation::REVIEW_NEEDED_MARKER),
+        "the committed chunk must carry the review-needed marker"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+struct EnglishPipelineClient {
+    saw_english_prompt: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for EnglishPipelineClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        if req
+            .messages
+            .first()
+            .and_then(|m| m.content.as_deref())
+            .is_some_and(|s| s.contains("Japanese-to-English"))
+        {
+            self.saw_english_prompt.store(true, Ordering::Relaxed);
+        }
+        let schema_name = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        let content = match schema_name {
+            Some("translation_result") => serde_json::json!({
+                "thought_process": {"scene_analysis": "", "glossary_check": ""},
+                "translated_text": "She laughed.",
+                "pov": "third-person",
+                "new_characters": [],
+                "new_terms": [],
+                "continuity_notes": []
+            })
+            .to_string(),
+            Some("review_result") => {
+                serde_json::json!({"status": "approve", "feedback": []}).to_string()
+            }
+            _ => "metadata complete".to_string(),
+        };
+        Ok(crate::llm::ChatResponse {
+            id: Some("english-pipeline".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+                ..Default::default()
+            }),
+            service_tier: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn english_pipeline_uses_english_prompts_and_commits_english() {
+    let (base, ws) = temp_ws("english_pipeline");
+    translation::write_raw(&ws, 1, "彼女は笑った。").unwrap();
+    let saw_english_prompt = Arc::new(AtomicBool::new(false));
+    let client = EnglishPipelineClient {
+        saw_english_prompt: Arc::clone(&saw_english_prompt),
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(Arc::new(client) as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            prepass_extract: false,
+            coherence_check: false,
+            // The English-prompt signal fires on the serial reviewer call,
+            // so this legacy-path test pins the Always review mode.
+            review_mode: ReviewMode::Always,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::English,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+
+    run_pipeline(ctx, vec![1]).await.unwrap();
+
+    assert!(saw_english_prompt.load(Ordering::Relaxed));
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("She laughed."));
+    assert!(!translated.contains(translation::REVIEW_NEEDED_MARKER));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn synopsis_injected_into_context_and_round_trips() {
+    let (base, ws) = temp_ws("syn");
+    volume::set_synopsis(&ws, "原文のあらすじ", "เรื่องย่อสำหรับบริบท").unwrap();
+
+    // Round-trips both fields on disk.
+    let loaded = volume::load(&ws);
+    assert_eq!(loaded.synopsis_raw, "原文のあらすじ");
+    assert_eq!(loaded.translated_synopsis, "เรื่องย่อสำหรับบริบท");
+
+    // The Thai synopsis is injected into every chunk's reference context.
+    let ctx = build_reference_ctx(&ws, "無関係なテキスト", None);
+    assert!(
+        ctx.contains("VOLUME_SYNOPSIS") && ctx.contains("เรื่องย่อสำหรับบริบท"),
+        "synopsis must be injected as context:\n{ctx}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn repetition_detector_flags_char_cycle() {
+    let looped = "ก็ได้ครับ".repeat(20);
+    assert!(
+        looks_like_degenerate_repetition(&looped, 0),
+        "a phrase repeated 20× must read as a loop"
+    );
+}
+
+#[test]
+fn repetition_detector_allows_faithful_source_echo() {
+    // Literary beat: SOURCE_JP itself repeats a short apology many times.
+    // The Thai echo must not be treated as a model loop.
+    let source = "ごめん".repeat(17);
+    let translated = "ขอโทษ ".repeat(17);
+    let budget = source_repetition_budget(&source);
+    assert!(
+        budget >= 17,
+        "source budget should count the JP literary run, got {budget}"
+    );
+    assert!(
+        !looks_like_degenerate_repetition(&translated, budget),
+        "faithful echo of SOURCE_JP repetition must not trip"
+    );
+    assert!(
+        looks_like_degenerate_repetition(&translated, 0),
+        "the same Thai without a source budget must still look like a loop"
+    );
+}
+
+#[test]
+fn repetition_detector_still_flags_runaway_beyond_source() {
+    let source = "ごめん".repeat(8);
+    let runaway = "ขอโทษ ".repeat(20);
+    let budget = source_repetition_budget(&source);
+    assert!(
+        looks_like_degenerate_repetition(&runaway, budget),
+        "a stream that far exceeds the source run must still trip"
+    );
+}
+
+#[test]
+fn watchdog_begin_chunk_budgets_source_repetition() {
+    let wd = Watchdog::with_stall(Some(Duration::from_secs(30)));
+    wd.begin_chunk(&"ごめん".repeat(17));
+    for _ in 0..20 {
+        wd.feed_stream("ขอโทษ ");
+    }
+    assert!(
+        !wd.repetition_triggered(),
+        "watchdog must honor the SOURCE_JP repetition budget"
+    );
+
+    wd.begin_chunk("これは短い文です。");
+    for _ in 0..20 {
+        wd.feed_stream("ก็ได้ครับ");
+    }
+    assert!(
+        wd.repetition_triggered(),
+        "ordinary source must still trip on a streamed loop"
+    );
+}
+
+#[test]
+fn repetition_detector_flags_repeated_lines() {
+    let looped = "เขาเดินเข้ามาในห้อง\n".repeat(8);
+    assert!(
+        looks_like_degenerate_repetition(&looped, 0),
+        "the same line repeated 8× must read as a loop"
+    );
+}
+
+#[test]
+fn repetition_detector_passes_normal_prose() {
+    let prose = "เช้าวันนั้นแสงแดดสาดส่องเข้ามาทางหน้าต่าง เธอลุกขึ้นจากเตียงอย่างเชื่องช้า \
+        แล้วเดินไปชงกาแฟสักแก้ว กลิ่นหอมอบอวลไปทั่วทั้งห้องครัวเล็ก ๆ ของเธอ \
+        เสียงนกร้องดังมาจากต้นไม้ใหญ่หน้าบ้าน วันใหม่ได้เริ่มต้นขึ้นอีกครั้ง";
+    assert!(
+        !looks_like_degenerate_repetition(prose, 0),
+        "ordinary varied prose must not read as a loop"
+    );
+}
+
+#[test]
+fn repetition_detector_allows_elongated_thai_shout() {
+    let shout = format!("โว้ย{}\nเธอสูดหายใจแล้วพูดต่อ", "ย".repeat(80));
+    assert!(
+        !looks_like_degenerate_repetition(&shout, 0),
+        "an elongated single Thai character followed by another line is not a loop"
+    );
+}
+
+#[test]
+fn repetition_detector_allows_streaming_elongated_tail() {
+    let shout = format!("โว้ย{}", "ย".repeat(80));
+    assert!(
+        !looks_like_degenerate_repetition(&shout, 0),
+        "a stretched single-character tail should not trip before the next line arrives"
+    );
+}
+
+#[test]
+fn repetition_detector_flags_mono_char_spam() {
+    let spam = "ด".repeat(200);
+    assert!(
+        looks_like_degenerate_repetition(&spam, 0),
+        "a mono-character stream past REP_MONO_MAX must read as a loop"
+    );
+    let with_prefix = format!("เอลด์ตะโกนว่า{}", "ด".repeat(200));
+    assert!(
+        looks_like_degenerate_repetition(&with_prefix, 0),
+        "mono spam after a short prefix must still trip"
+    );
+}
+
+#[test]
+fn watchdog_feed_stream_trips_on_mono_char_spam() {
+    let wd = Watchdog::with_stall(Some(Duration::from_secs(30)));
+    wd.begin_chunk("これは短い文です。");
+    // Stream in chunks smaller than REP_CHECK_EVERY so the throttle must
+    // eventually scan — mirrors real token deltas of a stuck model.
+    for _ in 0..8 {
+        wd.feed_stream(&"ด".repeat(20));
+    }
+    assert!(
+        wd.repetition_triggered(),
+        "watchdog must abandon ดดดด… spam mid-stream instead of waiting for a stall"
+    );
+}
+
+#[test]
+fn repetition_detector_ignores_short_text() {
+    assert!(
+        !looks_like_degenerate_repetition("สั้น", 0),
+        "too little text to judge must not trip"
+    );
+}
+
+#[tokio::test]
+async fn disabled_watchdog_never_trips() {
+    // loop_stall_secs = 0 is the global off-switch: neither arm may fire.
+    let cfg = crate::model::AppConfig {
+        loop_stall_secs: 0,
+        ..crate::model::AppConfig::default()
+    };
+    let wd = Watchdog::new(&cfg);
+    for _ in 0..40 {
+        wd.feed_stream("ก็ได้ครับ");
+    }
+    assert!(
+        !wd.repetition.load(Ordering::Relaxed),
+        "repetition arm must stay off when the watchdog is disabled"
+    );
+    let ctl = RunControl::new();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), wd.watch(&ctl))
+            .await
+            .is_err(),
+        "a disabled watchdog must never trip"
+    );
+}
+
+#[tokio::test]
+async fn stall_watchdog_trips_plain_idle_work_at_configured_window() {
+    let wd = Watchdog::with_stall(Some(Duration::from_millis(120)));
+    let ctl = RunControl::new();
+
+    let reason = tokio::time::timeout(Duration::from_millis(260), wd.watch(&ctl))
+        .await
+        .expect("plain idle work should trip");
+
+    assert_eq!(reason, LoopReason::Stall);
+}
+
+#[tokio::test]
+async fn stall_watchdog_graces_active_external_call_once() {
+    let wd = Watchdog::with_stall(Some(Duration::from_millis(120)));
+    let ctl = RunControl::new();
+    let _wait = wd.external_wait();
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(170), wd.watch_active_call_stall(&ctl))
+            .await
+            .is_err(),
+        "an active model call should not trip during the first quiet window"
+    );
+
+    let reason = tokio::time::timeout(Duration::from_millis(180), wd.watch_active_call_stall(&ctl))
+        .await
+        .expect("a still-silent model call should trip after the grace window");
+    assert_eq!(reason, LoopReason::Stall);
+}
+
+#[tokio::test]
+async fn chapter_watchdog_ignores_active_external_call() {
+    let wd = Watchdog::with_stall(Some(Duration::from_millis(80)));
+    let ctl = RunControl::new();
+    let _wait = wd.external_wait();
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(260), wd.watch(&ctl))
+            .await
+            .is_err(),
+        "chapter-level recovery must not race ahead of chunk-level call recovery"
+    );
+}
+
+/// A Translator whose every call hangs far longer than the watchdog's stall
+/// window — used to exercise the active-call stall arm.
+struct HangingClient;
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for HangingClient {
+    async fn chat(
+        &self,
+        _req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        // Far longer than the test's stall window; the watchdog cancels it.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Err(crate::llm::client::LlmError::EmptyChoices)
+    }
+}
+
+#[tokio::test]
+async fn watchdog_retries_stuck_chunk_before_chapter_retranslate() {
+    let (base, ws) = temp_ws("watchdog_chunk_stall");
+    translation::write_raw(&ws, 1, "# 第一章\n\nこれは短い章です。").unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            std::sync::Arc::new(HangingClient) as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig {
+            max_attempts: 2,
+            max_chapter_retranslates: 1,
+            coherence_check: false,
+            // The stuck-chunk retranslate is serial machinery: pin Always.
+            review_mode: crate::model::ReviewMode::Always,
+            ..crate::model::AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![(1, 1)]),
+    };
+    // A sub-second stall so the stall arm fires without a real multi-second wait.
+    let wd = Watchdog::with_stall(Some(Duration::from_millis(100)));
+    let mut acc = Acc::default();
+    let mut totals = Totals::default();
+    let mut lookahead = LookaheadState::new(&ctx.cfg);
+
+    let halt = run_volume_chapters(&ctx, None, &wd, &mut acc, &mut totals, &mut lookahead).await;
+
+    assert!(
+        matches!(halt, Halt::Completed),
+        "a stuck model call should resolve at chunk scope, not halt the run"
+    );
+    assert_eq!(
+        totals.failed, 0,
+        "chunk-level stalls must not fail the chapter"
+    );
+    assert_eq!(
+        totals.need_review, 1,
+        "the unresolved chunk should be committed for review"
+    );
+    assert!(
+        !ctx.ctl.is_stopped(),
+        "chunk-level stall recovery must not stop the run control"
+    );
+
+    let mut chunk_retries = 0u32;
+    let mut saw_needs_review = false;
+    let mut saw_chapter_loop = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::ChunkRetry {
+                attempt,
+                max,
+                feedback,
+                ..
+            } if feedback.contains("made no progress") => {
+                chunk_retries += 1;
+                assert_eq!((attempt, max), (1, 2));
+            }
+            AppEvent::ChunkNeedsReview { reason, .. } if reason.contains("translator stalled") => {
+                saw_needs_review = true;
+            }
+            AppEvent::ChapterLooping { .. } => saw_chapter_loop = true,
+            _ => {}
+        }
+    }
+    assert_eq!(chunk_retries, 1, "first stall should retry the chunk once");
+    assert!(
+        saw_needs_review,
+        "final stalled chunk should be visible as NeedsReview"
+    );
+    assert!(
+        !saw_chapter_loop,
+        "active-call stalls must not retranslate the whole chapter first"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn project_pipeline_runs_every_volume() {
+    let base = std::env::temp_dir().join(format!("honya_proj_run_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Two volumes, one prose chapter each.
+    let ws1 = Workspace::new(base.clone(), 1);
+    let ws2 = Workspace::new(base.clone(), 2);
+    translation::write_raw(&ws1, 1, "# 第一章\n\n短い章です。").unwrap();
+    translation::write_raw(&ws2, 1, "# 第一章\n\n別の短い章です。").unwrap();
+
+    let client = std::sync::Arc::new(CountingClient::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws1.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig::default(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    let plan = vec![
+        VolumePlan {
+            vol: 1,
+            label: Some("一巻".to_string()),
+            chapters: vec![1],
+        },
+        VolumePlan {
+            vol: 2,
+            label: None,
+            chapters: vec![1],
+        },
+    ];
+
+    run_project_pipeline(ctx, plan).await.expect("project run");
+
+    let mut vols_started = Vec::new();
+    let mut finished = None;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::VolumeStarted { vol, .. } => vols_started.push(vol),
+            AppEvent::PipelineFinished {
+                chapters_done,
+                stopped,
+                ..
+            } => finished = Some((chapters_done, stopped)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        vols_started,
+        vec![1, 2],
+        "each volume must announce its start"
+    );
+    assert_eq!(
+        finished,
+        Some((2, false)),
+        "both volumes' chapters complete under one PipelineFinished"
+    );
+    // Both volumes were actually written.
+    assert!(
+        translation::read_translated(&ws1, 1)
+            .await
+            .contains("ข้อความแปลต่อ")
+    );
+    assert!(
+        translation::read_translated(&ws2, 1)
+            .await
+            .contains("ข้อความแปลต่อ")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn live_enqueue_is_drained_in_the_same_run() {
+    let base = std::env::temp_dir().join(format!("honya_liveadd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let ws = Workspace::new(base.clone(), 1);
+    // Anti-frag rule: a fixture must exceed both 2200 tokens and 6
+    // paragraphs to span multiple chunks. Distinct paragraphs keep the
+    // repetition guard quiet.
+    let paras_a: Vec<String> = (1..=8)
+        .map(|i| format!("第{i}段落。{}", "短い章の本文がここに続きます。".repeat(20)))
+        .collect();
+    let raw_ch1 = format!(
+        "# 第一章\n\n## 第一節\n\n{}\n\n## 第二節\n\n{}",
+        paras_a[..4].join("\n\n"),
+        paras_a[4..].join("\n\n")
+    );
+    let paras_b: Vec<String> = (1..=8)
+        .map(|i| {
+            format!(
+                "第{i}段落。{}",
+                "別の短い章の本文がここに続きます。".repeat(20)
+            )
+        })
+        .collect();
+    let raw_ch2 = format!(
+        "# 第二章\n\n## 続編\n\n{}\n\n## 結末\n\n{}",
+        paras_b[..4].join("\n\n"),
+        paras_b[4..].join("\n\n")
+    );
+    translation::write_raw(&ws, 1, &raw_ch1).unwrap();
+    translation::write_raw(&ws, 2, &raw_ch2).unwrap();
+
+    let cfg = crate::model::AppConfig {
+        chunk_target_tokens: 6,
+        chunk_hard_cap_tokens: 12,
+        ..crate::model::AppConfig::default()
+    };
+    let chunks_ch1 = chunk_chapter(&raw_ch1, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+    assert!(
+        chunks_ch1.len() >= 2,
+        "fixture must span multiple chunks to exercise streaming ordered commit: {chunks_ch1:?}"
+    );
+
+    let client = std::sync::Arc::new(CountingClient::default());
+    let queue = ChapterQueue::new(vec![]);
+    assert!(queue.push_back(1, 2));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg,
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: queue.clone(),
+    };
+
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+
+    let mut completed = Vec::new();
+    let mut finished = 0u32;
+    let mut done_count = None;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::ChapterCompleted { chapter } => completed.push(chapter),
+            AppEvent::PipelineFinished { chapters_done, .. } => {
+                finished += 1;
+                done_count = Some(chapters_done);
+            }
+            _ => {}
+        }
+    }
+    completed.sort_unstable();
+    assert_eq!(completed, vec![1, 2], "the live-added chapter must run too");
+    assert_eq!(
+        finished, 1,
+        "exactly one PipelineFinished for the whole run"
+    );
+    assert_eq!(done_count, Some(2));
+    assert!(
+        queue.snapshot().1.is_empty(),
+        "the queue drains fully by the end of the run"
+    );
+
+    for ch in [1, 2] {
+        let translated = translation::read_translated(&ws, ch).await;
+        assert!(
+            translated.contains("## หัวข้อจำลอง"),
+            "ch {ch} must preserve Markdown headings: {translated}"
+        );
+        assert!(
+            !translated.contains(translation::REVIEW_NEEDED_MARKER),
+            "ch {ch} must pass audit/guard without false-positive NeedsReview: {translated}"
+        );
+        let p0 = translated
+            .find("<!-- honya:chunk 0 -->")
+            .expect("chunk 0 marker");
+        let p1 = translated
+            .find("<!-- honya:chunk 1 -->")
+            .expect("chunk 1 marker");
+        assert!(p0 < p1, "ch {ch} chunks must commit in streaming order");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn cross_volume_enqueue_runs_in_its_own_volume() {
+    let base = std::env::temp_dir().join(format!("honya_xvol_add_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let ws1 = Workspace::new(base.clone(), 1);
+    let ws2 = Workspace::new(base.clone(), 2);
+    translation::write_raw(&ws1, 1, "# 第一章\n\n短い章です。").unwrap();
+    translation::write_raw(&ws2, 1, "# 第一章\n\n別の短い章です。").unwrap();
+    translation::write_raw(&ws2, 2, "# 第二章\n\nさらに別の章です。").unwrap();
+
+    let client = std::sync::Arc::new(CountingClient::default());
+    let queue = ChapterQueue::new(vec![]);
+    assert!(queue.push_back(2, 2));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws1.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig::default(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: queue.clone(),
+    };
+    let plan = vec![
+        VolumePlan {
+            vol: 1,
+            label: None,
+            chapters: vec![1],
+        },
+        VolumePlan {
+            vol: 2,
+            label: None,
+            chapters: vec![1],
+        },
+    ];
+
+    run_project_pipeline(ctx, plan).await.expect("project run");
+
+    let mut finished = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::PipelineFinished { chapters_done, .. } = ev {
+            finished = Some(chapters_done);
+        }
+    }
+    assert_eq!(
+        finished,
+        Some(3),
+        "Vol.1 ch1 + Vol.2 ch1 + the live-added Vol.2 ch2 all complete in one run"
+    );
+    assert!(
+        translation::read_translated(&ws2, 2)
+            .await
+            .contains("ข้อความแปลต่อ"),
+        "the cross-volume add was translated under its own volume"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn enqueue_to_a_volume_absent_from_the_plan_is_swept() {
+    let base = std::env::temp_dir().join(format!("honya_sweep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let ws1 = Workspace::new(base.clone(), 1);
+    let ws3 = Workspace::new(base.clone(), 3);
+    translation::write_raw(&ws1, 1, "# 第一章\n\n短い章です。").unwrap();
+    translation::write_raw(&ws3, 1, "# 第一章\n\n三巻の章です。").unwrap();
+
+    let client = std::sync::Arc::new(CountingClient::default());
+    let queue = ChapterQueue::new(vec![]);
+    assert!(queue.push_back(3, 1));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws1.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: crate::model::AppConfig::default(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl: RunControl::new(),
+        queue: queue.clone(),
+    };
+    let plan = vec![VolumePlan {
+        vol: 1,
+        label: None,
+        chapters: vec![1],
+    }];
+
+    run_project_pipeline(ctx, plan).await.expect("project run");
+
+    let mut vols_started = Vec::new();
+    let mut finished = None;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            AppEvent::VolumeStarted { vol, .. } => vols_started.push(vol),
+            AppEvent::PipelineFinished { chapters_done, .. } => finished = Some(chapters_done),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        finished,
+        Some(2),
+        "both Vol.1 ch1 and the swept Vol.3 ch1 ran"
+    );
+    assert_eq!(
+        vols_started,
+        vec![1, 3],
+        "the sweep announces Vol.3 after the plan's Vol.1"
+    );
+    assert!(
+        translation::read_translated(&ws3, 1)
+            .await
+            .contains("ข้อความแปลต่อ"),
+        "the orphan was translated under Vol.3's workspace, not lost"
+    );
+    assert!(
+        queue.snapshot().1.is_empty(),
+        "nothing is left stranded in the queue"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn parallel_guard_passes_clean_and_catches_blocks() {
+    let base = std::env::temp_dir().join("honya_guard_test");
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = Workspace::new(base.clone(), 1);
+    let thai = "เขายิ้มอย่างเงียบๆ";
+    let src = "彼は静かに微笑んだ。";
+    assert!(
+        guard_parallel_translation(
+            &guard_terms_for(&ws, TargetLanguage::Thai, src),
+            TargetLanguage::Thai,
+            src,
+            thai
+        )
+        .is_empty()
+    );
+    let leftover = format!("{thai} <<SOURCE_JP>>");
+    assert!(
+        !guard_parallel_translation(
+            &guard_terms_for(&ws, TargetLanguage::Thai, src),
+            TargetLanguage::Thai,
+            src,
+            &leftover
+        )
+        .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The stem guard fails a translation that drops a glossary stem but passes
+/// an inflected form of the same stem.
+#[test]
+fn parallel_guard_reports_missing_glossary_stem() {
+    let (base, ws) = temp_ws("stem_guard");
+    let mut locked = term("夜鷹", "Nachtschwinge");
+    locked.protected = Some(true);
+    glossary::upsert(&ws, locked).unwrap();
+    let src = "夜鷹が空を舞った。";
+    let dropped = guard_parallel_translation(
+        &guard_terms_for(&ws, TargetLanguage::German, src),
+        TargetLanguage::German,
+        src,
+        "Ein Vogel tanzte am Himmel.",
+    );
+    assert!(
+        dropped.iter().any(|e| e.contains("Nachtschwinge")),
+        "a dropped stem must fail with the term list: {dropped:?}"
+    );
+    let inflected = guard_parallel_translation(
+        &guard_terms_for(&ws, TargetLanguage::German, src),
+        TargetLanguage::German,
+        src,
+        "Die Nachtschwingen tanzten am Himmel.",
+    );
+    assert!(
+        !inflected.iter().any(|e| e.contains("Nachtschwinge")),
+        "an inflected stem must pass: {inflected:?}"
+    );
+    // ß/ss spelling swaps satisfy the stem as well.
+    let mut road = term("街道", "Straße");
+    road.protected = Some(true);
+    glossary::upsert(&ws, road).unwrap();
+    let src_road = "街道を歩いた。";
+    let swapped = guard_parallel_translation(
+        &guard_terms_for(&ws, TargetLanguage::German, src_road),
+        TargetLanguage::German,
+        src_road,
+        "Er ging die Strasse entlang.",
+    );
+    assert!(
+        !swapped.iter().any(|e| e.contains("Straße")),
+        "a ß/ss swap must pass: {swapped:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Minimal translator mock for the pool: canned Thai text for
+/// `translation_result`, plain prose otherwise.
+struct PoolMockClient {
+    translator_calls: AtomicU32,
+    first: String,
+    second: String,
+}
+
+impl PoolMockClient {
+    fn response(text: &str) -> crate::llm::ChatResponse {
+        crate::llm::ChatResponse {
+            id: Some("pool-mock".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(text.to_string()),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage::default()),
+            service_tier: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for PoolMockClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let n = self.translator_calls.fetch_add(1, Ordering::SeqCst);
+                let pick = if n == 0 { &self.first } else { &self.second };
+                let body = serde_json::json!({
+                    "translated_text": pick,
+                    "thought_process": "pool",
+                    "pov": "",
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                });
+                Ok(Self::response(&body.to_string()))
+            }
+            _ => Ok(Self::response("metadata complete")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn parallel_pool_commits_two_chunks_in_order() {
+    let (base, ws) = temp_ws("pool_order");
+    let first = "เขายิ้มอย่างเงียบๆ".to_string();
+    let second = "เธอพยักหน้าเบาๆ".to_string();
+    let client = Arc::new(PoolMockClient {
+        translator_calls: AtomicU32::new(0),
+        first: first.clone(),
+        second: second.clone(),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        review_mode: ReviewMode::GuardFallback,
+        parallel_workers: 2,
+        worker_stagger_ms: 0,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunks = vec![
+        Chunk {
+            index: 0,
+            text: "彼は静かに微笑んだ。".to_string(),
+            est_tokens: 8,
+        },
+        Chunk {
+            index: 1,
+            text: "彼女は小さくうなずいた。".to_string(),
+            est_tokens: 8,
+        },
+    ];
+    let mut acc = Acc::default();
+    let wd = Watchdog::new(&cfg);
+    let empty: BTreeSet<u32> = BTreeSet::new();
+    let done = process_chapter_parallel(
+        &ctx,
+        1,
+        &chunks,
+        &mut acc,
+        &wd,
+        "",
+        &empty,
+        2,
+        std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+    )
+    .await
+    .unwrap();
+    assert!(done, "pool commits all pending chunks");
+    let text = translation::read_translated(&ws, 1).await;
+    let pos_first = text.find(&first).expect("first chunk text committed");
+    let pos_second = text.find(&second).expect("second chunk text committed");
+    assert!(pos_first < pos_second, "commit order follows chunk index");
+    assert_eq!(client.translator_calls.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = rx.try_recv();
+}
+
+/// Style section labels follow the target language: German runs get a
+/// German label, English keeps its own, Thai stays for legacy volumes.
+#[test]
+fn reference_ctx_style_label_follows_target_language() {
+    use crate::model::StyleExample;
+    let (base, ws) = temp_ws("ref_style_label");
+    std::fs::create_dir_all(&ws.vol_dir).unwrap();
+    volume::add_style_examples(
+        &ws,
+        vec![StyleExample {
+            jp: "彼は笑った。".into(),
+            translated_text: "Er lachte.".into(),
+            note: None,
+        }],
+    )
+    .unwrap();
+
+    let de =
+        build_reference_ctx_for_language(&ws, "無関係なテキスト", None, TargetLanguage::German);
+    assert!(de.contains("STYLE_EXAMPLES"), "section present:\n{de}");
+    assert!(
+        de.contains("Japanisch→Deutsch"),
+        "German label for German runs:\n{de}"
+    );
+    assert!(
+        !contains_thai_script(&de),
+        "no Thai residue in the German section:\n{de}"
+    );
+
+    let en =
+        build_reference_ctx_for_language(&ws, "無関係なテキスト", None, TargetLanguage::English);
+    assert!(
+        en.contains("Japanese→English examples"),
+        "English label kept for English runs:\n{en}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The exact paragraph-count check fires before any fuzzy bound: a
+/// dropped paragraph is an omission, never a ratio judgement call.
+#[test]
+fn parallel_guard_catches_dropped_paragraph() {
+    let (_base, ws) = temp_ws("guard_paras");
+    let source = "夜鷹が暗い夜空を高く舞っていた。\n\n彼女は丘の上で立ち止まっていた。\n\n遠くで鐘の音が響いていた。";
+    let full = "Die Nachtschwinge tanzte hoch am dunklen Himmel.\n\nSie blieb auf dem Hügel stehen.\n\nFern läutete eine Glocke.";
+    let dropped =
+        "Die Nachtschwinge tanzte hoch am dunklen Himmel.\n\nSie blieb auf dem Hügel stehen.";
+    assert!(
+        !guard_parallel_translation(
+            &guard_terms_for(&ws, TargetLanguage::German, source),
+            TargetLanguage::German,
+            source,
+            full
+        )
+        .iter()
+        .any(|e| e.contains("paragraph count")),
+        "matching paragraphs pass the exact check"
+    );
+    assert!(
+        guard_parallel_translation(
+            &guard_terms_for(&ws, TargetLanguage::German, source),
+            TargetLanguage::German,
+            source,
+            dropped
+        )
+        .iter()
+        .any(|e| e.contains("paragraph count")),
+        "a dropped paragraph must fail, not fuzzy-match through"
+    );
+}
+
+#[test]
+fn compound_stems_accept_german_compounds_but_not_false_friends() {
+    // Direct stem-guard checks (default policy is Preferred, so stems bind).
+    let falcon = term("nightfalcon", "Nachtfalke");
+    // Valid compounds of the FULL stem pass — including a hyphenated form
+    // whose head word only survives as a fragment token.
+    assert!(
+        missing_glossary_stems(
+            "das Nachtfalkenmitglied erschien",
+            std::slice::from_ref(&falcon),
+        )
+        .is_empty(),
+        "compound member keeps the stem"
+    );
+    assert!(
+        missing_glossary_stems(
+            "der Nachtfalken-Hauptmann grüßte",
+            std::slice::from_ref(&falcon),
+        )
+        .is_empty(),
+        "hyphenated compound keeps the stem"
+    );
+    // A bare head word or a mere prefix word still fails.
+    assert!(
+        !missing_glossary_stems("der Falke kreiste", std::slice::from_ref(&falcon)).is_empty(),
+        "bare head word misses the stem"
+    );
+    assert!(
+        !missing_glossary_stems("der Nachtfalter flog vorbei", std::slice::from_ref(&falcon),)
+            .is_empty(),
+        "prefix lookalike misses the stem"
+    );
+    assert!(
+        !missing_glossary_stems("nichts davon hier", &[falcon]).is_empty(),
+        "absent term still misses"
+    );
+
+    // Fugen-s compounds of an e-stem pass ("hilfsbereit", "Hilfs-Bereitschaft"
+    // for "Hilfe") while a lookalike without the stem fails.
+    let help = term("help", "Hilfe");
+    assert!(
+        missing_glossary_stems("er war hilfsbereit", std::slice::from_ref(&help)).is_empty(),
+        "Fugen-s compound keeps the stem"
+    );
+    assert!(
+        missing_glossary_stems("die Hilfs-Bereitschaft war groß", &[help],).is_empty(),
+        "hyphenated Fugen-s fragment keeps the stem"
+    );
+    let situation = term("situation", "Lage");
+    assert!(
+        !missing_glossary_stems("die Lagune war still", &[situation]).is_empty(),
+        "Lagune is not Lage: e-drop needs Fugen-s"
+    );
+}
+
+#[test]
+fn guard_enforces_compound_stems_for_german_only() {
+    let (dir, ws) = temp_ws("guard_compound");
+    // The guard only checks terms the chunk actually uses, so the JP side
+    // must appear in the source text.
+    let mut locked = term("ナイトファルコン", "Nachtfalke");
+    locked.policy = Some(crate::model::TermPolicy::HardLocked);
+    glossary::upsert(&ws, locked).unwrap();
+    let source = "ナイトファルコンが現れた。";
+    // A Locked compound rendering passes the German stem guard ...
+    assert!(
+        guard_parallel_translation(
+            &guard_terms_for(&ws, TargetLanguage::German, source),
+            TargetLanguage::German,
+            source,
+            "das Nachtfalkenmitglied erschien"
+        )
+        .iter()
+        .all(|e| !e.contains("missing glossary stem")),
+        "Locked compound must satisfy the stem guard"
+    );
+    // ... a true miss still fails ...
+    assert!(
+        guard_parallel_translation(
+            &guard_terms_for(&ws, TargetLanguage::German, source),
+            TargetLanguage::German,
+            source,
+            "der Falke erschien"
+        )
+        .iter()
+        .any(|e| e.contains("missing glossary stem")),
+        "Locked true miss must still fail"
+    );
+    // ... and a non-German target never runs the stem guard at all.
+    assert!(
+        guard_parallel_translation(
+            &guard_terms_for(&ws, TargetLanguage::Thai, source),
+            TargetLanguage::Thai,
+            source,
+            "เหยี่ยวปรากฏตัว"
+        )
+        .iter()
+        .all(|e| !e.contains("missing glossary stem")),
+        "stem guard is German-only"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Minimal orchestrator mock for the pre-sync overlap test: never emits a
+/// tool call, so the bundled call completes after exactly one chat round
+/// with fixed usage.
+struct NoToolOrchestrator {
+    calls: AtomicU32,
+}
+
+impl NoToolOrchestrator {
+    fn response() -> crate::llm::ChatResponse {
+        crate::llm::ChatResponse {
+            id: Some("no-tool-orchestrator".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some("(test orchestrator: no tools)".to_string()),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage {
+                prompt_tokens: 4,
+                completion_tokens: 2,
+                total_tokens: 6,
+                cost: 0.0,
+                cost_details: None,
+                ..Default::default()
+            }),
+            service_tier: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for NoToolOrchestrator {
+    async fn chat(
+        &self,
+        _req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Self::response())
+    }
+}
+
+#[tokio::test]
+async fn background_presync_warms_next_chapter_without_touching_live_acc() {
+    // N runs while N+1's pre-sync happens beside it: covered names mean
+    // 0 calls, so the join must be immediate and N's acc stays zero.
+    let (dir, ws) = temp_ws("presync_overlap_covered");
+    let raw_next = "これはてすとです。";
+    std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
+    std::fs::write(ws.raw(1), "これはてすとです。").unwrap();
+    std::fs::write(ws.raw(2), raw_next).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::default(),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    // Simulate chapter 1 running: pop it so the snapshot's head is next.
+    ctx.queue.seed(vec![(1, 1), (1, 2)]);
+    assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+    let mut live_acc = Acc::default();
+    let handle = spawn_next_chapter_presync(&ctx, 1).expect("chapter 2 waits in the same volume");
+    let outcome = handle.await.expect("background pre-sync joins");
+    assert_eq!(outcome.chapter, 2, "overlap targets the next chapter");
+    assert!(!outcome.spent, "covered names cost 0 calls");
+    assert!(live_acc.run.is_zero(), "N's live acc is untouched");
+    // Folding at N+1 start is a no-op for a 0-call outcome.
+    fold_presync_outcome(&ctx, &mut live_acc, outcome);
+    assert!(live_acc.run.is_zero());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn background_presync_spend_folds_when_next_chapter_starts() {
+    // Uncovered names spend the structured attempt in the background; the
+    // prose mock fails JSON parsing, so the tool-loop fallback completes it.
+    // Nothing folds into N's acc until N+1 starts and folds the outcome.
+    let (dir, ws) = temp_ws("presync_overlap_spent");
+    std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
+    std::fs::write(ws.raw(1), "これはてすとです。").unwrap();
+    std::fs::write(ws.raw(2), "アリステアが現れた。").unwrap();
+    let client = std::sync::Arc::new(NoToolOrchestrator {
+        calls: AtomicU32::new(0),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    ctx.queue.seed(vec![(1, 1), (1, 2)]);
+    assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+    let mut live_acc = Acc::default();
+    let handle = spawn_next_chapter_presync(&ctx, 1).expect("chapter 2 waits in the same volume");
+    // The outcome is ready before chapter 2 starts; N's acc is still zero.
+    let outcome = handle.await.expect("background pre-sync joins");
+    assert!(live_acc.run.is_zero(), "nothing folds into N's live acc");
+    assert_eq!(outcome.chapter, 2);
+    assert!(outcome.spent, "uncovered names spend the bundled call");
+    assert!(outcome.usage.total_tokens > 0);
+    // Chapter 2 starts: fold the spend into the run total, never the chapter meter.
+    fold_presync_outcome(&ctx, &mut live_acc, outcome);
+    assert!(
+        live_acc.run.tokens.total > 0,
+        "N+1 start folds the background spend"
+    );
+    assert!(live_acc.chapter.is_zero(), "chapter meter stays clean");
+    let calls = client.calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (1..=4).contains(&calls),
+        "bounded background calls (empty-roster seed attempts + structured + tool fallback), got {calls}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_presync_spawns_only_for_a_real_next_chapter() {
+    let (dir, ws) = temp_ws("presync_overlap_none");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::default(),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    // No next chapter queued: no spawn.
+    ctx.queue.seed(vec![(1, 1)]);
+    assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+    assert!(spawn_next_chapter_presync(&ctx, 1).is_none());
+    // A next chapter in ANOTHER volume is not this run's N+1.
+    ctx.queue.seed(vec![(2, 5)]);
+    assert!(spawn_next_chapter_presync(&ctx, 1).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Counting mock for the repair/commit tests: the translator serves the
+/// bad draft first and the repaired text after; every other schema counts
+/// as a non-translator (metadata) call and gets benign prose.
+struct RepairMockClient {
+    translator_calls: AtomicU32,
+    other_calls: AtomicU32,
+    bad: String,
+    good: String,
+}
+
+impl RepairMockClient {
+    fn response(text: &str) -> crate::llm::ChatResponse {
+        crate::llm::ChatResponse {
+            id: Some("repair-mock".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(text.to_string()),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage::default()),
+            service_tier: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for RepairMockClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let n = self.translator_calls.fetch_add(1, Ordering::SeqCst);
+                let pick = if n == 0 { &self.bad } else { &self.good };
+                let body = serde_json::json!({
+                    "translated_text": pick,
+                    "thought_process": {
+                        "scene_analysis": "repair-mock",
+                        "glossary_check": "repair-mock"
+                    },
+                    "pov": "",
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                });
+                Ok(Self::response(&body.to_string()))
+            }
+            _ => {
+                self.other_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Self::response("metadata complete"))
+            }
+        }
+    }
+}
+
+/// A clean chunk passes with no reviewer call anywhere: the first attempt
+/// clears the guard, so there is no repair and no metadata turn.
+#[tokio::test]
+async fn parallel_worker_passes_clean_without_reviewer_call() {
+    let (base, ws) = temp_ws("worker_clean");
+    let client = Arc::new(RepairMockClient {
+        translator_calls: AtomicU32::new(0),
+        other_calls: AtomicU32::new(0),
+        bad: "unused".to_string(),
+        good: "Die Nachtschwinge tanzte hoch am dunklen Himmel.".to_string(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        review_mode: ReviewMode::GuardFallback,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "夜鷹が暗い夜空を高く舞っていた。".to_string(),
+        est_tokens: 20,
+    };
+    let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot::default()));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let context = std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language));
+    let res = translate_chunk_parallel_worker(
+        ctx,
+        1,
+        std::sync::Arc::new(chunk),
+        None,
+        None,
+        None,
+        snapshot,
+        0,
+        semaphore,
+        context,
+    )
+    .await;
+    assert!(res.aborted.is_none(), "worker aborted: {:?}", res.aborted);
+    assert!(
+        res.guard_errors.is_empty(),
+        "clean chunk clears the guard: {:?}",
+        res.guard_errors
+    );
+    assert_eq!(
+        client.translator_calls.load(Ordering::SeqCst),
+        1,
+        "no repair attempt on a clean chunk"
+    );
+    assert_eq!(
+        client.other_calls.load(Ordering::SeqCst),
+        0,
+        "no reviewer call on the parallel path"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Dropped paragraph + missing glossary stem → exactly one targeted
+/// repair carrying the concrete error list, and the repair passes.
+#[tokio::test]
+async fn parallel_worker_repairs_once_on_guard_fail() {
+    let (base, ws) = temp_ws("worker_repair");
+    let mut locked = term("夜鷹", "Nachtschwinge");
+    locked.protected = Some(true);
+    glossary::upsert(&ws, locked).unwrap();
+    let client = Arc::new(RepairMockClient {
+        translator_calls: AtomicU32::new(0),
+        other_calls: AtomicU32::new(0),
+        bad: "Ein Vogel flog hoch durch die dunkle Nacht.\n\nSie stand allein auf dem Hügel.".to_string(),
+        good: "Die Nachtschwingen tanzten hoch am dunklen Himmel.\n\nSie stand allein auf dem Hügel.\n\nFern läutete eine Glocke.".to_string(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        review_mode: ReviewMode::GuardFallback,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "夜鷹が暗い夜空を高く舞い、冷たい夜風が薄い雲を静かに運んでいった。\n\n彼女は丘の上に一人で立ち止まり、瞬く星々の海を静かに見上げていた。\n\n遠くの街から低い鐘の音が静かに響き渡り、窓の灯りが一つずつ瞬き始めた。".to_string(),
+        est_tokens: 60,
+    };
+    let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot::default()));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let context = std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language));
+    let res = translate_chunk_parallel_worker(
+        ctx,
+        1,
+        std::sync::Arc::new(chunk),
+        None,
+        None,
+        None,
+        snapshot,
+        0,
+        semaphore,
+        context,
+    )
+    .await;
+    assert!(res.aborted.is_none(), "worker aborted: {:?}", res.aborted);
+    assert!(
+        res.guard_errors.is_empty(),
+        "repair clears paragraph + stem errors: {:?}",
+        res.guard_errors
+    );
+    assert_eq!(
+        client.translator_calls.load(Ordering::SeqCst),
+        2,
+        "exactly one targeted repair, not a re-review loop"
+    );
+    assert_eq!(
+        client.other_calls.load(Ordering::SeqCst),
+        0,
+        "no reviewer call on the parallel path"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn phase3_presync_capped_at_two_rounds() {
+    assert_eq!(presync_tool_rounds(), 2);
+    assert_eq!(PRESYNC_TIMEOUT_SECS, 45);
+    assert!(
+        presync_tool_rounds() < ORCHESTRATOR_MAX_TOOL_ROUNDS,
+        "pre-sync stays well below the orchestrator budget"
+    );
+}
+
+#[test]
+fn phase3_metadata_turn_capped_at_two_rounds() {
+    assert_eq!(metadata_tool_rounds(), 2);
+    assert!(
+        metadata_tool_rounds() <= 2,
+        "metadata turn: round 1 batches upserts, round 2 optionally advances the recap"
+    );
+    assert!(
+        metadata_tool_rounds() < ORCHESTRATOR_MAX_TOOL_ROUNDS,
+        "metadata turn stays well below the orchestrator budget"
+    );
+}
+
+/// A model that never stops calling tools must hit the hard break after
+/// exactly 2 chat rounds on both capped loops (round counter on the loop).
+#[tokio::test]
+async fn phase3_chapter_tool_loops_hard_break_after_two_rounds() {
+    use crate::llm::tool_loop::ToolExecutor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AlwaysToolClient {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::client::LlmClient for AlwaysToolClient {
+        async fn chat(
+            &self,
+            _req: &crate::llm::ChatRequest,
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::llm::ChatResponse {
+                id: None,
+                model: None,
+                service_tier: None,
+                usage: None,
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    finish_reason: Some("tool_calls".to_string()),
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: None,
+                        tool_calls: Some(vec![crate::llm::ToolCall {
+                            id: "call_1".to_string(),
+                            kind: "function".to_string(),
+                            function: crate::llm::FunctionCall {
+                                name: "upsert_glossary_term".to_string(),
+                                arguments: "{}".to_string(),
+                            },
+                        }]),
+                    },
+                }],
+            })
+        }
+    }
+
+    struct NoopTools;
+    #[async_trait::async_trait]
+    impl ToolExecutor for NoopTools {
+        async fn execute(&self, _name: &str, _args: &str) -> anyhow::Result<String> {
+            Ok("{\"ok\":true}".to_string())
+        }
+    }
+
+    for rounds in [presync_tool_rounds(), metadata_tool_rounds()] {
+        assert!(rounds <= 2, "loop budget is at most 2 rounds");
+        let client = AlwaysToolClient {
+            calls: AtomicUsize::new(0),
+        };
+        let err = match run_tool_loop(&client, ChatRequest::default(), &NoopTools, rounds).await {
+            Ok(_) => panic!("never-settling tool caller must hit the hard break"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            2,
+            "hard break after exactly 2 tool rounds"
+        );
+        assert!(
+            format!("{err:?}").contains("exceeded 2 rounds"),
+            "hard-break error names the 2-round cap: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn phase3_stopword_prefilter_needs_repeat_or_speech_verb() {
+    let once = proper_noun_candidates("Klein walked away.");
+    assert!(
+        !once.iter().any(|c| c == "Klein"),
+        "single sentence-initial Klein is noise: {once:?}"
+    );
+    let repeated = proper_noun_candidates("Klein walked away. Klein returned.");
+    assert!(
+        repeated.iter().any(|c| c == "Klein"),
+        "repeated Klein is a name: {repeated:?}"
+    );
+    let said = proper_noun_candidates("Klein said hello.");
+    assert!(
+        said.iter().any(|c| c == "Klein"),
+        "speech-verb-adjacent Klein is a name: {said:?}"
+    );
+    let the = proper_noun_candidates("The dog ran.");
+    assert!(
+        !the.iter().any(|c| c == "The"),
+        "sentence-initial The is never a name: {the:?}"
+    );
+    let mid = proper_noun_candidates("Er traf Klein gestern.");
+    assert!(
+        mid.iter().any(|c| c == "Klein"),
+        "mid-sentence German nouns still count: {mid:?}"
+    );
+    let kana = proper_noun_candidates("ヒカリは静かに微笑んだ。");
+    assert!(
+        kana.iter().any(|c| c == "ヒカリ"),
+        "katakana behavior unchanged: {kana:?}"
+    );
+}
+
+#[test]
+fn phase3_aimd_slots() {
+    // Slot policy lives in `crate::agents::aimd` (unit-tested there);
+    // here pin the pipeline wiring: start at the configured worker
+    // ceiling, halve on provider pressure, regrow on clean streaks.
+    use crate::agents::aimd::AimdLimiter;
+    let limiter = AimdLimiter::new(8);
+    assert_eq!(limiter.slots(), 8, "starts at parallel_workers");
+    assert_eq!(limiter.on_pressure(), Some((8, 4)));
+    assert_eq!(limiter.slots(), 4);
+    for _ in 0..3 {
+        assert_eq!(limiter.on_clean_chunk(), None);
+    }
+    assert_eq!(limiter.on_clean_chunk(), Some((4, 5)));
+    assert_eq!(PressureKind::RateLimited429.label(), "429");
+    assert_eq!(PressureKind::Stall.label(), "stall");
+}
+
+#[test]
+fn phase3_span_repair_marks_failing_paragraph() {
+    let draft = "Erste Zeile hier.\n\nZweite Zeile mit <b>Tag</b> drin.\n\nDritte Zeile hier.";
+    let errors = vec!["remove HTML tag `<b>` from translated_text; keep Markdown only".to_string()];
+    assert_eq!(
+        span_repair_target("eins\n\nzwei\n\ndrei", draft, &errors),
+        Some(1)
+    );
+    let paras = paragraph_blocks(draft);
+    assert_eq!(paras.len(), 3);
+    let msg =
+        crate::agents::prompts::build_span_repair_user_for_draft(&paras, 1, &errors.join("\n"));
+    assert!(msg.contains("<<PARA 2/3 — FIX ONLY THIS PARA>>"), "{msg}");
+    assert_eq!(msg.matches("FIX ONLY THIS PARA").count(), 1);
+    assert!(msg.contains("Erste Zeile hier."), "context kept: {msg}");
+    assert!(msg.contains("Dritte Zeile hier."), "context kept: {msg}");
+    // Chunk-wide errors keep the full-draft repair.
+    let wide = vec!["length ratio 0.50 outside 0.85-1.45: extend the translation".to_string()];
+    assert_eq!(span_repair_target("eins\n\nzwei", draft, &wide), None);
+    // Single-paragraph drafts need no span.
+    assert_eq!(span_repair_target("eins", "solo", &errors), None);
+    // Markers in two paragraphs: full draft.
+    let split_draft = "eins zwei\n\nx\n\ndrei vier";
+    let split = vec![
+        "remove `eins` from translated_text".to_string(),
+        "remove `drei` from translated_text".to_string(),
+    ];
+    assert_eq!(span_repair_target("a\n\nb\n\nc", split_draft, &split), None);
+    // Missing-stem errors resolve through the source paragraph.
+    let src = "夜鷹が飛んだ。\n\n彼女は丘に立った。";
+    let dst = "Die Nachtschwinge flog.\n\nSie stand auf dem Hügel.";
+    let stem = vec![
+        "missing glossary stem(s) in translated_text (inflected forms are fine): `夜鷹` → `Nachtschwinge`; use the listed rendering(s)".to_string(),
+    ];
+    assert_eq!(span_repair_target(src, dst, &stem), Some(0));
+}
+
+#[test]
+fn dialogue_span_plan_builds_source_neighbour_window() {
+    let src = "夜鷹が飛んだ。\n\n彼女は丘に立った。\n\n風が吹いた。";
+    let dst = "Die Nachtschwinge flog.\n\nSie stand auf dem Hügel.\n\nDer Wind wehte.";
+    let violations = vec![audit::SpanViolation {
+        p_idx: 1,
+        message: "speaker uses Sie where du was established".to_string(),
+    }];
+    let plan = dialogue_span_plan(src, dst, &violations).unwrap();
+    assert_eq!(plan.p_idx, 1);
+    assert_eq!(
+        plan.paras,
+        vec![
+            "夜鷹が飛んだ。".to_string(),
+            "彼女は丘に立った。".to_string(),
+            "Sie stand auf dem Hügel.".to_string(),
+        ]
+    );
+    assert_eq!(plan.failing, 2);
+    assert!(plan.finding.contains("du was established"));
+    // First paragraph has no p_idx-1 neighbour.
+    let first = dialogue_span_plan(
+        src,
+        dst,
+        &[audit::SpanViolation {
+            p_idx: 0,
+            message: "x".to_string(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(first.paras.len(), 2);
+    assert_eq!(first.failing, 1);
+    // Violations across paragraphs keep the full-draft fallback.
+    let split = dialogue_span_plan(
+        src,
+        dst,
+        &[
+            audit::SpanViolation {
+                p_idx: 0,
+                message: "a".to_string(),
+            },
+            audit::SpanViolation {
+                p_idx: 2,
+                message: "b".to_string(),
+            },
+        ],
+    );
+    assert!(split.is_none());
+    // Out-of-range p_idx cannot build a window.
+    let oob = dialogue_span_plan(
+        src,
+        dst,
+        &[audit::SpanViolation {
+            p_idx: 9,
+            message: "c".to_string(),
+        }],
+    );
+    assert!(oob.is_none());
+}
+
+#[test]
+fn splice_paragraph_replaces_only_target_paragraph() {
+    let draft = "Erste Zeile.\n\nZweite Zeile.\n\nDritte Zeile.";
+    let out = splice_paragraph(draft, 1, "NEUE zweite Zeile.").unwrap();
+    assert_eq!(out, "Erste Zeile.\n\nNEUE zweite Zeile.\n\nDritte Zeile.");
+    // Uneven separators survive byte-identical around the splice.
+    let gappy = "Erste Zeile.\n\n\nZweite Zeile.\n\nDritte Zeile.\n";
+    let gap_out = splice_paragraph(gappy, 1, "NEU.").unwrap();
+    assert_eq!(gap_out, "Erste Zeile.\n\n\nNEU.\n\nDritte Zeile.\n");
+    assert!(splice_paragraph(draft, 3, "x").is_none());
+}
+
+#[test]
+fn splice_span_repair_picks_fixed_window_tail() {
+    let draft = "Eins.\n\nZwei.\n\nDrei.";
+    // Full window echo: last block is the fixed draft paragraph.
+    let window = "eins-src\n\nzwei-src\n\nZwei FIXIERT.";
+    let out = splice_span_repair(draft, window, 1, 3).unwrap();
+    assert_eq!(out, "Eins.\n\nZwei FIXIERT.\n\nDrei.");
+    // Single-block reply is the fixed paragraph itself.
+    let single = splice_span_repair(draft, "Zwei FIXIERT.", 1, 3).unwrap();
+    assert_eq!(single, "Eins.\n\nZwei FIXIERT.\n\nDrei.");
+    // Wrong block count is not a splice.
+    assert!(splice_span_repair(draft, "a\n\nb", 1, 3).is_none());
+}
+
+#[test]
+fn paragraph_block_ranges_match_paragraph_blocks() {
+    let text = "Erste.\n\n\nZweite mit\nUmbruch.\n\nDritte.";
+    let blocks = paragraph_blocks(text);
+    let ranges = paragraph_block_ranges(text);
+    assert_eq!(blocks.len(), ranges.len());
+    for (block, (s, e)) in blocks.iter().zip(ranges.iter()) {
+        assert_eq!(*block, &text[*s..*e]);
+    }
+}
+
+/// Fast path: an approved chunk with no discoveries commits with zero
+/// metadata LLM calls — even when an uncovered proper noun is present,
+/// which the old prefilter-only gating would have spent a turn on.
+#[tokio::test]
+async fn parallel_commit_skips_metadata_turn_without_discoveries() {
+    let (base, ws) = temp_ws("commit_fast");
+    let client = Arc::new(RepairMockClient {
+        translator_calls: AtomicU32::new(0),
+        other_calls: AtomicU32::new(0),
+        bad: "unused".to_string(),
+        good: "unused".to_string(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig::default();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let mut acc = Acc::default();
+    let wd = Watchdog::new(&cfg);
+    let res = ParallelChunkResult {
+        chunk: std::sync::Arc::new(Chunk {
+            index: 0,
+            text: "ヒカリは静かに微笑んだ。".to_string(),
+            est_tokens: 12,
+        }),
+        out: Some(TranslatorOut {
+            thought_process: ThoughtProcess::default(),
+            translated_text: "Hikari lächelte still.".to_string(),
+            pov: String::new(),
+            new_characters: Vec::new(),
+            new_terms: Vec::new(),
+            continuity_notes: Vec::new(),
+        }),
+        usage: Usage::default(),
+        translator_model: ctx.models.translator.clone(),
+        guard_errors: Vec::new(),
+        aborted: None,
+        pressure: None,
+    };
+    let outcome = commit_parallel_chunk(&ctx, &mut acc, 1, &res, &wd)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, ChunkOutcome::Committed),
+        "clean chunk commits"
+    );
+    assert_eq!(
+        client.other_calls.load(Ordering::SeqCst),
+        0,
+        "zero metadata LLM calls on the fast path"
+    );
+    let text = translation::read_translated(&ws, 1).await;
+    assert!(
+        text.contains("Hikari lächelte still."),
+        "approved text committed verbatim:\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Explicit need: a reported glossary term still runs the metadata turn.
+#[tokio::test]
+async fn parallel_commit_runs_metadata_turn_on_explicit_need() {
+    let (base, ws) = temp_ws("commit_meta");
+    std::fs::create_dir_all(&ws.vol_dir).unwrap();
+    let client = Arc::new(RepairMockClient {
+        translator_calls: AtomicU32::new(0),
+        other_calls: AtomicU32::new(0),
+        bad: "unused".to_string(),
+        good: "unused".to_string(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    // Explicit need must turn under PerChunk; ChapterPreSync skips the
+    // per-chunk turn (zero-call path, covered by should_skip test).
+    let cfg = AppConfig {
+        orchestrator_mode: crate::model::OrchestratorMode::PerChunk,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let mut acc = Acc::default();
+    let wd = Watchdog::new(&cfg);
+    let res = ParallelChunkResult {
+        chunk: std::sync::Arc::new(Chunk {
+            index: 0,
+            text: "夜鷹が暗い夜空を高く舞っていた。".to_string(),
+            est_tokens: 20,
+        }),
+        out: Some(TranslatorOut {
+            thought_process: ThoughtProcess::default(),
+            translated_text: "Die Nachtschwinge tanzte hoch am dunklen Himmel.".to_string(),
+            pov: String::new(),
+            new_characters: Vec::new(),
+            new_terms: vec![crate::model::NewTerm {
+                jp_term: "夜鷹".to_string(),
+                translated_term: "Nachtschwinge".to_string(),
+                category: "creature".to_string(),
+                gloss: "night bird".to_string(),
+                policy: None,
+                forbidden_translations: Vec::new(),
+                context_rule: None,
+                do_not_translate: None,
+            }],
+            continuity_notes: Vec::new(),
+        }),
+        usage: Usage::default(),
+        translator_model: ctx.models.translator.clone(),
+        guard_errors: Vec::new(),
+        aborted: None,
+        pressure: None,
+    };
+    let outcome = commit_parallel_chunk(&ctx, &mut acc, 1, &res, &wd)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, ChunkOutcome::Committed),
+        "approved chunk commits"
+    );
+    assert_eq!(
+        client.other_calls.load(Ordering::SeqCst),
+        1,
+        "exactly one metadata turn on explicit need"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// Benchmark harness, not a product path: one sleep-per-call mock, a
+// 4-chunk chapter, parallel wall-clock versus a serial loop over the same
+// worker + guard path.
+#[tokio::test]
+async fn bench_parallel_chapter_pipeline() {
+    const C0: &str = "The fog over Greycastle had teeth that night. He counted the lamps along the embankment and found one dark where the nightraven perched, wings folded like a mourning coat. The watchman lifted his lantern toward the black water and waited for an answer that never came.";
+    const C1: &str = "He woke to the bell of the sunken chapel and followed the sound down the stair. The steps were slick with river water, and halfway down he met Alistair carrying a caged nightraven under his cloak. The stranger pressed a finger to his lips and pointed at the drowned door.";
+    const C2: &str = "The farlight on the altar burned bluer whenever the bells stopped. He shielded his eyes and read the names etched into the stone, each one a keeper who had vanished in Veyra. The flame leaned toward him as if it knew his name. He bowed his head and spoke the old vow under his breath.";
+    const C3: &str = "He crossed the courtyard with the caged bird hissing softly at his side. The nightraven stared at the moon through the bars and rattled them with its beak. The keeper of the gate stepped aside and let him pass without a word.";
+    const T0: &str = "Der Nebel über Greycastle hatte in jener Nacht Zähne. Er zählte die Lampen am Uferdamm und fand eine erloschen, dort wo der Nachtschwinge saß, die Flügel gefaltet wie ein Trauermantel. Der Wächter hob seine Laterne zum schwarzen Wasser und wartete auf eine Antwort, die niemals kam. Kommen Sie näher, flüsterte er, und sehen Sie selbst.";
+    const T1: &str = "Er wachte zur Glocke der versunkenen Kapelle auf und folgte dem Klang die Treppe hinab. Die Stufen waren glitschig vom Flusswasser, und auf halbem Weg traf er Alistair, der einen eingesperrten Nachtschwingen unter seinem Mantel trug. Der Fremde legte einen Finger an die Lippen und deutete auf die ertrunkene Tür. Folgen Sie mir, sagte er leise, und schweigen Sie.";
+    const T2_VARIANT: &str = "Das ferne Leuchten auf dem Altar brannte blauer, wann immer die Glocken schwiegen. Er schützte seine Augen und las die Namen, die in den Stein gemeißelt waren, jeder ein Hüter, der in Veyra verschwunden war. Die Flamme neigte sich ihm zu, als kennte sie seinen Namen. Bleiben Sie stehen, raunte der Priester, und rühren Sie sich nicht.";
+    const T2_FIXED: &str = "Das Fernlicht auf dem Altar brannte blauer, wann immer die Glocken schwiegen. Er schützte seine Augen und las die Namen, die in den Stein gemeißelt waren, jeder ein Hüter, der in Veyra verschwunden war. Die Flamme neigte sich ihm zu, als kennte sie seinen Namen. Bleiben Sie stehen, raunte der Priester, und rühren Sie sich nicht.";
+    const T3: &str = "Er durchquerte den Hof, den eingesperrten Vogel leise zischend an seiner Seite. Der Nachtschwinge starrte durch die Gitterstäbe zum Mond und rüttelte mit dem Schnabel daran. Der Torhüter trat beiseite und ließ ihn ohne ein Wort passieren. Beeilen Sie sich, sagte er, die Nacht wartet auf niemanden.";
+
+    struct BenchSleepClient {
+        schemas: std::sync::Mutex<Vec<Option<String>>>,
+        attempts: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    }
+    impl BenchSleepClient {
+        fn new() -> Self {
+            Self {
+                schemas: std::sync::Mutex::new(Vec::new()),
+                attempts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+        fn schema_calls(&self, name: &str) -> usize {
+            self.schemas
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.as_deref() == Some(name))
+                .count()
+        }
+        fn other_calls(&self) -> usize {
+            self.schemas
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.is_none())
+                .count()
+        }
+        fn translation_for(&self, body: &str) -> &'static str {
+            // Only the raw block is `<<SOURCE_JP>>` + newline; labels and
+            // notes use the bare marker, so anchor on that.
+            let raw = body
+                .split("<<SOURCE_JP>>\n")
+                .nth(1)
+                .and_then(|tail| tail.split("\n<<END_SOURCE_JP>>").next())
+                .unwrap_or("")
+                .trim();
+            let key = if raw == C0 {
+                "c0"
+            } else if raw == C1 {
+                "c1"
+            } else if raw == C2 {
+                "farlight"
+            } else if raw == C3 {
+                "c3"
+            } else {
+                panic!("bench: translator request for unknown chunk: {body:?}");
+            };
+            let mut attempts = self.attempts.lock().unwrap();
+            let n = attempts.entry(key.to_string()).or_insert(0);
+            *n += 1;
+            match (key, *n) {
+                ("farlight", 1) => T2_VARIANT,
+                ("farlight", _) => T2_FIXED,
+                ("c0", _) => T0,
+                ("c1", _) => T1,
+                ("c3", _) => T3,
+                _ => unreachable!(),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::llm::client::LlmClient for BenchSleepClient {
+        async fn chat(
+            &self,
+            req: &crate::llm::ChatRequest,
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            let schema_name = match &req.response_format {
+                Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                    Some(json_schema.name.clone())
+                }
+                _ => None,
+            };
+            self.schemas.lock().unwrap().push(schema_name.clone());
+            let content = match schema_name.as_deref() {
+                Some("translation_result") => {
+                    let body = req
+                        .messages
+                        .iter()
+                        .filter_map(|m| m.content.as_deref())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let text = self.translation_for(&body);
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "(bench)",
+                            "glossary_check": "(bench)"
+                        },
+                        "translated_text": text,
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                    .to_string()
+                }
+                Some("review_result") => {
+                    serde_json::json!({ "status": "approve", "feedback": [] }).to_string()
+                }
+                _ => "(test orchestrator: no tools)".to_string(),
+            };
+            Ok(crate::llm::ChatResponse {
+                id: Some("bench-sleep-client".to_string()),
+                model: Some("honya/test".to_string()),
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: Some(content),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: Some(crate::llm::Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                    cost: 0.0,
+                    cost_details: None,
+                    ..Default::default()
+                }),
+                service_tier: None,
+            })
+        }
+    }
+
+    let (base, ws) = temp_ws("bench_parallel");
+    let mut locked = term("nightraven", "Nachtschwinge");
+    locked.policy = Some(crate::model::TermPolicy::HardLocked);
+    glossary::upsert(&ws, locked).unwrap();
+    let mut preferred = term("farlight", "Fernlicht");
+    preferred.policy = Some(crate::model::TermPolicy::Preferred);
+    glossary::upsert(&ws, preferred).unwrap();
+
+    let cfg = crate::model::AppConfig {
+        parallel_workers: 3,
+        review_mode: ReviewMode::GuardFallback,
+        orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+        chunk_target_tokens: 1400,
+        chunk_hard_cap_tokens: 1900,
+        continuity_sentences: 3,
+        worker_stagger_ms: 0,
+        ..Default::default()
+    };
+    assert_eq!(cfg.parallel_workers_clamped(), 3);
+
+    let probe = format!("{C0}\n{C1}");
+    let naive_before = probe
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.chars().next().is_some_and(|c| c.is_uppercase()))
+        .count();
+    let candidates = proper_noun_candidates(&probe);
+    println!(
+        "prefilter: capitalized tokens before={naive_before} candidates after={} ({candidates:?})",
+        candidates.len()
+    );
+    assert!(
+        candidates.iter().any(|c| c == "Greycastle"),
+        "mid-text name kept: {candidates:?}"
+    );
+    assert!(
+        candidates.iter().any(|c| c == "Alistair"),
+        "new proper noun kept: {candidates:?}"
+    );
+    assert!(
+        !candidates.iter().any(|c| c == "The" || c == "He"),
+        "sentence-initial stopwords dropped: {candidates:?}"
+    );
+
+    let client = std::sync::Arc::new(BenchSleepClient::new());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(
+            client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::English,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+
+    let texts = [C0, C1, C2, C3];
+    let chunks: Vec<Chunk> = texts
+        .iter()
+        .enumerate()
+        .map(|(index, text)| Chunk {
+            index,
+            text: text.to_string(),
+            est_tokens: text.len() / 4,
+        })
+        .collect();
+    let raw = texts.join("\n\n");
+
+    let mut acc = Acc::default();
+    run_chapter_presync(&ctx, &mut acc, 1, &raw).await;
+    assert_eq!(
+        client.other_calls(),
+        1,
+        "chapter pre-sync fires exactly one orchestrator call (Alistair is uncovered)"
+    );
+
+    let wd = Watchdog::new(&ctx.cfg);
+    let start_parallel = std::time::Instant::now();
+    let ok = process_chapter_parallel(
+        &ctx,
+        1,
+        &chunks,
+        &mut acc,
+        &wd,
+        "",
+        &std::collections::BTreeSet::new(),
+        chunks.len(),
+        std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+    )
+    .await
+    .unwrap();
+    let wall_parallel = start_parallel.elapsed();
+    assert!(ok, "parallel chapter run completes");
+
+    let mut parallel_retries = 0;
+    let mut parallel_stem_repairs = 0;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::ChunkRetry { feedback, .. } = ev {
+            parallel_retries += 1;
+            if feedback.contains("missing glossary stem") {
+                parallel_stem_repairs += 1;
+            }
+        }
+    }
+    assert_eq!(parallel_retries, 1, "exactly one repair loop");
+    assert_eq!(
+        parallel_stem_repairs, 1,
+        "the repair is the targeted Preferred stem fix"
+    );
+    assert_eq!(
+        client.schema_calls("translation_result"),
+        5,
+        "4 chunks + 1 repair"
+    );
+    assert_eq!(
+        client.schema_calls("review_result"),
+        0,
+        "guard path never calls the reviewer"
+    );
+    assert_eq!(
+        client.other_calls(),
+        1,
+        "no metadata-commit turn on clean chunks"
+    );
+    let committed = std::fs::read_to_string(ctx.ws.translated(1)).unwrap();
+    assert!(
+        committed.contains("Fernlicht"),
+        "repaired rendering landed in the chapter"
+    );
+    assert!(
+        committed.contains("Nachtschwingen"),
+        "inflected Locked term landed as-is"
+    );
+
+    let _ = std::fs::remove_file(ctx.ws.translated(1));
+    let client2 = std::sync::Arc::new(BenchSleepClient::new());
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let ctx2 = PipelineCtx {
+        clients: ClientSet::single(
+            client2.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::English,
+        tx: EventTx(tx2),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let mut acc2 = Acc::default();
+    let wd2 = Watchdog::new(&ctx2.cfg);
+    let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot {
+        previous_translation: crate::agents::continuity::last_translated_sentences_from_text(
+            "",
+            ctx2.cfg.continuity_sentences,
+        ),
+        telemetry: None,
+    }));
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let start_seq = std::time::Instant::now();
+    for (pos, chunk) in chunks.iter().enumerate() {
+        let prev: Option<std::sync::Arc<str>> = if pos > 0 {
+            Some(std::sync::Arc::from(chunks[pos - 1].text.as_str()))
+        } else {
+            None
+        };
+        let next: Option<std::sync::Arc<str>> = chunks
+            .get(pos + 1)
+            .map(|c| std::sync::Arc::from(c.text.as_str()));
+        let res = translate_chunk_parallel_worker(
+            ctx2.clone(),
+            1,
+            std::sync::Arc::new(chunk.clone()),
+            prev,
+            next,
+            None,
+            snapshot.clone(),
+            0,
+            sem.clone(),
+            std::sync::Arc::new(chapter_snapshot(&ctx2.ws, ctx2.target_language)),
+        )
+        .await;
+        assert!(res.aborted.is_none(), "sequential worker must not abort");
+        let outcome = commit_parallel_chunk(&ctx2, &mut acc2, 1, &res, &wd2)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ChunkOutcome::Committed),
+            "sequential chunk commits"
+        );
+    }
+    let wall_seq = start_seq.elapsed();
+    let mut seq_retries = 0;
+    while let Ok(ev) = rx2.try_recv() {
+        if let AppEvent::ChunkRetry { .. } = ev {
+            seq_retries += 1;
+        }
+    }
+    assert_eq!(seq_retries, 1, "serial loop hits the same single repair");
+    assert_eq!(
+        client2.schema_calls("translation_result"),
+        5,
+        "same 4+1 translator calls"
+    );
+    assert_eq!(
+        client2.schema_calls("review_result"),
+        0,
+        "no reviewer on the serial path either"
+    );
+    assert_eq!(
+        client2.other_calls(),
+        0,
+        "no orchestrator calls on the serial path"
+    );
+
+    let par_ms = wall_parallel.as_millis();
+    let seq_ms = wall_seq.as_millis();
+    let speedup = seq_ms as f64 / par_ms.max(1) as f64;
+    println!("bench_parallel_chapter_pipeline: 4 chunks, 1000 ms/call, workers=3");
+    println!("wall_parallel_ms={par_ms} wall_sequential_ms={seq_ms} speedup={speedup:.2}x");
+    println!("calls parallel: translator=5 reviewer=0 orchestrator_pre_sync=1 metadata_commit=0");
+    println!("calls sequential: translator=5 reviewer=0 orchestrator=0 metadata_commit=0");
+    println!(
+        "prefilter: before={naive_before} after={} stem_guard_repairs={parallel_stem_repairs}",
+        candidates.len()
+    );
+    assert!(
+        wall_parallel < wall_seq,
+        "parallel must beat the serial loop"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+mod queue_tests {
+    use super::super::ChapterQueue;
+
+    #[test]
+    fn drains_in_order_then_empties() {
+        let q = ChapterQueue::new(vec![(1, 1), (1, 2), (1, 3)]);
+        assert_eq!(q.next(), Some((1, 1)));
+        assert_eq!(q.next(), Some((1, 2)));
+        assert_eq!(q.next(), Some((1, 3)));
+        assert_eq!(q.next(), None);
+        let (running, pending) = q.snapshot();
+        assert_eq!(running, None);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn enqueue_while_running_is_picked_up_at_next_pop() {
+        let q = ChapterQueue::new(vec![(1, 1)]);
+        assert_eq!(q.next(), Some((1, 1)));
+        assert!(q.push_back(1, 5));
+        assert_eq!(q.next(), Some((1, 5)));
+        assert_eq!(q.next(), None);
+    }
+
+    #[test]
+    fn push_back_dedupes_against_running_and_pending() {
+        let q = ChapterQueue::new(vec![(1, 2)]);
+        assert_eq!(q.next(), Some((1, 2)));
+        assert!(
+            !q.push_back(1, 2),
+            "re-adding the running chapter is a no-op"
+        );
+        assert!(q.push_back(1, 4));
+        assert!(!q.push_back(1, 4), "re-adding a pending chapter is a no-op");
+        let (_, pending) = q.snapshot();
+        assert_eq!(pending, vec![(1, 4)]);
+    }
+
+    #[test]
+    fn reorder_and_sort_touch_only_pending() {
+        let q = ChapterQueue::new(vec![(1, 5), (1, 3), (1, 4)]);
+        assert_eq!(q.next(), Some((1, 5)));
+        q.move_item_down(1, 3);
+        assert_eq!(q.snapshot().1, vec![(1, 4), (1, 3)]);
+        q.move_item_up(1, 3);
+        assert_eq!(q.snapshot().1, vec![(1, 3), (1, 4)]);
+        q.push_back(1, 1);
+        q.sort_by_number();
+        let (running, pending) = q.snapshot();
+        assert_eq!(running, Some((1, 5)), "the head is never reordered/sorted");
+        assert_eq!(pending, vec![(1, 1), (1, 3), (1, 4)]);
+    }
+
+    #[test]
+    fn move_and_remove_are_identity_addressed_and_safe() {
+        let q = ChapterQueue::new(vec![(1, 1), (1, 2)]);
+        q.move_item_up(1, 1);
+        q.move_item_down(1, 2);
+        q.move_item_up(9, 9);
+        assert_eq!(q.snapshot().1, vec![(1, 1), (1, 2)]);
+        assert!(q.remove_item(1, 1));
+        assert!(!q.remove_item(1, 9), "removing an absent item is a no-op");
+        assert_eq!(q.snapshot().1, vec![(1, 2)]);
+    }
+
+    #[test]
+    fn reorder_targets_by_identity_across_a_concurrent_pop() {
+        let q = ChapterQueue::new(vec![(1, 2), (1, 3), (1, 4), (1, 5)]);
+        assert_eq!(q.next(), Some((1, 2)));
+        assert_eq!(q.next(), Some((1, 3)));
+        q.move_item_up(1, 5);
+        assert_eq!(q.snapshot().1, vec![(1, 5), (1, 4)]);
+    }
+
+    #[test]
+    fn next_for_scopes_to_a_volume_and_advances_when_drained() {
+        let q = ChapterQueue::new(vec![(1, 1), (2, 7), (1, 2)]);
+        assert_eq!(q.next_for(1), Some((1, 1)));
+        assert_eq!(q.next_for(1), Some((1, 2)));
+        assert_eq!(q.next_for(1), None);
+        assert_eq!(q.next_for(2), Some((2, 7)));
+        assert_eq!(q.next_for(2), None);
+    }
+
+    #[test]
+    fn seed_appends_without_duplicating() {
+        let q = ChapterQueue::new(vec![(1, 1)]);
+        q.seed(vec![(1, 1), (1, 2), (1, 3)]);
+        assert_eq!(q.snapshot().1, vec![(1, 1), (1, 2), (1, 3)]);
+    }
+}
+
+// M2 scheduler tests: bounded dispatcher, dynamic stagger, ordered commit.
+#[test]
+fn parallel_m2_dispatch_bound_never_holds_n_tasks() {
+    assert_eq!(dispatch_bound(1), 3);
+    assert_eq!(dispatch_bound(3), 5);
+    assert_eq!(dispatch_bound(8), 10);
+    // N=20 chunks with workers=3 stays at 5 in-flight, never 20.
+    assert!(dispatch_bound(3) < 20, "bound must stay far below N");
+}
+
+#[test]
+fn parallel_m2_parse_retry_after_secs() {
+    assert_eq!(
+        parse_retry_after_secs("translator rate-limited: rate limited (retry after 2s): x"),
+        Some(2)
+    );
+    assert_eq!(
+        parse_retry_after_secs("rate limited (retry after 10s): y"),
+        Some(10)
+    );
+    assert_eq!(
+        parse_retry_after_secs("translator rate-limited: stream stalled: no chunk"),
+        None
+    );
+    assert_eq!(parse_retry_after_secs(""), None);
+}
+
+#[test]
+fn parallel_m2_dynamic_stagger_from_pressure_and_retry_after() {
+    // Ceiling 0 disables staggering (tests rely on this).
+    assert_eq!(dynamic_dispatch_stagger_ms(0, 3, 3, 0, 2), 0);
+    // Healthy: small step per position, capped at ceiling.
+    assert_eq!(dynamic_dispatch_stagger_ms(400, 3, 3, 0, 0), 0);
+    assert_eq!(dynamic_dispatch_stagger_ms(400, 3, 3, 0, 1), 133);
+    // Under pressure: full ceiling step, capped.
+    assert_eq!(dynamic_dispatch_stagger_ms(400, 1, 3, 0, 1), 400);
+    assert_eq!(dynamic_dispatch_stagger_ms(400, 1, 3, 0, 2), 400);
+    // Retry-After share raises the next stagger but never past ceiling.
+    let with_hint = dynamic_dispatch_stagger_ms(400, 3, 3, 300, 1);
+    let without_hint = dynamic_dispatch_stagger_ms(400, 3, 3, 0, 1);
+    assert!(with_hint > without_hint);
+    assert!(with_hint <= 400);
+}
+
+/// Concurrency-tracking mock: deterministic German output per source chunk,
+/// 20 ms work so parallel tasks overlap; `max` proves the bound.
+struct M2BoundedMock {
+    sources: Vec<String>,
+    current: std::sync::atomic::AtomicUsize,
+    max: std::sync::atomic::AtomicUsize,
+}
+
+impl M2BoundedMock {
+    fn response(text: &str) -> crate::llm::ChatResponse {
+        crate::llm::ChatResponse {
+            id: Some("m2-mock".to_string()),
+            model: Some("honya/test".to_string()),
+            choices: vec![crate::llm::Choice {
+                index: 0,
+                message: crate::llm::ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(text.to_string()),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Some(crate::llm::Usage::default()),
+            service_tier: None,
+        }
+    }
+
+    fn translation_for(&self, body: &str) -> String {
+        let raw = body
+            .split("<<SOURCE_JP>>\n")
+            .nth(1)
+            .and_then(|tail| tail.split("\n<<END_SOURCE_JP>>").next())
+            .unwrap_or("")
+            .trim();
+        for (idx, src) in self.sources.iter().enumerate() {
+            if raw == src {
+                return format!("Deutsche Uebersetzung Nummer {idx} mit sauberem Satzbau.");
+            }
+        }
+        "Deutsche Uebersetzung ohne Fehler.".to_string()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for M2BoundedMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let cur = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+                // Track peak without a lock: CAS loop keeps the max exact.
+                loop {
+                    let seen = self.max.load(Ordering::SeqCst);
+                    if cur <= seen {
+                        break;
+                    }
+                    if self
+                        .max
+                        .compare_exchange_weak(seen, cur, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                self.current.fetch_sub(1, Ordering::SeqCst);
+                let body = req
+                    .messages
+                    .iter()
+                    .filter_map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = self.translation_for(&body);
+                let payload = serde_json::json!({
+                    "translated_text": text,
+                    "thought_process": "m2",
+                    "pov": "",
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                });
+                Ok(Self::response(&payload.to_string()))
+            }
+            _ => Ok(Self::response("metadata complete")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn parallel_m2_ordered_commit_byte_identical_on_clean_runs() {
+    let sources: Vec<String> = (0..6)
+        .map(|i| format!("Clean source chunk {i} for ordering."))
+        .collect();
+    let run_once = |tag: String| {
+        let sources = sources.clone();
+        async move {
+            let (base, ws) = temp_ws(&tag);
+            let client = std::sync::Arc::new(M2BoundedMock {
+                sources: sources.clone(),
+                current: std::sync::atomic::AtomicUsize::new(0),
+                max: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let cfg = AppConfig {
+                max_attempts: 1,
+                review_mode: ReviewMode::GuardFallback,
+                parallel_workers: 2,
+                worker_stagger_ms: 0,
+                prepass_extract: false,
+                coherence_check: false,
+                ..AppConfig::default()
+            };
+            let ctx = PipelineCtx {
+                clients: ClientSet::single(client.clone() as std::sync::Arc<dyn LlmClient>),
+                ws: ws.clone(),
+                models: ModelSet::default(),
+                cfg: cfg.clone(),
+                target_language: TargetLanguage::German,
+                source_language: SourceLanguage::Auto,
+                tx: EventTx(tx),
+                ctl: RunControl::new(),
+                queue: ChapterQueue::default(),
+            };
+            let chunks: Vec<Chunk> = sources
+                .iter()
+                .enumerate()
+                .map(|(index, text)| Chunk {
+                    index,
+                    text: text.clone(),
+                    est_tokens: 8,
+                })
+                .collect();
+            let mut acc = Acc::default();
+            let wd = Watchdog::new(&cfg);
+            let ok = process_chapter_parallel(
+                &ctx,
+                1,
+                &chunks,
+                &mut acc,
+                &wd,
+                "",
+                &std::collections::BTreeSet::new(),
+                chunks.len(),
+                std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+            )
+            .await
+            .unwrap();
+            assert!(ok, "clean run commits all chunks");
+            // Bounded: 6 chunks with workers=2 never runs 6 at once.
+            assert!(
+                client.max.load(Ordering::SeqCst) <= 2,
+                "peak {} must stay within workers=2",
+                client.max.load(Ordering::SeqCst)
+            );
+            let text = translation::read_translated(&ws, 1).await;
+            // Ordered: DE-0 before DE-1 ... before DE-5.
+            let mut last = 0;
+            for idx in 0..6 {
+                let needle = format!("Deutsche Uebersetzung Nummer {idx}");
+                let pos = text
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("missing chunk {idx}:\n{text}"));
+                assert!(pos >= last, "chunk {idx} out of order");
+                last = pos;
+            }
+            let _ = std::fs::remove_dir_all(&base);
+            text
+        }
+    };
+    let first = run_once("m2_order_a".to_string()).await;
+    let second = run_once("m2_order_b".to_string()).await;
+    assert_eq!(first, second, "clean runs stay byte-identical");
+}
+
+/// M4: one snapshot build serves N chunks — a single load per domain, and
+/// chunk-filtered views matching the seeded fixtures.
+#[test]
+fn chapter_snapshot_loads_once_and_filters_match_fixtures() {
+    let (base, ws) = temp_ws("m4_snapshot_once");
+    glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+    glossary::upsert(&ws, term("王都", "ราชธานี")).unwrap();
+    characters::upsert(&ws, character("subaru", "スバル", "ซูบารุ")).unwrap();
+    crate::workspace::style::append_note(&ws, "Use clipped action prose.").unwrap();
+    std::fs::write(ws.project_md(), "# Project\nA story about a sword.").unwrap();
+    volume::set_synopsis(&ws, "剣の物語", "เรื่องราวของดาบ").unwrap();
+    volume::add_style_examples(
+        &ws,
+        vec![crate::model::StyleExample {
+            jp: "彼は笑った。".into(),
+            translated_text: "เขาหัวเราะออกมา".into(),
+            note: None,
+        }],
+    )
+    .unwrap();
+
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+
+    // Accessors match live domain reads.
+    assert_eq!(
+        snap.style_block(),
+        &target_style_context(&ws, TargetLanguage::Thai)
+    );
+    assert_eq!(
+        snap.project_body(),
+        &crate::workspace::data_block::read_body(&ws.project_md())
+    );
+    assert_eq!(
+        snap.volume_synopsis(),
+        &volume::load(&ws).translated_synopsis
+    );
+    let live_examples = volume::load(&ws).style_examples;
+    assert_eq!(snap.style_examples().len(), live_examples.len());
+    for (got, want) in snap.style_examples().iter().zip(live_examples.iter()) {
+        assert_eq!(got.jp, want.jp);
+        assert_eq!(got.translated_text, want.translated_text);
+    }
+    assert_eq!(
+        snap.volume_bible(),
+        &volume_bible::volume_bible_text(&ws, snapshot::volume_number(&ws))
+    );
+    assert!(snap.style_block().contains("clipped action prose"));
+    assert!(snap.project_body().contains("sword"));
+
+    // Chunk-filtered views: only in-chunk entries, prev-carry aware.
+    let in_chunk =
+        snap.glossary_terms_for_chunk("スバルは聖剣を抜いた。", presync::MAX_GLOSSARY_IN_CTX);
+    assert!(in_chunk.iter().any(|t| t.jp_term == "聖剣"));
+    assert!(!in_chunk.iter().any(|t| t.jp_term == "王都"));
+    let named = snap.characters_for_chunk("スバルは立った。", None, presync::MAX_CHARACTERS_IN_CTX);
+    assert!(named.iter().any(|c| c.id == "subaru"));
+    let carried = snap.characters_for_chunk(
+        "彼は立った。",
+        Some("スバルは笑った。"),
+        presync::MAX_CHARACTERS_IN_CTX,
+    );
+    assert!(
+        carried.iter().any(|c| c.id == "subaru"),
+        "prev-chunk mention keeps the roster entry"
+    );
+    assert!(
+        snap.character_lookup(Some("スバル"), None)
+            .iter()
+            .any(|c| c.id == "subaru")
+    );
+
+    // Delete every backing file: the snapshot must still serve N chunks from
+    // memory alone, proving the views perform no IO.
+    for path in [
+        ws.glossary_md(),
+        ws.characters_md(),
+        ws.style_md(),
+        ws.project_md(),
+        ws.volume_md(),
+    ] {
+        std::fs::remove_file(&path).unwrap();
+    }
+    for chunk in [
+        "スバルは聖剣を抜いた。",
+        "王都は遠い。",
+        "無関係なテキスト",
+        "彼は立った。",
+        "聖剣と王都",
+    ] {
+        let terms = snap.glossary_terms_for_chunk(chunk, presync::MAX_GLOSSARY_IN_CTX);
+        let chars = snap.characters_for_chunk(chunk, None, presync::MAX_CHARACTERS_IN_CTX);
+        if chunk.contains("聖剣") {
+            assert!(terms.iter().any(|t| t.jp_term == "聖剣"));
+        }
+        if chunk.contains("スバル") {
+            assert!(chars.iter().any(|c| c.id == "subaru"));
+        }
+    }
+    assert!(snap.style_block().contains("clipped action prose"));
+    assert!(snap.project_body().contains("sword"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// M4: the snapshot is immutable and `Send + Sync` — N workers share one
+/// `Arc` with no lock and no interior mutability, and concurrent filtering
+/// agrees with sequential filtering.
+#[tokio::test]
+async fn chapter_snapshot_shares_across_tasks_without_locks() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<snapshot::ChapterContextSnapshot>();
+
+    let (base, ws) = temp_ws("m4_snapshot_share");
+    glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+    characters::upsert(&ws, character("subaru", "スバル", "ซูบารุ")).unwrap();
+    let snap = std::sync::Arc::new(chapter_snapshot(&ws, TargetLanguage::Thai));
+    let chunks = vec![
+        "スバルは聖剣を抜いた。".to_string(),
+        "王都は遠い。".to_string(),
+        "彼は立った。".to_string(),
+        "無関係なテキスト".to_string(),
+    ];
+    let mut handles = Vec::new();
+    for chunk in chunks.clone() {
+        let shared = snap.clone();
+        handles.push(tokio::spawn(async move {
+            let terms: Vec<String> = shared
+                .glossary_terms_for_chunk(&chunk, presync::MAX_GLOSSARY_IN_CTX)
+                .iter()
+                .map(|t| t.jp_term.clone())
+                .collect();
+            let chars: Vec<String> = shared
+                .characters_for_chunk(&chunk, None, presync::MAX_CHARACTERS_IN_CTX)
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            (terms, chars)
+        }));
+    }
+    let mut concurrent = Vec::new();
+    for handle in handles {
+        concurrent.push(handle.await.unwrap());
+    }
+    for (chunk, (terms, chars)) in chunks.iter().zip(concurrent.iter()) {
+        let want_terms: Vec<String> = snap
+            .glossary_terms_for_chunk(chunk, presync::MAX_GLOSSARY_IN_CTX)
+            .iter()
+            .map(|t| t.jp_term.clone())
+            .collect();
+        let want_chars: Vec<String> = snap
+            .characters_for_chunk(chunk, None, presync::MAX_CHARACTERS_IN_CTX)
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(terms, &want_terms, "concurrent filter matches for {chunk}");
+        assert_eq!(chars, &want_chars, "concurrent filter matches for {chunk}");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

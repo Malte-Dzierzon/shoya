@@ -1,0 +1,27 @@
+/target
+/.blueprint
+.gstack/
+/web/node_modules
+.serena/
+.slim/deepwork/
+# Release hygiene: never track build output, exported books, local locks,
+# private keys, live configs, or local shelf checkouts.
+*.epub
+.honya.lock
+*.key
+config.json
+bookshelf/
+shelf/
+fixtures/
+benchmarks/
+
+.opencode/
+
+# Python hygiene: never track bytecode caches, compiled modules, or venvs.
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+web_ui/.venv/
+PLAN_UPGRADE.md
+CHANGELOG.md

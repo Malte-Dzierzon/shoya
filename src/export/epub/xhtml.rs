@@ -1,0 +1,153 @@
+//! epub/xhtml — split from epub.rs.
+use super::super::book::ExportBook;
+use super::super::html::esc;
+use super::assets::{cover_name, media_type};
+use crate::epub::patch;
+use std::path::PathBuf;
+
+/// Deterministic EPUB metadata timestamp.
+const MODIFIED: &str = "2024-01-01T00:00:00Z";
+
+/// Which EPUB builder path produced the file.
+pub(crate) const CONTAINER: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+
+pub(crate) fn chapter_href(n: u32) -> String {
+    format!("chap_{n:03}.xhtml")
+}
+
+fn xhtml_shell(title: &str, lang: &str, body: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{lang}" lang="{lang}">
+<head><meta charset="utf-8"/><title>{title}</title></head>
+<body>
+{body}</body>
+</html>"#,
+        lang = patch::escape_xml(lang),
+        title = et(title, lang),
+        body = body,
+    )
+}
+
+/// Escape text content with book typography for German targets.
+fn et(s: &str, lang: &str) -> String {
+    esc(&patch::localize_plain(s, lang))
+}
+
+pub(crate) fn chapter_xhtml(title: &str, body_html: &str, lang: &str) -> String {
+    let body = format!("<h1>{}</h1>\n{}", et(title, lang), body_html);
+    xhtml_shell(title, lang, &body)
+}
+
+pub(crate) fn front_xhtml(book: &ExportBook) -> String {
+    let lang = book.language.as_str();
+    let mut body = format!("<h1>{}</h1>\n", et(&book.display_title(), lang));
+    if let Some(label) = book.volume_label.as_ref().filter(|l| !l.trim().is_empty()) {
+        body.push_str(&format!(
+            "<p><strong>{}</strong></p>\n",
+            et(label.trim(), lang)
+        ));
+    }
+    let synopsis = book.translated_synopsis.trim();
+    if !synopsis.is_empty() {
+        body.push_str(&format!("<h2>{}</h2>\n", et(book.synopsis_heading(), lang)));
+        for para in synopsis.split("\n\n") {
+            let p = para.trim();
+            if !p.is_empty() {
+                body.push_str(&format!("<p>{}</p>\n", et(p, lang)));
+            }
+        }
+    }
+    xhtml_shell(&book.display_title(), &book.language, &body)
+}
+
+pub(crate) fn nav_xhtml(book: &ExportBook) -> String {
+    let lang = book.language.as_str();
+    let mut items = String::new();
+    items.push_str(&format!(
+        "      <li><a href=\"front.xhtml\">{}</a></li>\n",
+        et(&book.display_title(), lang)
+    ));
+    for ch in &book.chapters {
+        items.push_str(&format!(
+            "      <li><a href=\"{}\">{}</a></li>\n",
+            chapter_href(ch.number),
+            et(&ch.title, lang)
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{lang}" lang="{lang}">
+<head><meta charset="utf-8"/><title>สารบัญ</title></head>
+<body>
+<nav epub:type="toc" id="toc">
+  <h1>สารบัญ</h1>
+  <ol>
+{items}  </ol>
+</nav>
+</body>
+</html>"#,
+        lang = patch::escape_xml(&book.language),
+        items = items,
+    )
+}
+
+pub(crate) fn content_opf(book: &ExportBook, cover: Option<&PathBuf>) -> String {
+    let mut manifest = String::from(
+        "    <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n\
+         \x20   <item id=\"front\" href=\"front.xhtml\" media-type=\"application/xhtml+xml\"/>\n",
+    );
+    let mut spine = String::from("    <itemref idref=\"front\"/>\n");
+    for ch in &book.chapters {
+        let id = format!("ch{}", ch.number);
+        manifest.push_str(&format!(
+            "    <item id=\"{id}\" href=\"{}\" media-type=\"application/xhtml+xml\"/>\n",
+            chapter_href(ch.number)
+        ));
+        spine.push_str(&format!("    <itemref idref=\"{id}\"/>\n"));
+    }
+    for (i, file) in book.images.iter().enumerate() {
+        manifest.push_str(&format!(
+            "    <item id=\"img{i}\" href=\"images/{file}\" media-type=\"{}\"/>\n",
+            media_type(file)
+        ));
+    }
+    let mut cover_meta = String::new();
+    if let Some(path) = cover {
+        let name = cover_name(path);
+        if !book.images.iter().any(|f| f == &name) {
+            manifest.push_str(&format!(
+                "    <item id=\"cover-image\" href=\"images/{name}\" media-type=\"{}\" properties=\"cover-image\"/>\n",
+                media_type(&name)
+            ));
+            cover_meta = "    <meta name=\"cover\" content=\"cover-image\"/>\n".to_string();
+        }
+    }
+    let identifier = format!("urn:honya:{}:vol{:02}", book.project_id, book.volume_number);
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">{id}</dc:identifier>
+    <dc:title>{title}</dc:title>
+    <dc:language>{lang}</dc:language>
+    <meta property="dcterms:modified">{modified}</meta>
+{cover_meta}  </metadata>
+  <manifest>
+{manifest}  </manifest>
+  <spine>
+{spine}  </spine>
+</package>"#,
+        id = esc(&identifier),
+        title = esc(&book.display_title()),
+        lang = esc(&book.language),
+        modified = MODIFIED,
+        manifest = manifest,
+        spine = spine,
+    )
+}

@@ -1,0 +1,4128 @@
+//! App state, the global key router, and the top-level render dispatch.
+//!
+//! Layout invariant (see ui::layout::skeleton): header / tabs / rule / body /
+//! toast / footer; the overlay is drawn LAST over a `Clear` so it always wins.
+
+pub mod flows;
+pub mod input;
+pub mod overlay;
+pub mod refine;
+pub mod screens;
+mod remote_projection;
+
+// Compatibility facade: every submodule stays addressable as `crate::app::<modul>`.
+// Some are only reached through `flows::`/`input::`/`screens::` (or future callers),
+// hence the allow.
+#[allow(unused_imports)]
+pub use flows::{import_flow, progress, qa, settings_defs};
+#[allow(unused_imports)]
+pub use input::{action_table, actions, bindings, keys};
+#[allow(unused_imports)]
+pub use screens::{
+    lexicon, lexicon_defs, project, projects, reader, refine_blocks, shelf, translate,
+    translate_batch, translation,
+};
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+use crate::llm::client::LlmClient;
+use crate::model::{
+    AppConfig, AppEvent, ChapterRun, ChapterStatus, EventTx, GlyphId, LogLevel, ModelSet, Project,
+    Provider, ReaderAnnotation, ReviewVerdict, RunHistoryEntry, RunHistoryStatus, ThemeId,
+    UsageStats,
+};
+use crate::theme::Theme;
+use crate::ui::chrome::{self, StatusTally};
+use crate::ui::layout::{self, Skeleton};
+use crate::ui::mouse::{MouseGesture, MouseInput};
+use crate::workspace::Workspace;
+
+use self::action_table::Act;
+use self::lexicon::LexiconScreen;
+use self::overlay::{JumpKind, JumpTarget, Overlay};
+use self::progress::{
+    chapter_complete_on_disk, chapter_ids_list_preview, chapter_list_preview, describe_system_one,
+    done_recovery_chapters, glossary_delta, glossary_map, need_review_recovery_chapters,
+    project_prose_progress, recovery_body, refine_session_title, refine_session_to_markdown,
+    run_history_status, slugify, status_tag, working_root,
+};
+use self::project::ProjectScreen;
+use self::reader::ReaderScreen;
+use self::refine::RefineScreen;
+use self::shelf::ShelfScreen;
+use self::translate::{QueueRow, TranslateScreen};
+
+// ui::chrome imports `Screen`, so the variant names and order are load-bearing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Shelf,
+    Project,
+    Translate,
+    Reader,
+    Lexicon,
+    Refine,
+}
+
+impl Screen {
+    pub fn from_digit(d: char) -> Option<Screen> {
+        match d {
+            '1' => Some(Screen::Shelf),
+            '2' => Some(Screen::Project),
+            '3' => Some(Screen::Translate),
+            '4' => Some(Screen::Reader),
+            '5' => Some(Screen::Lexicon),
+            '6' => Some(Screen::Refine),
+            _ => None,
+        }
+    }
+}
+
+/// Screen and overlay requests handled by `apply`.
+#[derive(Debug, Clone)]
+pub enum Action {
+    None,
+    Quit,
+    Goto(Screen),
+    /// Move the keyboard to the next/previous control on this surface.
+    FocusNext,
+    FocusPrev,
+    /// Act on whatever currently holds the keyboard.
+    ActivateFocused,
+    /// Take the keyboard off the current control without closing anything.
+    ClearFocus,
+    /// Say something in the toast line. A screen that writes to disk has no
+    /// other way to report that it worked.
+    Notify {
+        level: LogLevel,
+        msg: String,
+    },
+    /// Drop the Lexicon's edit form, having asked. The confirmation needs an
+    /// action to carry, and the screen owns the form.
+    CancelLexiconEdit,
+    /// A lexicon entry was saved from the Lexicon screen (which writes the
+    /// file itself and reports here so the toast shows and any cached
+    /// remote lexicon projection is invalidated).
+    LexiconSaved { msg: String },
+    /// Open a context menu over the active screen, listing actions from its
+    /// table.
+    OpenMenu(Box<crate::app::action_table::OpenMenu>),
+    CloseMenu,
+    ImportFile {
+        source: PathBuf,
+        title: String,
+        /// Target-language title from the wizard's translate step (empty = none).
+        translated_title: String,
+        vol: u32,
+        synopsis_raw: String,
+        translated_synopsis: String,
+        target_language: crate::model::TargetLanguage,
+        /// Append the source's chapters after the volume's last one instead of
+        /// scaffolding a fresh project/volume (the "add chapters" flow).
+        append: bool,
+    },
+    /// Translator round-trip for synopsis rerolls.
+    TranslateSynopsis {
+        raw: String,
+        attempt: u32,
+        target_language: crate::model::TargetLanguage,
+    },
+    /// Persist the active volume's synopsis (standalone editor accept).
+    SaveSynopsis {
+        raw: String,
+        translated_synopsis: String,
+    },
+    /// Translator round-trip for title rerolls.
+    TranslateProjectTitle {
+        raw: String,
+        attempt: u32,
+        target_language: crate::model::TargetLanguage,
+    },
+    /// Persist PROJECT.md title fields; `id` is the slug.
+    SaveProjectTitle {
+        id: String,
+        raw: String,
+        translated_title: String,
+    },
+    /// Persist a human Reader annotation anchored to a translated line.
+    SaveReaderNote {
+        chapter: u32,
+        line: u32,
+        note: String,
+    },
+    /// Open the chunk editor from raw on-disk translated text.
+    OpenReaderEdit {
+        chapter: u32,
+        chunk: u32,
+    },
+    /// Save edited chunk prose and clear its review flag.
+    SaveReaderEdit {
+        chapter: u32,
+        chunk: u32,
+        text: String,
+    },
+    OpenProject(String),
+    /// Switch the open project's active volume (the one Reader / Translate / synopsis
+    /// / QA resolve against). Emitted by the Project tree as the cursor moves between
+    /// volumes ("auto-follow the cursor").
+    SetActiveVolume {
+        vol: u32,
+    },
+    /// Open the import wizard pre-targeted at the open project to add the next volume.
+    AddVolume,
+    /// Open the import wizard in append mode: its chapters are appended after
+    /// `vol`'s last chapter (e.g. importing a bonus short-story EPUB into Vol.III).
+    AddChapters {
+        vol: u32,
+    },
+    RefreshVolumeImages {
+        vol: u32,
+    },
+    RefreshVolumeImagesFromFile {
+        vol: u32,
+        source: PathBuf,
+    },
+    RescanImageSources {
+        vol: u32,
+    },
+    /// Delete the given chapters' raw/translated/reruns files from `vol`. Raised
+    /// behind a confirm dialog.
+    DeleteChapters {
+        vol: u32,
+        chapters: Vec<u32>,
+    },
+    /// Re-discover importable source files while the import wizard is open (its
+    /// pick step's `r`), so a freshly-dropped file shows up without reopening.
+    RescanImports,
+    /// Re-read the shelf from disk: loose source files and the project list.
+    ///
+    /// Test-only: no live caller remains since the native GUI went away; the
+    /// remote tests drive it through `apply`.
+    #[cfg(test)]
+    RescanShelf,
+    /// Clear the toast line.
+    ///
+    /// An `Action` rather than a bare assignment because three front-end sites
+    /// and the key router each did it themselves, which is three too many
+    /// places for one field.
+    DismissToast,
+    /// Export the given volume of the open project to the chosen deliverable
+    /// formats (merged Markdown / EPUB / DOCX), written under `<root>/exports/`.
+    ExportVolume {
+        vol: u32,
+        formats: Vec<crate::export::ExportFormat>,
+    },
+    /// Re-attach a loose shelf EPUB as `Vol_NN/original.epub` and rebuild the
+    /// chapter→spine map for legacy volumes that predate faithful export.
+    /// Sync and local; surfaces through toast + activity log.
+    RelinkVolume {
+        vol: u32,
+    },
+    /// Permanently delete a project directory (raw + translations + metadata) from
+    /// disk. Confirmed via a modal first; refuses if a run is in progress.
+    DeleteProject {
+        id: String,
+    },
+    OpenChapter {
+        chapter: u32,
+    },
+    /// Open a chapter and scroll to a 1-based line (jump-to-section / bookmark).
+    OpenChapterAt {
+        chapter: u32,
+        line: u32,
+    },
+    OpenChapterAtChunk {
+        chapter: u32,
+        chunk: u32,
+    },
+    ReaderStepChapter {
+        forward: bool,
+    },
+    /// Put one transcript block on the clipboard. OSC-52 gives no success
+    /// signal, so the toast is the only confirmation there is.
+    RefineCopyBlock {
+        text: String,
+    },
+    /// Stop one running sub-agent. It stops at its next round boundary and
+    /// keeps its checkpoint, so the work can be resumed.
+    RefineCancelSubagent {
+        id: String,
+    },
+    /// Run one of the active screen's declared commands by id — what the
+    /// palette carries, since a screen command is resolved, not precomputed.
+    RunScreenCommand {
+        id: u16,
+    },
+    /// Show the Lexicon narrowed to one entry. What a palette row for a
+    /// character or a term does, since finding it is the whole point.
+    OpenLexiconEntry {
+        jp: String,
+    },
+    ReaderCopy {
+        text: String,
+        lines: usize,
+    },
+    /// Run a Reader global search across both panes for `query`.
+    ReaderSearch {
+        query: String,
+    },
+    /// Toggle a navigation bookmark at a Reader line (add if absent, else remove).
+    ToggleReaderBookmark {
+        chapter: u32,
+        line: u32,
+        label: String,
+    },
+    /// User request to translate these chapters. The App may first ask whether
+    /// to resume existing chunk markers or restart from scratch.
+    StartTranslation {
+        chapters: Vec<u32>,
+    },
+    /// Confirmed resume: keep existing translated chunks and continue at gaps.
+    ContinueTranslation {
+        chapters: Vec<u32>,
+    },
+    /// Confirmed restart: delete translated outputs before translating.
+    RestartTranslation {
+        chapters: Vec<u32>,
+    },
+    /// Translate a whole volume: every not-yet-done chapter, checked against
+    /// disk chunk markers (a partial file can scan as done). Raises a confirm.
+    StartVolumeTranslation {
+        vol: u32,
+    },
+    /// One-click auto-translate the whole project: every not-yet-done chapter
+    /// across every volume, resume-aware. Raises a confirm first.
+    StartProjectTranslation,
+    /// Confirmed: begin the whole-project auto-translate run.
+    BeginProjectTranslation,
+    /// Queue `(volume, chapter)` pairs — a single volume uses the same shape.
+    EnqueueChapters {
+        chapters: Vec<(u32, u32)>,
+    },
+    /// Resume a multi-volume selection without wiping committed chunks.
+    ContinueTranslationMulti {
+        chapters: Vec<(u32, u32)>,
+    },
+    /// Restart a multi-volume selection from scratch.
+    RestartTranslationMulti {
+        chapters: Vec<(u32, u32)>,
+    },
+    /// Reorder by `(vol, ch)` identity; the running head is not pending.
+    QueueMoveUp {
+        vol: u32,
+        ch: u32,
+    },
+    QueueMoveDown {
+        vol: u32,
+        ch: u32,
+    },
+    SortQueue,
+    DequeueChapter {
+        vol: u32,
+        ch: u32,
+    },
+    PauseRun,
+    StopRun,
+    /// Resume the interrupted run recorded in the recovery checkpoint (reopen the
+    /// project and continue translating its chapter queue).
+    ResumeSession,
+    /// Forget the recovery checkpoint without resuming.
+    DiscardSession,
+    DeleteGlossary {
+        jp_term: String,
+    },
+    DeleteCharacter {
+        id: String,
+    },
+    SaveSettings {
+        /// Per-agent provider/model/effort selection (boxed: keeps `Action` small).
+        models: Box<crate::model::ModelSet>,
+        /// New OpenRouter key: `Some("")` clears it, `Some(k)` sets it, `None`
+        /// leaves it untouched (an env var supplies the key, so config is moot).
+        openrouter_key: Option<String>,
+        /// New Tokenrouter key (same `Some`/`None` semantics as `openrouter_key`).
+        tokenrouter_key: Option<String>,
+        /// New OpenCodeGo key (same `Some`/`None` semantics as `openrouter_key`).
+        opencodego_key: Option<String>,
+        /// New Google key (same `Some`/`None` semantics as `openrouter_key`).
+        google_key: Option<String>,
+        /// New Cloudflare account id (same `Some`/`None` semantics as `openrouter_key`).
+        cloudflare_account_id: Option<String>,
+        /// New Cloudflare API token (same `Some`/`None` semantics as `openrouter_key`).
+        cloudflare_api_token: Option<String>,
+        /// The theme chosen in Appearance. Already live as a preview; this is
+        /// what persists it.
+        theme: crate::model::ThemeId,
+        /// The glyph repertoire chosen in Appearance. Live-previewed like
+        /// `theme`; this is what persists it.
+        glyph_set: crate::model::GlyphId,
+        /// Startup update behavior (auto-install vs. notify only).
+        update_mode: crate::model::UpdateMode,
+        /// Update channel: stable releases vs latest git built from source.
+        release_channel: crate::model::ReleaseChannel,
+        /// Provider request tier for every request (`None` = provider default).
+        service_tier: Option<crate::model::ServiceTier>,
+        /// Default language initially selected for new projects.
+        preferred_language: crate::model::TargetLanguage,
+        /// Max Translator↔Reviewer retry attempts per chunk (already clamped 1..=20).
+        max_attempts: u32,
+        /// HTTP send attempts per call, and the cap on one backoff, for every
+        /// transport (already clamped to the registry's ranges).
+        retry_attempts: u32,
+        retry_cooldown_secs: u64,
+        /// Prior translated sentences injected per chunk (already clamped 0..=100).
+        continuity_sentences: usize,
+        /// Loop-watchdog stall window in seconds (already clamped; 0 disables it).
+        loop_stall_secs: u64,
+        /// Whole-chapter re-translates before a looping chapter aborts the run.
+        max_chapter_retranslates: u32,
+        /// Size a chunk aims for, and the cap it is never allowed past.
+        chunk_target_tokens: usize,
+        chunk_hard_cap_tokens: usize,
+        /// Seed characters and terms from the raw text before translating.
+        prepass_extract: bool,
+        /// Re-read each finished chapter end to end and flag drift.
+        coherence_check: bool,
+        /// Mirror source paragraphs in EPUB exports (Path A).
+        bilingual_epub: bool,
+        /// Fallback model ids for upstream failover, in order.
+        fallback_models: Vec<String>,
+        /// Extra provider lanes (new scheduler keys).
+        extra_lanes: Vec<crate::model::ExtraLane>,
+        /// Validate and reuse one speculative next-chunk Translator draft.
+        /// Only used by the serial paths (`ReviewMode::Always`/`Selective`).
+        parallel_lookahead: bool,
+        /// Parallel translator workers per chapter (already clamped 1..=8).
+        parallel_workers: usize,
+        /// Delay between worker starts in ms.
+        worker_stagger_ms: u64,
+        /// How much of the review step the deterministic Rust guard takes over.
+        review_mode: crate::model::ReviewMode,
+        /// When chapter terminology is synced into GLOSSARY/CHARACTERS.
+        orchestrator_mode: crate::model::OrchestratorMode,
+        /// System One settings: master switch, transport, per-feature toggles
+        /// (boxed: keeps `Action` small).
+        system_one: Box<crate::model::SystemOne>,
+        /// New TypeSafe key (same `Some`/`None` semantics as `openrouter_key`).
+        typesafe_key: Option<String>,
+    },
+    /// Create the bundled sample project (if absent) and open it.
+    CreateSample,
+    /// Open the import wizard from the Welcome overlay (App supplies the list).
+    OpenImport,
+    /// Dismiss the Welcome overlay and persist that onboarding is complete.
+    DismissWelcome,
+    /// Live-preview a theme without persisting (theme picker navigation).
+    PreviewTheme(ThemeId),
+    /// Live-preview a glyph repertoire without persisting (cycling the
+    /// Appearance row). `CloseOverlay` puts the saved one back, `SaveSettings`
+    /// is what persists the working copy.
+    PreviewGlyphs(GlyphId),
+    /// Cycle the persisted glyph repertoire (command-palette entry): applies,
+    /// saves to config, and toasts the new choice.
+    CycleGlyphs,
+    /// Commit a theme: apply, persist to config, close the picker.
+    SaveTheme(ThemeId),
+    /// Abandon the picker: restore the previously-saved theme, close.
+    CancelTheme,
+    /// Begin GitHub sign-in (Device Flow) to link this app to an account.
+    StartRemoteLogin,
+    /// Connect the web remote-control relay (requires a linked account).
+    EnableRemote,
+    /// Disconnect the relay and stop sharing this session.
+    DisableRemote,
+    /// Sign out: disconnect and forget the linked account.
+    RemoteLogout,
+    RefreshModels {
+        provider: Provider,
+        forced: bool,
+    },
+    /// Open the pending GitHub auth URL.
+    OpenAuthUrl,
+    /// Copy the pending GitHub auth code via OSC-52.
+    CopyAuthCode,
+    RefineSubmit {
+        text: String,
+    },
+    RefineCancel,
+    RefineClear,
+    RefineOpenSessions,
+    RefineNewSession,
+    RefineSwitchSession {
+        id: String,
+    },
+    RefineDeleteSession {
+        id: String,
+    },
+    RefineRenameSession {
+        title: String,
+    },
+    /// Empty `model` reports the current one.
+    RefineSetModel {
+        model: String,
+    },
+    RefineUndo,
+    RefineOpenDiff,
+    RefineCompact,
+    RefineExport,
+    /// Cycle the refine edit-approval mode (always-approve → ask → auto) — Ctrl+Tab.
+    RefineCycleApprovalMode,
+    /// The user's answer to a blocking refine prompt (approval / ask_user).
+    RefineRespondInteraction {
+        id: u64,
+        answer: String,
+    },
+    /// Boxed to break the `Action → Overlay → Dialog → Action` size cycle.
+    ShowOverlay(Box<Overlay>),
+    CloseOverlay,
+}
+
+impl Action {
+    pub fn show_overlay(ov: Overlay) -> Self {
+        Action::ShowOverlay(Box::new(ov))
+    }
+}
+
+/// One toast line in the gap above the footer. Auto-dismissed on the next event.
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub msg: String,
+    pub level: LogLevel,
+}
+
+impl Toast {
+    fn info(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            level: LogLevel::Info,
+        }
+    }
+    fn warn(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            level: LogLevel::Warn,
+        }
+    }
+    fn error(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            level: LogLevel::Error,
+        }
+    }
+}
+
+/// The currently-open project; `models` is the project override ∨ config default.
+pub struct ActiveProject {
+    pub project: Project,
+    pub workspace: Workspace,
+    /// Per-provider clients, built lazily so projects can still open offline.
+    pub clients: Option<crate::llm::ClientSet>,
+    pub models: ModelSet,
+    /// Volume `workspace` resolves and translation runs target.
+    pub vol: u32,
+}
+
+impl ActiveProject {
+    fn active_vol(&self) -> u32 {
+        self.vol
+    }
+}
+
+pub struct App {
+    pub running: bool,
+    pub screen: Screen,
+    pub overlay: Overlay,
+    pub frame: u64,
+    pub tx: EventTx,
+    pub cfg: AppConfig,
+    /// User keybindings, folded into `screen_actions` so every reader of the
+    /// table sees the rebound key.
+    pub bindings: crate::app::keys::Bindings,
+    pub theme: Theme,
+    pub projects: Vec<Project>,
+    pub active: Option<ActiveProject>,
+    pub shelf: ShelfScreen,
+    pub project: ProjectScreen,
+    pub translate: TranslateScreen,
+    pub reader: ReaderScreen,
+    pub lexicon: LexiconScreen,
+    pub refine: RefineScreen,
+    pub toast: Option<Toast>,
+    /// Text a front end should put on the system clipboard, taken once on the
+    /// next drain. The mechanism is front-end specific — the terminal writes
+    /// OSC-52 to its own stdout, the window asks egui — so `apply` records the
+    /// request rather than making it. Writing OSC-52 from here toasted "copied"
+    /// in the GUI and copied nothing.
+    pub(crate) clipboard_request: Option<String>,
+    /// True while a pipeline run is live (drives the tab-3 spinner badge).
+    pub run_active: bool,
+    /// True while a volume export is being written (guards against overlapping
+    /// exports; independent of `run_active` so it never blocks a translation run).
+    pub export_active: bool,
+    /// Shared pause/stop control for the in-flight pipeline run (None when idle).
+    pub run_ctl: Option<crate::agents::pipeline::RunControl>,
+    pub run_queue: Option<crate::agents::pipeline::ChapterQueue>,
+    /// This process's `.honya.lock` guard for the running project (None when
+    /// idle). Held while a run is live so `--headless` and other windows
+    /// refuse the same project; dropped (lock file removed) when the run ends.
+    pub(crate) run_lock: Option<crate::lockfile::RunLock>,
+    /// Rolling activity log shown in the Log overlay.
+    pub log: Vec<(LogLevel, String)>,
+    /// Set when a newer release is detected at startup (drives a footer hint).
+    pub update_available: Option<String>,
+    /// Set when an auto-update installed a new release this session (drives a
+    /// "restart to apply" footer badge; the running process is still the old one).
+    pub update_installed: Option<String>,
+    /// An interrupted run found at startup, awaiting the user's resume/discard
+    /// choice in the recovery overlay (see `init_recovery_prompt`).
+    pub pending_recovery: Option<crate::workspace::session::SessionCheckpoint>,
+    /// Runs still owned by other live honya processes (fresh heartbeat + alive
+    /// PID). Suppresses false resume prompts; shelf badges + open/start guards
+    /// consult this (refreshed on tick). Multiple entries are allowed — one per
+    /// project — so parallel PIDs on different projects do not block each other.
+    pub foreign_runs: Vec<crate::workspace::session::SessionCheckpoint>,
+    /// Checkpoint for the currently running pipeline. Kept in memory so the final
+    /// `PipelineFinished` event can close the matching VOLUME.md run-history row.
+    pub active_run: Option<crate::workspace::session::SessionCheckpoint>,
+    /// `app.frame` value when we last rewrote this run's checkpoint heartbeat.
+    last_heartbeat_frame: u64,
+    /// The volume the running pipeline is *currently* on, for an auto project run
+    /// that walks volumes (`VolumeStarted`). Decoupled from `active_run.vol` (which
+    /// stays at a stable volume so the run-history row keys consistently across
+    /// resume) so per-chapter events — whose numbers repeat across volumes — scope
+    /// to the live volume. `None` outside a multi-volume run.
+    running_vol: Option<u32>,
+    /// The per-chapter run record being assembled across this run's events (cost is
+    /// folded in from `ChapterUsage`, QA/glossary deltas computed at the terminal
+    /// state). Recorded to VOLUME.md so reruns can be compared. One at a time:
+    /// chapters run sequentially.
+    pending_chapter_run: Option<PendingChapterRun>,
+    /// Mouse hit-testing state, refreshed every frame in `render`. The skeleton
+    /// gives the header/tabs/body/footer regions and `last_area` is the full
+    /// frame (for overlay modal geometry); everything finer-grained lives in
+    /// `zones`. `last_click` carries the previous left-press for double-click
+    /// detection.
+    last_area: Rect,
+    last_skeleton: Option<Skeleton>,
+    last_click: Option<(std::time::Instant, u16, u16)>,
+    quit_armed_at: Option<std::time::Instant>,
+    /// Every interactive rectangle drawn last frame. Rebuilt from scratch in
+    /// `render`, so clicks, hover and the focus ring all resolve against the
+    /// geometry actually on screen rather than a second, hand-kept copy of it.
+    zones: crate::ui::kit::Zones,
+    /// The zone under the pointer. Separate from `focus` on purpose: moving the
+    /// mouse must never move the keyboard's place in a form.
+    hover: crate::ui::kit::Hover,
+    /// Set when a settings change has outdated the running refine agent's
+    /// captured model or client, so the next turn respawns it.
+    refine_stale: bool,
+    /// Where the keyboard is within the current surface.
+    focus: crate::ui::kit::Focus,
+    /// An open context menu over the active screen. Not an `Overlay`: it holds
+    /// nothing but a selection, every entry is already declared in the screen's
+    /// action table, and it closes the moment a real overlay opens.
+    menu: Option<crate::app::action_table::OpenMenu>,
+
+    /// Outbound feed to the relay task while remote is connected.
+    remote_out: Option<tokio::sync::mpsc::UnboundedSender<crate::remote::protocol::RemoteOutbound>>,
+    /// Cached remote lexicon projection, keyed by project dir. Rebuilt from
+    /// disk only when `lexicon_dirty` or the open project changed — a
+    /// snapshot must not re-parse both lexicon files per pipeline event.
+    remote_lexicon_cache: Option<(PathBuf, crate::remote::protocol::RemoteLexicon)>,
+    lexicon_dirty: bool,
+    /// Cached `(translated_synopsis, running_recap)` for the active volume,
+    /// keyed by `(workspace root, vol)`; rebuilt on recap/synopsis writes.
+    remote_volume_cache: Option<(PathBuf, u32, String, String)>,
+    volume_dirty: bool,
+    /// Kill-switch for the relay task when the channel is not enough.
+    remote_kill: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    remote_state: crate::remote::protocol::RemoteState,
+    remote_watchers: u32,
+    remote_auth_code: Option<crate::model::AuthCodePrompt>,
+    /// Dashboard label for the live remote session.
+    session_label: Option<String>,
+
+    /// Long-lived Refine agent task, spawned lazily on first submit.
+    refine_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::agents::refine::RefineControl>>,
+    refine_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    refine_steering: Option<Arc<Mutex<VecDeque<crate::agents::refine::UserTurn>>>>,
+    /// Every sub-agent the live Refine session has started. Shared with the
+    /// agent task, so cancelling one from the tasks pane reaches it mid-turn.
+    refine_subagents: crate::agents::subagent::SubagentRegistry,
+    /// Shared approval/ask_user channel for Refine.
+    refine_interact: crate::agents::refine::RefineInteract,
+    pub(crate) refine_sessions: Vec<crate::workspace::refine_session::SessionMeta>,
+    pub(crate) refine_session_id: String,
+    /// Last Refine-edited chapter `(vol, ch)`, for `/undo` and `/diff`.
+    refine_last_edit: Option<(u32, u32)>,
+    refine_dirty: bool,
+}
+
+/// Accumulates one chapter's run facts between `ChapterStarted` and its terminal
+/// state event, so the finished record can be written in one place.
+struct PendingChapterRun {
+    chapter: u32,
+    run_id: String,
+    /// Glossary jp_term → Thai snapshot taken at the chapter's start, diffed at the
+    /// end to report what this run added / changed.
+    glossary_before: HashMap<String, String>,
+    /// This run's spend on the chapter, folded in from `ChapterUsage`.
+    usage: UsageStats,
+    /// Whether any usage was seen — image-only / instant-fail chapters get none and
+    /// are not worth a comparison record.
+    has_usage: bool,
+}
+
+impl App {
+    pub fn new(tx: EventTx, cfg: AppConfig) -> Self {
+        let projects = crate::workspace::scan::scan_projects(&working_root());
+        let mut shelf = ShelfScreen::new();
+        shelf.rescan(&working_root());
+        if !projects.is_empty() {
+            shelf.select_first();
+        }
+        let theme = cfg.theme.build_adaptive();
+        // Keep Reader source chunks aligned with the pipeline budget.
+        let mut reader = ReaderScreen::new();
+        reader.set_chunk_cfg(cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+        Self {
+            running: true,
+            screen: Screen::Shelf,
+            overlay: Overlay::None,
+            frame: 0,
+            tx,
+            cfg,
+            // Defaults here, loaded by the caller: `config_dir()` honours
+            // `XDG_CONFIG_HOME` even under `cfg(test)`, so reading the file in
+            // the constructor would make every test that builds an `App`
+            // depend on whatever the developer has bound.
+            bindings: crate::app::keys::Bindings::default(),
+            theme,
+            projects,
+            active: None,
+            shelf,
+            project: ProjectScreen::new(),
+            translate: TranslateScreen::new(),
+            reader,
+            lexicon: LexiconScreen::new(),
+            refine: RefineScreen::new(),
+            toast: None,
+            clipboard_request: None,
+            run_active: false,
+            export_active: false,
+            run_ctl: None,
+            run_queue: None,
+            run_lock: None,
+            log: Vec::new(),
+            update_available: None,
+            update_installed: None,
+            pending_recovery: None,
+            foreign_runs: Vec::new(),
+            active_run: None,
+            last_heartbeat_frame: 0,
+            running_vol: None,
+            pending_chapter_run: None,
+            last_area: Rect::default(),
+            last_skeleton: None,
+            last_click: None,
+            quit_armed_at: None,
+            zones: crate::ui::kit::Zones::new(),
+            hover: crate::ui::kit::Hover::default(),
+            refine_stale: false,
+            focus: crate::ui::kit::Focus::new(),
+            menu: None,
+            remote_out: None,
+            remote_lexicon_cache: None,
+            lexicon_dirty: true,
+            remote_volume_cache: None,
+            volume_dirty: true,
+            remote_kill: None,
+            remote_state: crate::remote::protocol::RemoteState::Disconnected,
+            remote_watchers: 0,
+            remote_auth_code: None,
+            session_label: None,
+            refine_tx: None,
+            refine_cancel: None,
+            refine_steering: None,
+            refine_interact: crate::agents::refine::RefineInteract::default(),
+            refine_subagents: crate::agents::subagent::SubagentRegistry::default(),
+            refine_sessions: Vec::new(),
+            refine_session_id: String::new(),
+            refine_last_edit: None,
+            refine_dirty: false,
+        }
+    }
+
+    /// Kept out of `App::new` so tests never spawn a network task.
+    pub fn init_remote(&mut self, opt_in: bool) {
+        if opt_in && self.cfg.account.is_some() {
+            self.apply(Action::EnableRemote);
+        }
+    }
+
+    /// Raise the recovery overlay for a resumable checkpoint. Kept out of
+    /// `App::new` so tests never touch the real recovery file.
+    pub fn init_recovery_prompt(&mut self) {
+        self.foreign_runs = crate::workspace::session::load_live_foreign();
+        if let Some(cp) = self.foreign_runs.first() {
+            let title = cp.project_title.clone();
+            let pid = cp.pid;
+            let extra = self.foreign_runs.len().saturating_sub(1);
+            let more = if extra > 0 {
+                format!(" · +{extra} other project(s)")
+            } else {
+                String::new()
+            };
+            self.toast = Some(Toast::info(format!(
+                "「{title}」 is translating in another honya (pid {pid}){more}"
+            )));
+        }
+
+        let resumable = crate::workspace::session::load_resumable();
+        let Some(mut cp) = resumable.into_iter().next() else {
+            return;
+        };
+        cp.ensure_run_id();
+        let (done, total) = self.recovery_progress(&cp);
+        if total > 0 && done >= total {
+            // Crash after the last commit: clear the prompt and close the run row.
+            self.finish_recovered_all_done(&cp, done as u32);
+            crate::workspace::session::clear_for(&cp.project_dir);
+            return;
+        }
+        let body = recovery_body(&cp, done, total);
+        self.overlay = Overlay::confirm_with_alternate(
+            "Resume interrupted run?",
+            body,
+            "resume",
+            Action::ResumeSession,
+            'd',
+            "discard",
+            Action::DiscardSession,
+        );
+        self.pending_recovery = Some(cp);
+    }
+
+    /// Animation / liveness tick from the main loop (~100ms). Refreshes the
+    /// recovery heartbeat while we own a run, and re-checks a foreign live run.
+    pub fn on_tick(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        self.maybe_touch_run_heartbeat();
+        // Re-check every ~2s so the shelf badge clears soon after the other window finishes.
+        if self.frame.is_multiple_of(20) {
+            self.refresh_foreign_run();
+        }
+    }
+
+    fn maybe_touch_run_heartbeat(&mut self) {
+        if !self.run_active || self.active_run.is_none() {
+            return;
+        }
+        // ~5s at a 100ms ticker (50 frames), not every paint.
+        if self.frame.wrapping_sub(self.last_heartbeat_frame) < 50 {
+            return;
+        }
+        self.last_heartbeat_frame = self.frame;
+        if let Some(cp) = self.active_run.as_mut() {
+            cp.touch_heartbeat();
+            if let Err(e) = crate::workspace::session::save(cp) {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("could not refresh recovery heartbeat: {e}"),
+                );
+            }
+        }
+    }
+
+    /// Reload `foreign_runs` from disk: keep only checkpoints still live elsewhere.
+    fn refresh_foreign_run(&mut self) {
+        self.foreign_runs = crate::workspace::session::load_live_foreign();
+    }
+
+    fn foreign_owner(&mut self, project_dir: &std::path::Path) -> Option<(String, u32)> {
+        self.refresh_foreign_run();
+        crate::workspace::session::load_for(project_dir)
+            .filter(|cp| cp.is_live_elsewhere())
+            .map(|cp| (cp.project_title, cp.pid))
+    }
+
+    /// True when another live honya owns an in-flight run on `project_dir`.
+    /// Other projects may still be started in parallel.
+    fn foreign_run_blocks_start(&mut self, project_dir: &std::path::Path) -> bool {
+        let Some((title, pid)) = self.foreign_owner(project_dir) else {
+            return false;
+        };
+        self.toast = Some(Toast::warn(format!(
+            "「{title}」 is translating in another honya (pid {pid}) — finish or stop that run first"
+        )));
+        true
+    }
+
+    /// True when `project` is owned by a foreign live run.
+    fn foreign_run_blocks_project(&mut self, project_dir: &std::path::Path) -> bool {
+        let Some((title, pid)) = self.foreign_owner(project_dir) else {
+            return false;
+        };
+        self.toast = Some(Toast::warn(format!(
+            "「{title}」 is translating in another honya (pid {pid}) — cannot open it here"
+        )));
+        true
+    }
+
+    pub fn foreign_busy_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.foreign_runs
+            .iter()
+            .map(|cp| cp.project_dir.clone())
+            .collect()
+    }
+
+    /// Test-only: expose the per-project start guard without spawning a pipeline.
+    #[cfg(test)]
+    pub(crate) fn foreign_run_blocks_start_for_test(
+        &mut self,
+        project_dir: &std::path::Path,
+    ) -> bool {
+        self.foreign_run_blocks_start(project_dir)
+    }
+
+    /// Count checkpoint progress from the shelf scan or checkpoint path fallback.
+    fn recovery_progress(
+        &self,
+        cp: &crate::workspace::session::SessionCheckpoint,
+    ) -> (usize, usize) {
+        let project = self
+            .projects
+            .iter()
+            .find(|p| crate::workspace::session::same_project_dir(&p.dir, &cp.project_dir))
+            .cloned()
+            .or_else(|| crate::workspace::scan::scan_one_project(&cp.project_dir));
+        if cp.whole_project {
+            // Whole-project run: count prose chapters across every volume.
+            return project
+                .map(|p| project_prose_progress(&p, &self.cfg))
+                .unwrap_or((0, 0));
+        }
+        let total = cp.chapters.len();
+        let done = project.map(|p| done_recovery_chapters(&p, cp)).unwrap_or(0);
+        (done, total)
+    }
+
+    pub fn on_app_event(&mut self, ev: AppEvent) {
+        // Curated mirror for the `sha debug` second-terminal monitor
+        // (high-frequency stream/usage deltas excluded inside).
+        crate::debug_bus::global().record_app_event(&ev);
+        // Translate screen observes everything so its live panel stays current off-tab.
+        self.translate.on_app_event(&ev);
+        self.refine.on_app_event(&ev);
+
+        match &ev {
+            AppEvent::ChapterStarted { chapter } => {
+                self.set_chapter_status(*chapter, ChapterStatus::Translating);
+                self.run_active = true;
+                self.begin_pending_chapter_run(*chapter);
+                if let Some(title) = self.chapter_title(*chapter) {
+                    self.translate.set_chapter_title(title);
+                }
+                // The pipeline already moved this chapter into the running slot.
+                self.refresh_queue_panel();
+            }
+            AppEvent::ChapterQueued { chapter } => {
+                self.set_chapter_status(*chapter, ChapterStatus::Pending);
+            }
+            AppEvent::QueueChanged => {
+                self.refresh_queue_panel();
+            }
+            AppEvent::VolumeStarted { vol, label } => {
+                // Scope following chapter events to the new running volume.
+                self.running_vol = Some(*vol);
+                self.set_active_volume(*vol);
+                let name = label
+                    .as_deref()
+                    .map(|l| format!("Vol.{vol:02} · {l}"))
+                    .unwrap_or_else(|| format!("Vol.{vol:02}"));
+                self.toast = Some(Toast::info(format!("translating {name}")));
+                self.push_log(LogLevel::Info, format!("run advanced to {name}"));
+            }
+            // Presync runs before any chapter work: the translate tab shows
+            // these too, but a failure off-tab must still surface globally.
+            AppEvent::PrepassStarted { vol } => {
+                self.push_log(LogLevel::Info, format!("Vol.{vol:02} pre-scan started"));
+            }
+            AppEvent::PrepassFinished {
+                vol,
+                characters,
+                terms,
+                examples,
+            } => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "Vol.{vol:02} pre-scan done · {characters} chars, {terms} terms, {examples} examples"
+                    ),
+                );
+            }
+            AppEvent::PrepassFailed { vol, reason } => {
+                self.toast_and_log(
+                    LogLevel::Error,
+                    format!("Vol.{vol:02} pre-scan failed · {reason}"),
+                );
+            }
+            AppEvent::ChapterLooping {
+                chapter,
+                reason,
+                attempt,
+                max,
+            } => {
+                self.toast = Some(Toast::warn(format!(
+                    "ch {chapter} {reason} · re-translating whole chapter ({attempt}/{max})"
+                )));
+                self.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "ch {chapter} {reason}; re-translating whole chapter ({attempt}/{max})"
+                    ),
+                );
+            }
+            AppEvent::TranslatorReturned {
+                chapter,
+                chunk,
+                attempt,
+                tokens,
+                ..
+            } => {
+                self.toast = Some(Toast::info(format!(
+                    "ch {chapter} chunk {} translated · {} tok (attempt {attempt})",
+                    chunk + 1,
+                    tokens.total
+                )));
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "ch {chapter} chunk {} translator returned · {} tok (attempt {attempt})",
+                        chunk + 1,
+                        tokens.total
+                    ),
+                );
+            }
+            AppEvent::ReviewerReturned {
+                chapter,
+                chunk,
+                attempt,
+                verdict,
+                ..
+            } => {
+                let verdict = match verdict {
+                    ReviewVerdict::Approve => "approved",
+                    ReviewVerdict::Reject => "rejected",
+                };
+                self.toast = Some(Toast::info(format!(
+                    "ch {chapter} chunk {} reviewer {verdict} (attempt {attempt})",
+                    chunk + 1
+                )));
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "ch {chapter} chunk {} reviewer {verdict} (attempt {attempt})",
+                        chunk + 1
+                    ),
+                );
+            }
+            AppEvent::ChapterStateChanged { chapter, state } => {
+                self.set_chapter_status(*chapter, *state);
+                if matches!(
+                    state,
+                    ChapterStatus::Done | ChapterStatus::NeedsReview | ChapterStatus::Failed
+                ) {
+                    self.finalize_pending_chapter_run(*chapter, *state);
+                }
+            }
+            AppEvent::ChapterChunked {
+                chapter,
+                total_chunks,
+                ..
+            } => {
+                self.set_chapter_chunks(*chapter, *total_chunks as u32, None);
+            }
+            AppEvent::ChunkCommitted {
+                chapter,
+                bytes_written,
+                ..
+            } => {
+                self.bump_committed(*chapter, *bytes_written);
+            }
+            AppEvent::ChunkNeedsReview {
+                chapter,
+                chunk,
+                attempts,
+                reason,
+                salvaged,
+            } => {
+                if !*salvaged && let Some(ch) = self.chapter_in_event_vol_mut(*chapter) {
+                    ch.skipped_chunks = ch.skipped_chunks.saturating_add(1);
+                }
+                let verb = if *salvaged {
+                    "committed unreviewed"
+                } else {
+                    "skipped (no translation)"
+                };
+                self.toast = Some(Toast::warn(format!(
+                    "ch {chapter} chunk {} {verb} · needs manual review",
+                    chunk + 1
+                )));
+                self.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "ch {chapter} chunk {} {verb} after {attempts} attempt(s): {reason}",
+                        chunk + 1
+                    ),
+                );
+            }
+            AppEvent::ChapterCompleted { chapter } => {
+                self.set_chapter_status(*chapter, ChapterStatus::Done);
+                self.push_log(LogLevel::Info, format!("chapter {chapter} done"));
+            }
+            AppEvent::ChapterUsage { chapter, delta } => {
+                self.add_chapter_usage(*chapter, delta);
+                if let Some(p) = self.pending_chapter_run.as_mut()
+                    && p.chapter == *chapter
+                {
+                    p.usage.add(delta);
+                    p.has_usage = true;
+                }
+            }
+            AppEvent::ChapterFailed { chapter, reason } => {
+                self.set_chapter_status(*chapter, ChapterStatus::Failed);
+                self.toast = Some(Toast::error(format!("ch {chapter} failed · {reason}")));
+                self.push_log(LogLevel::Error, format!("ch {chapter} failed: {reason}"));
+            }
+            AppEvent::UpdateAvailable { version } => {
+                self.update_available = Some(version.clone());
+                self.toast = Some(Toast::info(format!(
+                    "honya {version} available — run `honya update`"
+                )));
+                self.push_log(LogLevel::Info, format!("update available: honya {version}"));
+            }
+            AppEvent::UpdateInstalled { version } => {
+                // The new binary is on disk; the running process is still the old
+                // one, so the change applies on next launch.
+                self.update_installed = Some(version.clone());
+                self.update_available = None;
+                self.toast = Some(Toast::info(format!(
+                    "updated to honya {version} — restart to apply"
+                )));
+                self.push_log(
+                    LogLevel::Info,
+                    format!("auto-updated to honya {version}; restart to apply"),
+                );
+            }
+            AppEvent::PipelinePaused => {
+                // Stay run_active (held, not finished) so a second run can't start while paused.
+                self.toast = Some(Toast::warn("run paused · p to resume"));
+            }
+            AppEvent::PipelineResumed => {
+                self.run_active = true;
+                self.toast = Some(Toast::info("run resumed"));
+            }
+            AppEvent::PipelineFinished {
+                chapters_done,
+                chapters_failed,
+                chapters_need_review,
+                stopped,
+                run,
+            } => {
+                self.run_active = false;
+                self.run_ctl = None;
+                self.run_queue = None;
+                // Release `.honya.lock` so the project is startable again.
+                self.run_lock = None;
+                self.running_vol = None;
+                self.refresh_queue_panel();
+                // A chapter interrupted by Stop never reaches a terminal state event,
+                // so drop any half-built record rather than mis-recording it.
+                self.pending_chapter_run = None;
+                let clear_dir = self.active_run.as_ref().map(|cp| cp.project_dir.clone());
+                self.finish_active_run_history(
+                    *chapters_done,
+                    *chapters_failed,
+                    *chapters_need_review,
+                    *stopped,
+                    *run,
+                );
+                // Mirror the now-current progress into STYLE.md / PROJECT.md so the
+                // file views advance draft → in progress → done with the run.
+                self.persist_project_status();
+                // The run reached its end (finished, stopped, or all-failed): the
+                // recovery checkpoint has served its purpose, so retire it.
+                if let Some(dir) = clear_dir {
+                    crate::workspace::session::clear_for(&dir);
+                }
+                self.pending_recovery = None;
+                let review = if *chapters_need_review > 0 {
+                    format!(" · {chapters_need_review} need review")
+                } else {
+                    String::new()
+                };
+                let stopped_note = if *stopped { " · stopped" } else { "" };
+                self.toast = Some(Toast::info(format!(
+                    "run finished · {chapters_done} done · {chapters_failed} failed{review}{stopped_note}"
+                )));
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "pipeline finished: {chapters_done} done, {chapters_failed} failed, {chapters_need_review} need review{stopped_note}"
+                    ),
+                );
+            }
+            AppEvent::Error { context, msg } => {
+                if context == "import" || context == "image refresh" {
+                    self.run_active = false;
+                }
+                // An export failure clears its guard and dismisses the export overlay
+                // so the error toast is visible.
+                if self.export_active {
+                    self.export_active = false;
+                    if matches!(self.overlay, Overlay::Export(_)) {
+                        self.overlay = Overlay::None;
+                    }
+                }
+                self.toast_and_log(LogLevel::Error, format!("{context}: {msg}"));
+            }
+            AppEvent::Log { level, msg } => {
+                self.push_log(*level, msg.clone());
+            }
+            AppEvent::ImportProgress { done, total, label } => {
+                self.overlay.set_import_progress(*done, *total, label);
+                self.toast = Some(Toast::info(format!("importing · {label}")));
+            }
+            AppEvent::ImportFinished { project_id, vol } => {
+                self.run_active = false;
+                self.overlay = Overlay::None;
+                self.refresh_projects();
+                self.toast = Some(Toast::info(format!("imported {project_id} · Vol.{vol:02}")));
+                self.push_log(
+                    LogLevel::Info,
+                    format!("imported {project_id} Vol.{vol:02}"),
+                );
+                self.open_project(project_id.clone());
+                // Land on the imported volume (Vol.01 for a fresh import, the new
+                // volume for an add-volume), keeping the cursor and active volume in
+                // sync so auto-follow doesn't flip it on the next keystroke.
+                self.focus_active_volume(*vol);
+            }
+            AppEvent::VolumeImagesUpdated {
+                project_id,
+                vol,
+                images,
+                raw_files,
+                translated_files,
+            } => {
+                self.run_active = false;
+                self.refresh_projects();
+                self.open_project(project_id.clone());
+                self.focus_active_volume(*vol);
+                let msg = format!(
+                    "updated Vol.{vol:02} images · {images} image(s), {raw_files} raw file(s), {translated_files} translated file(s)"
+                );
+                self.toast = Some(Toast::info(msg.clone()));
+                self.push_log(LogLevel::Info, msg);
+            }
+            AppEvent::ExportProgress { done, total, label } => {
+                self.overlay.set_export_progress(*done, *total, label);
+            }
+            AppEvent::ExportFinished {
+                paths,
+                warnings,
+                epub_telemetry,
+            } => {
+                self.export_active = false;
+                self.overlay
+                    .set_export_done(paths.clone(), warnings.clone());
+                let dir = paths
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.toast = Some(Toast::info(format!(
+                    "exported {} file(s) → {dir}",
+                    paths.len()
+                )));
+                self.push_log(
+                    LogLevel::Info,
+                    format!("exported {} file(s) to {dir}", paths.len()),
+                );
+                if let Some(tele) = epub_telemetry {
+                    self.push_log(LogLevel::Info, tele.log_line());
+                }
+                for w in warnings {
+                    self.push_log(LogLevel::Warn, format!("export: {w}"));
+                }
+            }
+            // The title editor reuses the synopsis result events.
+            AppEvent::SynopsisTranslated { text } => {
+                self.overlay.set_synopsis_result(Ok(text.clone()));
+                self.toast = Some(Toast::info("translation ready"));
+            }
+            AppEvent::SynopsisFailed { msg } => {
+                self.overlay.set_synopsis_result(Err(msg.clone()));
+                self.toast_and_log(LogLevel::Error, format!("translate: {msg}"));
+            }
+            AppEvent::CharacterUpserted {
+                translated_name, ..
+            } => {
+                self.lexicon_dirty = true;
+                self.toast = Some(Toast::info(format!("character → {translated_name}")));
+            }
+            AppEvent::GlossaryUpserted {
+                jp_term,
+                translated_term,
+            } => {
+                self.lexicon_dirty = true;
+                self.toast = Some(Toast::info(format!(
+                    "glossary {jp_term} → {translated_term}"
+                )));
+            }
+            AppEvent::VolumeRecapUpdated { .. } => {
+                self.volume_dirty = true;
+            }
+            AppEvent::ContinuityFlag { severity, note, .. } => {
+                self.push_log(LogLevel::Warn, format!("[{severity}] {note}"));
+            }
+            AppEvent::RemoteAuthCode {
+                user_code,
+                verification_uri,
+                verification_uri_complete,
+            } => {
+                self.remote_auth_code = Some(crate::model::AuthCodePrompt {
+                    code: user_code.clone(),
+                    uri: verification_uri.clone(),
+                    uri_complete: verification_uri_complete.clone(),
+                });
+                self.toast = Some(Toast::info(format!(
+                    "GitHub: enter {user_code} at {verification_uri} · Ctrl-B open · Ctrl-K copy"
+                )));
+                self.push_log(
+                    LogLevel::Info,
+                    format!("GitHub sign-in: code {user_code} → {verification_uri}"),
+                );
+                self.sync_settings_remote();
+            }
+            AppEvent::RemoteAuthPending => {}
+            AppEvent::RemotePaired {
+                login,
+                device_id,
+                device_token,
+            } => {
+                self.cfg.account = Some(crate::model::RemoteAccount {
+                    github_login: login.clone(),
+                    device_id: device_id.clone(),
+                    device_token: device_token.clone(),
+                });
+                self.remote_auth_code = None;
+                self.remote_state = crate::remote::protocol::RemoteState::Disconnected;
+                let _ = crate::config::save(&self.cfg);
+                self.toast = Some(Toast::info(format!("signed in as @{login}")));
+                self.push_log(LogLevel::Info, format!("GitHub account linked: @{login}"));
+                self.apply(Action::EnableRemote);
+            }
+            AppEvent::RemoteAuthError { msg } => {
+                self.remote_auth_code = None;
+                self.remote_state = crate::remote::protocol::RemoteState::Disconnected;
+                self.toast = Some(Toast::error(format!("GitHub sign-in: {msg}")));
+                self.push_log(LogLevel::Warn, format!("GitHub sign-in failed: {msg}"));
+                self.sync_settings_remote();
+            }
+            AppEvent::RemoteStatus { state, watchers } => {
+                let was_watchers = self.remote_watchers;
+                self.remote_state = *state;
+                self.remote_watchers = *watchers;
+                // Re-seed the relay cache for a newly-opened dashboard.
+                if matches!(state, crate::remote::protocol::RemoteState::Connected)
+                    && *watchers >= was_watchers
+                {
+                    self.push_remote_snapshot();
+                }
+                self.sync_settings_remote();
+            }
+            AppEvent::ModelsRefreshed { provider, models } => {
+                if let self::overlay::Overlay::Settings(st) = &mut self.overlay
+                    && let Some(pk) = st.model_picker.as_mut()
+                    && pk.provider == *provider
+                {
+                    // The TTL path often returns what the picker already
+                    // shows; only a changed list is worth a toast.
+                    if pk.models != *models {
+                        pk.models = models.clone();
+                        self.toast = Some(Toast::info(format!(
+                            "{} models · {} refreshed",
+                            provider.label(),
+                            models.len()
+                        )));
+                    }
+                    pk.loading = false;
+                }
+            }
+            AppEvent::ModelsRefreshFailed { provider, reason } => {
+                if let self::overlay::Overlay::Settings(st) = &mut self.overlay
+                    && let Some(pk) = st.model_picker.as_mut()
+                    && pk.provider == *provider
+                {
+                    pk.loading = false;
+                    self.toast = Some(Toast::warn(format!(
+                        "{} models: {reason}",
+                        provider.label()
+                    )));
+                    self.push_log(
+                        LogLevel::Warn,
+                        format!("model list refresh failed: {reason}"),
+                    );
+                }
+            }
+            AppEvent::RemoteCommand(cmd) => {
+                use crate::remote::protocol::RemoteCommand as Rc;
+                let needs_snapshot = matches!(cmd, Rc::OpenProject { .. } | Rc::SetVolume { .. });
+                let action = Self::map_remote_command(cmd.clone());
+                self.apply(action);
+                if needs_snapshot {
+                    self.push_remote_snapshot();
+                }
+            }
+            AppEvent::RefineThreadUpdated { session, messages } => {
+                self.persist_refine_thread(session.clone(), messages.clone());
+            }
+            AppEvent::RefineEditApplied { kind, summary } => {
+                self.push_log(LogLevel::Info, format!("refine {kind}: {summary}"));
+                if kind == "style" {
+                    self.toast = Some(Toast::info("STYLE.md updated"));
+                }
+            }
+            AppEvent::RefineChapterEdited { vol, ch } => {
+                self.refine_last_edit = Some((*vol, *ch));
+                self.refine_dirty = true;
+                self.refresh_active_project();
+                if matches!(self.screen, Screen::Reader)
+                    && self.active.as_ref().map(|a| a.vol) == Some(*vol)
+                {
+                    let ws = Workspace::new(self.refine_root().unwrap_or_default(), *vol);
+                    self.reader.reload_if_showing(&ws, *ch);
+                }
+            }
+            AppEvent::RefineMessageDone if self.refine_dirty => {
+                self.refine_dirty = false;
+                self.refresh_active_project();
+            }
+            AppEvent::RefineRequest(req) => {
+                self.handle_refine_request(req.clone());
+            }
+            _ => {}
+        }
+
+        // Project after local state is folded so browsers mirror the TUI.
+        if self.remote_out.is_some() {
+            self.project_and_send_remote(&ev);
+        }
+    }
+
+    /// Forward a submitted chat message, spawning the agent lazily.
+    fn refine_submit(&mut self, text: String) {
+        if self.active.is_none() {
+            self.toast = Some(Toast::warn("open a project first to use Refine"));
+            return;
+        }
+        // Refine and the pipeline write the same data blocks; concurrent turns lose updates.
+        if self.run_active {
+            self.toast = Some(Toast::warn(
+                "a translation run is active — pause or stop it before using Refine",
+            ));
+            return;
+        }
+        if !self.ensure_refine_agent() {
+            return;
+        }
+        if self.refine.is_in_flight() {
+            if let Some(steering) = &self.refine_steering
+                && let Ok(mut queue) = steering.lock()
+            {
+                queue.push_back(crate::agents::refine::UserTurn { text, from: None });
+                self.toast = Some(Toast::info(
+                    "steering queued for the running Refine turn".to_string(),
+                ));
+            }
+            return;
+        }
+        if let Some(tx) = &self.refine_tx {
+            let _ = tx.send(crate::agents::refine::RefineControl::Submit(
+                crate::agents::refine::UserTurn { text, from: None },
+            ));
+            self.refine.begin_turn();
+        }
+    }
+
+    fn ensure_refine_agent(&mut self) -> bool {
+        if self.refine_tx.is_some() {
+            // Mid-turn is the wrong moment to swap the client out from under
+            // the agent; the flag survives, so the next turn picks it up.
+            if !self.refine_stale || self.refine.is_in_flight() {
+                return true;
+            }
+            self.shutdown_refine_worker();
+        }
+        self.refine_stale = false;
+        let Some(clients) = self.ensure_active_clients() else {
+            self.toast = Some(Toast::warn(
+                "no API key — add one in Settings (Ctrl-,) to use Refine",
+            ));
+            return false;
+        };
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        let refine_model = active.models.refine.clone();
+        let Some(client) = clients.for_agent(&refine_model) else {
+            self.toast = Some(Toast::warn(format!(
+                "no API key for {} — add one in Settings (Ctrl-,) to use Refine",
+                refine_model.provider.label()
+            )));
+            return false;
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let steering = Arc::new(Mutex::new(VecDeque::new()));
+        let registry = crate::agents::subagent::SubagentRegistry::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx_max = crate::agents::refine::model_max_context(&refine_model.model);
+        let ctx = crate::agents::refine::RefineCtx {
+            client,
+            root: active.project.dir.clone(),
+            default_vol: active.vol,
+            model: refine_model,
+            target_language: active.project.target_language,
+            tx: self.tx.clone(),
+            cancel: cancel.clone(),
+            session_id: self.refine_session_id.clone(),
+            interact: self.refine_interact.clone(),
+            steering: steering.clone(),
+            registry: registry.clone(),
+        };
+        tokio::spawn(async move {
+            crate::agents::refine::run_refine_agent(ctx, rx).await;
+        });
+        self.refine.set_context_max(ctx_max);
+        self.refine_tx = Some(tx);
+        self.refine_cancel = Some(cancel);
+        self.refine_steering = Some(steering);
+        self.refine_subagents = registry;
+        true
+    }
+
+    fn refine_cancel(&mut self) {
+        if let Some(c) = &self.refine_cancel {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.refine_interact.cancel_all();
+        self.clear_refine_steering();
+        self.refine.cancel();
+    }
+
+    /// Reset the conversation and stop any in-flight turn at the next round.
+    fn refine_clear(&mut self) {
+        if let Some(c) = &self.refine_cancel {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.clear_refine_steering();
+        self.refine.clear();
+        if let Some(tx) = &self.refine_tx {
+            let _ = tx.send(crate::agents::refine::RefineControl::Clear);
+        }
+    }
+
+    /// Tear down the agent; late thread updates are session-guarded.
+    /// Stop the refine worker but keep the transcript and session list. The
+    /// next turn respawns it, which is how a changed model, provider or key
+    /// reaches an agent that captured its client when it started.
+    fn shutdown_refine_worker(&mut self) {
+        if let Some(c) = &self.refine_cancel {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(tx) = self.refine_tx.take() {
+            let _ = tx.send(crate::agents::refine::RefineControl::Shutdown);
+        }
+        self.refine_cancel = None;
+        self.clear_refine_steering();
+        self.refine_steering = None;
+    }
+
+    fn teardown_refine(&mut self) {
+        self.shutdown_refine_worker();
+        self.refine.clear();
+        self.refine_sessions.clear();
+        self.refine_session_id.clear();
+    }
+
+    fn clear_refine_steering(&mut self) {
+        if let Some(steering) = &self.refine_steering
+            && let Ok(mut queue) = steering.lock()
+        {
+            queue.clear();
+        }
+    }
+
+    fn refine_root(&self) -> Option<PathBuf> {
+        self.active.as_ref().map(|a| a.project.dir.clone())
+    }
+
+    /// Load the most recent session without spawning the agent.
+    fn load_refine_sessions(&mut self) {
+        let Some(root) = self.refine_root() else {
+            return;
+        };
+        let sessions = crate::workspace::refine_session::list(&root);
+        let id = sessions
+            .first()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(crate::workspace::refine_session::new_id);
+        let loaded = crate::workspace::refine_session::load(&root, &id);
+        let turns = loaded
+            .as_ref()
+            .map(|s| refine::display_blocks(&s.messages, refine::COMPACT_SUMMARY_PREFIX))
+            .unwrap_or_default();
+        let plan = loaded.map(|s| s.plan).unwrap_or_default();
+        self.refine.load_blocks(turns, id.clone());
+        self.refine.set_plan(plan);
+        self.refine_session_id = id;
+        self.refine_sessions = sessions;
+    }
+
+    fn refresh_refine_sessions(&mut self) {
+        if let Some(root) = self.refine_root() {
+            self.refine_sessions = crate::workspace::refine_session::list(&root);
+        }
+    }
+
+    /// Drop stale updates so switched sessions cannot be overwritten.
+    fn persist_refine_thread(&mut self, session: String, messages: Vec<crate::llm::Message>) {
+        use crate::workspace::refine_session::{self as rs, RefineSession};
+        if session.is_empty() || session != self.refine_session_id {
+            return;
+        }
+        let Some(root) = self.refine_root() else {
+            return;
+        };
+        let model = self
+            .active
+            .as_ref()
+            .map(|a| a.models.refine.model.clone())
+            .unwrap_or_default();
+        let mut saved = rs::load(&root, &session)
+            .unwrap_or_else(|| RefineSession::new(session.clone(), model.clone()));
+        saved.messages = messages;
+        saved.model = model;
+        saved.plan = self.refine.plan().to_vec();
+        saved.updated = chrono::Utc::now();
+        if saved.title.trim().is_empty() {
+            saved.title = refine_session_title(&saved.messages);
+        }
+        if let Err(e) = rs::save(&root, &saved) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not save refine session: {e}"),
+            );
+        }
+        // Avoid a directory scan on every streamed turn; the picker refreshes lazily.
+    }
+
+    fn refine_new_session(&mut self) {
+        let id = crate::workspace::refine_session::new_id();
+        self.clear_refine_steering();
+        self.refine.load_blocks(Vec::new(), id.clone());
+        self.refine_session_id = id.clone();
+        if let Some(tx) = &self.refine_tx {
+            let _ = tx.send(crate::agents::refine::RefineControl::SwitchSession(id));
+        }
+        self.refresh_refine_sessions();
+    }
+
+    fn refine_switch_session(&mut self, id: String) {
+        let Some(root) = self.refine_root() else {
+            return;
+        };
+        let session = crate::workspace::refine_session::load(&root, &id);
+        let turns = session
+            .as_ref()
+            .map(|s| refine::display_blocks(&s.messages, refine::COMPACT_SUMMARY_PREFIX))
+            .unwrap_or_default();
+        let plan = session.map(|s| s.plan).unwrap_or_default();
+        self.clear_refine_steering();
+        self.refine.load_blocks(turns, id.clone());
+        self.refine.set_plan(plan);
+        self.refine_session_id = id.clone();
+        if let Some(tx) = &self.refine_tx {
+            let _ = tx.send(crate::agents::refine::RefineControl::SwitchSession(id));
+        }
+    }
+
+    fn refine_delete_session(&mut self, id: String) {
+        let Some(root) = self.refine_root() else {
+            return;
+        };
+        if id.is_empty() {
+            return;
+        }
+        let _ = crate::workspace::refine_session::delete(&root, &id);
+        if id == self.refine_session_id {
+            let next = crate::workspace::refine_session::list(&root)
+                .into_iter()
+                .find(|s| s.id != id)
+                .map(|s| s.id);
+            match next {
+                Some(next_id) => self.refine_switch_session(next_id),
+                None => self.refine_new_session(),
+            }
+        }
+        self.refresh_refine_sessions();
+        if self.refine.picker_open() {
+            self.refine
+                .open_picker(self.refine_sessions.clone(), self.refine_session_id.clone());
+        }
+    }
+
+    fn refine_rename_session(&mut self, title: String) {
+        use crate::workspace::refine_session::{self as rs, RefineSession};
+        let Some(root) = self.refine_root() else {
+            return;
+        };
+        let id = self.refine_session_id.clone();
+        let model = self
+            .active
+            .as_ref()
+            .map(|a| a.models.refine.model.clone())
+            .unwrap_or_default();
+        let mut session =
+            rs::load(&root, &id).unwrap_or_else(|| RefineSession::new(id.clone(), model));
+        session.title = title;
+        session.updated = chrono::Utc::now();
+        if let Err(e) = rs::save(&root, &session) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not rename refine session: {e}"),
+            );
+        }
+        self.refresh_refine_sessions();
+    }
+
+    fn refine_set_model(&mut self, model: String) {
+        let model = model.trim().to_string();
+        if model.is_empty() {
+            let cur = self
+                .active
+                .as_ref()
+                .map(|a| a.models.refine.model.clone())
+                .unwrap_or_else(|| self.cfg.models.refine.model.clone());
+            self.toast = Some(Toast::info(format!("refine model: {cur}")));
+            return;
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.models.refine.set_model(model.clone());
+        }
+        self.cfg.models.refine.set_model(model.clone());
+        self.refine
+            .set_context_max(crate::agents::refine::model_max_context(&model));
+        if let Err(e) = crate::config::save(&self.cfg) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not persist refine model: {e}"),
+            );
+        }
+        if let Some(tx) = &self.refine_tx {
+            let _ = tx.send(crate::agents::refine::RefineControl::SetModel(
+                model.clone(),
+            ));
+        }
+        self.toast = Some(Toast::info(format!("refine model set to {model}")));
+    }
+
+    /// Restore the latest archived prior version from `reruns/`.
+    /// Export the active refine conversation to a markdown file at the project root.
+    fn refine_export(&mut self) {
+        let Some(root) = self.refine_root() else {
+            self.toast = Some(Toast::warn("no active refine session"));
+            return;
+        };
+        let id = self.refine_session_id.clone();
+        let Some(session) = crate::workspace::refine_session::load(&root, &id) else {
+            self.toast = Some(Toast::warn("session not found"));
+            return;
+        };
+        let md = refine_session_to_markdown(&session);
+        let path = root.join(format!("refine-{id}.md"));
+        match std::fs::write(&path, md) {
+            Ok(()) => self.toast = Some(Toast::info(format!("exported to {}", path.display()))),
+            Err(e) => self.toast = Some(Toast::error(format!("export failed: {e}"))),
+        }
+    }
+
+    fn refine_undo(&mut self) {
+        let Some((vol, ch)) = self.refine_last_edit else {
+            self.toast = Some(Toast::warn("nothing to undo"));
+            return;
+        };
+        let Some(root) = self.refine_root() else {
+            return;
+        };
+        let ws = Workspace::new(root, vol);
+        let newest = crate::workspace::volume::chapter_runs(&ws, ch)
+            .into_iter()
+            .filter_map(|r| r.archived)
+            .max();
+        let Some(rel) = newest else {
+            self.toast = Some(Toast::warn("no archived version to restore"));
+            return;
+        };
+        match std::fs::read_to_string(ws.vol_rel(&rel)) {
+            Ok(content) => {
+                if let Err(e) =
+                    crate::workspace::data_block::atomic_write(&ws.translated(ch), &content)
+                {
+                    self.toast = Some(Toast::error(format!("undo failed: {e}")));
+                    return;
+                }
+                self.refine_last_edit = None;
+                self.refresh_active_project();
+                if matches!(self.screen, Screen::Reader) {
+                    let __src = self
+                        .active
+                        .as_ref()
+                        .map(|a| a.project.source_language)
+                        .unwrap_or(crate::model::SourceLanguage::Auto);
+                    self.reader.load(&ws, ch, __src);
+                }
+                self.toast = Some(Toast::info(format!(
+                    "restored the previous version of vol {vol} ch {ch}"
+                )));
+            }
+            Err(e) => self.toast = Some(Toast::error(format!("undo failed: {e}"))),
+        }
+    }
+
+    fn refine_open_diff(&mut self) {
+        let Some((vol, ch)) = self.refine_last_edit else {
+            self.toast = Some(Toast::warn("no recent edit to diff"));
+            return;
+        };
+        self.set_active_volume(vol);
+        self.apply(Action::OpenChapter { chapter: ch });
+        self.reader.enter_diff();
+    }
+
+    /// Keep heavier spawns in `App`; the agent only emits requests.
+    fn handle_refine_request(&mut self, req: crate::model::RefineRequest) {
+        use crate::model::RefineRequest as R;
+        match req {
+            R::Retranslate { vol, chapters } => {
+                self.set_active_volume(vol);
+                self.apply(Action::RestartTranslation { chapters });
+            }
+            R::RefineChapter { vol, ch, feedback } => {
+                if let Some(active) = self.active.as_ref() {
+                    let ws = Workspace::new(active.project.dir.clone(), vol);
+                    if let Err(e) = crate::workspace::style::append_note(&ws, &feedback) {
+                        self.push_log(
+                            LogLevel::Warn,
+                            format!("could not record refine feedback: {e}"),
+                        );
+                    }
+                }
+                self.set_active_volume(vol);
+                self.apply(Action::RestartTranslation { chapters: vec![ch] });
+            }
+        }
+    }
+
+
+    /// The volume a pipeline event belongs to: the *running* volume during a run
+    /// (recorded in the checkpoint), else the active volume. Chapter numbers are
+    /// per-volume, so locating a chapter by number alone is ambiguous in a
+    /// multi-volume project — every event-driven mutator scopes through here so a
+    /// run on Vol.02 never touches Vol.01's same-numbered chapter.
+    fn event_vol(&self) -> Option<u32> {
+        self.running_vol
+            .or_else(|| self.active_run.as_ref().map(|cp| cp.vol))
+            .or_else(|| self.active.as_ref().map(|a| a.vol))
+    }
+
+    /// Mutable handle to `chapter` within the event's volume (see [`Self::event_vol`]).
+    fn chapter_in_event_vol_mut(&mut self, chapter: u32) -> Option<&mut crate::model::Chapter> {
+        let vol = self.event_vol()?;
+        self.active
+            .as_mut()?
+            .project
+            .volumes
+            .iter_mut()
+            .find(|v| v.number == vol)?
+            .chapters
+            .iter_mut()
+            .find(|c| c.number == chapter)
+    }
+
+    fn set_chapter_status(&mut self, chapter: u32, status: ChapterStatus) {
+        if let Some(ch) = self.chapter_in_event_vol_mut(chapter) {
+            ch.status = status;
+        }
+    }
+
+    /// Best-effort: mirror the active project's live translation status into its
+    /// STYLE.md / PROJECT.md so the file views match the Context panel. Cheap and
+    /// idempotent — [`scaffold::sync_status`] only writes on an actual change, so
+    /// it's safe to call on every project open and run completion.
+    fn persist_project_status(&mut self) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let status = active.project.translation_progress().status;
+        let ws = active.workspace.clone();
+        if let Err(e) = crate::workspace::scaffold::sync_status(&ws, status) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not update project status: {e}"),
+            );
+        }
+    }
+
+    fn set_chapter_chunks(&mut self, chapter: u32, total: u32, committed: Option<u32>) {
+        if let Some(ch) = self.chapter_in_event_vol_mut(chapter) {
+            ch.total_chunks = total;
+            if let Some(c) = committed {
+                ch.committed_chunks = c;
+            } else if total > 0 {
+                ch.committed_chunks = ch.committed_chunks.min(total);
+            }
+            // A run re-attempts every flagged chunk, re-emitting ChunkNeedsReview
+            // for any still skipped — so rebuild the count from zero each run.
+            ch.skipped_chunks = 0;
+        }
+    }
+
+    fn bump_committed(&mut self, chapter: u32, bytes_written: usize) {
+        if bytes_written == 0 {
+            return;
+        }
+        if let Some(ch) = self.chapter_in_event_vol_mut(chapter) {
+            ch.committed_chunks = ch.committed_chunks.saturating_add(1);
+            if ch.total_chunks > 0 {
+                ch.committed_chunks = ch.committed_chunks.min(ch.total_chunks);
+            }
+        }
+    }
+
+    /// Snapshot glossary state for the chapter's finished run record.
+    fn begin_pending_chapter_run(&mut self, chapter: u32) {
+        // Bind the workspace to the running volume, not `active.workspace`, which can
+        // drift if the user navigates to another volume mid-run (auto-follow).
+        let Some(vol) = self.event_vol() else {
+            return;
+        };
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let ws = Workspace::new(active.project.dir.clone(), vol);
+        let run_id = self
+            .active_run
+            .as_ref()
+            .map(|c| c.run_id.clone())
+            .unwrap_or_default();
+        let glossary_before = glossary_map(&ws);
+        self.pending_chapter_run = Some(PendingChapterRun {
+            chapter,
+            run_id,
+            glossary_before,
+            usage: UsageStats::default(),
+            has_usage: false,
+        });
+    }
+
+    /// Finish and persist the per-chapter run record once the chapter reaches a
+    /// terminal state, capturing the cost (folded earlier), the glossary delta vs
+    /// the start-of-run snapshot, and the QA outcome (review-needed chunks / fail).
+    fn finalize_pending_chapter_run(&mut self, chapter: u32, state: ChapterStatus) {
+        let Some(pending) = self.pending_chapter_run.take() else {
+            return;
+        };
+        // Only the chapter we were tracking, and only if it actually spent tokens
+        // (image-only / instant-fail chapters have nothing worth comparing).
+        if pending.chapter != chapter || !pending.has_usage {
+            return;
+        }
+        // Bind to the running volume (see begin_pending_chapter_run) so the translated
+        // file and VOLUME.md run record resolve to the volume actually translated.
+        let Some(vol) = self.event_vol() else {
+            return;
+        };
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let ws = Workspace::new(active.project.dir.clone(), vol);
+        let total_chunks = self.find_chapter(chapter).map(|c| c.total_chunks);
+
+        let after = glossary_map(&ws);
+        let (glossary_added, glossary_changed) = glossary_delta(&pending.glossary_before, &after);
+
+        let translated = std::fs::read_to_string(ws.translated(chapter)).unwrap_or_default();
+        let review_needed =
+            crate::workspace::translation::review_needed_chunk_indices_in(&translated).len() as u32;
+        let committed_chunks =
+            crate::workspace::translation::committed_chunk_indices_in(&translated).len() as u32;
+
+        let run = ChapterRun {
+            chapter,
+            run_id: if pending.run_id.trim().is_empty() {
+                "(run)".to_string()
+            } else {
+                pending.run_id
+            },
+            finished_at: chrono::Utc::now(),
+            usage: pending.usage,
+            usage_unknown: false,
+            review_needed,
+            failed: matches!(state, ChapterStatus::Failed),
+            total_chunks: total_chunks.unwrap_or(committed_chunks),
+            committed_chunks,
+            glossary_added,
+            glossary_changed,
+            archived: None,
+        };
+        if let Err(e) = crate::workspace::volume::record_chapter_run(&ws, run) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not record chapter run for ch {chapter}: {e}"),
+            );
+        }
+    }
+
+    /// Archive a chapter's current translation before a restart deletes it, so the
+    /// upcoming rerun can be diffed against it. Attaches the archive to that
+    /// version's run record (or synthesizes a `"(prior)"` one for a pre-feature
+    /// translation). Best-effort: failures only warn.
+    fn archive_for_rerun(&mut self, ws: &Workspace, chapter: u32) {
+        let path = ws.translated(chapter);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) if !c.trim().is_empty() => c,
+            _ => return, // nothing translated yet → nothing to archive
+        };
+        let dir = ws.reruns_dir(chapter);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not create rerun archive dir for ch {chapter}: {e}"),
+            );
+            return;
+        }
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+        let fname = format!("{stamp}.md");
+        if let Err(e) = crate::workspace::data_block::atomic_write(&dir.join(&fname), &content) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not archive prior translation for ch {chapter}: {e}"),
+            );
+            return;
+        }
+        let rel = format!("reruns/ch_{chapter:03}/{fname}");
+
+        let review_needed =
+            crate::workspace::translation::review_needed_chunk_indices_in(&content).len() as u32;
+        let committed_chunks =
+            crate::workspace::translation::committed_chunk_indices_in(&content).len() as u32;
+        let total_chunks = self
+            .find_chapter(chapter)
+            .map(|c| c.total_chunks)
+            .filter(|t| *t > 0)
+            .unwrap_or(committed_chunks);
+        let failed = matches!(
+            self.find_chapter(chapter).map(|c| c.status),
+            Some(ChapterStatus::Failed)
+        );
+        let finished_at = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .map(chrono::DateTime::<chrono::Utc>::from)
+            .unwrap_or_else(|_| chrono::Utc::now());
+
+        if let Err(e) = crate::workspace::volume::archive_prev_version(
+            ws,
+            chapter,
+            &rel,
+            crate::workspace::volume::PriorVersion {
+                finished_at,
+                review_needed,
+                failed,
+                total_chunks,
+                committed_chunks,
+            },
+        ) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not record rerun archive for ch {chapter}: {e}"),
+            );
+        }
+    }
+
+    /// The in-memory chapter record (across the active project's volumes).
+    fn find_chapter(&self, chapter: u32) -> Option<&crate::model::Chapter> {
+        let vol = self.event_vol()?;
+        self.active
+            .as_ref()?
+            .project
+            .volumes
+            .iter()
+            .find(|v| v.number == vol)?
+            .chapters
+            .iter()
+            .find(|c| c.number == chapter)
+    }
+
+    /// Fold a finished chapter's run usage into its in-memory lifetime total,
+    /// mirroring the VOLUME.md persistence so the Project screen stays live.
+    fn add_chapter_usage(&mut self, chapter: u32, delta: &UsageStats) {
+        if let Some(ch) = self.chapter_in_event_vol_mut(chapter) {
+            ch.usage.add(delta);
+        }
+    }
+
+    fn finish_recovered_all_done(
+        &mut self,
+        cp: &crate::workspace::session::SessionCheckpoint,
+        chapters_done: u32,
+    ) {
+        if cp.run_id.trim().is_empty() {
+            return;
+        }
+        let chapters_need_review = self.recovery_need_review(cp) as u32;
+        let status = if chapters_need_review > 0 {
+            RunHistoryStatus::NeedsReview
+        } else {
+            RunHistoryStatus::Completed
+        };
+        let ws = Workspace::new(cp.project_dir.clone(), cp.vol);
+        if let Err(e) = crate::workspace::volume::record_run_finished(
+            &ws,
+            &cp.run_id,
+            crate::workspace::volume::RunHistoryFinish {
+                status,
+                finished_at: chrono::Utc::now(),
+                chapters: cp.chapters.clone(),
+                chapters_done,
+                chapters_failed: 0,
+                chapters_need_review,
+                usage: UsageStats::default(),
+            },
+        ) {
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "could not close recovered run history for {}: {e}",
+                    cp.project_id
+                ),
+            );
+        }
+    }
+
+    fn recovery_need_review(&self, cp: &crate::workspace::session::SessionCheckpoint) -> usize {
+        self.projects
+            .iter()
+            .find(|p| crate::workspace::session::same_project_dir(&p.dir, &cp.project_dir))
+            .map(|p| need_review_recovery_chapters(p, cp))
+            .or_else(|| {
+                crate::workspace::scan::scan_one_project(&cp.project_dir)
+                    .map(|p| need_review_recovery_chapters(&p, cp))
+            })
+            .unwrap_or(0)
+    }
+
+    fn finish_active_run_history(
+        &mut self,
+        chapters_done: u32,
+        chapters_failed: u32,
+        chapters_need_review: u32,
+        stopped: bool,
+        run: UsageStats,
+    ) {
+        let Some(mut cp) = self.active_run.take() else {
+            return;
+        };
+        cp.ensure_run_id();
+        let status = run_history_status(
+            chapters_done,
+            chapters_failed,
+            chapters_need_review,
+            stopped,
+        );
+        let ws = Workspace::new(cp.project_dir.clone(), cp.vol);
+        if let Err(e) = crate::workspace::volume::record_run_finished(
+            &ws,
+            &cp.run_id,
+            crate::workspace::volume::RunHistoryFinish {
+                status,
+                finished_at: chrono::Utc::now(),
+                chapters: cp.chapters.clone(),
+                chapters_done,
+                chapters_failed,
+                chapters_need_review,
+                usage: run,
+            },
+        ) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not persist run history for {}: {e}", cp.project_id),
+            );
+        }
+    }
+
+    fn mark_recovery_discarded(&mut self, cp: &crate::workspace::session::SessionCheckpoint) {
+        if cp.run_id.trim().is_empty() {
+            return;
+        }
+        let ws = Workspace::new(cp.project_dir.clone(), cp.vol);
+        if let Err(e) = crate::workspace::volume::record_run_discarded(&ws, &cp.run_id) {
+            self.push_log(
+                LogLevel::Warn,
+                format!("could not mark run {} discarded: {e}", cp.run_id),
+            );
+        }
+    }
+
+    fn push_log(&mut self, level: LogLevel, msg: String) {
+        self.log.push((level, msg));
+        if self.log.len() > 500 {
+            let overflow = self.log.len() - 500;
+            self.log.drain(0..overflow);
+        }
+    }
+
+    fn toast_and_log(&mut self, level: LogLevel, msg: String) {
+        self.push_log(level, msg.clone());
+        self.toast = Some(Toast::error(msg));
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        let action = self.route_key(key);
+        self.apply(action);
+    }
+
+    /// Fold one terminal mouse event into state. Motion / drag / button-up are
+    /// dropped in [`MouseInput::from_event`]; the rest become an `Action` through
+    /// the same `apply` funnel keys use. Left-press double-click is detected here
+    /// (the App owns the clock) before the gesture is normalized.
+    /// Fold a raw mouse event into state. Returns whether the frame needs
+    /// repainting: motion fires far faster than the frame budget, and a pointer
+    /// travelling within one zone changes nothing worth redrawing.
+    pub fn on_mouse(&mut self, me: MouseEvent) -> bool {
+        // Motion is hover, and hover is resolved globally against the zone
+        // registry — no screen or overlay ever handles it, so it is answered
+        // here rather than being normalized into a gesture they would all have
+        // to match on.
+        if matches!(me.kind, MouseEventKind::Moved) {
+            return self.hover.moved_to(&self.zones, me.column, me.row);
+        }
+        let double = if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+            let now = std::time::Instant::now();
+            let is_double = self.last_click.is_some_and(|(t, c, r)| {
+                c == me.column
+                    && r == me.row
+                    && now.duration_since(t) < std::time::Duration::from_millis(400)
+            });
+            // Consume the pair so a third press doesn't read as another double.
+            self.last_click = if is_double {
+                None
+            } else {
+                Some((now, me.column, me.row))
+            };
+            is_double
+        } else {
+            false
+        };
+        let Some(input) = MouseInput::from_event(&me, double) else {
+            return false;
+        };
+        // A click lands where the pointer is, so keep hover in step with it.
+        self.hover.moved_to(&self.zones, me.column, me.row);
+        let action = self.route_mouse(input);
+        self.apply(action);
+        true
+    }
+
+    /// Decide what a mouse gesture means given the current overlay / chrome /
+    /// screen regions (mirrors `route_key`'s precedence: overlay first, then the
+    /// global chrome, then the active screen).
+    fn route_mouse(&mut self, m: MouseInput) -> Action {
+        // 1) An open overlay gets first refusal, just like keys, and answers
+        // from the zone registry — there is no longer a second copy of any
+        // overlay's geometry to consult.
+        if !matches!(self.overlay, Overlay::None) {
+            let zones = std::mem::take(&mut self.zones);
+            let action = self.overlay.handle_mouse_zones(m, &zones);
+            self.zones = zones;
+            return action;
+        }
+        // 1b) A context menu is modal over the screen it was opened on, the
+        // same way an overlay is modal over everything.
+        if self.menu.is_some() {
+            return self.menu_mouse(m);
+        }
+        let Some(sk) = self.last_skeleton else {
+            return Action::None;
+        };
+
+        // 2) The wheel over the tab bar cycles screens; anywhere else it scrolls
+        // the active screen.
+        if m.is_scroll() {
+            if m.in_rect(sk.tabs) {
+                return Action::Goto(if matches!(m.gesture, MouseGesture::ScrollDown) {
+                    self.next_screen()
+                } else {
+                    self.prev_screen()
+                });
+            }
+            return self.route_mouse_to_screen(m);
+        }
+
+        // 3) Right-click keeps its "back · dismiss" meaning everywhere except
+        // on a screen row, where it opens that row's menu. The screen is told
+        // first so its selection moves to the row the menu is about.
+        if matches!(m.gesture, MouseGesture::RightClick) {
+            let on_row = self
+                .zones
+                .at(m.col, m.row)
+                .is_some_and(|z| z.kind == crate::ui::kit::ZoneKind::Row);
+            if on_row {
+                let select = self.route_mouse_to_screen(m);
+                if let Some(open) = self.build_screen_menu((m.col, m.row), true) {
+                    return open;
+                }
+                return select;
+            }
+            return self.route_mouse_to_screen(m);
+        }
+
+        // 4) Chrome is answered from the registry, so a click lands on whatever
+        // was actually drawn there rather than on a region guessed from the
+        // skeleton. Anything the chrome does not claim falls through to the
+        // screen below.
+        if let Some(id) = self.zones.at(m.col, m.row) {
+            if let Some(action) = self.chrome_action(id) {
+                return action;
+            }
+            // 5) A control from the active screen's action table — a toolbar
+            // button, a chip, an inline row button. Answered here rather than
+            // inside the screen so the click, the key and the menu entry all
+            // reach the same `run`.
+            if let Some(action) = self.focused_action(id) {
+                return action;
+            }
+        }
+
+        // 6) Body → the active screen decides (select / activate / focus).
+        if m.in_rect(sk.body) {
+            return self.route_mouse_to_screen(m);
+        }
+        Action::None
+    }
+
+    /// What a click on a chrome zone means, or `None` when the zone is not
+    /// chrome and the screen beneath should answer instead.
+    fn chrome_action(&mut self, id: crate::ui::kit::ZoneId) -> Option<Action> {
+        use crate::ui::kit::{TallySlot, ZoneKind};
+
+        match id.kind {
+            ZoneKind::Tab => chrome::TAB_SCREENS
+                .get(id.index as usize)
+                .copied()
+                .map(Action::Goto),
+            ZoneKind::Crumb => self
+                .crumb_segments()
+                .get(id.index as usize)
+                .map(|c| Action::Goto(c.target)),
+            ZoneKind::Tally => {
+                // A count is a question about which chapters it counts, and the
+                // Project tree is where that question is answered — except for
+                // failures, which have a report of their own.
+                let slot = TallySlot::from_index(id.index)?;
+                if matches!(slot, TallySlot::Failed)
+                    && self.tally().failed > 0
+                    && self.active.is_some()
+                {
+                    Some(Action::show_overlay(Overlay::qa_placeholder()))
+                } else {
+                    Some(Action::Goto(Screen::Project))
+                }
+            }
+            ZoneKind::RemoteChip => Some(Action::show_overlay(Overlay::settings_account())),
+            ZoneKind::ToastBody | ZoneKind::ToastClose => Some(Action::DismissToast),
+            ZoneKind::Hint => match id.index as usize {
+                chrome::HELP_HINT => Some(Action::show_overlay(Overlay::Help(0))),
+                chrome::PALETTE_HINT => Some(Action::show_overlay(Overlay::palette())),
+                chrome::LOG_HINT => Some(Action::show_overlay(Overlay::Log(0))),
+                // The update is applied by the `honya update` command, so the
+                // badge says what to run rather than pretending to run it.
+                chrome::UPDATE_HINT => Some(Action::None),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn route_mouse_to_screen(&mut self, m: MouseInput) -> Action {
+        // Screens ported onto the kit answer from the registry; the rest still
+        // work out which row was hit from the pointer's coordinates.
+        let zone = self.zones.at(m.col, m.row);
+        match self.screen {
+            Screen::Shelf => {
+                self.shelf
+                    .handle_mouse(m, zone, &self.projects, self.cfg.preferred_language)
+            }
+            Screen::Project => self.project.handle_mouse(m, zone, self.active.as_ref()),
+            Screen::Translate => self.translate.handle_mouse(m, zone),
+            Screen::Reader => self.reader.handle_mouse(m, zone),
+            Screen::Lexicon => {
+                self.lexicon
+                    .handle_mouse(m, zone, self.active.as_ref().map(|a| &a.workspace))
+            }
+            Screen::Refine if self.active.is_none() => Action::None,
+            Screen::Refine => self.refine.handle_mouse(m, zone),
+        }
+    }
+
+    /// True during the one-second Ctrl-C confirmation window.
+    fn quit_armed(&self) -> bool {
+        const QUIT_CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+        self.quit_armed_at
+            .is_some_and(|t| t.elapsed() < QUIT_CONFIRM_WINDOW)
+    }
+
+    /// Decide what a key means given the current overlay / screen / focus state.
+    fn route_key(&mut self, k: KeyEvent) -> Action {
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && k.code == KeyCode::Char('c')
+            && matches!(self.overlay, Overlay::None)
+            && matches!(self.screen, Screen::Refine)
+            && self.refine.is_in_flight()
+        {
+            return self.route_to_screen(k);
+        }
+
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && k.code == KeyCode::Char('r')
+            && matches!(self.overlay, Overlay::None)
+            && matches!(self.screen, Screen::Refine)
+            && self.active.is_some()
+        {
+            return self.route_to_screen(k);
+        }
+
+        // First Ctrl-C arms; a second inside the window quits.
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            if self.quit_armed() {
+                return Action::Quit;
+            }
+            self.quit_armed_at = Some(std::time::Instant::now());
+            return Action::None;
+        }
+
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && k.code == KeyCode::Char('r')
+            && let Some(action) = self.remote_shortcut_action()
+        {
+            return action;
+        }
+
+        // 1) An open overlay gets first refusal (swallows single-letter globals
+        // when capturing) — except for focus traversal, which has to work
+        // inside a modal or its controls are unreachable by keyboard. The few
+        // overlays that bind Tab themselves keep it.
+        if !matches!(self.overlay, Overlay::None) {
+            if !self.overlay.uses_tab() && !self.overlay.is_input_capturing() {
+                match k.code {
+                    KeyCode::Tab => return Action::FocusNext,
+                    KeyCode::BackTab => return Action::FocusPrev,
+                    KeyCode::Esc if self.focus.get().is_some() => return Action::ClearFocus,
+                    _ => {}
+                }
+            }
+            return self.overlay.handle_key(k);
+        }
+
+        // 1b) A context menu is modal over the screen: it answers every key, and
+        // nothing falls through to what it is covering.
+        if self.menu.is_some() {
+            return self.menu_key(k);
+        }
+
+        // 2) Ctrl-P or Ctrl-K opens the command bar even outside an overlay.
+        // Two bindings because this is the escape hatch for every other
+        // binding: it has to be findable by whichever one a user reaches for.
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(k.code, KeyCode::Char('p') | KeyCode::Char('k'))
+        {
+            return Action::show_overlay(Overlay::palette());
+        }
+
+        // 2a) Ctrl-T opens the theme picker from anywhere.
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('t') {
+            return Action::show_overlay(Overlay::theme(self.cfg.theme));
+        }
+
+        // 2b) A focused screen text field (Lexicon search/editor) captures all keys.
+        if self.screen_is_capturing() {
+            return self.route_to_screen(k);
+        }
+
+        // 3) Reserved globals — never shadowable, because they are the way out
+        // of wherever you are. Everything else a screen may claim.
+        match k.code {
+            KeyCode::Char(d @ '1'..='6') => {
+                if let Some(s) = Screen::from_digit(d) {
+                    return Action::Goto(s);
+                }
+            }
+            // Tab moves between controls, not between screens. With everything
+            // on screen clickable, "next control" is the more useful thing for
+            // the key nearest the home row to mean; screens moved to `]`/`[`.
+            // Lexicon still owns Tab for its sub-sections.
+            KeyCode::Tab if matches!(self.screen, Screen::Lexicon) => {
+                return self.route_to_screen(k);
+            }
+            KeyCode::Tab => return Action::FocusNext,
+            KeyCode::BackTab => return Action::FocusPrev,
+            // Space and Enter act on the focused control, and only then — with
+            // nothing focused they belong to the screen, which is what keeps
+            // Project's Space-to-mark working.
+            KeyCode::Char(' ') | KeyCode::Enter if self.focus.get().is_some() => {
+                return Action::ActivateFocused;
+            }
+            // Esc steps back one rung: off the control first, then the toast.
+            KeyCode::Esc if self.focus.get().is_some() => return Action::ClearFocus,
+            KeyCode::Char('?') => return Action::show_overlay(Overlay::Help(0)),
+            _ => {}
+        }
+
+        // 4) The active screen's action table, ahead of the remaining globals
+        // so a screen can claim a key the chrome would otherwise eat — which is
+        // what lets `[`/`]` step chapters in the Reader while still cycling
+        // screens everywhere else.
+        let acts = self.screen_actions();
+        // Declared here but unavailable. The key is claimed against the
+        // screen's own navigation arms, but not against the globals below: a
+        // Reader with nothing open should still be leavable with `]`.
+        let mut blocked = false;
+        match action_table::hit(&acts, &k) {
+            action_table::KeyHit::Run(id) => return self.run_screen_action(id),
+            action_table::KeyHit::Blocked => blocked = true,
+            action_table::KeyHit::Miss => {}
+        }
+
+        // 5) The remaining globals.
+        match k.code {
+            KeyCode::Char(']') => return Action::Goto(self.next_screen()),
+            KeyCode::Char('[') => return Action::Goto(self.prev_screen()),
+            KeyCode::Char(':') => return Action::show_overlay(Overlay::palette()),
+            KeyCode::Char('l')
+                if matches!(self.screen, Screen::Project) && self.active.is_some() =>
+            {
+                return self.route_to_screen(k);
+            }
+            KeyCode::Char('l') | KeyCode::Char('`') => {
+                return Action::show_overlay(Overlay::Log(0));
+            }
+            KeyCode::Esc | KeyCode::Backspace if self.toast.is_some() => {
+                return Action::DismissToast;
+            }
+            _ => {}
+        }
+
+        if blocked {
+            return Action::None;
+        }
+
+        // 6) Otherwise the active screen's navigation arms decide.
+        self.route_to_screen(k)
+    }
+
+    fn remote_shortcut_action(&self) -> Option<Action> {
+        self.cfg.account.as_ref()?;
+        Some(if self.remote_out.is_some() {
+            Action::DisableRemote
+        } else {
+            Action::EnableRemote
+        })
+    }
+
+    /// True when a focused screen text field should swallow single-letter globals.
+    fn screen_is_capturing(&self) -> bool {
+        (matches!(self.screen, Screen::Lexicon) && self.lexicon.is_capturing())
+            // Refine only captures (and only works) when a project is open.
+            || (matches!(self.screen, Screen::Refine)
+                && self.active.is_some()
+                && self.refine.is_capturing())
+    }
+
+    /// The active screen's action table, availability resolved for right now.
+    ///
+    /// One call site for all six screens: the key router, the toolbar, the
+    /// context menu, the footer and the help overlay all read this, which is
+    /// what stops any two of them disagreeing about what a key does.
+    ///
+    /// User bindings are folded in *here* rather than by the caller, because a
+    /// caller that forgets leaves the rebound key working in one surface and
+    /// not the others — which is exactly what happened while `Bindings::apply`
+    /// was the caller's job and only one of eight call sites did it.
+    pub(crate) fn screen_actions(&self) -> Vec<Act> {
+        let mut acts = match self.screen {
+            Screen::Shelf => self.shelf.actions(&self.projects),
+            Screen::Project => self.project.actions(self.active.as_ref()),
+            Screen::Translate => self.translate.actions(),
+            Screen::Reader => self.reader.actions(),
+            Screen::Lexicon => self
+                .lexicon
+                .actions(self.active.as_ref().map(|a| &a.workspace)),
+            // Refine is per-project: it offers nothing until one is open.
+            Screen::Refine if self.active.is_none() => Vec::new(),
+            Screen::Refine => self
+                .refine
+                .actions(self.active.as_ref().map(|a| &a.project)),
+        };
+        self.bindings.apply(self.screen, &mut acts);
+        acts
+    }
+
+    /// The palette, with what exists added to what is always there.
+    ///
+    /// Twenty fixed navigation entries could not reach a chapter, a
+    /// conversation, or any command a screen declares — the things you open a
+    /// palette to find.
+    fn build_palette_overlay(&self) -> Overlay {
+        use crate::app::overlay::PaletteItem;
+        let mut st = match Overlay::palette() {
+            Overlay::Palette(st) => st,
+            other => return other,
+        };
+        let mut extra = Vec::new();
+
+        // Everything this screen can do, by the name it is declared with.
+        let screen = self.screen;
+        for act in self.screen_actions() {
+            if !act.enabled {
+                continue;
+            }
+            extra.push(PaletteItem::new(
+                format!("{}: {}", crate::app::keys::screen_slug(screen), act.label),
+                Action::RunScreenCommand { id: act.id },
+            ));
+        }
+
+        // Glyph repertoire cycle, next to the Theme entry: same palette,
+        // no new overlay machinery.
+        extra.push(PaletteItem::new(
+            format!("Appearance: glyphs ({})", self.cfg.glyph_set.label()),
+            Action::CycleGlyphs,
+        ));
+
+        if let Some(active) = self.active.as_ref() {
+            for vol in &active.project.volumes {
+                for ch in &vol.chapters {
+                    let title = ch.title.trim();
+                    extra.push(PaletteItem::new(
+                        if title.is_empty() {
+                            format!("Reader v{}/c{}", vol.number, ch.number)
+                        } else {
+                            format!("Reader v{}/c{}  {title}", vol.number, ch.number)
+                        },
+                        Action::OpenChapter { chapter: ch.number },
+                    ));
+                }
+            }
+        }
+
+        if let Some(active) = self.active.as_ref() {
+            let ws = &active.workspace;
+            for c in crate::workspace::characters::load(ws) {
+                extra.push(PaletteItem::new(
+                    format!("Lexicon {}  {}", c.jp_name, c.translated_name),
+                    Action::OpenLexiconEntry { jp: c.jp_name },
+                ));
+            }
+            for t in crate::workspace::glossary::load(ws) {
+                extra.push(PaletteItem::new(
+                    format!("Lexicon {}  {}", t.jp_term, t.translated_term),
+                    Action::OpenLexiconEntry { jp: t.jp_term },
+                ));
+            }
+            for issue in crate::app::qa::collect(active).issues {
+                let Some(chapter) = issue.chapter else {
+                    continue;
+                };
+                let detail = if issue.detail.trim().is_empty() {
+                    issue.title.trim()
+                } else {
+                    issue.detail.trim()
+                };
+                extra.push(PaletteItem::new(
+                    format!("⚑ c{chapter:03}  {detail}"),
+                    match issue.kind {
+                        crate::app::qa::QaKind::ReviewChunk { chunk } => {
+                            Action::OpenChapterAtChunk { chapter, chunk }
+                        }
+                        _ => Action::OpenChapter { chapter },
+                    },
+                ));
+            }
+        }
+
+        for s in &self.refine_sessions {
+            let title = s.title.trim();
+            extra.push(PaletteItem::new(
+                format!(
+                    "Refine {}",
+                    if title.is_empty() {
+                        s.id.as_str()
+                    } else {
+                        title
+                    }
+                ),
+                Action::RefineSwitchSession { id: s.id.clone() },
+            ));
+        }
+
+        st.extend(extra);
+        Overlay::Palette(st)
+    }
+
+    /// Run one of the active screen's actions, however it was reached.
+    pub(crate) fn run_screen_action(&mut self, id: u16) -> Action {
+        let ran = match self.screen {
+            Screen::Shelf => {
+                let projects = std::mem::take(&mut self.projects);
+                let out = self.shelf.run(id, &projects, self.cfg.preferred_language);
+                self.projects = projects;
+                out
+            }
+            Screen::Project => {
+                let active = self.active.take();
+                let out = self.project.run(id, active.as_ref());
+                self.active = active;
+                out
+            }
+            Screen::Translate => self.translate.run(id),
+            Screen::Reader => self.reader.run(id),
+            Screen::Lexicon => {
+                let active = self.active.take();
+                let out = self.lexicon.run(id, active.as_ref().map(|a| &a.workspace));
+                self.active = active;
+                out
+            }
+            Screen::Refine if self.active.is_none() => None,
+            Screen::Refine => {
+                let active = self.active.take();
+                let out = self.refine.run(id, active.as_ref().map(|a| &a.project));
+                self.active = active;
+                out
+            }
+        };
+        // A table entry with no `run` arm is a bug, not a silent no-op: it is
+        // exactly the dead `Q` this design exists to make impossible, so say so
+        // in the log rather than swallowing it.
+        ran.unwrap_or_else(|| {
+            self.push_log(
+                LogLevel::Warn,
+                format!("no handler for action {id} on {:?}", self.screen),
+            );
+            Action::None
+        })
+    }
+
+    /// Build the context menu for the active screen: the long tail, plus the
+    /// row actions when the pointer was on a row.
+    fn build_screen_menu(&self, anchor: (u16, u16), on_row: bool) -> Option<Action> {
+        let items: Vec<Act> = self
+            .screen_actions()
+            .into_iter()
+            .filter(|a| match a.placement {
+                self::action_table::Placement::Row => on_row,
+                action_table::Placement::Menu => true,
+                // A toolbar control is already on screen; it is repeated here
+                // only when the pointer is not on a row, so a right-click on
+                // empty space still reaches everything.
+                action_table::Placement::Toolbar => !on_row,
+            })
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        Some(Action::OpenMenu(Box::new(action_table::OpenMenu::new(
+            items, anchor,
+        ))))
+    }
+
+    /// What activating a focused screen control means.
+    ///
+    /// `ActivateFocused` used to consult the chrome and nothing else, so Space
+    /// or Enter on a focused Reader chip did nothing and every toolbar control
+    /// would have been mouse-only.
+    fn focused_action(&mut self, id: crate::ui::kit::ZoneId) -> Option<Action> {
+        if id.kind != crate::ui::kit::ZoneKind::Action {
+            return None;
+        }
+        if id.index == action_table::OVERFLOW_ID as u32 {
+            let anchor = self.zones.rect_of(id).map(|r| (r.x, r.y)).unwrap_or((0, 0));
+            return Some(
+                self.build_screen_menu(anchor, false)
+                    .unwrap_or(Action::None),
+            );
+        }
+        let acts = self.screen_actions();
+        let (act_id, enabled) = {
+            let act = action_table::from_zone(&acts, id)?;
+            (act.id, act.enabled)
+        };
+        if !enabled {
+            return Some(Action::None);
+        }
+        Some(self.run_screen_action(act_id))
+    }
+
+    /// Keys while a context menu is open. The menu is modal: nothing falls
+    /// through to the screen behind it.
+    fn menu_key(&mut self, k: KeyEvent) -> Action {
+        let Some(menu) = self.menu.as_ref() else {
+            return Action::None;
+        };
+        // An entry's own accelerator is checked first, so the key printed
+        // beside it always runs it — even when it is `j` or `k`.
+        if let action_table::KeyHit::Run(id) = menu.hit(&k) {
+            self.menu = None;
+            return self.run_screen_action(id);
+        }
+        let selected = menu.selected();
+        match k.code {
+            KeyCode::Esc => Action::CloseMenu,
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.step(-1);
+                }
+                Action::None
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.step(1);
+                }
+                Action::None
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match selected {
+                Some(id) => {
+                    self.menu = None;
+                    self.run_screen_action(id)
+                }
+                None => Action::None,
+            },
+            _ => Action::None,
+        }
+    }
+
+    /// Mouse while a context menu is open.
+    fn menu_mouse(&mut self, m: MouseInput) -> Action {
+        use crate::ui::kit::ZoneKind;
+        if m.is_scroll() {
+            if let Some(menu) = self.menu.as_mut() {
+                menu.step(if matches!(m.gesture, MouseGesture::ScrollDown) {
+                    1
+                } else {
+                    -1
+                });
+            }
+            return Action::None;
+        }
+        match self.zones.at(m.col, m.row) {
+            Some(id) if id.kind == ZoneKind::Action => {
+                let enabled = self
+                    .menu
+                    .as_ref()
+                    .and_then(|mn| action_table::from_zone(&mn.items, id))
+                    .is_some_and(|a| a.enabled);
+                if !enabled {
+                    return Action::None;
+                }
+                self.menu = None;
+                self.run_screen_action(id.index as u16)
+            }
+            // Inside the menu but on no entry: inert, not a dismiss.
+            Some(id) if id.kind == ZoneKind::ModalFrame => Action::None,
+            _ => Action::CloseMenu,
+        }
+    }
+
+    fn route_to_screen(&mut self, k: KeyEvent) -> Action {
+        // Resolved once, here, so the screen dispatches from the same table the
+        // toolbar prints and the palette lists — user bindings included. A
+        // screen that rebuilt its own would answer to the original key as well
+        // as the rebound one.
+        let acts = self.screen_actions();
+        match self.screen {
+            Screen::Shelf => {
+                self.shelf
+                    .handle_key(k, &self.projects, self.cfg.preferred_language, &acts)
+            }
+            Screen::Project => self.project.handle_key(k, self.active.as_ref(), &acts),
+            Screen::Translate => self.translate.handle_key(k, &acts),
+            Screen::Reader => self.reader.handle_key(k, &acts),
+            Screen::Lexicon => {
+                self.lexicon
+                    .handle_key(k, self.active.as_ref().map(|a| &a.workspace), &acts)
+            }
+            // Refine is per-project: ignore keys until a project is open.
+            Screen::Refine if self.active.is_none() => Action::None,
+            Screen::Refine => {
+                self.refine
+                    .handle_key(k, self.active.as_ref().map(|a| &a.project), &acts)
+            }
+        }
+    }
+
+    fn next_screen(&self) -> Screen {
+        match self.screen {
+            Screen::Shelf => Screen::Project,
+            Screen::Project => Screen::Translate,
+            Screen::Translate => Screen::Reader,
+            Screen::Reader => Screen::Lexicon,
+            Screen::Lexicon => Screen::Refine,
+            Screen::Refine => Screen::Shelf,
+        }
+    }
+
+    fn prev_screen(&self) -> Screen {
+        match self.screen {
+            Screen::Shelf => Screen::Refine,
+            Screen::Project => Screen::Shelf,
+            Screen::Translate => Screen::Project,
+            Screen::Reader => Screen::Translate,
+            Screen::Lexicon => Screen::Reader,
+            Screen::Refine => Screen::Lexicon,
+        }
+    }
+
+    fn open_auth_url(&mut self) {
+        let Some(prompt) = self.remote_auth_code.as_ref() else {
+            return;
+        };
+        let target = if prompt.uri_complete.is_empty() {
+            prompt.uri.clone()
+        } else {
+            prompt.uri_complete.clone()
+        };
+        match crate::remote::open_url(&target) {
+            Ok(()) => self.toast = Some(Toast::info("opened GitHub in your browser")),
+            Err(_) => {
+                self.toast = Some(Toast::warn(
+                    "couldn't open a browser — copy the code instead",
+                ))
+            }
+        }
+    }
+
+    /// Ask whichever front end is running to copy `text`, and say so.
+    ///
+    /// Neither sink can confirm a copy — OSC-52 has no reply and egui's is
+    /// fire-and-forget — so the toast is optimistic in both, as it already was
+    /// in the terminal.
+    fn request_copy(&mut self, text: String, said: String) {
+        self.clipboard_request = Some(text);
+        self.toast = Some(Toast::info(said));
+    }
+
+    /// Hands any pending copy to the front end's `sink` and warns if it failed.
+    /// Called once per frame; the terminal's sink writes OSC-52, the window's
+    /// asks egui. Toast construction stays here rather than widening `Toast`.
+    pub fn drain_clipboard(&mut self, sink: impl FnOnce(&str) -> std::io::Result<()>) {
+        let Some(text) = self.clipboard_request.take() else {
+            return;
+        };
+        if sink(&text).is_err() {
+            self.toast = Some(Toast::warn("couldn't copy — clipboard unavailable"));
+        }
+    }
+
+    fn copy_auth_code(&mut self) {
+        let Some(prompt) = self.remote_auth_code.as_ref() else {
+            return;
+        };
+        let code = prompt.code.clone();
+        // The code stays on screen: no sink can confirm the copy landed.
+        self.request_copy(code.clone(), format!("copied {code} — paste at GitHub"));
+    }
+
+    /// SWR revalidation for the Settings model picker: the picker already shows
+    /// the disk cache; this fetches in the background and reports back via
+    /// `AppEvent`, never touching `App` state from the worker.
+    fn refresh_models(&mut self, provider: Provider, forced: bool) {
+        if let self::overlay::Overlay::Settings(st) = &mut self.overlay
+            && let Some(pk) = st.model_picker.as_mut()
+            && pk.provider == provider
+        {
+            pk.loading = true;
+        }
+        if !crate::llm::models::begin_refresh(provider) {
+            // A flight is already running; settle the picker on the cache
+            // it already shows instead of starting a second flight.
+            let seeds = crate::llm::models::seeds_for(&self.cfg.models, provider);
+            let seed_refs: Vec<&str> = seeds.iter().map(String::as_str).collect();
+            let models = crate::llm::models::with_seeds(
+                crate::llm::models::list_cached(provider),
+                &seed_refs,
+            )
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+            self.tx.send(AppEvent::ModelsRefreshed { provider, models });
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let seeds = crate::llm::models::seeds_for(&cfg.models, provider);
+            let seed_refs: Vec<&str> = seeds.iter().map(String::as_str).collect();
+            let outcome = if forced {
+                crate::llm::models::refresh_forced(provider, &cfg).await
+            } else {
+                crate::llm::models::refresh(provider, &cfg).await
+            };
+            crate::llm::models::end_refresh(provider);
+            match outcome {
+                Ok(models) => {
+                    let ids = crate::llm::models::with_seeds(models, &seed_refs)
+                        .into_iter()
+                        .map(|m| m.id)
+                        .collect();
+                    tx.send(AppEvent::ModelsRefreshed {
+                        provider,
+                        models: ids,
+                    });
+                }
+                Err(reason) => tx.send(AppEvent::ModelsRefreshFailed {
+                    provider,
+                    reason: reason.to_string(),
+                }),
+            }
+        });
+    }
+
+    fn start_remote_login(&mut self) {
+        if !crate::remote::github_login_configured() {
+            self.toast = Some(Toast::warn("GitHub sign-in isn't configured in this build"));
+            return;
+        }
+        if matches!(
+            self.remote_state,
+            crate::remote::protocol::RemoteState::Pairing
+        ) {
+            return;
+        }
+        self.remote_state = crate::remote::protocol::RemoteState::Pairing;
+        self.remote_auth_code = None;
+        crate::remote::auth::spawn_device_login(self.tx.clone());
+        self.toast = Some(Toast::info("starting GitHub sign-in …"));
+        self.sync_settings_remote();
+    }
+
+    fn enable_remote(&mut self) {
+        let Some(account) = self.cfg.account.clone() else {
+            self.toast = Some(Toast::warn("sign in with GitHub first"));
+            return;
+        };
+        if self.remote_out.is_some() {
+            return;
+        }
+        // Fresh per launch, so parallel local sessions stay distinct.
+        let session_id = crate::remote::new_session_id();
+        let label = self.remote_session_label();
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let kill = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.remote_out = Some(out_tx);
+        self.remote_kill = Some(kill.clone());
+        self.session_label = Some(label.clone());
+        crate::remote::relay::spawn_relay(
+            self.tx.clone(),
+            account.device_token,
+            session_id,
+            label,
+            out_rx,
+            kill,
+        );
+        self.push_log(LogLevel::Info, "remote control enabled".into());
+        self.sync_settings_remote();
+    }
+
+    /// Dashboard label: project volume or shelf cwd, suffixed with the host.
+    fn remote_session_label(&self) -> String {
+        let host = crate::remote::auth::device_label();
+        let base = match self.active.as_ref() {
+            Some(active) => format!("{} · Vol.{:02}", active.project.title, active.vol),
+            None => {
+                let cwd = std::env::current_dir()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "honya".into());
+                format!("shelf {cwd}")
+            }
+        };
+        format!("{base} · {host}")
+    }
+
+    fn disable_remote(&mut self) {
+        if let Some(kill) = self.remote_kill.take() {
+            kill.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.remote_out = None;
+        self.remote_watchers = 0;
+        self.remote_state = crate::remote::protocol::RemoteState::Disconnected;
+        self.session_label = None;
+        self.sync_settings_remote();
+    }
+
+    fn remote_logout(&mut self) {
+        self.disable_remote();
+        self.cfg.account = None;
+        self.remote_auth_code = None;
+        let _ = crate::config::save(&self.cfg);
+        self.toast = Some(Toast::info("signed out of GitHub"));
+        self.sync_settings_remote();
+    }
+
+    fn sync_settings_remote(&mut self) {
+        let login = self.cfg.account.as_ref().map(|a| a.github_login.clone());
+        // Enabled means a live relay feed, not persisted config.
+        let enabled = self.remote_out.is_some();
+        let state = self.remote_state;
+        let watchers = self.remote_watchers;
+        let code = self.remote_auth_code.clone();
+        let session_label = self.session_label.clone();
+        if let self::overlay::Overlay::Settings(st) = &mut self.overlay {
+            st.account_login = login;
+            st.remote_enabled = enabled;
+            st.remote_state = state;
+            st.remote_watchers = watchers;
+            st.remote_auth_code = code;
+            st.session_label = session_label;
+        }
+    }
+
+    /// Browser commands reuse the same mutation funnel as keystrokes.
+    fn map_remote_command(cmd: crate::remote::protocol::RemoteCommand) -> Action {
+        use crate::remote::protocol::RemoteCommand as Rc;
+        match cmd {
+            Rc::Pause => Action::PauseRun,
+            Rc::Stop => Action::StopRun,
+            Rc::StartProject => Action::BeginProjectTranslation,
+            Rc::Enqueue { vol, chapters } => Action::EnqueueChapters {
+                chapters: chapters.into_iter().map(|ch| (vol, ch)).collect(),
+            },
+            Rc::QueueMoveUp { vol, ch } => Action::QueueMoveUp { vol, ch },
+            Rc::QueueMoveDown { vol, ch } => Action::QueueMoveDown { vol, ch },
+            Rc::Dequeue { vol, ch } => Action::DequeueChapter { vol, ch },
+            Rc::OpenProject { id } => Action::OpenProject(id),
+            Rc::SetVolume { vol } => Action::SetActiveVolume { vol },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_import(
+        &mut self,
+        source: PathBuf,
+        title: String,
+        translated_title: String,
+        vol: u32,
+        synopsis_raw: String,
+        translated_synopsis: String,
+        target_language: crate::model::TargetLanguage,
+        append: bool,
+    ) {
+        if self.run_active {
+            self.toast = Some(Toast::warn("a run is already in progress"));
+            return;
+        }
+        let slug = slugify(&title);
+        let dest = working_root().join(&slug);
+        let models = self.cfg.models.clone();
+        let tx = self.tx.clone();
+        // Import runs before a project is open, so there is no `ClientSet` yet.
+        let system_one = crate::llm::client::system_one_from_config(&self.cfg);
+        self.run_active = true;
+        let verb = if append {
+            "adding chapters to"
+        } else {
+            "importing"
+        };
+        self.toast = Some(Toast::info(format!("{verb} {slug} …")));
+        tokio::spawn(async move {
+            match import_flow::run_import(
+                source,
+                dest,
+                title,
+                translated_title,
+                vol,
+                models,
+                target_language,
+                synopsis_raw,
+                translated_synopsis,
+                append,
+                &tx,
+                system_one,
+            )
+            .await
+            {
+                Ok(project_id) => tx.send(AppEvent::ImportFinished { project_id, vol }),
+                Err(e) => tx.send(AppEvent::Error {
+                    context: "import".to_string(),
+                    msg: e.to_string(),
+                }),
+            }
+        });
+    }
+
+    /// Gather the active project's `vol` and write it to the chosen deliverable
+    /// formats on a background task. Mirrors `start_import`: clone the owned inputs
+    /// out of `self.active`, spawn, and report back only via `AppEvent`s. Runs
+    /// independently of `run_active` (export is read-only on project data).
+    fn start_export(&mut self, vol: u32, formats: Vec<crate::export::ExportFormat>) {
+        if formats.is_empty() {
+            self.toast = Some(Toast::warn("no export formats selected"));
+            return;
+        }
+        if self.export_active {
+            self.toast = Some(Toast::warn("an export is already running"));
+            return;
+        }
+        let Some(active) = self.active.as_ref() else {
+            self.toast = Some(Toast::warn("open a project first"));
+            return;
+        };
+        let project = &active.project;
+        let Some(volume) = project.volumes.iter().find(|v| v.number == vol) else {
+            self.toast = Some(Toast::warn(format!("Vol.{vol:02} not found")));
+            return;
+        };
+        if volume.chapters.is_empty() {
+            self.toast = Some(Toast::warn(format!("Vol.{vol:02} has no chapters")));
+            return;
+        }
+
+        let root = project.dir.clone();
+        let project_id = project.id.clone();
+        // Exports should use the translated title when available.
+        let title = if project.translated_title.trim().is_empty() {
+            project.title.clone()
+        } else {
+            project.translated_title.clone()
+        };
+        let vol_label = volume.label.clone();
+        let chapters = volume.chapters.clone();
+        let target_language = project.target_language;
+        let bilingual = self.cfg.bilingual_epub;
+        let tx = self.tx.clone();
+
+        self.export_active = true;
+        // Seed the gauge immediately so the overlay shows progress before the first
+        // file lands (gather reads every chapter off disk first).
+        self.overlay
+            .set_export_progress(0, formats.len(), "gathering");
+        self.toast = Some(Toast::info(format!("exporting Vol.{vol:02} …")));
+
+        tokio::spawn(async move {
+            let ws = Workspace::new(root, vol);
+            let book = crate::export::gather_for_language(
+                &ws,
+                &title,
+                &project_id,
+                vol,
+                vol_label,
+                &chapters,
+                target_language,
+            )
+            .await;
+            match crate::export::export_volume(
+                &ws,
+                book,
+                &formats,
+                &tx,
+                crate::export::EpubOptions { bilingual },
+            )
+            .await
+            {
+                Ok((paths, warnings, epub_telemetry)) => tx.send(AppEvent::ExportFinished {
+                    paths,
+                    warnings,
+                    epub_telemetry,
+                }),
+                Err(e) => tx.send(AppEvent::Error {
+                    context: "export".to_string(),
+                    msg: e.to_string(),
+                }),
+            }
+        });
+    }
+
+    /// Client/model pair for one-off editor translations; failures notify the editor.
+    fn editor_translator(&mut self) -> Option<(Arc<dyn LlmClient>, crate::model::AgentModel)> {
+        let model = self
+            .active
+            .as_ref()
+            .map(|a| a.models.translator.clone())
+            .unwrap_or_else(|| self.cfg.models.translator.clone());
+        let clients = match self.ensure_active_clients() {
+            Some(c) => c,
+            None => match crate::build_clients(&self.cfg) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.tx
+                        .send(AppEvent::SynopsisFailed { msg: e.to_string() });
+                    return None;
+                }
+            },
+        };
+        let Some(client) = clients.for_agent(&model) else {
+            self.tx.send(AppEvent::SynopsisFailed {
+                msg: format!("no API key for {}", model.provider.label()),
+            });
+            return None;
+        };
+        Some((client, model))
+    }
+
+    fn translate_synopsis(
+        &mut self,
+        raw: String,
+        attempt: u32,
+        target_language: crate::model::TargetLanguage,
+    ) {
+        let Some((client, model)) = self.editor_translator() else {
+            return;
+        };
+        let temperature = crate::agents::synopsis::reroll_temperature(attempt);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match crate::agents::synopsis::translate_synopsis(
+                client.as_ref(),
+                &model.model,
+                target_language,
+                &raw,
+                temperature,
+            )
+            .await
+            {
+                Ok((text, _usage)) => tx.send(AppEvent::SynopsisTranslated { text }),
+                Err(e) => tx.send(AppEvent::SynopsisFailed { msg: e.to_string() }),
+            }
+        });
+    }
+
+    fn translate_project_title(
+        &mut self,
+        raw: String,
+        attempt: u32,
+        target_language: crate::model::TargetLanguage,
+    ) {
+        let Some((client, model)) = self.editor_translator() else {
+            return;
+        };
+        let temperature = crate::agents::synopsis::reroll_temperature(attempt);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match crate::agents::synopsis::translate_title(
+                client.as_ref(),
+                &model.model,
+                target_language,
+                &raw,
+                temperature,
+            )
+            .await
+            {
+                Ok((text, _usage)) => tx.send(AppEvent::SynopsisTranslated { text }),
+                Err(e) => tx.send(AppEvent::SynopsisFailed { msg: e.to_string() }),
+            }
+        });
+    }
+
+    /// Persist edited Settings and close. Key fields are `None` when the
+    /// environment supplies that key, `Some("")` clears the saved key, and
+    /// `Some(k)` sets it. After a key change, the active project's clients are
+    /// rebuilt so translation works at once (or stops, if the key was cleared).
+    // Args mirror the `Action::SaveSettings` payload one-to-one (config fields the
+    // Settings overlay edits); bundling them into a struct would only add ceremony.
+    #[allow(clippy::too_many_arguments)]
+    fn save_settings(
+        &mut self,
+        models: crate::model::ModelSet,
+        openrouter_key: Option<String>,
+        tokenrouter_key: Option<String>,
+        opencodego_key: Option<String>,
+        google_key: Option<String>,
+        cloudflare_account_id: Option<String>,
+        cloudflare_api_token: Option<String>,
+        theme: crate::model::ThemeId,
+        glyph_set: crate::model::GlyphId,
+        update_mode: crate::model::UpdateMode,
+        release_channel: crate::model::ReleaseChannel,
+        service_tier: Option<crate::model::ServiceTier>,
+        preferred_language: crate::model::TargetLanguage,
+        max_attempts: u32,
+        retry_attempts: u32,
+        retry_cooldown_secs: u64,
+        continuity_sentences: usize,
+        loop_stall_secs: u64,
+        max_chapter_retranslates: u32,
+        parallel_lookahead: bool,
+        parallel_workers: usize,
+        worker_stagger_ms: u64,
+        review_mode: crate::model::ReviewMode,
+        orchestrator_mode: crate::model::OrchestratorMode,
+        chunk_target_tokens: usize,
+        chunk_hard_cap_tokens: usize,
+        prepass_extract: bool,
+        coherence_check: bool,
+        bilingual_epub: bool,
+        fallback_models: Vec<String>,
+        extra_lanes: Vec<crate::model::ExtraLane>,
+        system_one: crate::model::SystemOne,
+        typesafe_key: Option<String>,
+    ) {
+        let models_changed = self.cfg.models != models;
+        self.cfg.models = models.clone();
+        // Already live as a preview; this is what makes it survive a restart.
+        self.cfg.theme = theme;
+        self.theme = theme.build_adaptive();
+        self.cfg.glyph_set = glyph_set;
+        crate::ui::glyphs::set_glyph_set(crate::ui::glyphs::GlyphSet::from_choice(glyph_set));
+        self.cfg.update_mode = update_mode;
+        let channel_changed = self.cfg.release_channel != release_channel;
+        self.cfg.release_channel = release_channel;
+        let tier_changed = self.cfg.service_tier != service_tier;
+        self.cfg.service_tier = service_tier;
+        let language_changed = self.cfg.preferred_language != preferred_language;
+        self.cfg.preferred_language = preferred_language;
+        self.cfg.max_attempts = max_attempts;
+        let retry_changed = self.cfg.retry_attempts != retry_attempts
+            || self.cfg.retry_cooldown_secs != retry_cooldown_secs;
+        self.cfg.retry_attempts = retry_attempts;
+        self.cfg.retry_cooldown_secs = retry_cooldown_secs;
+        self.cfg.continuity_sentences = continuity_sentences;
+        self.cfg.loop_stall_secs = loop_stall_secs;
+        self.cfg.max_chapter_retranslates = max_chapter_retranslates;
+        self.cfg.parallel_lookahead = parallel_lookahead;
+        self.cfg.parallel_workers = parallel_workers.clamp(1, 8);
+        self.cfg.worker_stagger_ms = worker_stagger_ms;
+        self.cfg.review_mode = review_mode;
+        self.cfg.orchestrator_mode = orchestrator_mode;
+        self.cfg.chunk_target_tokens = chunk_target_tokens;
+        self.cfg.chunk_hard_cap_tokens = chunk_hard_cap_tokens;
+        self.cfg.prepass_extract = prepass_extract;
+        self.cfg.coherence_check = coherence_check;
+        self.cfg.bilingual_epub = bilingual_epub;
+        let lanes_changed =
+            self.cfg.fallback_models != fallback_models || self.cfg.extra_lanes != extra_lanes;
+        self.cfg.fallback_models = fallback_models;
+        self.cfg.extra_lanes = extra_lanes;
+        let mut keys_changed = false;
+        if let Some(k) = openrouter_key {
+            let k = k.trim();
+            let next = (!k.is_empty()).then(|| k.to_string());
+            keys_changed |= next != self.cfg.api_key;
+            self.cfg.api_key = next;
+        }
+        if let Some(k) = tokenrouter_key {
+            let k = k.trim();
+            let next = (!k.is_empty()).then(|| k.to_string());
+            keys_changed |= next != self.cfg.tokenrouter_api_key;
+            self.cfg.tokenrouter_api_key = next;
+        }
+        if let Some(k) = opencodego_key {
+            let k = k.trim();
+            let next = (!k.is_empty()).then(|| k.to_string());
+            keys_changed |= next != self.cfg.opencode_api_key;
+            self.cfg.opencode_api_key = next;
+        }
+        if let Some(k) = google_key {
+            let k = k.trim();
+            let next = (!k.is_empty()).then(|| k.to_string());
+            keys_changed |= next != self.cfg.google_api_key;
+            self.cfg.google_api_key = next;
+        }
+        if let Some(id) = cloudflare_account_id {
+            let id = id.trim();
+            let next = (!id.is_empty()).then(|| id.to_string());
+            keys_changed |= next != self.cfg.cloudflare_account_id;
+            self.cfg.cloudflare_account_id = next;
+        }
+        if let Some(token) = cloudflare_api_token {
+            let token = token.trim();
+            let next = (!token.is_empty()).then(|| token.to_string());
+            keys_changed |= next != self.cfg.cloudflare_api_token;
+            self.cfg.cloudflare_api_token = next;
+        }
+        if let Some(k) = typesafe_key {
+            let k = k.trim();
+            let next = (!k.is_empty()).then(|| k.to_string());
+            keys_changed |= next != self.cfg.typesafe_api_key;
+            self.cfg.typesafe_api_key = next;
+        }
+        let system_one_changed = self.cfg.system_one != system_one;
+        let system_one_summary = describe_system_one(&system_one);
+        self.cfg.system_one = system_one;
+        // Propagate the working model set to the active project so an in-flight
+        // session's next chapter / refine turn uses the new selection.
+        if let Some(active) = self.active.as_mut() {
+            active.models = models;
+        }
+        // Rebuild the active clients so changed keys, providers, or service tier
+        // (snapshotted into ClientConfig) take hold without reopening.
+        if keys_changed
+            || tier_changed
+            || models_changed
+            || system_one_changed
+            || retry_changed
+            || lanes_changed
+        {
+            if let Some(active) = self.active.as_mut() {
+                active.clients = crate::build_clients(&self.cfg).ok();
+            }
+            // The refine agent captured its client and model when it started,
+            // so rebuilding the set is not enough to reach it.
+            self.refine_stale = true;
+        }
+        match crate::config::save(&self.cfg) {
+            Ok(()) => self.toast = Some(Toast::info("settings saved")),
+            Err(e) => self.toast = Some(Toast::error(format!("save failed: {e}"))),
+        }
+        // The picker choice lands in the shared cache files alongside the
+        // config, so the GUI and a later picker open see it even before a refresh.
+        crate::llm::models::remember_models(&self.cfg.models);
+        if tier_changed {
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "service tier → {} ({})",
+                    crate::model::ServiceTier::label(self.cfg.service_tier),
+                    crate::model::ServiceTier::desc(self.cfg.service_tier)
+                ),
+            );
+        }
+        if language_changed {
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "preferred language → {}",
+                    self.cfg.preferred_language.label()
+                ),
+            );
+        }
+        if system_one_changed {
+            self.push_log(LogLevel::Info, format!("System One → {system_one_summary}"));
+        }
+        // A channel switch should take effect now, not at the next launch: kick
+        // off the same background update pass that runs at startup.
+        if channel_changed {
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "update channel → {}; checking for an update",
+                    self.cfg.release_channel.label()
+                ),
+            );
+            crate::update::spawn_background_update(
+                self.tx.clone(),
+                self.cfg.update_mode,
+                self.cfg.release_channel,
+            );
+        }
+        self.overlay = Overlay::None;
+    }
+
+    /// Create the bundled sample project (if absent) and open it — the offline,
+    /// no-key path for learning the five-screen workflow. Marks onboarding complete.
+    fn create_sample_project(&mut self) {
+        match crate::workspace::sample::create_sample_project(&working_root(), &self.cfg.models) {
+            Ok(id) => {
+                self.mark_onboarded();
+                self.refresh_projects();
+                self.shelf.rescan(&working_root());
+                self.push_log(LogLevel::Info, format!("created sample project {id}"));
+                // Close the Welcome overlay first: `open_project` lands on the Project
+                // screen, but it does not clear overlays, so without this the modal
+                // would stay rendered over (and keep swallowing input for) the project
+                // the user just opened.
+                self.overlay = Overlay::None;
+                self.open_project(id);
+            }
+            Err(e) => {
+                self.toast = Some(Toast::error(format!("could not create sample: {e}")));
+            }
+        }
+    }
+
+    /// Record that the user has completed (or dismissed) onboarding and persist it,
+    /// so the Welcome overlay does not auto-open on subsequent launches.
+    fn mark_onboarded(&mut self) {
+        if !self.cfg.onboarded {
+            self.cfg.onboarded = true;
+            // A degraded load (salvaged/defaulted stand) must never be
+            // cemented over the on-disk file by this automatic startup
+            // save; the next explicit settings save persists the stand.
+            if !crate::config::load_was_degraded() {
+                let _ = crate::config::save(&self.cfg);
+            }
+        }
+    }
+
+    /// On first launch (no projects yet and not previously onboarded), raise the
+    /// in-app Welcome overlay. Called from `main` after `init_recovery_prompt`, so a
+    /// pending crash-recovery prompt keeps priority. Existing users (who already
+    /// have projects) are quietly marked onboarded and never see it.
+    pub fn init_onboarding(&mut self) {
+        if self.cfg.onboarded {
+            return;
+        }
+        if !self.projects.is_empty() {
+            // A returning user from before this flag existed — don't nag them.
+            self.mark_onboarded();
+            return;
+        }
+        // Recovery prompt (or any overlay already up) wins this launch.
+        if !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        let key_present = crate::config::any_provider_key(&self.cfg);
+        let sample_exists = crate::workspace::sample::sample_exists(&working_root());
+        // Shown once automatically; mark it so we don't nag on every launch. It stays
+        // reachable from the palette / Help for anyone who wants it again.
+        self.mark_onboarded();
+        self.overlay = Overlay::welcome(key_present, sample_exists);
+    }
+
+    /// Persist the active volume's synopsis (from the standalone editor) and close.
+    fn save_synopsis(&mut self, raw: String, translated_synopsis: String) {
+        if let Some(active) = self.active.as_ref() {
+            match crate::workspace::volume::set_synopsis(
+                &active.workspace,
+                &raw,
+                &translated_synopsis,
+            ) {
+                Ok(()) => {
+                    self.volume_dirty = true;
+                    self.toast = Some(Toast::info("synopsis saved"));
+                }
+                Err(e) => self.toast = Some(Toast::error(format!("save failed: {e}"))),
+            }
+        }
+        self.overlay = Overlay::None;
+    }
+
+    /// Persist title edits without changing the project slug.
+    fn save_project_title(&mut self, id: String, raw: String, translated_title: String) {
+        self.overlay = Overlay::None;
+        let raw = raw.trim().to_string();
+        if raw.is_empty() {
+            self.toast = Some(Toast::warn("empty name ignored"));
+            return;
+        }
+        let Some(dir) = self
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.dir.clone())
+        else {
+            self.toast = Some(Toast::warn(format!("project “{id}” not found")));
+            return;
+        };
+        let ws = Workspace::new(dir, 1);
+        match crate::workspace::scaffold::set_title(&ws, &raw, &translated_title) {
+            Ok(()) => {
+                if let Some(p) = self.projects.iter_mut().find(|p| p.id == id) {
+                    p.title = raw.clone();
+                    p.translated_title = translated_title.trim().to_string();
+                }
+                if let Some(active) = self.active.as_mut()
+                    && active.project.id == id
+                {
+                    active.project.title = raw;
+                    active.project.translated_title = translated_title.trim().to_string();
+                }
+                self.toast = Some(Toast::info("project name saved"));
+            }
+            Err(e) => self.toast = Some(Toast::error(format!("rename failed: {e}"))),
+        }
+    }
+
+    /// Persist a Reader proofreading annotation and refresh the inline note cache.
+    fn save_reader_note(&mut self, chapter: u32, line: u32, note: String) {
+        self.overlay = Overlay::None;
+        let note = note.trim();
+        if note.is_empty() {
+            self.toast = Some(Toast::info("empty note ignored"));
+            return;
+        }
+        let Some(active) = self.active.as_ref() else {
+            self.toast = Some(Toast::warn("no project open"));
+            return;
+        };
+        let workspace = active.workspace.clone();
+        let line = line.max(1);
+        let annotation = ReaderAnnotation {
+            chapter,
+            line,
+            note: note.to_string(),
+            created_at: Some(chrono::Utc::now()),
+        };
+        match crate::workspace::volume::add_reader_annotation(&workspace, annotation) {
+            Ok(()) => {
+                self.reader.reload_annotations(&workspace);
+                self.toast = Some(Toast::info(format!("note saved · ch {chapter:03} L{line}")));
+            }
+            Err(e) => self.toast = Some(Toast::error(format!("note save failed: {e}"))),
+        }
+    }
+
+    /// Seed the editor from raw Thai so display-decomposed SARA AM is never persisted.
+    fn open_reader_edit(&mut self, chapter: u32, chunk: u32) {
+        let Some(active) = self.active.as_ref() else {
+            self.toast = Some(Toast::warn("no project open"));
+            return;
+        };
+        let raw = std::fs::read_to_string(active.workspace.translated(chapter)).unwrap_or_default();
+        match crate::workspace::translation::chunk_prose_in(&raw, chunk) {
+            Some(prose) => self.overlay = Overlay::reader_edit(chapter, chunk, prose),
+            None => self.toast = Some(Toast::warn("couldn't load that chunk to edit")),
+        }
+    }
+
+    /// Save edited prose, clear any review flag, and refresh Reader/project status.
+    fn save_reader_edit(&mut self, chapter: u32, chunk: u32, text: String) {
+        self.overlay = Overlay::None;
+        let Some(active) = self.active.as_ref() else {
+            self.toast = Some(Toast::warn("no project open"));
+            return;
+        };
+        let workspace = active.workspace.clone();
+        let path = workspace.translated(chapter);
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let Some(updated) =
+            crate::workspace::translation::replace_chunk_body(&existing, chunk, text.trim_end())
+        else {
+            self.toast = Some(Toast::warn("couldn't locate that chunk to save"));
+            return;
+        };
+        match crate::workspace::data_block::atomic_write(&path, &updated) {
+            Ok(()) => {
+                self.reader.reload_if_showing(&workspace, chapter);
+                self.refresh_active_project();
+                self.toast = Some(Toast::info(format!(
+                    "saved edit · ch {chapter:03} · chunk {}",
+                    chunk + 1
+                )));
+            }
+            Err(e) => self.toast = Some(Toast::error(format!("edit save failed: {e}"))),
+        }
+    }
+
+    fn refresh_projects(&mut self) {
+        self.projects = crate::workspace::scan::scan_projects(&working_root());
+        self.shelf.rescan(&working_root());
+    }
+
+    /// Re-scan only the active project from disk (after a refine edit changed a
+    /// chapter), updating its in-memory status without disturbing the volume/client.
+    fn refresh_active_project(&mut self) {
+        let Some(dir) = self.active.as_ref().map(|a| a.project.dir.clone()) else {
+            return;
+        };
+        let Some(fresh) = crate::workspace::scan::scan_one_project(&dir) else {
+            return;
+        };
+        if let Some(slot) = self.projects.iter_mut().find(|p| p.dir == dir) {
+            *slot = fresh.clone();
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.project = fresh;
+        }
+    }
+
+    /// Gather the active volume's QA report and wrap it in the QA overlay. With no
+    /// project open (palette path) the overlay still shows, with an empty report and
+    /// a "no project" header, so the user gets feedback rather than a silent no-op.
+    fn build_qa_overlay(&self) -> Overlay {
+        match self.active.as_ref() {
+            Some(active) => {
+                let report = qa::collect(active);
+                let label = active
+                    .project
+                    .volumes
+                    .iter()
+                    .find(|v| v.number == active.vol)
+                    .and_then(|v| v.label.as_deref());
+                let title = match label {
+                    Some(label) => {
+                        format!("{} · Vol.{:02} {label}", active.project.title, active.vol)
+                    }
+                    None => format!("{} · Vol.{:02}", active.project.title, active.vol),
+                };
+                Overlay::qa(title, report)
+            }
+            None => Overlay::qa("(no project open)".to_string(), qa::QaReport::default()),
+        }
+    }
+
+    /// Toggle a navigation bookmark at a Reader line, persist it, and refresh the
+    /// Reader's badge. Mirrors `save_reader_note`'s validation/feedback shape.
+    fn toggle_reader_bookmark(&mut self, chapter: u32, line: u32, label: String) {
+        let Some(active) = self.active.as_ref() else {
+            self.toast = Some(Toast::warn("no project open"));
+            return;
+        };
+        let workspace = active.workspace.clone();
+        let line = line.max(1);
+        match crate::workspace::volume::toggle_reader_bookmark(&workspace, chapter, line, &label) {
+            Ok(added) => {
+                self.reader.reload_bookmarks(&workspace);
+                self.toast = Some(Toast::info(if added {
+                    format!("bookmarked · ch {chapter:03} L{line}")
+                } else {
+                    format!("bookmark removed · ch {chapter:03} L{line}")
+                }));
+            }
+            Err(e) => self.toast = Some(Toast::error(format!("bookmark failed: {e}"))),
+        }
+    }
+
+    /// Build the Reader jump/outline picker: every chapter in the active volume, the
+    /// current chapter's section headings nested beneath it, and the volume's
+    /// bookmarks. With no project open the picker still shows (empty) for feedback.
+    fn build_jump_overlay(&self) -> Overlay {
+        let Some(active) = self.active.as_ref() else {
+            return Overlay::reader_jump("(no project open)".to_string(), Vec::new());
+        };
+        let title = format!("{} · Vol.{:02}", active.project.title, active.vol);
+        let current = self.reader.current_chapter();
+        let mut items: Vec<JumpTarget> = Vec::new();
+
+        if let Some(volume) = active
+            .project
+            .volumes
+            .iter()
+            .find(|v| v.number == active.vol)
+        {
+            for ch in &volume.chapters {
+                items.push(JumpTarget {
+                    chapter: ch.number,
+                    line: 1,
+                    label: format!(
+                        "ch {:03}  {}  [{}]",
+                        ch.number,
+                        ch.title,
+                        status_tag(ch.status)
+                    ),
+                    kind: JumpKind::Chapter,
+                });
+                if ch.number == current {
+                    for (line, level, text) in self.reader.outline() {
+                        let indent = "  ".repeat(level.min(4).saturating_sub(1) as usize);
+                        items.push(JumpTarget {
+                            chapter: current,
+                            line,
+                            label: format!("    {indent}{text}"),
+                            kind: JumpKind::Section,
+                        });
+                    }
+                }
+            }
+        }
+
+        for b in crate::workspace::volume::reader_bookmarks(&active.workspace) {
+            let label = if b.label.trim().is_empty() {
+                format!("ch {:03} L{}", b.chapter, b.line)
+            } else {
+                format!("ch {:03} L{} · {}", b.chapter, b.line, b.label)
+            };
+            items.push(JumpTarget {
+                chapter: b.chapter,
+                line: b.line,
+                label,
+                kind: JumpKind::Bookmark,
+            });
+        }
+
+        Overlay::reader_jump(title, items)
+    }
+
+    pub fn render(&mut self, f: &mut Frame) {
+        use crate::ui::kit::{Metrics, Ui};
+
+        let area = f.area();
+        let show_toast = self.toast.is_some() || self.quit_armed();
+        let hints = self.footer_hints();
+        let footer_h = chrome::footer_height(
+            &hints,
+            area.width,
+            self.update_available.as_deref(),
+            self.update_installed.as_deref(),
+        );
+        let sk: Skeleton = layout::skeleton(area, show_toast, footer_h);
+        // Stash this frame's geometry so the next mouse event can hit-test it.
+        self.last_area = area;
+        self.last_skeleton = Some(sk);
+        // The registry is rebuilt from scratch every frame: a zone exists only
+        // for as long as the thing it addresses is actually drawn.
+        self.zones.clear();
+
+        // Everything the chrome needs, read before the registry is borrowed.
+        let crumbs = self.crumb_segments();
+        let tally = self.tally();
+        let remote = (self.remote_state, self.remote_watchers);
+        let screen = self.screen;
+        let run_active = self.run_active;
+        let agent = self.translate.active_agent_role();
+        let frame_count = self.frame;
+        let metrics = Metrics::new(area, false);
+        let quit_armed = self.quit_armed();
+
+        {
+            let mut ui = Ui::new(
+                f,
+                &mut self.zones,
+                &self.theme,
+                metrics,
+                &self.focus,
+                self.hover,
+                frame_count,
+            );
+            ui.fill(area, Style::default().bg(ui.theme.bg));
+            chrome::render_header(&mut ui, sk.header, &crumbs, &tally, remote);
+            chrome::render_tabbar(&mut ui, sk.tabs, screen, run_active, agent);
+            chrome::render_rule(&mut ui, sk.rule);
+        }
+
+        self.render_body(f, sk.body, metrics);
+        let toast = self.toast.as_ref().map(|t| (t.level, t.msg.as_str()));
+
+        {
+            let mut ui = Ui::new(
+                f,
+                &mut self.zones,
+                &self.theme,
+                metrics,
+                &self.focus,
+                self.hover,
+                frame_count,
+            );
+            if quit_armed {
+                // Not closable: the prompt is answered, not dismissed.
+                chrome::render_toast(
+                    &mut ui,
+                    sk.toast,
+                    LogLevel::Warn,
+                    "press Ctrl-C again to quit",
+                    false,
+                );
+            } else if let Some((level, msg)) = toast {
+                chrome::render_toast(&mut ui, sk.toast, level, msg, true);
+            }
+            chrome::build_bar(
+                &hints,
+                self.update_available.as_deref(),
+                self.update_installed.as_deref(),
+            )
+            .render(&mut ui, sk.footer);
+        }
+
+        // A context menu sits over the screen but under an overlay — opening an
+        // overlay closes it, so the two are never both on screen.
+        if let Some(menu) = &self.menu {
+            let (items, anchor, sel) = (&menu.items, menu.anchor, menu.sel);
+            let mut ui = Ui::new(
+                f,
+                &mut self.zones,
+                &self.theme,
+                metrics,
+                &self.focus,
+                self.hover,
+                frame_count,
+            );
+            crate::ui::kit::menu::Menu::new(items, anchor)
+                .sel(sel)
+                .render(&mut ui, area);
+        }
+
+        // Overlay last, over a Clear, so it always wins.
+        if !matches!(self.overlay, Overlay::None) {
+            let mut ui = Ui::new(
+                f,
+                &mut self.zones,
+                &self.theme,
+                metrics,
+                &self.focus,
+                self.hover,
+                frame_count,
+            );
+            self.overlay.render(&mut ui, area, &self.log);
+        }
+
+        // Settle focus and hover against what was actually drawn. A list can
+        // shrink or a modal close between frames, leaving either pointing at a
+        // zone that no longer exists.
+        self.focus.reconcile(&self.zones);
+        if self.hover.get().is_some_and(|h| !self.zones.contains(h)) {
+            self.hover.clear();
+        }
+    }
+
+    fn render_body(&mut self, f: &mut Frame, body: Rect, metrics: crate::ui::kit::Metrics) {
+        use crate::ui::kit::Ui;
+
+        // Fields are borrowed disjointly: the registry mutably, the palette and
+        // focus immutably, and each screen's own state mutably. Screens are
+        // ported onto the kit one at a time; the rest still draw to `ui.frame`.
+        let foreign = matches!(self.screen, Screen::Shelf)
+            .then(|| self.foreign_busy_dirs())
+            .unwrap_or_default();
+        // Resolved before `ui` borrows the registry, and owned, so the toolbar
+        // a screen draws is the same table its keys dispatch from.
+        let acts = self.screen_actions();
+        let mut ui = Ui::new(
+            f,
+            &mut self.zones,
+            &self.theme,
+            metrics,
+            &self.focus,
+            self.hover,
+            self.frame,
+        );
+        match self.screen {
+            Screen::Shelf => self
+                .shelf
+                .render(&mut ui, body, &self.projects, &foreign, &acts),
+            Screen::Project => self
+                .project
+                .render(&mut ui, body, self.active.as_ref(), &acts),
+            Screen::Translate => self.translate.render(
+                &mut ui,
+                body,
+                self.cfg.service_tier,
+                &self.cfg.models,
+                &acts,
+            ),
+            Screen::Reader => self.reader.render(&mut ui, body, &acts),
+            Screen::Lexicon => self.lexicon.render(
+                &mut ui,
+                body,
+                self.active.as_ref().map(|a| &a.workspace),
+                &acts,
+            ),
+            Screen::Refine => self
+                .refine
+                .render(&mut ui, body, self.active.is_some(), &acts),
+        }
+    }
+
+    /// The breadcrumb as clickable segments, outermost first. Each names a
+    /// place you can go back to, which a single formatted string could not.
+    pub(crate) fn crumb_segments(&self) -> Vec<chrome::Crumb> {
+        let mut out = vec![chrome::Crumb::new("honya", Screen::Shelf)];
+        let Some(active) = self.active.as_ref() else {
+            return out;
+        };
+        out.push(chrome::Crumb::new(
+            active.project.title.clone(),
+            Screen::Project,
+        ));
+        if !matches!(self.screen, Screen::Shelf) {
+            let vol = active.active_vol();
+            let label = active
+                .project
+                .volumes
+                .iter()
+                .find(|v| v.number == vol)
+                .and_then(|v| v.label.as_deref());
+            out.push(chrome::Crumb::new(
+                match label {
+                    Some(l) => format!("Vol.{vol:02} {l}"),
+                    None => format!("Vol.{vol:02}"),
+                },
+                Screen::Project,
+            ));
+        }
+        out
+    }
+
+    pub(crate) fn tally(&self) -> StatusTally {
+        let mut t = StatusTally::default();
+        let mut add = |chapters: &[crate::model::Chapter]| {
+            let (done, working, pending, failed) =
+                crate::app::screens::project::tally_chapters(chapters);
+            t.done += done;
+            t.working += working;
+            t.pending += pending;
+            t.failed += failed;
+        };
+        if let Some(active) = self.active.as_ref() {
+            for vol in &active.project.volumes {
+                add(&vol.chapters);
+            }
+        } else {
+            // On the shelf with no project open: aggregate across the whole shelf.
+            for p in &self.projects {
+                for vol in &p.volumes {
+                    add(&vol.chapters);
+                }
+            }
+        }
+        t
+    }
+
+    /// What the footer advertises.
+    ///
+    /// It used to be a legend of everything a screen could do — fifteen keys in
+    /// a row on Project, fourteen more under the Reader's chip row. Those are
+    /// controls now, drawn where they act, so the footer is left with what has
+    /// no control: the screen's navigation, and the globals that are true
+    /// wherever you are. Help, and the `⋯` menu, cover the rest.
+    fn footer_hints(&self) -> Vec<crate::ui::kit::shortcuts::Hint> {
+        use crate::ui::kit::shortcuts::hints_from;
+        if !matches!(self.overlay, Overlay::None) {
+            return hints_from(self.overlay.hints());
+        }
+        let screen = match self.screen {
+            Screen::Shelf => self.shelf.hints(),
+            Screen::Project => self.project.hints(),
+            Screen::Translate => self.translate.hints(),
+            Screen::Reader => self.reader.hints(),
+            Screen::Lexicon => self.lexicon.hints(),
+            Screen::Refine => self.refine.hints(),
+        };
+        let mut hints = hints_from(screen);
+        hints.extend_from_slice(chrome::global_hints());
+        hints
+    }
+}
+
+/// Recursively delete a project directory, refusing anything that is not actually a
+/// honya project (must contain `PROJECT.md`). This guard keeps a stale/mis-set path
+/// from turning a delete into an arbitrary `rm -rf`.
+pub(crate) fn remove_project_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if !dir.join("PROJECT.md").is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a honya project directory",
+        ));
+    }
+    std::fs::remove_dir_all(dir)
+}
+

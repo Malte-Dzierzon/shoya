@@ -1,0 +1,51 @@
+# Ownership follows the zone map in AGENT.md §3. One owner until the
+# project has more than one maintainer by path.
+* @Malte-Dzierzon
+
+# Pipeline / refine agents
+/src/agents/
+
+# LLM clients, telemetry, system-one decisions
+/src/llm/
+src/model.rs
+/src/model/
+
+# Debug monitor (second-terminal `sha debug`)
+/src/debug_bus.rs
+/src/debug_calls.rs
+/src/debug_events.rs
+/src/debug_writer.rs
+/src/debug_feed.rs
+/src/debug_keys.rs
+/src/debug_monitor.rs
+/src/debug_session.rs
+
+# Domain / config, run modes
+/src/config.rs
+/src/main.rs
+/src/lib.rs
+/src/headless.rs
+/src/lockfile.rs
+
+# Ops / launcher
+/ops/
+/src/ops.rs
+/src/ops/
+/sha
+
+# Workspace / persistence
+/src/workspace/
+/src/fs.rs
+
+# EPUB import / export / ingest
+/src/epub/
+/src/export/
+/src/ingest.rs
+/src/ingest/
+
+# TUI / remote dashboard
+/src/app/
+/src/ui/
+/src/theme/
+/src/remote/
+/web_ui/

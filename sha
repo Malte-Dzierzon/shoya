@@ -1,0 +1,484 @@
+#!/bin/sh
+# sha - fast POSIX launcher for shoya (TUI + web dashboard + headless).
+# No args launches the TUI; `web` runs Streamlit; else exec the release binary.
+set -eu
+
+SHA_NO_BUILD="${SHA_NO_BUILD:-0}"
+SHA_REBUILD="${SHA_REBUILD:-0}"
+SHA_YES="${SHA_YES:-0}"
+SHA_QUIET="${SHA_QUIET:-0}"
+SHA_VERBOSE="${SHA_VERBOSE:-0}"
+DRY=0
+REBUILD="$SHA_REBUILD"
+YES="$SHA_YES"
+NO_AUTO=0
+
+# Launcher-only flags (builtins only, no forks); stripped before exec.
+ARGS_N=0
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY=1 ;;
+    --no-auto-install) NO_AUTO=1 ;;
+    --rebuild) REBUILD=1 ;;
+    --yes) YES=1 ;;
+    --quiet) SHA_QUIET=1 ;;
+    --verbose) SHA_VERBOSE=1 ;;
+    *) ARGS_N=$((ARGS_N + 1)) ;;
+  esac
+done
+
+log() { if [ "$SHA_QUIET" != 1 ]; then printf '%s\n' "$*"; fi; }
+vlog() { if [ "$SHA_VERBOSE" = 1 ]; then printf 'sha: %s\n' "$*"; fi; }
+err() { printf 'sha: %s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+usage() {
+  cat <<'USAGE'
+Usage: sha [MODE] [ARGS]
+  ./sha                     build if needed, launch TUI
+  sha web [--port N] [-- extra]  dashboard (first run downloads web_ui into ~/.local/share/shoya/<tag>/; reuses offline)
+  sha stream ...                alias of web (same flags)
+  sha headless [ARGS]         run queue headless (maps to --headless)
+  sha export [ARGS]           # render Markdown+EPUB+DOCX offline
+  sha debug [--here] [-- args]  # sha here + live monitor in 2nd terminal
+  sha import <file> [ARGS]    import file offline (maps to --import)
+  sha doctor | update         diagnostics / self-update
+  sha --remote | --version .. passed through to shoya verbatim
+  sha install [--prefix DIR] [--force]  link sha into DIR (~/.local/bin)
+  sha uninstall [--prefix DIR]          remove linked sha
+  sha --help | help | -h      this help (no build, no network, no venv)
+Env: SHA_NO_BUILD=1 SHA_REBUILD=1 SHA_YES=1 SHA_QUIET=1 SHA_VERBOSE=1 SHA_NO_AUTO_INSTALL=1 SHOYA_WEB_UI_SOURCE=<dir|url> (mirror override for the web_ui download)
+Flags: --dry-run (print only) --rebuild --yes --no-auto-install
+USAGE
+}
+dry_print() { printf 'sha(dry-run): %s\n' "$*"; }
+
+# Bare help is instant: no root lookup, no build, no network, no venv.
+HELP_CHECK=""
+for a in "$@"; do
+  case "$a" in --dry-run|--rebuild|--yes|--quiet|--verbose|--no-auto-install) continue ;; *) HELP_CHECK="$a"; break ;; esac
+done
+case "$HELP_CHECK" in
+  --help|-h|help) if [ "$ARGS_N" -eq 1 ]; then usage; exit 0; fi ;;
+esac
+
+# Repo root (follows symlink for globally installed `sha`).
+SCRIPT="$0"
+if command -v readlink >/dev/null 2>&1; then
+  while [ -L "$SCRIPT" ]; do
+    D=$(dirname "$SCRIPT")
+    L=$(readlink "$SCRIPT")
+    case "$L" in /*) SCRIPT="$L" ;; *) SCRIPT="$D/$L" ;; esac
+  done
+fi
+ROOT=$(cd "$(dirname "$SCRIPT")" && pwd)
+BIN="$ROOT/target/release/shoya"
+# Installed layout (install.sh): `shoya` sits beside `sha`, no checkout to
+# build from. Prefer the sibling then; with an executable BIN and no
+# Cargo.toml/src under ROOT, needs_build below already stays false
+# (missing-file `-nt` is false, `find` on missing src is suppressed).
+if [ ! -x "$BIN" ] && [ -x "$ROOT/shoya" ]; then BIN="$ROOT/shoya"; fi
+
+# Drop launcher flags in place, preserving spaces (positional rotation).
+N=$#
+I=0
+while [ "$I" -lt "$N" ]; do
+  case "$1" in
+    --dry-run|--rebuild|--yes|--quiet|--verbose|--no-auto-install) shift ;;
+    *) a="$1"; shift; set -- "$@" "$a" ;;
+  esac
+  I=$((I + 1))
+done
+
+SUB="${1:-}"
+VERB="${SUB:-tui}"
+
+needs_build() {
+  if [ "$REBUILD" = 1 ]; then return 0; fi
+  if [ ! -x "$BIN" ]; then return 0; fi
+  for f in "$ROOT/Cargo.toml" "$ROOT/Cargo.lock"; do [ "$f" -nt "$BIN" ] && return 0; done
+  if find "$ROOT/src" -newer "$BIN" -print 2>/dev/null | head -n 1 | grep -q .; then return 0; fi
+  return 1
+}
+
+ensure_binary() {
+  if [ "$SHA_NO_BUILD" = 1 ]; then
+    if [ ! -x "$BIN" ]; then err "binary missing: $BIN (SHA_NO_BUILD=1)"; err "hint: cargo build --release --locked"; return 1; fi
+    return 0
+  fi
+  if needs_build; then
+    if [ ! -f "$ROOT/Cargo.toml" ]; then
+      err "no checkout at $ROOT to build from (installed layout: no sources beside sha)"
+      err "hint: reinstall via install.sh/install.ps1 or run from a checkout"
+      return 1
+    fi
+    if [ "$DRY" = 1 ]; then dry_print "cargo build --release --locked"; return 0; fi
+    if ! command -v cargo >/dev/null 2>&1; then
+      err "missing: cargo (Rust toolchain not found)"
+      err "manual: https://rustup.rs (rustup-init) or apt/dnf/pacman/zypper/apk install rust cargo | brew install rust"
+      return 1
+    fi
+    vlog "building release binary"
+    (cd "$ROOT" && exec cargo build --release --locked)
+  fi
+}
+
+# Link ./sha into ~/.local/bin on real launches (silent when already linked).
+maybe_auto_install() {
+  if [ "${SHA_NO_AUTO_INSTALL:-0}" = 1 ] || [ "$NO_AUTO" = 1 ]; then return 0; fi
+  if [ -z "${HOME:-}" ]; then return 0; fi
+  AUTO_DIR="$HOME/.local/bin"; AUTO_DEST="$AUTO_DIR/sha"
+  if [ "$DRY" = 1 ]; then dry_print "ln -sf $ROOT/sha $AUTO_DEST"; return 0; fi
+  if [ "$AUTO_DEST" -ef "$ROOT/sha" ] 2>/dev/null; then return 0; fi
+  mkdir -p "$AUTO_DIR" 2>/dev/null || return 0
+  if ln -sf "$ROOT/sha" "$AUTO_DEST" 2>/dev/null; then :;
+  elif cp "$ROOT/sha" "$AUTO_DEST" 2>/dev/null && chmod +x "$AUTO_DEST" 2>/dev/null; then :; else return 0; fi
+  log "installed: $AUTO_DEST"
+}
+
+do_install() {
+  PREFIX="${HOME:-}/.local/bin"
+  FORCE=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --prefix) PREFIX="${2:-}"; [ -n "$PREFIX" ] || die "install: --prefix needs DIR"; shift 2 ;;
+      --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
+      --force) FORCE=1; shift ;;
+      *) die "install: unknown arg '$1' (see sha --help)" ;;
+    esac
+  done
+  [ -n "${HOME:-}" ] || die "install: HOME unset, use --prefix DIR"
+  DEST="$PREFIX/sha"
+  if [ "$DRY" = 1 ]; then dry_print "ln -sf $ROOT/sha $DEST"; dry_print "verify: command -v sha"; return 0; fi
+  mkdir -p "$PREFIX" || die "install: cannot create $PREFIX (no sudo; create manually)"
+  if [ -e "$DEST" ] && [ "$FORCE" != 1 ] && [ "$YES" != 1 ]; then
+    printf 'sha: %s exists, overwrite? [y/N] ' "$DEST"
+    read -r ans || ans=""
+    case "$ans" in y|Y|yes|YES) ;; *) die "install: aborted (use --force)" ;; esac
+  fi
+  if ln -sf "$ROOT/sha" "$DEST" 2>/dev/null; then :; else cp "$ROOT/sha" "$DEST" && chmod +x "$DEST"; fi \
+    || die "install: copy failed"
+  log "installed: $DEST"
+  case ":$PATH:" in
+    *":$PREFIX:"*) log "in PATH: sha ready" ;;
+    *) err "hint: $PREFIX not in PATH; add: export PATH=\"$PREFIX:\$PATH\" (then: hash -r)" ;;
+  esac
+}
+
+do_uninstall() {
+  PREFIX="${HOME:-}/.local/bin"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --prefix) PREFIX="${2:-}"; [ -n "$PREFIX" ] || die "uninstall: --prefix needs DIR"; shift 2 ;;
+      --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
+      *) die "uninstall: unknown arg '$1' (see sha --help)" ;;
+    esac
+  done
+  DEST="$PREFIX/sha"
+  if [ "$DRY" = 1 ]; then dry_print "rm -f $DEST"; return 0; fi
+  rm -f "$DEST" || die "uninstall: cannot remove $DEST"
+  log "removed: $DEST"
+}
+
+# web_ui files shipped per release tag (M4 list check parses WEB_FILES-BEGIN..END).
+# WEB_FILES-BEGIN
+WEB_FILES="app.py
+requirements.txt
+.streamlit/config.toml
+views/lexicon.py
+views/monitor.py
+views/overview.py
+views/project.py
+views/qa.py
+views/settings.py
+components/actions.py
+components/config_store.py
+components/fs.py
+components/model_catalog.py
+components/runner.py
+components/ui.py
+components/widgets.py"
+# WEB_FILES-END
+SHOYA_REPO="Malte-Dzierzon/shoya"
+
+# version_to_tag prints vX.Y.Z for exact `honya X.Y.Z`, else fails (never latest).
+version_to_tag() {
+  case "$1" in honya\ *) ;; *) return 1 ;; esac
+  _v=${1#honya }
+  case "$_v" in *[!0-9.]*) return 1 ;; esac
+  case "$_v" in *.*.*) ;; *) return 1 ;; esac
+  case "$_v" in *.*.*.*) return 1 ;; esac
+  case "$_v" in .*|*.|*..*) return 1 ;; esac
+  printf 'v%s\n' "$_v"
+}
+
+# sha_tag resolves the release tag: stamp file wins, else binary --version.
+sha_tag() {
+  if [ -f "$1/.shoya-tag" ]; then
+    _t=$(tr -d ' \t\r\n' < "$1/.shoya-tag" 2>/dev/null || true)
+    case "$_t" in *[!A-Za-z0-9._-]*|""|latest) return 1 ;; esac
+    printf '%s\n' "$_t"
+    return 0
+  fi
+  _raw=$("$2" --version 2>/dev/null || true)
+  version_to_tag "$_raw" || return 1
+}
+
+sha_fetch() {
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=https' -o "$2" "$1";
+  else wget -q -O "$2" "$1"; fi
+}
+
+# provision_web_ui fetches WEB_FILES into DEST via temp dir + atomic move;
+# a partial download aborts before venv creation. No network when warm.
+provision_web_ui() {
+  _base=${SHOYA_WEB_UI_SOURCE:-https://raw.githubusercontent.com/$SHOYA_REPO/$1/web_ui}
+  case "$_base" in
+    file://*) _src=${_base#file://}; _local=1 ;;
+    *://*) _src=$_base; _local=0 ;;
+    *) _src=$_base; _local=1 ;;
+  esac
+  if [ "$_local" = 0 ] && ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    err "missing: curl or wget (first run downloads web_ui for $1)"
+    err "manual: apt install curl | dnf install curl | brew install curl"
+    return 1
+  fi
+  _parent=$(dirname "$2")
+  _tmp=$(mktemp -d "$_parent/.web_ui-dl.XXXXXX" 2>/dev/null || mktemp -d 2>/dev/null) \
+    || { err "web: cannot create temp dir"; return 1; }
+  _fail=0
+  for _f in $WEB_FILES; do
+    _dest="$_tmp/web_ui/$_f"
+    mkdir -p "$(dirname "$_dest")" || { err "web: cannot stage $_f"; rm -rf "$_tmp"; return 1; }
+    if [ "$_local" = 1 ]; then
+      cp "$_src/$_f" "$_dest" 2>/dev/null || _fail=1
+    else
+      sha_fetch "$_src/$_f" "$_dest" 2>/dev/null || _fail=1
+    fi
+    if [ "${_fail:-0}" = 1 ]; then
+      err "web: download failed for $1 ($_f; no network?)"
+      err "hint: connect once to provision, or set SHOYA_WEB_UI_SOURCE to a mirror"
+      rm -rf "$_tmp"
+      return 1
+    fi
+  done
+  mkdir -p "$_parent" || { err "web: cannot create $_parent"; rm -rf "$_tmp"; return 1; }
+  rm -rf "$2"
+  mv "$_tmp/web_ui" "$2" || { err "web: cannot place $2"; rm -rf "$_tmp"; return 1; }
+  rmdir "$_tmp" 2>/dev/null || true
+}
+
+# Shell-quote one word for reuse inside another shell command line.
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# do_debug: run `sha` (main TUI) in this terminal and open the live
+# `debug-monitor` TUI in a second terminal. `sha debug --here` runs the
+# monitor inline instead (SSH / no GUI terminal); anything after `--`
+# is forwarded to the main TUI in this terminal.
+open_second_terminal() {
+  QBOTH="$(shquote "$BIN") debug-monitor"
+  if [ "$DRY" = 1 ]; then dry_print "open second terminal: $QBOTH"; return 0; fi
+  ensure_binary || return 1
+  if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
+    vlog "debug in new tmux window"
+    tmux new-window -n honya-debug "$BIN" debug-monitor && return 0
+  fi
+  case "$(uname -s 2>/dev/null)" in
+    Darwin)
+      if command -v osascript >/dev/null 2>&1; then
+        vlog "debug in macOS Terminal"
+        # QBOTH is single-quoted (no double quotes inside), so it survives
+        # both the AppleScript string and the shell it spawns.
+        osascript -e "tell application \"Terminal\" to do script \"exec $QBOTH\"" && return 0
+      fi
+      ;;
+  esac
+  for term in "$TERMINAL" x-terminal-emulator gnome-terminal konsole xfce4-terminal alacritty; do
+    [ -n "$term" ] || continue
+    if command -v "$term" >/dev/null 2>&1; then
+      vlog "debug in $term"
+      case "$term" in
+        gnome-terminal) "$term" -- sh -c "exec $QBOTH" >/dev/null 2>&1 & ;;
+        *) "$term" -e sh -c "exec $QBOTH" >/dev/null 2>&1 & ;;
+      esac
+      return 0
+    fi
+  done
+  if command -v xterm >/dev/null 2>&1; then
+    vlog "debug in xterm"
+    xterm -e sh -c "exec $QBOTH" >/dev/null 2>&1 &
+    return 0
+  fi
+  if command -v kitty >/dev/null 2>&1; then
+    vlog "debug in kitty"
+    kitty sh -c "exec $QBOTH" >/dev/null 2>&1 &
+    return 0
+  fi
+  if command -v wezterm >/dev/null 2>&1; then
+    vlog "debug in wezterm"
+    wezterm start -- sh -c "exec $QBOTH" >/dev/null 2>&1 &
+    return 0
+  fi
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+      if command -v wt.exe >/dev/null 2>&1; then
+        vlog "debug in Windows Terminal"
+        wt.exe new-tab --title honya-debug "$BIN" debug-monitor && return 0
+      fi
+      if command -v cmd.exe >/dev/null 2>&1; then
+        vlog "debug in cmd window"
+        cmd.exe /c start "honya-debug" "$BIN" debug-monitor && return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+do_debug() {
+  HERE=0
+  REST=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --here) HERE=1; shift ;;
+      --) shift; while [ $# -gt 0 ]; do REST="$REST $(shquote "$1")"; shift; done ;;
+      *) REST="$REST $(shquote "$1")"; shift ;;
+    esac
+  done
+  if [ "$HERE" = 1 ]; then
+    if [ -n "$REST" ]; then die "debug --here takes no extra args (see sha --help)"; fi
+    if [ "$DRY" = 1 ]; then dry_print "$BIN debug-monitor (inline)"; return 0; fi
+    ensure_binary || exit 1
+    exec "$BIN" debug-monitor
+  fi
+  if [ "$DRY" = 1 ]; then
+    dry_print "open second terminal: $(shquote "$BIN") debug-monitor"
+    dry_print "$BIN$REST (tui here)"
+    return 0
+  fi
+  ensure_binary || exit 1
+  if ! open_second_terminal; then
+    err "no terminal opener found (tried tmux, Terminal.app, common Linux terminals, wt/cmd)"
+    err "hint: run this in a second terminal: $BIN debug-monitor"
+    err "hint: or stay here with: sha debug --here"
+    err "continuing with sha in this terminal only"
+  fi
+  eval "exec $(shquote "$BIN")$REST"
+}
+
+do_web() {
+  shift
+  PORT=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) PORT="${2:-}"; [ -n "$PORT" ] || die "web: --port needs N"; shift 2 ;;
+      --port=*) PORT="${1#--port=}"; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  # Web mode never probes cargo; python hints only here.
+  if ! command -v python3 >/dev/null 2>&1; then
+    err "missing: python3 (web mode only)"
+    err "manual: apt install python3 python3-venv python3-pip | dnf/pacman/zypper/apk equiv | brew install python3"
+    err "then: python3 -m venv web_ui/.venv"
+    return 1
+  fi
+  REQ="$ROOT/web_ui/requirements.txt"
+  if [ -f "$REQ" ]; then
+    WEB_ROOT="$ROOT/web_ui"
+  else
+    # Installed layout: provision the dashboard into a versioned data dir
+    # (first run downloads, later runs reuse offline with zero network).
+    [ -n "${HOME:-}" ] || { err "web: HOME unset (installed layout needs a data dir)"; err "hint: export HOME or run from a checkout"; return 1; }
+    TAG=$(sha_tag "$ROOT" "$BIN") || {
+      err "web: version unknown (no $ROOT/.shoya-tag and '$BIN --version' unparseable)"
+      err "hint: reinstall via install.sh/install.ps1 or run from a checkout"
+      return 1
+    }
+    WEB_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/shoya/$TAG/web_ui"
+    if [ ! -f "$WEB_ROOT/requirements.txt" ]; then
+      if [ "$DRY" = 1 ]; then dry_print "fetching web UI ($TAG) -> $WEB_ROOT"
+      else log "fetching web UI ($TAG)"; provision_web_ui "$TAG" "$WEB_ROOT" || return 1; fi
+    else
+      vlog "reusing provisioned web_ui ($TAG)"
+    fi
+  fi
+  REQ="$WEB_ROOT/requirements.txt"
+  VENV="$WEB_ROOT/.venv"
+  PY="$VENV/bin/python"
+  PIP="$VENV/bin/pip"
+  ST="$VENV/bin/streamlit"
+  HASHFILE="$VENV/.requirements.hash"
+  CURR=""
+  if command -v sha256sum >/dev/null 2>&1; then CURR=$(sha256sum "$REQ" 2>/dev/null | cut -d' ' -f1 || true)
+  elif command -v shasum >/dev/null 2>&1; then CURR=$(shasum -a 256 "$REQ" 2>/dev/null | cut -d' ' -f1 || true)
+  elif command -v cksum >/dev/null 2>&1; then CURR=$(cksum "$REQ" 2>/dev/null || true)
+  fi
+  SAVED=""
+  if [ -f "$HASHFILE" ]; then SAVED=$(cat "$HASHFILE" 2>/dev/null || true); fi
+  NEED_VENV=0
+  if [ ! -x "$PY" ]; then NEED_VENV=1; fi
+  if [ ! -f "$HASHFILE" ]; then NEED_VENV=1; fi
+  if [ -n "$CURR" ] && [ -n "$SAVED" ] && [ "$CURR" != "$SAVED" ]; then NEED_VENV=1; fi
+  if [ "$NEED_VENV" = 1 ]; then
+    if [ "$DRY" = 1 ]; then
+      dry_print "creating dashboard venv: $VENV"
+      dry_print "installing dashboard packages (first run, one-time): $PIP install -r $REQ"
+    else
+      log "creating dashboard venv"
+      if ! python3 -m venv "$VENV"; then err "venv failed; manual: python3 -m venv web_ui/.venv"; return 1; fi
+      log "installing dashboard packages (first run, one-time)"
+      if [ "$SHA_VERBOSE" = 1 ]; then
+        if ! "$PIP" install -r "$REQ"; then err "pip install failed (no sudo used)"; return 1; fi
+      else
+        PIP_LOG="$VENV/pip-install.log"
+        if ! "$PIP" install -q --disable-pip-version-check --progress-bar off -r "$REQ" >"$PIP_LOG" 2>&1; then
+          err "dashboard package install failed"
+          tail -n 15 "$PIP_LOG" 2>/dev/null || true
+          err "full log: $PIP_LOG"
+          return 1
+        fi
+      fi
+      if [ -n "$CURR" ]; then printf '%s\n' "$CURR" >"$HASHFILE"; fi
+    fi
+  fi
+  if [ ! -x "$ST" ]; then
+    if command -v streamlit >/dev/null 2>&1; then ST="streamlit"
+    else err "missing: streamlit in $VENV"; err "manual: $PIP install -r $REQ"; return 1; fi
+  fi
+  if [ -n "$PORT" ]; then set -- --server.port "$PORT" "$@"; fi
+  if [ "$DRY" = 1 ]; then dry_print "launching dashboard: $ST run $WEB_ROOT/app.py $*"; return 0; fi
+  log "launching dashboard"
+  # Silence Streamlit's first-run welcome/email + telemetry prompt (no server keys).
+  if [ -n "${HOME:-}" ] && [ ! -f "$HOME/.streamlit/config.toml" ]; then
+    mkdir -p "$HOME/.streamlit" 2>/dev/null || true
+    printf '[browser]\ngatherUsageStats = false\n' >"$HOME/.streamlit/config.toml" 2>/dev/null || true
+  fi
+  exec "$ST" run "$WEB_ROOT/app.py" "$@"
+}
+
+case "$VERB" in
+  install) shift; do_install "$@"; exit 0 ;;
+  uninstall) shift; do_uninstall "$@"; exit 0 ;;
+esac
+
+case "$VERB" in
+  web|stream) do_web "$@"; exit 0 ;;
+  debug) shift; do_debug "$@"; exit $? ;;
+esac
+
+# Binary launches only (help/install/uninstall/web returned above).
+maybe_auto_install
+
+if [ $# -eq 0 ]; then
+  if [ "$DRY" = 1 ]; then dry_print "$BIN (tui)"; exit 0; fi
+  ensure_binary || exit 1
+  exec "$BIN"
+fi
+
+case "$SUB" in
+  headless) shift; set -- --headless "$@" ;;
+  import) shift; set -- --import "$@" ;;
+esac
+
+if [ "$DRY" = 1 ]; then dry_print "$BIN $*"; exit 0; fi
+ensure_binary || exit 1
+exec "$BIN" "$@"

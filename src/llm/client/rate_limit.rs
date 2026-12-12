@@ -1,0 +1,340 @@
+//! Central per-provider scheduler (M6): per-endpoint in-flight cap,
+//! `Retry-After` gate and translation-over-background priority.
+//!
+//! Independent pipeline workers each ran their own [`RetryPolicy`] backoff, so
+//! a burst of 429s retried in lockstep (retry storm). This module is the single
+//! place where provider pressure is coordinated:
+//! - one [`ProviderScheduler`] per endpoint (`base_url`), shared via a global
+//!   registry keyed by endpoint string;
+//! - a `not_until` gate fed by every observed `RateLimited{retry_after}` — all
+//!   workers (and retries inside the transports) wait on the same deadline;
+//! - an in-flight semaphore cap (default effectively unlimited, so no behavior
+//!   change when limits are unset);
+//! - priority lanes: [`Lane::Translation`] preempts [`Lane::Background`]
+//!   (presync / orchestrator metadata / bible prescan starve, never the reverse).
+//!
+//! Transports honor the gate on every attempt and feed `Retry-After` back;
+//! the pipeline holds a lane guard around each LLM call. M2 reads
+//! [`pressure_delay_ms_capped`] to feed the dispatch stagger/AIMD.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Backoff ceiling for one scheduler hold: the shared hold ceiling from
+/// `retry` (one hold step stays bounded, and every gate agrees on it).
+pub const SCHEDULER_HOLD_MAX_SECS: u64 = super::retry::HOLD_MAX_SECS;
+
+/// Default in-flight permits when no limit is configured: effectively
+/// unlimited, so enabling the scheduler alone changes no admission behavior —
+/// only the `Retry-After` gate and lane priority apply.
+const DEFAULT_INFLIGHT: usize = 1024;
+
+/// Which lane an LLM call belongs to. Chunk translation preempts everything
+/// else; presync, per-chunk orchestrator metadata and the bible prescan run
+/// as background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Translation,
+    Background,
+}
+
+/// Central per-endpoint scheduler. Atomics + Tokio sync only — never held
+/// across `.await` while holding a `std` lock (registry lock is dropped
+/// before any await).
+pub struct ProviderScheduler {
+    sem: Arc<Semaphore>,
+    not_until: tokio::sync::Mutex<Instant>,
+    last_retry_after: AtomicU64,
+    translation_waiters: AtomicUsize,
+    translation_active: AtomicUsize,
+}
+
+impl ProviderScheduler {
+    /// New scheduler with an optional in-flight cap.
+    /// `None` means effectively unlimited (`DEFAULT_INFLIGHT`).
+    pub fn new(max_inflight: Option<usize>) -> Self {
+        let permits = max_inflight.unwrap_or(DEFAULT_INFLIGHT).max(1);
+        Self {
+            sem: Arc::new(Semaphore::new(permits)),
+            not_until: tokio::sync::Mutex::new(Instant::now()),
+            last_retry_after: AtomicU64::new(0),
+            translation_waiters: AtomicUsize::new(0),
+            translation_active: AtomicUsize::new(0),
+        }
+    }
+
+    /// Last `Retry-After` hint observed (seconds, capped), while its gate
+    /// window is still open. Feeds M2 stagger; once the deadline passes the
+    /// hint is stale (workers are flowing again) and reads as 0 instead of
+    /// pinning the process to the largest hint ever seen.
+    pub fn retry_after_secs(&self) -> u64 {
+        let hint = self.last_retry_after.load(Ordering::Relaxed);
+        if hint == 0 {
+            return 0;
+        }
+        match self.not_until.try_lock() {
+            Ok(guard) if *guard <= Instant::now() => {
+                self.last_retry_after.store(0, Ordering::Relaxed);
+                0
+            }
+            _ => hint,
+        }
+    }
+
+    /// Record a `RateLimited{retry_after}`: raise the shared gate (capped) so
+    /// concurrent workers back off together instead of storming. Returns the
+    /// capped seconds actually applied (respects max-backoff).
+    pub fn note_rate_limited(&self, retry_after: u64) -> u64 {
+        let capped = retry_after.min(SCHEDULER_HOLD_MAX_SECS);
+        self.last_retry_after.fetch_max(capped, Ordering::Relaxed);
+        // Best-effort gate bump: only fails when the mutex is poisoned-equivalent
+        // (closed); a failed bump just leaves the old deadline in place.
+        if let Ok(mut guard) = self.not_until.try_lock() {
+            let next = Instant::now() + Duration::from_secs(capped);
+            if next > *guard {
+                *guard = next;
+            }
+        }
+        capped
+    }
+
+    /// Source-aware 429 intake: classify first, then either ride the gate or
+    /// stay out of its way.
+    ///
+    /// - FreeTier/`Unknown` → `Hold`: the gate is raised by `min(reset, 60s)`
+    ///   (see [`capped_wait`](super::rate_source::capped_wait)) so concurrent
+    ///   workers back off together; returns the applied route.
+    /// - `UpstreamSharedPool` → `Failover`: the gate is left untouched on
+    ///   purpose, so the failover attempt the caller is about to make on the
+    ///   same endpoint is not blocked by the very 429 it is escaping.
+    ///   No permit crosses an await here — pure counter/mutex work.
+    pub fn note_rate_limited_with_source(
+        &self,
+        source: super::rate_source::LimitSource,
+        reset_after_secs: Option<u64>,
+        retry_after: u64,
+    ) -> super::rate_source::RateRoute {
+        let route = super::rate_source::route_for(source, reset_after_secs, retry_after);
+        if let super::rate_source::RateRoute::Hold { wait_secs } = route {
+            self.note_rate_limited(wait_secs);
+        }
+        route
+    }
+
+    /// Wait until the `Retry-After` gate passes. Lane-agnostic: used inside
+    /// transports before every attempt (including retries).
+    pub async fn wait_retry_gate(&self) {
+        loop {
+            let deadline = *self.not_until.lock().await;
+            let now = Instant::now();
+            if deadline <= now {
+                return;
+            }
+            tokio::time::sleep(deadline - now).await;
+        }
+    }
+
+    /// Acquire one scheduling slot on `lane`, honoring priority + gate +
+    /// in-flight cap. The returned guard releases the slot (and the
+    /// translation-active count) on drop.
+    pub async fn acquire(self: &Arc<Self>, lane: Lane) -> ProviderGuard {
+        // Background yields to translation: while a translation is waiting or
+        // running, background waits (translation starves background, not vice
+        // versa). Polled so a finished translation always releases waiters.
+        if lane == Lane::Background {
+            while self.translation_waiters.load(Ordering::Relaxed) > 0
+                || self.translation_active.load(Ordering::Relaxed) > 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } else {
+            self.translation_waiters.fetch_add(1, Ordering::Relaxed);
+        }
+        // Gate first (shared deadline), then the in-flight semaphore.
+        self.wait_retry_gate().await;
+        let permit = self.sem.clone().acquire_owned().await.ok();
+        if lane == Lane::Translation {
+            self.translation_waiters.fetch_sub(1, Ordering::Relaxed);
+            self.translation_active.fetch_add(1, Ordering::Relaxed);
+        }
+        ProviderGuard {
+            scheduler: Some(Arc::clone(self)),
+            _permit: permit,
+            active_token: lane == Lane::Translation,
+        }
+    }
+}
+
+/// Held scheduling slot. Dropping releases the semaphore permit and, for
+/// translation guards, the translation-active count so background resumes.
+pub struct ProviderGuard {
+    scheduler: Option<Arc<ProviderScheduler>>,
+    _permit: Option<OwnedSemaphorePermit>,
+    active_token: bool,
+}
+
+impl Drop for ProviderGuard {
+    fn drop(&mut self) {
+        if self.active_token
+            && let Some(sched) = self.scheduler.as_ref()
+        {
+            sched.translation_active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn registry() -> &'static std::sync::Mutex<HashMap<String, Arc<ProviderScheduler>>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<ProviderScheduler>>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Shared scheduler for `endpoint` (per-endpoint token bucket / in-flight
+/// cap home). Default caps are unlimited; the `Retry-After` gate and lane
+/// priority always apply. The registry lock is never held across `.await`.
+pub fn scheduler_for(endpoint: &str) -> Arc<ProviderScheduler> {
+    let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = map.get(endpoint) {
+        return Arc::clone(s);
+    }
+    let s = Arc::new(ProviderScheduler::new(None));
+    map.insert(endpoint.to_string(), Arc::clone(&s));
+    s
+}
+
+/// Highest last `Retry-After` (ms) across schedulers, capped at `ceiling_ms`.
+/// M2 feeds this into the dispatch stagger alongside the per-abort parse, so
+/// a centrally observed hint spreads the next spawns even when the abort
+/// string path misses it.
+pub fn pressure_delay_ms_capped(ceiling_ms: u64) -> u64 {
+    if ceiling_ms == 0 {
+        return 0;
+    }
+    let map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let max_secs = map
+        .values()
+        .map(|s| s.retry_after_secs())
+        .max()
+        .unwrap_or(0);
+    max_secs.saturating_mul(1000).min(ceiling_ms)
+}
+
+/// Acquire a translation-lane slot for `client`'s endpoint.
+pub async fn translation_guard(client: &dyn crate::llm::client::LlmClient) -> ProviderGuard {
+    scheduler_for(&client.scheduler_key())
+        .acquire(Lane::Translation)
+        .await
+}
+
+/// Acquire a background-lane slot for `client`'s endpoint (yields to
+/// in-flight translation).
+pub async fn background_guard(client: &dyn crate::llm::client::LlmClient) -> ProviderGuard {
+    scheduler_for(&client.scheduler_key())
+        .acquire(Lane::Background)
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn burst_backs_off_per_provider_no_storm() {
+        // Direct instances (never the global registry): parallel pipeline
+        // tests share the registry, so a test-noted gate here would leak into
+        // M2 stagger reads elsewhere and flake the suite.
+        let sched = Arc::new(ProviderScheduler::new(None));
+        sched.note_rate_limited(1);
+        let t0 = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&sched);
+            set.spawn(async move {
+                s.wait_retry_gate().await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "burst did not back off together: {elapsed:?}"
+        );
+        // Per-provider isolation: another endpoint is not gated.
+        let other = ProviderScheduler::new(None);
+        let t1 = Instant::now();
+        other.wait_retry_gate().await;
+        assert!(
+            t1.elapsed() < Duration::from_millis(300),
+            "unrelated provider gated: {:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn translation_starves_background_not_vice_versa() {
+        let sched = Arc::new(ProviderScheduler::new(Some(4)));
+        let _tguard = sched.acquire(Lane::Translation).await;
+        let bg = tokio::time::timeout(Duration::from_millis(120), sched.acquire(Lane::Background));
+        tokio::pin!(bg);
+        let pending = tokio::time::timeout(Duration::from_millis(80), &mut bg).await;
+        assert!(
+            pending.is_err(),
+            "background slipped past active translation"
+        );
+        drop(_tguard);
+        let _guard = tokio::time::timeout(Duration::from_secs(2), bg)
+            .await
+            .expect("background acquire timed out")
+            .expect("background acquire failed");
+    }
+
+    #[test]
+    fn max_backoff_respected() {
+        let sched = ProviderScheduler::new(None);
+        let applied = sched.note_rate_limited(3600);
+        assert_eq!(applied, SCHEDULER_HOLD_MAX_SECS);
+        assert_eq!(sched.retry_after_secs(), SCHEDULER_HOLD_MAX_SECS);
+    }
+
+    #[tokio::test]
+    async fn freetier_429_feeds_the_gate_upstream_does_not() {
+        use super::super::rate_source::{LimitSource, RateRoute};
+        let sched = Arc::new(ProviderScheduler::new(None));
+        // FreeTier with a reset: gate raised by min(reset, 60).
+        let route = sched.note_rate_limited_with_source(LimitSource::FreeTierPerMinute, Some(2), 1);
+        assert_eq!(route, RateRoute::Hold { wait_secs: 2 });
+        assert_eq!(sched.retry_after_secs(), 2);
+        // A reset past the ceiling: min, not a hard cut.
+        let route =
+            sched.note_rate_limited_with_source(LimitSource::FreeTierPerMinute, Some(3600), 1);
+        assert_eq!(route, RateRoute::Hold { wait_secs: 60 });
+        // Upstream: failover, gate untouched — the next attempt on this
+        // endpoint (the failover target) must not wait.
+        let fresh = Arc::new(ProviderScheduler::new(None));
+        let route = fresh.note_rate_limited_with_source(LimitSource::UpstreamSharedPool, None, 1);
+        assert_eq!(route, RateRoute::Failover);
+        assert_eq!(fresh.retry_after_secs(), 0);
+        fresh.wait_retry_gate().await;
+    }
+
+    #[tokio::test]
+    async fn retry_after_hint_expires_with_its_gate_window() {
+        let sched = ProviderScheduler::new(None);
+        sched.note_rate_limited(1);
+        assert_eq!(
+            sched.retry_after_secs(),
+            1,
+            "hint live while the gate is shut"
+        );
+        sched.wait_retry_gate().await;
+        assert_eq!(
+            sched.retry_after_secs(),
+            0,
+            "hint stale once the gate opens"
+        );
+    }
+}

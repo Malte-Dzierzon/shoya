@@ -1,0 +1,690 @@
+//! Read/upsert/render GLOSSARY.md. Data block is `{"terms": [GlossaryTerm,...]}`,
+//! keyed on the compound (normalized `jp_term`, normalized `category`) so one
+//! source name used by different personas/identities keeps separate entries.
+//! `render_context_blurb` builds the terminology-control list injected into the
+//! Translator prompt.
+
+use serde::{Deserialize, Serialize};
+
+use super::{cell, opt_cell as opt};
+use crate::model::{GlossaryTerm, TermPolicy};
+use crate::workspace::Workspace;
+use crate::workspace::data_block;
+
+/// Curator write-guard: the lore Curator's automatic glossary path. Only
+/// addition: protected/controlled rows still refuse automatic writes.
+#[path = "glossary/curator_guard.rs"]
+pub mod curator_guard;
+#[path = "glossary/render.rs"]
+pub mod render;
+pub use render::render_context_blurb_for_language;
+
+/// On-disk JSON payload wrapper for GLOSSARY.md.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GlossaryBlock {
+    #[serde(default)]
+    terms: Vec<GlossaryTerm>,
+}
+
+/// Load all glossary terms (empty vec when absent/empty).
+pub fn load(ws: &Workspace) -> Vec<GlossaryTerm> {
+    let block: GlossaryBlock = data_block::read_data_block(&ws.glossary_md());
+    block.terms
+}
+
+/// Result of a glossary upsert that may be blocked by a controlled terminology rule.
+#[derive(Debug, Clone)]
+pub enum GlossaryUpsertOutcome {
+    Inserted,
+    Updated,
+    /// The matching existing term is controlled/protected, so an automatic
+    /// Orchestrator write was skipped. `conflict` means the attempted rendering
+    /// differed from, or would violate, the saved terminology policy. Register
+    /// conflicts (TEIL 2: same compound key with a different established
+    /// target, or a new source stealing an established German name) also
+    /// surface here with `conflict: true`; the attempt is logged to the
+    /// `glossary-conflicts.json` sidecar, see [`conflicts`].
+    Protected {
+        existing: GlossaryTerm,
+        conflict: bool,
+    },
+}
+
+/// Why an automatic glossary write was refused by the conflict guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GlossaryConflictKind {
+    /// Same (source, persona/category) already has a different German target.
+    TargetOverwrite,
+    /// A different entry already owns the attempted German name.
+    TargetCollision,
+}
+
+/// One refused automatic write, appended to the `glossary-conflicts.json`
+/// sidecar next to GLOSSARY.md (best-effort: a failed append never fails the
+/// upsert itself).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GlossaryConflict {
+    pub at_unix: u64,
+    pub kind: GlossaryConflictKind,
+    pub jp_term: String,
+    pub category: Option<String>,
+    pub established: String,
+    pub attempted: String,
+}
+
+/// Sidecar path holding refused automatic writes, next to GLOSSARY.md.
+pub fn conflicts_path(ws: &Workspace) -> std::path::PathBuf {
+    ws.root.join("glossary-conflicts.json")
+}
+
+pub fn conflicts(ws: &Workspace) -> Vec<GlossaryConflict> {
+    data_block::read_json_or_default(&conflicts_path(ws))
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn log_conflict(ws: &Workspace, record: &GlossaryConflict) {
+    let mut logged = conflicts(ws);
+    logged.push(record.clone());
+    // Best-effort logging: a failed append never fails the upsert itself.
+    let _ = data_block::atomic_write_json(&conflicts_path(ws), &logged);
+}
+
+/// Compound identity of a term: normalized source plus normalized persona or
+/// category. Separate entries for e.g. Klein Moretti / Der Narr / Sherlock
+/// Moriarty / Gehrman Sparrow never overwrite each other's register or German
+/// name, even when they share one source form. Normalization reuses the same
+/// [`normalize`] the file already uses for source matching.
+fn compound_key(t: &GlossaryTerm) -> (String, String) {
+    (
+        normalize(&t.jp_term),
+        normalize(t.category.as_deref().unwrap_or("")),
+    )
+}
+
+/// Insert or merge a term (matched on the compound normalized `jp_term` +
+/// normalized `category` key) and re-render; on a match, non-empty incoming
+/// fields overwrite, missing fields are preserved.
+/// This is the trusted/manual path used by the Lexicon and tests; it may edit or
+/// clear a protected flag, and it forces through the conflict guard.
+pub fn upsert(ws: &Workspace, t: GlossaryTerm) -> std::io::Result<()> {
+    upsert_inner(ws, t, false, true).map(|_| ())
+}
+
+/// Orchestrator-safe upsert: protected existing terms are terminology locks and
+/// are never overwritten by automatic metadata turns. Also runs the conflict
+/// guard in non-force mode: an established German target is kept and the
+/// attempt is logged instead of overwritten. Use [`upsert_with_options`] with
+/// `force = true` only for an explicit human/coherence override.
+pub fn upsert_from_orchestrator(
+    ws: &Workspace,
+    t: GlossaryTerm,
+) -> std::io::Result<GlossaryUpsertOutcome> {
+    upsert_with_options(ws, t, false)
+}
+
+/// [`upsert_from_orchestrator`] with an explicit conflict-guard bypass. All
+/// automatic callers default to `force = false`; pass `true` only for an
+/// explicit human/coherence decision that intentionally renames an
+/// established target.
+pub fn upsert_with_options(
+    ws: &Workspace,
+    t: GlossaryTerm,
+    force: bool,
+) -> std::io::Result<GlossaryUpsertOutcome> {
+    upsert_inner(ws, t, true, force)
+}
+
+fn upsert_inner(
+    ws: &Workspace,
+    mut t: GlossaryTerm,
+    respect_protection: bool,
+    force: bool,
+) -> std::io::Result<GlossaryUpsertOutcome> {
+    normalize_term_controls(&mut t);
+    let key = compound_key(&t);
+    let mut terms = load(ws);
+    let outcome;
+
+    if let Some(existing) = terms.iter_mut().find(|e| compound_key(e) == key) {
+        if respect_protection && blocks_automatic_update(existing) {
+            let conflict = controlled_conflict(existing, &t);
+            return Ok(GlossaryUpsertOutcome::Protected {
+                existing: existing.clone(),
+                conflict,
+            });
+        }
+        let established_target = existing.translated_term.trim().to_string();
+        let attempted_target = t.translated_term.trim().to_string();
+        if !force
+            && !established_target.is_empty()
+            && !attempted_target.is_empty()
+            && normalize(&attempted_target) != normalize(&established_target)
+        {
+            log_conflict(
+                ws,
+                &GlossaryConflict {
+                    at_unix: now_unix(),
+                    kind: GlossaryConflictKind::TargetOverwrite,
+                    jp_term: existing.jp_term.clone(),
+                    category: existing.category.clone(),
+                    established: established_target.clone(),
+                    attempted: attempted_target.clone(),
+                },
+            );
+            return Ok(GlossaryUpsertOutcome::Protected {
+                existing: existing.clone(),
+                conflict: true,
+            });
+        }
+        merge_into(existing, t);
+        outcome = GlossaryUpsertOutcome::Updated;
+    } else if !force && !t.translated_term.trim().is_empty() {
+        // No compound-key match: an automatic write (often without
+        // `category`) must not slip past a source-wide protection lock by
+        // inserting a parallel entry next to the locked term.
+        if respect_protection
+            && let Some(existing) = terms
+                .iter()
+                .find(|e| normalize(&e.jp_term) == key.0 && blocks_automatic_update(e))
+        {
+            let conflict = controlled_conflict(existing, &t);
+            return Ok(GlossaryUpsertOutcome::Protected {
+                existing: existing.clone(),
+                conflict,
+            });
+        }
+        let attempted_key = normalize(&t.translated_term);
+        let colliding = terms.iter().find(|e| {
+            compound_key(e) != key
+                && !e.translated_term.trim().is_empty()
+                && normalize(&e.translated_term) == attempted_key
+        });
+        if let Some(colliding) = colliding {
+            log_conflict(
+                ws,
+                &GlossaryConflict {
+                    at_unix: now_unix(),
+                    kind: GlossaryConflictKind::TargetCollision,
+                    jp_term: t.jp_term.clone(),
+                    category: t.category.clone(),
+                    established: colliding.translated_term.clone(),
+                    attempted: t.translated_term.clone(),
+                },
+            );
+            return Ok(GlossaryUpsertOutcome::Protected {
+                existing: colliding.clone(),
+                conflict: true,
+            });
+        }
+        terms.push(t);
+        outcome = GlossaryUpsertOutcome::Inserted;
+    } else {
+        terms.push(t);
+        outcome = GlossaryUpsertOutcome::Inserted;
+    }
+
+    save_all(ws, terms)?;
+    Ok(outcome)
+}
+
+/// Sort into the stored order and write. Shared so the sort a reader depends on
+/// is decided in one place.
+fn save_all(ws: &Workspace, mut terms: Vec<GlossaryTerm>) -> std::io::Result<()> {
+    // Stable order: category then jp_term.
+    terms.sort_by(|a, b| {
+        let ca = a.category.as_deref().unwrap_or("");
+        let cb = b.category.as_deref().unwrap_or("");
+        ca.cmp(cb).then_with(|| a.jp_term.cmp(&b.jp_term))
+    });
+    let body = render_table(&terms);
+    let block = GlossaryBlock { terms };
+    data_block::write_with_data(&ws.glossary_md(), &body, &block)
+}
+
+/// Replace the stored term outright, inserting when absent.
+///
+/// [`upsert`] merges, because an automatic metadata turn may only ever add. A
+/// human editing the form is authoritative, including about what should no
+/// longer be there — clearing a gloss or emptying the forbidden list has to
+/// mean it.
+/// Replace the stored term with this one outright (compound key: normalized
+/// `jp_term` + normalized `category`), inserting when absent. Human edits pass
+/// the loaded entry back, so the compound match resolves the right persona
+/// entry even when two identities share one source name.
+pub fn replace(ws: &Workspace, mut t: GlossaryTerm) -> std::io::Result<()> {
+    normalize_term_controls(&mut t);
+    let key = compound_key(&t);
+    let mut terms = load(ws);
+    match terms.iter().position(|e| compound_key(e) == key) {
+        Some(i) => terms[i] = t,
+        None => terms.push(t),
+    }
+    save_all(ws, terms)
+}
+
+/// Remove the term(s) whose normalized `jp_term` matches. No-op if absent.
+/// Source-level on purpose: the callers pass a bare source string, so deleting
+/// one name clears every persona entry sharing it; re-add the surviving
+/// identities afterwards when that is not what was meant.
+pub fn remove(ws: &Workspace, jp_term: &str) -> std::io::Result<()> {
+    let key = normalize(jp_term);
+    let mut terms = load(ws);
+    let before = terms.len();
+    terms.retain(|t| normalize(&t.jp_term) != key);
+    if terms.len() == before {
+        return Ok(());
+    }
+    save_all(ws, terms)
+}
+
+/// Query terms by case-insensitive substring `query` (jp_term/translated_term/romaji/
+/// gloss/policy) and optional exact `category` / `policy` / protected-only flag,
+/// capped at `limit` (0 means no cap).
+pub fn get(
+    ws: &Workspace,
+    query: Option<&str>,
+    category: Option<&str>,
+    policy: Option<TermPolicy>,
+    protected_only: bool,
+    limit: usize,
+) -> Vec<GlossaryTerm> {
+    let terms = load(ws);
+    let q = query
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let cat = category
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut out: Vec<GlossaryTerm> = terms
+        .into_iter()
+        .filter(|t| !protected_only || blocks_automatic_update(t))
+        .filter(|t| policy.is_none_or(|want| effective_policy(t) == want))
+        .filter(|t| match &cat {
+            Some(want) => t
+                .category
+                .as_deref()
+                .map(|c| c.trim().to_lowercase())
+                .map(|c| c == *want)
+                .unwrap_or(false),
+            None => true,
+        })
+        .filter(|t| match &q {
+            Some(needle) => term_matches(t, needle),
+            None => true,
+        })
+        .collect();
+
+    if limit > 0 && out.len() > limit {
+        out.truncate(limit);
+    }
+    out
+}
+
+/// Render the human-readable Markdown body for GLOSSARY.md.
+pub fn render_table(terms: &[GlossaryTerm]) -> String {
+    let mut s = String::new();
+    s.push_str("# คลังคำศัพท์ / Glossary\n\n");
+
+    if terms.is_empty() {
+        s.push_str("_ยังไม่มีคำศัพท์ที่บันทึกไว้ — เพิ่มได้ผ่านเครื่องมือของ Orchestrator หรือหน้าจอ Lexicon_\n");
+        return s;
+    }
+
+    s.push_str(
+        "| 日本語 | เป้าหมาย / Target | Romaji | หมวด | นโยบาย | ห้ามแปล | ห้ามใช้ | บทแรก | บริบท/คำอธิบาย |\n",
+    );
+    s.push_str(
+        "|--------|-----|--------|------|--------|---------|---------|-------|----------------|\n",
+    );
+    for t in terms {
+        let dnt = match t.do_not_translate {
+            Some(true) => "✓",
+            _ => "—",
+        };
+        let forbidden = forbidden_renderings(t).join(", ");
+        let notes = [t.context_rule.as_deref(), t.gloss.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        s.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            cell(&t.jp_term),
+            cell(&t.translated_term),
+            opt(&t.romaji),
+            opt(&t.category),
+            cell(policy_label(effective_policy(t))),
+            dnt,
+            cell(&forbidden),
+            t.first_seen_chapter
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            cell(&notes),
+        ));
+    }
+    s
+}
+
+
+/// Cap for glossary rows injected into a chunk prompt (Top-K by surface-form
+/// match). The candidate pool is already surface-matched upstream and capped at
+/// 80 (`MAX_GLOSSARY_IN_CTX` in pipeline); the blurb keeps the K most specific
+/// matches so worst-case prompt cost stays bounded. Retune with the
+/// `glossary-blurb …B→…B` log line as the speed-vs-accuracy gauge.
+pub const TOP_K_GLOSSARY_BLURB: usize = 20;
+
+/// Glossary rows for the prompt blurb, scoped to the Top-K surface-form
+/// matches in `chunk_text`: keeps rows whose `jp_term` occurs in the chunk
+/// (case-insensitive), longest source form first for specificity (stable for
+/// ties), truncated to `k`. Pure filter — stored terms are never edited,
+/// Protected or otherwise.
+pub fn top_k_terms_for_chunk(
+    terms: &[GlossaryTerm],
+    chunk_text: &str,
+    k: usize,
+) -> Vec<GlossaryTerm> {
+    let chunk_lower = chunk_text.to_lowercase();
+    let mut matched: Vec<&GlossaryTerm> = terms
+        .iter()
+        .filter(|t| {
+            let needle = t.jp_term.trim().to_lowercase();
+            !needle.is_empty() && chunk_lower.contains(&needle)
+        })
+        .collect();
+    matched.sort_by_key(|a| std::cmp::Reverse(a.jp_term.chars().count()));
+    matched.into_iter().take(k).cloned().collect()
+}
+
+
+fn merge_into(target: &mut GlossaryTerm, incoming: GlossaryTerm) {
+    if !incoming.jp_term.trim().is_empty() {
+        target.jp_term = incoming.jp_term;
+    }
+    if !incoming.translated_term.trim().is_empty() {
+        target.translated_term = incoming.translated_term;
+    }
+    merge_opt(&mut target.romaji, incoming.romaji);
+    merge_opt(&mut target.category, incoming.category);
+    merge_opt(&mut target.gloss, incoming.gloss);
+    if incoming.policy.is_some() {
+        target.policy = incoming.policy;
+    }
+    if !incoming.forbidden_translations.is_empty() {
+        target.forbidden_translations = dedup_sorted(incoming.forbidden_translations);
+    }
+    merge_opt(&mut target.context_rule, incoming.context_rule);
+    if incoming.protected.is_some() {
+        target.protected = incoming.protected;
+    }
+    if incoming.do_not_translate.is_some() {
+        target.do_not_translate = incoming.do_not_translate;
+    }
+    if incoming.first_seen_chapter.is_some() {
+        target.first_seen_chapter = match (target.first_seen_chapter, incoming.first_seen_chapter) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (None, b) => b,
+            (a, None) => a,
+        };
+    }
+}
+
+fn normalize_term_controls(t: &mut GlossaryTerm) {
+    t.forbidden_translations = dedup_sorted(std::mem::take(&mut t.forbidden_translations));
+    if let Some(policy) = t.policy
+        && matches!(
+            policy,
+            TermPolicy::HardLocked | TermPolicy::Forbidden | TermPolicy::ContextDependent
+        )
+        && t.protected.is_none()
+    {
+        t.protected = Some(true);
+    }
+    if is_uncontrolled_preferred(t) {
+        t.translated_term = prompt_translated_rendering(t).to_string();
+    }
+}
+
+fn prompt_translated_rendering(t: &GlossaryTerm) -> &str {
+    let translated = t.translated_term.trim();
+    if is_uncontrolled_preferred(t) {
+        strip_trailing_parenthetical_gloss(translated)
+    } else {
+        translated
+    }
+}
+
+fn is_uncontrolled_preferred(t: &GlossaryTerm) -> bool {
+    matches!(effective_policy(t), TermPolicy::Preferred)
+        && !matches!(t.protected, Some(true))
+        && !matches!(t.do_not_translate, Some(true))
+}
+
+fn strip_trailing_parenthetical_gloss(value: &str) -> &str {
+    let mut rendered = value.trim();
+    loop {
+        let (open, close) = if rendered.ends_with(')') {
+            ('(', ')')
+        } else if rendered.ends_with('）') {
+            ('（', '）')
+        } else {
+            return rendered;
+        };
+        let close_idx = rendered.len() - close.len_utf8();
+        let Some(open_idx) = rendered[..close_idx].rfind(open) else {
+            return rendered;
+        };
+        let base = rendered[..open_idx].trim_end();
+        let gloss = rendered[open_idx + open.len_utf8()..close_idx].trim();
+        if base.is_empty()
+            || gloss.is_empty()
+            || gloss.contains('\n')
+            || gloss.chars().count() > 64
+            || !base.chars().any(is_thai_char)
+        {
+            return rendered;
+        }
+        rendered = base;
+    }
+}
+
+fn is_thai_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0E00..=0x0E7F)
+}
+
+fn dedup_sorted(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        let v = value.trim();
+        if !v.is_empty() && !out.iter().any(|existing| existing == v) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+/// Effective policy for an entry. Legacy rows without `policy` but with
+/// `protected=true` are treated as hard locks for backwards compatibility.
+pub fn effective_policy(t: &GlossaryTerm) -> TermPolicy {
+    t.policy.unwrap_or({
+        if matches!(t.protected, Some(true)) {
+            TermPolicy::HardLocked
+        } else {
+            TermPolicy::Preferred
+        }
+    })
+}
+
+/// True when an automatic Orchestrator upsert must not rewrite the term. Hard
+/// locks, forbidden/context-dependent rules, and explicit legacy `protected=true`
+/// rows are all human controls.
+pub fn blocks_automatic_update(t: &GlossaryTerm) -> bool {
+    matches!(t.protected, Some(true))
+        || matches!(
+            effective_policy(t),
+            TermPolicy::HardLocked | TermPolicy::Forbidden | TermPolicy::ContextDependent
+        )
+}
+
+/// Forbidden Thai renderings for this term. For a `forbidden` policy, `translated_term`
+/// itself is also interpreted as a forbidden rendering.
+pub fn forbidden_renderings(t: &GlossaryTerm) -> Vec<String> {
+    let mut out = Vec::new();
+    if matches!(effective_policy(t), TermPolicy::Forbidden) && !t.translated_term.trim().is_empty()
+    {
+        out.push(t.translated_term.trim().to_string());
+    }
+    for value in &t.forbidden_translations {
+        let v = value.trim();
+        if !v.is_empty() && !out.iter().any(|existing| existing == v) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+pub fn policy_label(policy: TermPolicy) -> &'static str {
+    match policy {
+        TermPolicy::HardLocked => "hard locked",
+        TermPolicy::Preferred => "preferred",
+        TermPolicy::Forbidden => "forbidden",
+        TermPolicy::ContextDependent => "context dependent",
+    }
+}
+
+fn policy_prompt_label(policy: TermPolicy) -> &'static str {
+    match policy {
+        TermPolicy::HardLocked => "HARD_LOCKED",
+        TermPolicy::Preferred => "PREFERRED",
+        TermPolicy::Forbidden => "FORBIDDEN",
+        TermPolicy::ContextDependent => "CONTEXT_DEPENDENT",
+    }
+}
+
+fn controlled_conflict(existing: &GlossaryTerm, incoming: &GlossaryTerm) -> bool {
+    let incoming_translation = incoming.translated_term.trim();
+    if let Some(incoming_policy) = incoming.policy
+        && incoming_policy != effective_policy(existing)
+    {
+        return true;
+    }
+
+    match effective_policy(existing) {
+        TermPolicy::HardLocked => {
+            if !incoming_translation.is_empty()
+                && incoming_translation != existing.translated_term.trim()
+            {
+                return true;
+            }
+            if let Some(incoming_dnt) = incoming.do_not_translate
+                && incoming_dnt != existing.do_not_translate.unwrap_or(false)
+            {
+                return true;
+            }
+            false
+        }
+        TermPolicy::Forbidden => {
+            !incoming_translation.is_empty()
+                && forbidden_renderings(existing)
+                    .iter()
+                    .any(|forbidden| forbidden == incoming_translation)
+        }
+        TermPolicy::ContextDependent => {
+            !incoming_translation.is_empty()
+                && !existing.translated_term.trim().is_empty()
+                && incoming_translation != existing.translated_term.trim()
+        }
+        TermPolicy::Preferred => {
+            matches!(existing.protected, Some(true))
+                && !incoming_translation.is_empty()
+                && incoming_translation != existing.translated_term.trim()
+        }
+    }
+}
+
+fn merge_opt(slot: &mut Option<String>, incoming: Option<String>) {
+    if let Some(v) = incoming
+        && !v.trim().is_empty()
+    {
+        *slot = Some(v);
+    }
+}
+
+/// Normalize a jp_term for keying: lowercase, U+2019 folding, separator
+/// folding, genitive + plural-`s` stripping. Guards the metadata loop where the
+/// Orchestrator writes the same term in slightly different surface forms
+/// ("Nighthawk" vs "nighthawks", "Klein's" vs "Klein", "night-hawk" vs
+/// "night hawk").
+fn normalize(s: &str) -> String {
+    let mut key = s.trim().to_lowercase().replace('’', "'");
+    for suffix in ["'s", "’s", "'"] {
+        if let Some(stem) = key.strip_suffix(suffix) {
+            key = stem.to_string();
+            break;
+        }
+    }
+    // Plural -s/-es (never the -ss of "glass"): "nighthawks" -> "nighthawk",
+    // "glasses" -> "glass", "churches" -> "church".
+    if key.ends_with("sses") {
+        key.truncate(key.len() - 2);
+    } else if key.ends_with("zzes") {
+        key.truncate(key.len() - 3);
+    } else if ["ches", "shes", "xes", "zes"]
+        .iter()
+        .any(|e| key.ends_with(e))
+    {
+        key.truncate(key.len() - 2);
+    } else if key.ends_with('s') && !key.ends_with("ss") && !key.ends_with("'") {
+        key.truncate(key.len() - 1);
+    }
+    key.chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '・' | '\'' | '’'))
+        .collect()
+}
+
+fn term_matches(t: &GlossaryTerm, needle: &str) -> bool {
+    // Term-ish fields match in both directions (query 「聖剣エクスカリバー」 finds
+    // the stored 聖剣); prose fields only forward, since a long query trivially
+    // "contains" short prose fragments.
+    let names = [
+        t.jp_term.to_lowercase(),
+        t.translated_term.to_lowercase(),
+        t.romaji.as_deref().unwrap_or("").to_lowercase(),
+    ];
+    if names
+        .iter()
+        .any(|h| crate::workspace::characters::contains_either(h, needle))
+    {
+        return true;
+    }
+
+    let mut prose = vec![
+        t.gloss.as_deref().unwrap_or("").to_lowercase(),
+        t.context_rule.as_deref().unwrap_or("").to_lowercase(),
+        policy_label(effective_policy(t)).to_lowercase(),
+    ];
+    prose.extend(t.forbidden_translations.iter().map(|v| v.to_lowercase()));
+    if prose.iter().any(|h| h.contains(needle)) {
+        return true;
+    }
+
+    // Reading channel: a kana query (ブレイブ) reaches the romaji field.
+    let Some(reading) = crate::workspace::kana::kana_to_romaji(needle) else {
+        return false;
+    };
+    let stored = t.romaji.as_deref().unwrap_or("").to_lowercase();
+    let jp_reading = crate::workspace::kana::kana_to_romaji(&t.jp_term).unwrap_or_default();
+    crate::workspace::characters::contains_either(&stored, &reading)
+        || crate::workspace::characters::contains_either(&jp_reading.to_lowercase(), &reading)
+}
+
+
+#[cfg(test)]
+mod tests;

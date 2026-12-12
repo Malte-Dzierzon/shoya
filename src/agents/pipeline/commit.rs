@@ -1,0 +1,745 @@
+//! Chapter commit: parallel pool workers, ordered commit and pool drain, plus
+//! the serial approved-chunk commit (from pipeline.rs; unchanged).
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use super::attempt::fresh_translator_input;
+use super::flow::gate;
+use super::lookahead::{
+    LookaheadOwner, LookaheadState, PreparedLookahead, discard_prepared_lookahead, spawn_lookahead,
+};
+use super::pool::{
+    ParallelChunkResult, ParallelSnapshot, PressureKind, should_skip_orchestrator_turn,
+    translate_chunk_parallel_worker,
+};
+use super::presync::{run_orchestrator_metadata_turn, sync_lexicon_for_needs_review};
+use super::review::{
+    abort_on_rate_limit, anyhow_retry_after_secs, commit_chunk_needs_review, error_is_infra_hold,
+    error_is_rate_limited, hold_for_network,
+};
+use super::snapshot::ChapterContextSnapshot;
+use super::watchdog::Watchdog;
+use super::{Acc, ChunkOutcome, PipelineCtx, emit_chunk_committed, emit_usage, note_served_tier};
+use crate::agents::chunk::Chunk;
+use crate::agents::{aimd::AimdLimiter, continuity};
+use crate::model::{AppEvent, ChapterStatus, ChunkState, LogLevel, TranslatorOut};
+use crate::workspace::translation;
+
+// PARALLEL-5
+/// Commit one pool result in index order: approved translations flow through
+/// the same append + metadata turn as the serial path; anything uncertain
+/// lands as needs-review (sidecar + log, never chapter text).
+pub(super) async fn commit_parallel_chunk(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    chapter: u32,
+    res: &ParallelChunkResult,
+    commit_wd: &Watchdog,
+) -> anyhow::Result<ChunkOutcome> {
+    let chunk = &res.chunk;
+    // Nothing usable came back (stall or transport failure without partial
+    // text): commit an empty review shell so the gap is visible and re-runnable.
+    let Some(out) = res.out.as_ref() else {
+        return commit_chunk_needs_review(
+            ctx,
+            chapter,
+            chunk,
+            "",
+            1,
+            if res.guard_errors.is_empty() {
+                "no usable translation".to_string()
+            } else {
+                res.guard_errors.join("\n")
+            },
+        )
+        .await;
+    };
+    if !res.guard_errors.is_empty() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: chunk {} still failing the guard after repair, kept as needs-review",
+                chunk.index
+            ),
+        });
+        // Same lexicon safety as the serial path: a guard-failed chunk with
+        // usable text still contributes its translator discoveries.
+        sync_lexicon_for_needs_review(ctx, acc, chapter, out, &chunk.text, &out.translated_text)
+            .await;
+        return commit_chunk_needs_review(
+            ctx,
+            chapter,
+            chunk,
+            &out.translated_text,
+            2,
+            res.guard_errors.join("\n"),
+        )
+        .await;
+    }
+    ctx.tx.send(AppEvent::ChunkStateChanged {
+        chapter,
+        chunk: chunk.index,
+        state: ChunkState::Approved,
+    });
+    let source_hash = translation::source_chunk_hash(
+        &chunk.text,
+        ctx.cfg.chunk_target_tokens,
+        ctx.cfg.chunk_hard_cap_tokens,
+        ctx.target_language,
+    );
+    let bytes = translation::append_chunk_with_hash(
+        &ctx.ws,
+        chapter,
+        chunk.index as u32,
+        &out.translated_text,
+        &source_hash,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("append chunk {} failed: {e}", chunk.index))?;
+    emit_chunk_committed(ctx, chapter, chunk.index, bytes);
+    // Fast path + zero-call commit path (see should_skip_orchestrator_turn):
+    // no discoveries, or ChapterPreSync already synced entities ahead of the
+    // workers — skip the per-chunk orchestrator network roundtrip.
+    if should_skip_orchestrator_turn(
+        ctx.cfg.orchestrator_mode,
+        !(out.new_characters.is_empty()
+            && out.new_terms.is_empty()
+            && out.continuity_notes.is_empty()),
+    ) {
+        return Ok(ChunkOutcome::Committed);
+    }
+    // Infrastructure faults hold (stop-aware) and retry the turn instead of
+    // aborting: the endpoint is down, not the request. Other metadata
+    // failures stay best-effort so an approved chunk is never rolled back.
+    let mut hold_failures = 0u32;
+    let orch = loop {
+        let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
+        tokio::pin!(turn);
+        let one = loop {
+            tokio::select! {
+                biased;
+                r = &mut turn => break r,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
+                    commit_wd.ping();
+                    if ctx.ctl.is_stopped() {
+                        break Err(anyhow::anyhow!("orchestrator metadata turn stopped"));
+                    }
+                }
+            }
+        };
+        match one {
+            Err(e) if error_is_infra_hold(&e) => {
+                hold_failures += 1;
+                if !hold_for_network(
+                    ctx,
+                    commit_wd,
+                    "orchestrator",
+                    chapter,
+                    chunk.index,
+                    hold_failures,
+                    anyhow_retry_after_secs(&e),
+                    &e,
+                )
+                .await
+                {
+                    break Err(anyhow::anyhow!(
+                        "orchestrator metadata turn stopped during network hold"
+                    ));
+                }
+            }
+            other => break other,
+        }
+    };
+    match orch {
+        Ok((usage, _tool_calls)) => {
+            acc.fold(&usage);
+            note_served_tier(ctx, acc, &ctx.models.orchestrator, &usage);
+            emit_usage(ctx, acc);
+            Ok(ChunkOutcome::Committed)
+        }
+        // Rate-limit exhaustion aborts the run; other metadata failures stay
+        // best-effort so an approved chunk is never rolled back.
+        Err(e) if error_is_rate_limited(&e) => {
+            Ok(abort_on_rate_limit(ctx, chapter, chunk, "orchestrator", &e))
+        }
+        Err(e) => {
+            ctx.tx.send(AppEvent::Error {
+                context: format!("orchestrator ch{chapter} chunk{}", chunk.index),
+                msg: e.to_string(),
+            });
+            Ok(ChunkOutcome::Committed)
+        }
+    }
+}
+// PARALLEL-6a
+/// Pop ready entries in pending-position order from a buffered pool map.
+///
+/// `expected` is the pending chunk indices in commit order and `*next`
+/// the cursor position within it, so clean-committed chunks skipped on
+/// resume (holes in chunk-index space, leading or middle) never stall
+/// the flush. Pure helper so the streaming flush order is unit-testable.
+pub(super) fn pop_contiguous_ready<T>(
+    buffered: &mut std::collections::BTreeMap<usize, T>,
+    expected: &[usize],
+    next: &mut usize,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    while let Some(&key) = expected.get(*next) {
+        let Some(v) = buffered.remove(&key) else {
+            break;
+        };
+        out.push(v);
+        *next += 1;
+    }
+    out
+}
+
+/// P2 continuity chaining: tail sentences of a *finished, approved*
+/// predecessor result. Guard-failed drafts land as needs-review (never
+/// chapter text), so they must not seed the next chunk's continuity —
+/// those yield `None` and the dispatcher keeps the snapshot fallback.
+/// Pure helper so the chaining rules are unit-testable.
+pub(super) fn approved_predecessor_tail(
+    res: &ParallelChunkResult,
+    continuity_sentences: usize,
+) -> Option<Vec<String>> {
+    if !res.guard_errors.is_empty() {
+        return None;
+    }
+    let out = res.out.as_ref()?;
+    let tail =
+        continuity::last_translated_sentences_from_text(&out.translated_text, continuity_sentences);
+    if tail.is_empty() { None } else { Some(tail) }
+}
+
+/// Continuity for the chunk at `pos` in `chunks`: the recorded tail of its
+/// direct predecessor (`chunks[pos - 1]`) when that predecessor already
+/// finished, else `None` (snapshot fallback). Never skips a chunk — an
+/// unfinished or ineligible predecessor does not chain its own tail
+/// forward. Pure helper so the spawn-time lookup is unit-testable.
+pub(super) fn predecessor_continuity(
+    chunks: &[Chunk],
+    pos: usize,
+    finished_tails: &BTreeMap<usize, Vec<String>>,
+) -> Option<Vec<String>> {
+    let prev_index = chunks.get(pos.checked_sub(1)?)?.index;
+    finished_tails.get(&prev_index).cloned()
+}
+
+/// Streaming flush: commit every ready pending position. `false` = gate
+/// closed (caller marks the chapter Partial and stops).
+#[allow(clippy::too_many_arguments)]
+async fn flush_ready(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    chapter: u32,
+    done: &mut BTreeMap<usize, ParallelChunkResult>,
+    expected: &[usize],
+    next: &mut usize,
+    committed: &mut usize,
+    commit_wd: &Watchdog,
+) -> anyhow::Result<bool> {
+    for res in pop_contiguous_ready(done, expected, next) {
+        if !gate(ctx, chapter).await {
+            return Ok(false);
+        }
+        acc.fold(&res.usage);
+        note_served_tier(ctx, acc, &res.translator_model, &res.usage);
+        emit_usage(ctx, acc);
+        match commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await? {
+            ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
+            ChunkOutcome::Aborted { reason } => {
+                ctx.tx.send(AppEvent::ChapterStateChanged {
+                    chapter,
+                    state: ChapterStatus::Partial,
+                });
+                anyhow::bail!("{reason}");
+            }
+        }
+        *committed += 1;
+    }
+    Ok(true)
+}
+
+// M2 bounded dispatcher: never hold N pending JoinSet tasks. In-flight
+// tasks stay <= `dispatch_bound(workers)` (workers + small lookahead);
+// the semaphore still caps running workers via AIMD.
+const DISPATCH_LOOKAHEAD: usize = 2;
+
+/// In-flight JoinSet cap for `process_chapter_parallel`.
+pub(super) fn dispatch_bound(workers: usize) -> usize {
+    workers.saturating_add(DISPATCH_LOOKAHEAD)
+}
+
+/// Parse a `retry after {n}s` hint from an aborted worker message
+/// (`LlmError::RateLimited` displays as `rate limited (retry after Ns)`).
+/// Pure helper so the stagger mapping is unit-testable.
+pub(super) fn parse_retry_after_secs(haystack: &str) -> Option<u64> {
+    let lower = haystack.to_ascii_lowercase();
+    let needle = "retry after";
+    let pos = lower.find(needle)?;
+    let mut rest = &lower[pos + needle.len()..];
+    // Skip to the first digit run (`after 2s`, `after: 2s`, `(retry after 2s)`).
+    let mut start = None;
+    for (idx, ch) in rest.char_indices() {
+        if ch.is_ascii_digit() {
+            start = Some(idx);
+            break;
+        }
+    }
+    rest = &rest[start?..];
+    let mut end = 0;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
+/// Dynamic dispatch stagger (ms) for the next spawn at `position_in_window`.
+/// Healthy (slots at max): small step `ceiling / workers` per position.
+/// Under pressure: full `ceiling` step plus the last Retry-After share.
+/// Always capped at `ceiling` (`worker_stagger_ms` stays ceiling/fallback).
+pub(super) fn dynamic_dispatch_stagger_ms(
+    ceiling_ms: u64,
+    slots: usize,
+    max_workers: usize,
+    last_retry_after_ms: u64,
+    position_in_window: usize,
+) -> u64 {
+    if ceiling_ms == 0 {
+        return 0;
+    }
+    let max_w = max_workers.max(1) as u64;
+    let step = if slots >= max_workers {
+        ceiling_ms / max_w
+    } else {
+        ceiling_ms
+    };
+    let base = (position_in_window as u64).saturating_mul(step);
+    let extra = last_retry_after_ms / max_w;
+    base.saturating_add(extra).min(ceiling_ms)
+}
+
+// PARALLEL-6b (M2 bounded dispatcher)
+// Run one chapter through the pool and commit in index order. Returns true
+// when every pending chunk was committed (the serial loop then skips all).
+// Bound: at most `dispatch_bound(workers)` JoinSet tasks exist at once;
+// the rest wait in `pending[next_spawn..]`. Commit order stays
+// index-ordered via `BTreeMap` + `pop_contiguous_ready`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn process_chapter_parallel(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunks: &[Chunk],
+    acc: &mut Acc,
+    wd: &Watchdog,
+    existing_translation: &str,
+    clean_committed: &BTreeSet<u32>,
+    total: usize,
+    context: std::sync::Arc<ChapterContextSnapshot>,
+) -> anyhow::Result<bool> {
+    let workers = ctx.cfg.parallel_workers_clamped();
+    let pending: Vec<(usize, &Chunk)> = chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !clean_committed.contains(&(c.index as u32)))
+        .collect();
+    if pending.is_empty() {
+        return Ok(true);
+    }
+    let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot {
+        previous_translation: continuity::last_translated_sentences_from_text(
+            existing_translation,
+            ctx.cfg.continuity_sentences,
+        ),
+        // M1: workers read the run's telemetry handle from the shared snapshot
+        // (no signature churn; the chapter watchdog owns the handle).
+        telemetry: wd.telemetry(),
+    }));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        AimdLimiter::new(workers).slots(),
+    ));
+    // AIMD admission: start at the configured worker ceiling, halve on
+    // provider pressure, regrow +1 every 4th clean chunk. Commit order stays
+    // index-ordered (`BTreeMap`). Atomics — no lock needed.
+    let aimd = std::sync::Arc::new(AimdLimiter::new(workers));
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: aimd slots start {}/{}",
+            aimd.slots(),
+            workers
+        ),
+    });
+    let bound = dispatch_bound(workers);
+    let mut set = tokio::task::JoinSet::new();
+    let mut done: BTreeMap<usize, ParallelChunkResult> = BTreeMap::new();
+    // P2: continuity tails of finished, approved predecessors, keyed by
+    // chunk index. Survives `done` draining into the commit flush, so a
+    // chunk spawned after its predecessor committed still chains.
+    let mut finished_tails: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let pending_indices: Vec<usize> = pending.iter().map(|(_, c)| c.index).collect();
+    let mut next_commit_pos = 0usize;
+    let mut committed = 0usize;
+    let total_pending = pending.len();
+    let mut next_spawn = 0usize;
+    let commit_wd = Watchdog::new(&ctx.cfg);
+    // M2 dynamic stagger: last Retry-After share (ms, capped at ceiling).
+    // Updated by finishing tasks, read when spawning the next ones.
+    let pressure_delay_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stall_guard = std::time::Duration::from_secs(ctx.cfg.loop_stall_secs.max(30));
+    let texts: Vec<std::sync::Arc<str>> = chunks
+        .iter()
+        .map(|c| std::sync::Arc::from(c.text.as_str()))
+        .collect();
+    let shared_chunks: Vec<std::sync::Arc<Chunk>> = chunks
+        .iter()
+        .map(|c| std::sync::Arc::new(c.clone()))
+        .collect();
+    loop {
+        // Admit up to the bound; the rest stay queued in `pending`.
+        while next_spawn < pending.len() && set.len() < bound {
+            let (pos, _chunk) = pending[next_spawn];
+            let prev = if pos > 0 {
+                Some(texts[pos - 1].clone())
+            } else {
+                None
+            };
+            let next = texts.get(pos + 1).cloned();
+            // P2: only a finished predecessor chains; in-flight or
+            // ineligible predecessors keep the snapshot fallback.
+            let predecessor = predecessor_continuity(chunks, pos, &finished_tails);
+            let stagger = dynamic_dispatch_stagger_ms(
+                ctx.cfg.worker_stagger_ms,
+                aimd.slots(),
+                workers,
+                pressure_delay_ms.load(std::sync::atomic::Ordering::Relaxed),
+                set.len(),
+            );
+            let fut = translate_chunk_parallel_worker(
+                ctx.clone(),
+                chapter,
+                shared_chunks[pos].clone(),
+                prev,
+                next,
+                predecessor,
+                snapshot.clone(),
+                stagger,
+                semaphore.clone(),
+                context.clone(),
+            );
+            let aimd_w = aimd.clone();
+            let sem_w = semaphore.clone();
+            let tx = ctx.tx.clone();
+            let delay_w = pressure_delay_ms.clone();
+            let ceiling = ctx.cfg.worker_stagger_ms;
+            set.spawn(async move {
+                let r = fut.await;
+                if let Some(kind) = r.pressure {
+                    if let Some((old, new)) = aimd_w.on_pressure() {
+                        // Best-effort shrink: forget free permits down to the new
+                        // slot count. Permits held by running workers release
+                        // naturally, so any overshoot is transient and bounded.
+                        for _ in new..old {
+                            match sem_w.clone().try_acquire_owned() {
+                                Ok(permit) => permit.forget(),
+                                Err(_) => break,
+                            }
+                        }
+                        tx.send(AppEvent::Log {
+                            level: LogLevel::Warn,
+                            msg: format!(
+                                "chapter {chapter}: aimd backoff: {}, slots {old}->{new}",
+                                kind.label()
+                            ),
+                        });
+                    }
+                    // Feed the next stagger from the Retry-After hint when the
+                    // message carries one; stalls without a hint use half the
+                    // ceiling so dispatches spread without freezing.
+                    let aborted = r.aborted.as_deref().unwrap_or("");
+                    // M6: central scheduler feeds the stagger too, so a hint
+                    // observed inside the transport (not just the abort string)
+                    // still spreads the next spawns.
+                    delay_w.fetch_max(
+                        crate::llm::client::pressure_delay_ms_capped(ceiling),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    if let Some(secs) = parse_retry_after_secs(aborted) {
+                        let ms = secs.saturating_mul(1000).min(ceiling);
+                        delay_w.fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+                    } else if kind == PressureKind::Stall {
+                        delay_w.fetch_max(ceiling / 2, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else if let Some((old, new)) = aimd_w.on_clean_chunk() {
+                    sem_w.add_permits(1);
+                    tx.send(AppEvent::Log {
+                        level: LogLevel::Info,
+                        msg: format!("chapter {chapter}: aimd slots {old}->{new}"),
+                    });
+                    // Recovery: clear the extra stagger once slots grow again.
+                    delay_w.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                r
+            });
+            next_spawn += 1;
+        }
+        if set.is_empty() {
+            break;
+        }
+        if ctx.ctl.is_stopped() {
+            set.abort_all();
+            break;
+        }
+        let joined = tokio::time::timeout(stall_guard, set.join_next()).await;
+        let res = match joined {
+            Err(_) => {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!("chapter {chapter}: pool stall guard tripped, aborting leftovers"),
+                });
+                set.abort_all();
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(r)) => r,
+        };
+        match res {
+            Ok(r) => {
+                if let Some(reason) = r.aborted {
+                    return Err(anyhow::anyhow!("{reason}"));
+                }
+                let tail = approved_predecessor_tail(&r, ctx.cfg.continuity_sentences);
+                let idx = r.chunk.index;
+                done.insert(idx, r);
+                if let Some(tail) = tail {
+                    finished_tails.insert(idx, tail);
+                }
+            }
+            Err(e) if e.is_cancelled() => {}
+            Err(e) => return Err(anyhow::anyhow!("pool worker panicked: {e}")),
+        }
+        let active = set.len().min(workers);
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: pool workers {active}/{workers} active, chunks {}/{total_pending} done",
+                done.len(),
+            ),
+        });
+        // Streaming flush: commit every ready pending position starting at
+        // `next_commit_pos` so early chunks reach disk while the tail runs.
+        if !flush_ready(
+            ctx,
+            acc,
+            chapter,
+            &mut done,
+            &pending_indices,
+            &mut next_commit_pos,
+            &mut committed,
+            &commit_wd,
+        )
+        .await?
+        {
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::Partial,
+            });
+            return Ok(false);
+        }
+    }
+    // Flush any remaining ready tail after the pool drained (normally
+    // empty — the loop above already committed in order).
+    if !flush_ready(
+        ctx,
+        acc,
+        chapter,
+        &mut done,
+        &pending_indices,
+        &mut next_commit_pos,
+        &mut committed,
+        &commit_wd,
+    )
+    .await?
+    {
+        ctx.tx.send(AppEvent::ChapterStateChanged {
+            chapter,
+            state: ChapterStatus::Partial,
+        });
+        return Ok(false);
+    }
+    if committed < total_pending || ctx.ctl.is_stopped() {
+        return Ok(false);
+    }
+    let _ = total;
+    Ok(true)
+}
+/// How the approved-commit path exits.
+pub(super) enum ApprovedCommitOutcome {
+    Committed,
+    /// Orchestrator infra fault after a successful hold: retry the attempt.
+    RetryAttempt,
+    Aborted(ChunkOutcome),
+}
+
+/// Append an approved chunk, spawn the lookahead draft, and run the
+/// orchestrator metadata turn (watchdog-pinged while it runs).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn commit_approved_chunk(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    snapshot: &ChapterContextSnapshot,
+    wd: &Watchdog,
+    chapter: u32,
+    chunk: &Chunk,
+    translated: &str,
+    out: &TranslatorOut,
+    pov: Option<&str>,
+    next_chunk: Option<&Chunk>,
+    next_next_text: Option<&str>,
+    lookahead: &mut LookaheadState,
+    next_prepared: &mut Option<PreparedLookahead>,
+    owner: &LookaheadOwner,
+    hold_failures: &mut u32,
+) -> anyhow::Result<ApprovedCommitOutcome> {
+    ctx.tx.send(AppEvent::ChunkStateChanged {
+        chapter,
+        chunk: chunk.index,
+        state: ChunkState::Approved,
+    });
+    let source_hash = translation::source_chunk_hash(
+        &chunk.text,
+        ctx.cfg.chunk_target_tokens,
+        ctx.cfg.chunk_hard_cap_tokens,
+        ctx.target_language,
+    );
+    let bytes = translation::append_chunk_with_hash(
+        &ctx.ws,
+        chapter,
+        chunk.index as u32,
+        translated,
+        &source_hash,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("append chunk {} failed: {e}", chunk.index))?;
+    emit_chunk_committed(ctx, chapter, chunk.index, bytes);
+    let mut spawned_lookahead = None;
+    if lookahead.enabled
+        && let Some(next) = next_chunk
+    {
+        let (input, scope_usage) = fresh_translator_input(
+            ctx,
+            snapshot,
+            chapter,
+            next,
+            Some(&chunk.text),
+            next_next_text,
+            pov,
+        )
+        .await;
+        acc.fold(&scope_usage);
+        match spawn_lookahead(ctx, chapter, next, input, owner) {
+            Ok(draft) => spawned_lookahead = Some(draft),
+            Err(error) => ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "lookahead skipped · chapter {chapter} chunk {} · {error}",
+                    next.index + 1
+                ),
+            }),
+        }
+    }
+    // Metadata turns can exceed the stall window without streaming; ping
+    // while they run so the watchdog only trips on a wedged turn.
+    let orch = {
+        let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                biased;
+                r = &mut turn => break r,
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                    wd.ping();
+                    if (ctx.ctl.is_paused() || ctx.ctl.is_stopped())
+                        && let Some(draft) = spawned_lookahead.take()
+                    {
+                        let reason = if ctx.ctl.is_stopped() {
+                            "the run stopped"
+                        } else {
+                            "the run paused"
+                        };
+                        discard_prepared_lookahead(ctx, draft, acc, lookahead, reason).await;
+                    }
+                },
+            }
+        }
+    };
+    match orch {
+        Ok((o_usage, n_tool_calls)) => {
+            acc.fold(&o_usage);
+            // A prefilter-skipped turn bills nothing: no tier note.
+            if o_usage.total_tokens > 0 {
+                note_served_tier(ctx, acc, &ctx.models.orchestrator, &o_usage);
+            }
+            acc.add_tool_calls(n_tool_calls as u32);
+            ctx.tx.send(AppEvent::UsageUpdate {
+                run: acc.run,
+                chapter: acc.chapter,
+            });
+        }
+        // Infrastructure faults hold (stop-aware) rather than abort;
+        // other metadata failures stay best-effort so an approved
+        // chunk is never rolled back.
+        Err(e) if error_is_infra_hold(&e) => {
+            *hold_failures += 1;
+            if !hold_for_network(
+                ctx,
+                wd,
+                "orchestrator",
+                chapter,
+                chunk.index,
+                *hold_failures,
+                anyhow_retry_after_secs(&e),
+                &e,
+            )
+            .await
+            {
+                return Ok(ApprovedCommitOutcome::Aborted(ChunkOutcome::Aborted {
+                    reason: format!(
+                        "orchestrator ch{chapter} chunk{}: run stopped during network hold",
+                        chunk.index
+                    ),
+                }));
+            }
+            return Ok(ApprovedCommitOutcome::RetryAttempt);
+        }
+        // Rate-limit exhaustion aborts the run; other metadata failures
+        // stay best-effort so an approved chunk is never rolled back.
+        Err(e) if error_is_rate_limited(&e) => {
+            return Ok(ApprovedCommitOutcome::Aborted(abort_on_rate_limit(
+                ctx,
+                chapter,
+                chunk,
+                "orchestrator",
+                &e,
+            )));
+        }
+        Err(e) => {
+            ctx.tx.send(AppEvent::Error {
+                context: format!("orchestrator ch{chapter} chunk{}", chunk.index),
+                msg: e.to_string(),
+            });
+        }
+    }
+    *next_prepared = spawned_lookahead;
+    Ok(ApprovedCommitOutcome::Committed)
+}

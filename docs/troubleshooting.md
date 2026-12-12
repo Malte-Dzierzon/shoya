@@ -1,0 +1,99 @@
+# Troubleshooting
+
+What to do when a run stalls, a chapter flags review, or the app misbehaves.
+
+## Contents
+
+1. [Doctor](#doctor)
+2. [Review markers](#review-markers)
+3. [Stalls and retries](#stalls-and-retries)
+4. [Run locks](#run-locks)
+5. [Keys and providers](#keys-and-providers)
+6. [Config recovery](#config-recovery)
+
+## Doctor
+
+```bash
+shoya doctor
+```
+
+Checks the terminal the TUI runs in: window size, color support, glyph
+widths, locale, mouse, and keyboard-enhancement protocol — each with the
+specific thing to change when it fails. Run it when rendering looks wrong
+before changing anything else. It never touches keys, providers, or the
+shelf; for those, see [Keys and providers](#keys-and-providers).
+
+## Review markers
+
+A chunk that exhausts `max_attempts` is committed with a review marker
+instead of blocking the run. In the Reader this shows as review text; the
+Translate screen lists which chunk failed and why (guard errors vs. reviewer
+rejection vs. transport error). Typical causes and fixes:
+
+- **Paragraph parity** — re-run the chapter; the repair turn usually closes
+  the gap on the second pass.
+- **Register (`Sie`/`Du`) mix** — intentional in dialogue-heavy chapters; the
+  text is still committed and the names it discovered still land in
+  `CHARACTERS.md` / `GLOSSARY.md`. Clear the marker after a manual read.
+- **Empty/aborted chunk** — translator returned nothing; check the provider
+  status and re-run (committed chunks with a matching `source-hash` are
+  skipped, only the gap is retried).
+- **Selective-review bypass** — with `review_mode` `selective`, clean drafts
+  skip the reviewer and log `selective review: bypassed reviewer (risk score
+  0)`; anything uncertain fails open to a full review and logs its risk
+  factors. Bypasses still record `review_verdict: bypassed` with score and
+  factors in `telemetry.jsonl` — see
+  [Architecture](architecture.md#selective-review).
+
+## Stalls and retries
+
+- First-byte stall: an SSE stream with no bytes for `first_token_timeout_secs`
+  (default 35 s) trips a retryable stall; HTTP 400 retries once with a strict
+  minimal payload.
+- Loop watchdog: no pipeline progress for `loop_stall_secs` (default 180 s)
+  abandons the chapter and re-translates it whole (up to
+  `max_chapter_retranslates`, default 2).
+- Rate limits: every provider endpoint shares one `Retry-After` gate (capped
+  at 60 s) that all workers — and every retry inside the transports — wait
+  on, so a burst of 429s backs off together instead of retrying in lockstep.
+  Chunk translation preempts background calls (presync, orchestrator
+  metadata, bible prescan), never the reverse. Rate limits still get a
+  deeper retry budget than timeouts; one call can never stall a run past
+  `retry_cooldown_secs` (default 5 s) per backoff.
+
+## Run locks
+
+One run per project: while a TUI or headless run is live, a second run
+refuses with a clear message instead of translating twice.
+
+- A stale lock (the previous process crashed) cleans itself up — just retry.
+- If it keeps refusing, check that no `shoya` process is still running;
+  only then remove the project's `.honya.lock` by hand.
+
+## Keys and providers
+
+`401`/`403` on every call means the key is missing or wrong for that
+provider: check `shoya doctor`, then the env override
+(`HONYA_API_KEY`, `HONYA_OPENCODE_API_KEY`, …), then Settings → Providers.
+A `410 Gone` names a retired model id — pick a current one in Settings →
+Agents (Enter opens the picker over the cached provider catalog; the list
+revalidates in the background and keeps working offline from cache).
+
+## Config recovery
+
+If `config.json` no longer parses, `shoya` salvages it field by field —
+bad fields fall back to their defaults while every good field survives —
+instead of resetting to defaults. The original bytes are kept in
+`config.json.bak`, but only from their first sighting: an existing backup is
+never overwritten, so copy values back from the `.bak` only when the
+salvaged result lost something you had set. Saves merge over the on-disk
+file, so don't hand-edit under a running instance — a concurrent edit to
+another key is preserved, yours to the same key may win or lose. Full rules:
+[Configuration](configuration.md#recovery). Tests always redirect
+`XDG_CONFIG_HOME`, so the suite can never overwrite the real config.
+
+## See also
+
+[Usage](usage.md#translate-a-project) for the run flow behind these
+failures, and [Architecture](architecture.md#guard-repair-and-review-decision)
+for the guard decision that produces review markers.

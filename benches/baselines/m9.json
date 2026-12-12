@@ -1,0 +1,6 @@
+{
+  "aimd_ns_per_transition": 6.0,
+  "marker_parse_ns_per_doc": 36000.0,
+  "prose_export_ns_per_doc": 60000.0,
+  "scheduler_admit_ns_per_guard": 200.0
+}

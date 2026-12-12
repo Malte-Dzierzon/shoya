@@ -1,0 +1,20 @@
+[Unit]
+Description=honya headless worker (project shelf automation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Shelf = working directory: point WorkingDirectory at the directory whose
+# immediate subdirs (with PROJECT.md) are the honya projects.
+WorkingDirectory=%h
+ExecStart=%h/.cargo/bin/honya --headless
+Restart=on-failure
+RestartSec=30
+# model_rotator signals this unit after a rotation (SIGTERM -> clean restart).
+KillSignal=SIGTERM
+TimeoutStopSec=60
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

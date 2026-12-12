@@ -1,0 +1,363 @@
+//! translation/markers — split from translation.rs.
+use super::body::{REVIEW_NEEDED_MARKER, chunk_block_ranges, export_prose, extract_review_reason};
+use crate::model::TargetLanguage;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Inner payload of a marker line `prefix N suffix` (trimmed at both ends).
+fn marker_inner<'a>(line: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    line.trim()
+        .strip_prefix(prefix)?
+        .strip_suffix(suffix)
+        .map(str::trim)
+}
+const CHUNK_MARKER_PREFIX: &str = "<!-- honya:chunk ";
+
+const CHUNK_MARKER_SUFFIX: &str = " -->";
+
+const TOTAL_MARKER_PREFIX: &str = "<!-- honya:chunks-total ";
+
+const TOTAL_MARKER_SUFFIX: &str = " -->";
+
+/// Per-chunk source binding, written on the line right after the chunk marker:
+/// `<!-- honya:source-hash N <sha256-hex> -->`. Old marker-only files simply
+/// lack this line and read back as hash-absent (never silently trusted).
+const SOURCE_HASH_MARKER_PREFIX: &str = "<!-- honya:source-hash ";
+
+const SOURCE_HASH_MARKER_SUFFIX: &str = " -->";
+
+pub(crate) fn chunk_marker(n: u32) -> String {
+    format!("{CHUNK_MARKER_PREFIX}{n}{CHUNK_MARKER_SUFFIX}")
+}
+
+pub(crate) fn total_marker(n: u32) -> String {
+    format!("{TOTAL_MARKER_PREFIX}{n}{TOTAL_MARKER_SUFFIX}")
+}
+
+/// Build a `<!-- honya:source-hash N <hex> -->` line binding chunk `N` to the
+/// `source_chunk_hash` of the source text it was translated from.
+pub fn source_hash_marker(n: u32, hex: &str) -> String {
+    format!("{SOURCE_HASH_MARKER_PREFIX}{n} {hex}{SOURCE_HASH_MARKER_SUFFIX}")
+}
+
+/// Parse a `<!-- honya:source-hash N <hex> -->` line. Returns the chunk index
+/// and the stored hex. `None` for any other line (including legacy
+/// marker-only files, which simply have no such line).
+pub fn parse_source_hash_marker(line: &str) -> Option<(u32, String)> {
+    let inner = marker_inner(
+        line,
+        SOURCE_HASH_MARKER_PREFIX,
+        SOURCE_HASH_MARKER_SUFFIX,
+    )?;
+    let mut parts = inner.split_whitespace();
+    let idx: u32 = parts.next()?.parse().ok()?;
+    let hex = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((idx, hex.to_string()))
+}
+
+/// Every stored per-chunk source hash in chapter text (last wins per chunk).
+/// Legacy marker-only files yield an empty map — hash-absent, never trusted.
+pub fn chunk_source_hashes_in(text: &str) -> BTreeMap<u32, String> {
+    text.lines().filter_map(parse_source_hash_marker).collect()
+}
+
+/// Identity of the source a chunk was translated from: its exact text plus
+/// the chunking params and target language that decided its boundaries.
+/// Any of those changing must invalidate the stored chunk on resume.
+pub fn source_chunk_hash(
+    source_text: &str,
+    chunk_target_tokens: usize,
+    chunk_hard_cap_tokens: usize,
+    target_language: TargetLanguage,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(source_text.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(chunk_target_tokens.to_le_bytes());
+    hasher.update([0x00]);
+    hasher.update(chunk_hard_cap_tokens.to_le_bytes());
+    hasher.update([0x00]);
+    hasher.update(target_language.code().as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Committed, review-clean chunks whose stored source hash still matches the
+/// current sources. Hash-absent entries (legacy files), mismatches (edited
+/// source, changed chunking params or target language) and indices with no
+/// current source all drop out, so the next run retranslates exactly those.
+pub fn hash_verified_clean_indices(
+    text: &str,
+    sources: &[(u32, &str)],
+    chunk_target_tokens: usize,
+    chunk_hard_cap_tokens: usize,
+    target_language: TargetLanguage,
+) -> BTreeSet<u32> {
+    let committed = committed_chunk_indices_in(text);
+    let needs_review = review_needed_chunk_indices_in(text);
+    let stored = chunk_source_hashes_in(text);
+    let current: BTreeMap<u32, &str> = sources.iter().copied().collect();
+    committed
+        .difference(&needs_review)
+        .copied()
+        .filter(|idx| {
+            let (Some(source), Some(hex)) = (current.get(idx), stored.get(idx)) else {
+                return false;
+            };
+            hex == &source_chunk_hash(source, chunk_target_tokens, chunk_hard_cap_tokens, target_language)
+        })
+        .collect()
+}
+
+/// Parse a `<!-- honya:chunks-total N -->` line.
+pub fn parse_total_marker(line: &str) -> Option<u32> {
+    marker_inner(line, TOTAL_MARKER_PREFIX, TOTAL_MARKER_SUFFIX)?
+        .parse()
+        .ok()
+}
+
+/// The expected chunk count recorded by the pipeline at chunking time, if any.
+/// Lets `scan::derive_status` tell a finished chapter from one whose run stopped
+/// or failed partway (the last marker wins if the file somehow has several).
+pub fn total_chunks_in(text: &str) -> Option<u32> {
+    text.lines().filter_map(parse_total_marker).next_back()
+}
+
+/// Parse a `<!-- honya:chunk N -->` line, returning its 0-based chunk index. Public
+/// so the Reader can map a TH line back to the chunk it belongs to (source align).
+pub fn parse_chunk_marker(line: &str) -> Option<u32> {
+    marker_inner(line, CHUNK_MARKER_PREFIX, CHUNK_MARKER_SUFFIX)?
+        .parse()
+        .ok()
+}
+
+/// Return every committed chunk index found in translated chapter text.
+///
+/// The pipeline uses this to resume a failed run without spending tokens on
+/// chunks that already landed on disk. A set (rather than a count) matters: old
+/// or hand-edited files can have gaps, and resume must skip only the chunks whose
+/// exact marker is present.
+pub fn committed_chunk_indices_in(text: &str) -> BTreeSet<u32> {
+    text.lines().filter_map(parse_chunk_marker).collect()
+}
+
+/// Everything the shelf scan derives from one translated chapter, computed in
+/// a single pass over its chunk blocks (see [`scan_chapter_markers`]).
+#[derive(Debug, Default)]
+pub struct ChapterScan {
+    pub total: Option<u32>,
+    pub committed: BTreeSet<u32>,
+    pub review_needed: BTreeSet<u32>,
+    pub skipped: BTreeSet<u32>,
+    /// The review-needed marker occurs anywhere in the text (status derivation
+    /// checks the whole file, not only committed blocks).
+    pub has_review_needed: bool,
+}
+
+/// Single-pass scan for status/count derivation: committed indices come from
+/// the chunk blocks themselves; review-needed and skipped are settled per
+/// block in the same walk.
+pub fn scan_chapter_markers(text: &str) -> ChapterScan {
+    let mut scan = ChapterScan {
+        total: total_chunks_in(text),
+        has_review_needed: text.contains(REVIEW_NEEDED_MARKER),
+        ..Default::default()
+    };
+    for (idx, start, end) in chunk_block_ranges(text) {
+        scan.committed.insert(idx);
+        let block = &text[start..end];
+        if !block.contains(REVIEW_NEEDED_MARKER) {
+            continue;
+        }
+        scan.review_needed.insert(idx);
+        // The visible banner is blockquote + markers, not prose: strip it before
+        // deciding whether the flagged commit salvaged any translation.
+        let prose = block
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with('>')
+                    || t.contains("honya:chunk")
+                    || t.contains("honya:review-needed")
+                    || t.contains("honya:chunks-total")
+                    || t.contains("honya:source-hash"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if prose.trim().is_empty() {
+            scan.skipped.insert(idx);
+        }
+    }
+    scan
+}
+
+/// Return chunk indices whose committed block still carries the review-needed
+/// marker. These chunks are *not* clean for resume purposes: a later run should
+/// retranslate them and replace the flagged block.
+pub fn review_needed_chunk_indices_in(text: &str) -> BTreeSet<u32> {
+    scan_chapter_markers(text).review_needed
+}
+
+/// For each chunk still flagged review-needed, return `(chunk_index, reason)` where
+/// `reason` is the reviewer's final objection lifted from the in-file banner (empty
+/// when the banner carries no reason line). Drives the QA panel; the chunk order is
+/// document order, matching `review_needed_chunk_indices_in`.
+pub fn review_needed_details_in(text: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for (idx, start, end) in chunk_block_ranges(text) {
+        let block = &text[start..end];
+        if block.contains(REVIEW_NEEDED_MARKER) {
+            out.push((idx, extract_review_reason(block)));
+        }
+    }
+    out
+}
+
+/// 0-based line index of a chunk marker, in the Reader's Thai line space.
+pub fn chunk_marker_line_in(text: &str, chunk: u32) -> Option<u32> {
+    text.lines()
+        .position(|l| parse_chunk_marker(l) == Some(chunk))
+        .map(|i| i as u32)
+}
+
+/// Readable translated prose for `chunk`, with honya markers and review banner stripped.
+/// Returns `None` when the chunk marker is absent.
+pub fn chunk_prose_in(text: &str, chunk: u32) -> Option<String> {
+    chunk_block_ranges(text)
+        .into_iter()
+        .find(|(idx, _, _)| *idx == chunk)
+        .map(|(_, start, end)| export_prose(&text[start..end]))
+}
+
+/// Active review reason for `chunk`; `Some("")` means flagged with no reason line.
+pub fn chunk_review_reason_in(text: &str, chunk: u32) -> Option<String> {
+    chunk_block_ranges(text)
+        .into_iter()
+        .find(|(idx, _, _)| *idx == chunk)
+        .filter(|(_, start, end)| text[*start..*end].contains(REVIEW_NEEDED_MARKER))
+        .map(|(_, start, end)| extract_review_reason(&text[start..end]))
+}
+
+/// Return the indices of review-needed chunks that were *skipped*: committed with
+/// the flag but no usable Thai (only the marker + `[REVIEW NEEDED]` banner). A
+/// chapter with any of these is partially translated, not merely unreviewed. We
+/// reuse [`export_prose`], which strips the markers and the banner, and treat an
+/// empty remainder as "no translation landed".
+pub fn skipped_chunk_indices_in(text: &str) -> BTreeSet<u32> {
+    scan_chapter_markers(text).skipped
+}
+
+/// Count of skipped (empty) review-needed chunks — see [`skipped_chunk_indices_in`].
+pub fn skipped_chunk_count_in(text: &str) -> u32 {
+    skipped_chunk_indices_in(text).len() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_marker_round_trip() {
+        assert_eq!(parse_total_marker(&total_marker(7)), Some(7));
+        assert_eq!(parse_total_marker("plain"), None);
+        assert_eq!(
+            total_chunks_in(&format!("{}\nbody", total_marker(3))),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn chunk_marker_parses_and_indexes() {
+        let text = format!("{}\na\n{}\nb", chunk_marker(0), chunk_marker(2));
+        assert_eq!(parse_chunk_marker(&chunk_marker(2)), Some(2));
+        assert_eq!(committed_chunk_indices_in(&text), BTreeSet::from([0, 2]));
+    }
+
+    #[test]
+    fn source_hash_marker_round_trip() {
+        let hex = "a".repeat(64);
+        let line = source_hash_marker(3, &hex);
+        assert_eq!(parse_source_hash_marker(&line), Some((3, hex.clone())));
+        assert_eq!(parse_source_hash_marker("plain"), None);
+        assert_eq!(parse_source_hash_marker(&chunk_marker(3)), None);
+        // Malformed variants never parse as a hash.
+        assert_eq!(
+            parse_source_hash_marker("<!-- honya:source-hash 3 short -->"),
+            None
+        );
+        assert_eq!(
+            parse_source_hash_marker("<!-- honya:source-hash x z -->"),
+            None
+        );
+        // Legacy marker-only files read back as hash-absent.
+        let legacy = format!("{}\ntext", chunk_marker(0));
+        assert!(chunk_source_hashes_in(&legacy).is_empty());
+    }
+
+    #[test]
+    fn source_chunk_hash_binds_source_params_and_language() {
+        use crate::model::TargetLanguage;
+        let base = source_chunk_hash("source", 1000, 1200, TargetLanguage::German);
+        assert_eq!(base.len(), 64);
+        assert_eq!(
+            source_chunk_hash("source", 1000, 1200, TargetLanguage::German),
+            base,
+            "deterministic"
+        );
+        assert_ne!(
+            source_chunk_hash("edited", 1000, 1200, TargetLanguage::German),
+            base,
+            "source edit invalidates"
+        );
+        assert_ne!(
+            source_chunk_hash("source", 999, 1200, TargetLanguage::German),
+            base,
+            "chunk_target_tokens change invalidates"
+        );
+        assert_ne!(
+            source_chunk_hash("source", 1000, 1199, TargetLanguage::German),
+            base,
+            "hard cap change invalidates"
+        );
+        assert_ne!(
+            source_chunk_hash("source", 1000, 1200, TargetLanguage::English),
+            base,
+            "target language change invalidates"
+        );
+    }
+
+    #[test]
+    fn hash_verified_clean_keeps_only_matching_chunks() {
+        use crate::model::TargetLanguage;
+        let lang = TargetLanguage::German;
+        let h0 = source_chunk_hash("s0", 10, 20, lang);
+        let h1 = source_chunk_hash("s1", 10, 20, lang);
+        let text = format!(
+            "{total}\n{m0}\n{h0}\nt0\n{m1}\n{h1}\nt1\n{m2}\nt2",
+            total = total_marker(3),
+            m0 = chunk_marker(0),
+            h0 = source_hash_marker(0, &h0),
+            m1 = chunk_marker(1),
+            h1 = source_hash_marker(1, &h1),
+            m2 = chunk_marker(2),
+        );
+        // Chunk 0 matches, chunk 1 source edited, chunk 2 hash-absent.
+        let clean = hash_verified_clean_indices(
+            &text,
+            &[(0, "s0"), (1, "s1 edited"), (2, "s2")],
+            10,
+            20,
+            lang,
+        );
+        assert_eq!(clean, BTreeSet::from([0]));
+    }
+}
