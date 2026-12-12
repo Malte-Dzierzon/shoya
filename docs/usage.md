@@ -54,6 +54,19 @@ $ shoya --import demo.md --project demo-proj
 
 Expected: a new shelf entry `demo-proj/` with `PROJECT.md` and the split chapters under `raw/`; exit 0 means done, 1 means fatal. Interactively, drop the file into the shelf and press `r` — same result, no flags. Supported without EPUB: PDF, Word (`.docx`), HTML, Markdown/Text, CSV, JSON, XML.
 
+Per-format conversion (`src/ingest/document_import.rs`; supported-summary string: `EPUB, PDF, Word (.docx), HTML, Markdown/Text, CSV, JSON, XML`):
+
+| Extension | Converter | Fidelity notes |
+|---|---|---|
+| `.pdf` | `pdf-extract` text layer | scanned/image-only PDFs yield a placeholder comment plus a degraded flag — never silence |
+| `.docx` | `word/document.xml` via `roxmltree` | headings, lists and tables map to Markdown; comments or math set the degraded flag |
+| `.html` `.htm` `.xhtml` | `htmd` (script/style skipped) | pages with `<ruby>`/gaiji go through the honya cleanser instead, so furigana survives |
+| `.csv` | flexible CSV reader | header + rows become a Markdown table |
+| `.xml` | `roxmltree` | element tree renders to nested Markdown, root tag as title |
+| `.txt` `.text` `.md` `.markdown` `.json` `.jsonl` | read as text | JSON/JSONL import as raw text, not parsed |
+
+Encoding comes from the BOM when present, otherwise auto-detection handles Shift-JIS and friends. Non-EPUB chapters split at `#` level-1 headings (a missing leading title is prepended from the file stem); image-only chapters are detected as on the EPUB path. A degraded conversion still imports but logs `<file>: MarkItDown reported a degraded conversion`. Failures stay explicit: `unsupported import format: .xyz`, `converter produced no Markdown content`, `EPUB uses honya's spine-aware importer`. Extension matching is case-insensitive.
+
 ```mermaid
 flowchart TD
     SRC[Source file in shelf] --> KIND{EPUB?}
@@ -87,6 +100,8 @@ Chapter `Translate` runs are resumable: only hash-verified clean chunks are skip
 The Reader (`4`) shows the finished chapter with markings on indexed glossary/character terms and review markers where the guard flagged something — it renders what the pipeline recorded, so a marker there always has a matching entry on the Translate screen or in the review-reasons sidecar.
 
 Refine (`6`) re-reads a finished chapter end to end for drift and can apply a polishing pass with the `refine` model slot. Lexicon (`5`) browses `CHARACTERS.md` / `GLOSSARY.md` entries discovered by the Orchestrator (new names land here after each chapter presync).
+
+Refine works as an agent on the on-disk project: it reads source, translation, `CHARACTERS.md` / `GLOSSARY.md` / `STYLE.md` and applies surgical edits (`edit_chapter`, `multi_edit_chapter`; `replace_across_project` first reports a dry run with `would change` before it writes `changed`). Genuine either/or questions arrive through `ask_user` — every related question goes into one call and shows as a single card — and multi-step work is tracked with `update_plan` (exactly one step `in_progress`; an empty step list clears the plan when done). Chapter-edit approval cycles with `Ctrl+Tab` through `auto` (routine fixes apply directly; risky, bulky or subjective edits ask first) → `always` (apply everything) → `ask` (every edit pauses for accept/reject). A turn runs at most 40 tool rounds; delegated `task` subagents run 120 rounds at up to 3 levels deep, and background children are always collected with `subagent_output` before the turn ends.
 
 ## Export a volume
 
@@ -146,7 +161,7 @@ Six screens, one per number key. Each owns one stage of the loop above, so you a
 | `3` | Translate | run control, per-chunk progress, events |
 | `4` | Reader | finished text with term + review markings |
 | `5` | Lexicon | characters and glossary browser |
-| `6` | Refine | coherence sweep and polish passes |
+| `6` | Refine | interactive polish agent on finished chapters |
 
 Settings groups: Agents · Providers · Pipeline · Appearance · Account. The Pipeline group holds the System One (Jev) master switch, transport, and per-judgement toggles; the Account tab holds no settings rows, only actions (key sign-ins and the remote link).
 
@@ -186,7 +201,20 @@ sha uninstall              # remove the linked `sha`
 
 Anything else (`--remote`, `--version`, …) passes through to `shoya` verbatim. `sha --help` prints this list without building anything.
 
-Every translation run also writes a human-readable session log into the project directory (`session-YYYYMMDD-HHMMSS-pid<PID>.log`, newest 20 kept): one timestamped line per API call (chapter context, tokens, exact t/s, duration, cost) and tool execution, plus a totals footer — so a hanging or slow run can be reconstructed afterwards. `HONYA_DEBUG=0` disables the live monitor feed (and `debug.log`); the per-project session log keeps its newest-20 pruning either way.
+`sha debug` runs the TUI here and opens the live monitor (`shoya debug-monitor`) in a second terminal: a new tmux window when inside tmux, otherwise Terminal.app, `$TERMINAL`, xterm/kitty/wezterm, or a new Windows Terminal/`cmd` window — with no opener it prints the fallback command instead of failing. `sha debug --here` runs the monitor inline (for SSH sessions) and takes no extra arguments; anything after `--` is forwarded to the TUI in this terminal.
+
+The monitor shows three panes — `CALLS` (live calls with estimated t/s plus recent finished calls), `LOG` (every feed line: events, API and tool calls), `DETAIL` (the selected row) — with `q`/Esc to quit, arrows to move, `f` to toggle log follow and `Tab` to switch panes. A source older than 5 s reads as stale/offline.
+
+Every translation run also writes a human-readable session log into the project directory (`session-YYYYMMDD-HHMMSS-pid<PID>.log`, newest 20 kept): one timestamped line per API call (chapter context, tokens, exact t/s, duration, cost) and tool execution, plus a totals footer — so a hanging or slow run can be reconstructed afterwards:
+
+```text
+=== honya session "demo-proj vol 1" · started 2026-12-11 12:16:50 · pid 318095 ===
+[12:16:50.123] ch21 c2 a0 API translator → openrouter/m · stream
+[12:17:18.023] ch21 c2 a0 API translator ✓ openrouter/m · 2008 in / 412 out · 11.1 t/s · 27.9s · $0.000123
+=== session end · 2026-12-11 12:17:20 · 30.1s · 1 api · 0 tools · 0 errors · 2420 tok · $0.000123 ===
+```
+
+The live feed behind the monitor (`<config dir>/debug-bus.jsonl`, `<config dir>/debug.log` at mode `0600`, rotated past 5 MiB) and the session logs share one switch: `HONYA_DEBUG=0` disables all file-backed debug output and the monitor idles.
 
 Installed without a checkout (`install.sh`/`install.ps1`), `sha` runs the sibling binary from any directory — no build is attempted. `--rebuild` needs a checkout; outside one it refuses with a hint instead of building. `sha web` self-provisions the dashboard on first run: it downloads `web_ui/` for the installed tag (pinned in `<prefix>/.shoya-tag`) into `~/.local/share/shoya/<tag>/` and reuses it offline afterwards. `SHOYA_WEB_UI_SOURCE` (dir path or URL base) overrides the download source, e.g. for mirrors or tests.
 
@@ -194,7 +222,7 @@ Installed without a checkout (`install.sh`/`install.ps1`), `sha` runs the siblin
 
 Why headless runs exist: translation is a queue, and queues belong in scripts, timers, and second terminals — no TUI needed.
 
-`--headless` translates the shelf queue with no TTY and exits: `--project` picks one shelf entry (otherwise the most recently modified project runs), `--volume <n>` narrows to one volume, `--chapter <n>` / `--chapters a,b` / `--chapters-csv a,b` narrow to chapters. Explicit `--chapter` runs requeue committed output first, so they retranslate from scratch; anything else resumes (clean chunks are skipped). One run per project: a live TUI/headless run holds `.honya.lock`, a second run refuses.
+`--headless` translates the shelf queue with no TTY and exits: `--project` picks one shelf entry (otherwise the most recently modified project runs — matching id, directory name or title, exact first then case-insensitive substring), `--volume <n>` narrows to one volume, `--chapter <n>` / `--chapters a,b` / `--chapters-csv a,b` narrow to chapters. Queue rule (same as the TUI project plan): only prose chapters that are not terminal run — plus `Failed` ones and chapters incomplete on disk. An explicit `--chapter` list runs those prose chapters as-is regardless of status and requeues committed output first (`translated/ch_NNN.md` moved aside to `ch_NNN.md.bak`, the same convention the dashboard lane uses), so explicit chapters always retranslate from scratch; anything else resumes (clean chunks are skipped). One run per project: a live TUI/headless run holds `.honya.lock`, a second run refuses — see [Run locks](troubleshooting.md#run-locks).
 
 ## Remote control
 
@@ -204,7 +232,14 @@ Why headless runs exist: translation is a queue, and queues belong in scripts, t
 
 Why two extra surfaces: the TUI is for translating; the dashboard is for watching, and `ops/` is for unattended machines.
 
-`web_ui/` is a Streamlit dashboard (indigo theme, sidebar nav) over the same shelf: Overview, Project, Monitor, Lexicon, QA & Reader, Settings. The live worker count and pool health show in the sidebar; zero idle overhead.
+`web_ui/` is a Streamlit dashboard (indigo theme, sidebar nav) over the same shelf, one tab per stage:
+
+- **Overview** — card grid with cover, progress and actions per project, plus the import box: loose shelf files with a supported extension and an upload field limited to `.epub .pdf .docx .html .txt .md` (narrower than the CLI importer above); importing shells out to `<bin> --import <file> [--project <name>]`, exit 0 means created.
+- **Project** — volumes and chapters with an `All · NeedsReview · Pending · Done` filter, volume-bible popover (first 2000 chars), per-chapter requeue/stop and progress bars; notices surface as a one-line banner above the list and toasts.
+- **Monitor** — read-only mirror of the Translate screen: run header with runtime from the `.honya.lock` age, a one-line pipeline bar (`translator / orchestrator / repair · workers N · pool H/T healthy`), a `ch NNN done/total` chapter line, live preview and combined log. It ticks every 2 s only while a live run holds the lock, otherwise it idles at ~0 CPU.
+- **Lexicon** — native-table editors for `GLOSSARY.md` / `CHARACTERS.md` (main plus advanced columns) and rule cards for `STYLE.md`. Only the Markdown above the `<!-- honya:data … -->` block is edited; the machine block at the file end is preserved byte-identically (atomic temp → flush → rename), and saving with an active filter merges view rows back instead of dropping hidden ones.
+- **QA & Reader** — chapter reader with line gutters, marker toggle and review filter. Review banners, legacy auto-fail boilerplate and reviewer prefixes are stripped from display; glossary/character terms get the same blue highlights as the TUI reader (case-insensitive, stem-based).
+- **Settings** — Agents & Models, Providers & Keys, Pipeline, Rotation, General. Every save is read → merge → atomic write with mode `0600`; empty password fields never overwrite stored keys. The pipeline form offers the `guard-fallback` / `always` review modes and the `off` / `gate` / `standalone` review gates — `selective` review stays a config-file/TUI setting.
 
 `ops/` holds the Python-stdlib shelf tooling: `model_rotator.py` (free-model pool: `status`, `check-and-rotate`, `rotate-next`, `reset-cooldowns`, `failover`) and `health_watchdog.py` (locks, log, disk, optional rotator hook, per-project + global status JSON), plus `systemd/` units (`honya-worker.service` for `--headless`, `honya-watchdog.service`/`.timer` every ~2.5h). Details live in [ops/README.md](../ops/README.md), not here.
 

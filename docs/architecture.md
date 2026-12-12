@@ -14,12 +14,13 @@ invariants that keep parallel translation ordered and lossless.
 3. [Agents and model slots](#agents-and-model-slots)
 4. [Quality guards](#quality-guards)
 5. [Selective review](#selective-review)
-6. [Guard, repair, and review decision](#guard-repair-and-review-decision)
-7. [Concurrency and ordering](#concurrency-and-ordering)
-8. [Telemetry](#telemetry)
-9. [Token budget](#token-budget)
-10. [Runtime side channels](#runtime-side-channels)
-11. [Observed timings](#observed-timings)
+7. [Guard, repair, and review decision](#guard-repair-and-review-decision)
+8. [Post-chapter passes](#post-chapter-passes)
+9. [Concurrency and ordering](#concurrency-and-ordering)
+10. [Telemetry](#telemetry)
+11. [Token budget](#token-budget)
+12. [Runtime side channels](#runtime-side-channels)
+13. [Observed timings](#observed-timings)
 
 ## Pipeline stages
 
@@ -163,6 +164,14 @@ call; only metadata (new characters/terms) goes through the Orchestrator
 tool turn afterwards. A chunk that exhausts its attempts is committed with
 a review marker plus a `review-reasons-NN.json` sidecar entry instead of
 blocking the run.
+
+## Post-chapter passes
+
+Three best-effort passes run beside or after chunk work; none of them can fail a chapter — failures log and resolve to no writes.
+
+- **Coherence sweep** — after all chunks commit, when `coherence_check` is on (default off), the assembled chapter is re-read end to end with the reviewer model over a whole-chapter reference bundle; warning/conflict findings persist as continuity notes surfaced in the QA inbox. Chapters past the character cap are examined partially, and the log names which prefix was covered.
+- **Style refine** — every 6th chapter (`chapter % 6 == 0`), when `STYLE.md` is short (under 45 lines) and a continuity tail exists: one background orchestrator turn proposes new style lines, appended only. Translation preempts it (background lane), so it never slows a run.
+- **Lore curator** — spawned when chapter N commits and joined before chapter N+1 commits, so applied lore lands on disk without ever blocking chunk work: it reads a head excerpt (12 000 chars) plus the active roster/term snapshot (40 characters, 40 terms, longest-name match first) and returns a strictly additive delta (missed faces, roster refinements, new terms). Established renderings stay, protected glossary rows refuse, and a `Register:` marker only fills a missing value — never flips one. Overlong character notes condense on the same 6-chapter cadence plus once at volume end, keeping `Register:` markers and core lines. No spawn happens in tests, when stopped, or when no client resolves for the `curator` slot (else orchestrator).
 
 ## Concurrency and ordering
 

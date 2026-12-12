@@ -29,6 +29,17 @@ specific thing to change when it fails. Run it when rendering looks wrong
 before changing anything else. It never touches keys, providers, or the
 shelf; for those, see [Keys and providers](#keys-and-providers).
 
+Six checks, one per line as `<mark>  <name>  <found>` with marks `ok` / `note` / `FAIL`; fixes print below the list, and the exit code stays 0 unless a check actually `FAIL`s. A `running inside <multiplexer>` line names tmux/screen when one sits between honya and the terminal. Clean run ends with `No problems found.`
+
+| Check | What `note` / `FAIL` means |
+|---|---|
+| `terminal size` | below 80 columns the layout goes single-pane (Project hides its side panel, Reader shows the translation pane only); narrower than 60 columns `FAIL`s, and fewer than 24 rows compacts density — widen toward 120×24+ for the full layout |
+| `color depth` | 256-colour, 16-colour or mono palettes map by hue instead (`COLORTERM=truecolor` / a `256color` `TERM` / unsetting `NO_COLOR` restores exact colours) |
+| `glyph width` | `FAIL`s when the locale measures East Asian Ambiguous glyphs wide and shifts every column after them — set `HONYA_GLYPHS=ascii` |
+| `locale` | non-UTF-8 or unset locale mangles Japanese/Thai text — set `LANG` to a UTF-8 variant |
+| `mouse` | inside tmux/screen clicks may need `set -g mouse on` (or the multiplexer’s own mouse switch) |
+| `keyboard protocol` | legacy encoding cannot tell `Ctrl+Tab` from unmodified keys — everything has an alternative binding, press `?` for the list |
+
 ## Review markers
 
 A chunk that exhausts `max_attempts` is committed with a review marker
@@ -73,8 +84,7 @@ One run per project: while a TUI or headless run is live, a second run
 refuses with a clear message instead of translating twice.
 
 - A stale lock (the previous process crashed) cleans itself up — just retry.
-- If it keeps refusing, check that no `shoya` process is still running;
-  only then remove the project's `.honya.lock` by hand.
+- If it keeps refusing, check that no `shoya` process is still running; only then remove the project's `.honya.lock` by hand. The lock records `{"pid":<pid>,"mode":"headless"|"tui","started_at":"<RFC 3339>"}`, created exclusively so exactly one of two racing starters wins; the loser refuses with `project is already being translated by a live <mode> run (pid <pid>, started <ts>) — refusing to run twice`. A stale lock (dead PID) is removed on sight, so a crash only ever costs one retry.
 
 ## Keys and providers
 
