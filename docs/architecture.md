@@ -10,16 +10,16 @@ invariants that keep parallel translation ordered and lossless.
 ## Contents
 
 1. [Pipeline stages](#pipeline-stages)
-2. [Agents and model slots](#agents-and-model-slots)
-3. [Quality guards](#quality-guards)
-4. [Selective review](#selective-review)
-5. [Guard, repair, and review decision](#guard-repair-and-review-decision)
-6. [Concurrency and ordering](#concurrency-and-ordering)
-7. [Telemetry](#telemetry)
-8. [Token budget](#token-budget)
-9. [Runtime side channels](#runtime-side-channels)
-10. [Observed timings](#observed-timings)
-11. [Pipeline diagram](#pipeline-diagram)
+2. [Pipeline diagram](#pipeline-diagram)
+3. [Agents and model slots](#agents-and-model-slots)
+4. [Quality guards](#quality-guards)
+5. [Selective review](#selective-review)
+6. [Guard, repair, and review decision](#guard-repair-and-review-decision)
+7. [Concurrency and ordering](#concurrency-and-ordering)
+8. [Telemetry](#telemetry)
+9. [Token budget](#token-budget)
+10. [Runtime side channels](#runtime-side-channels)
+11. [Observed timings](#observed-timings)
 
 ## Pipeline stages
 
@@ -77,21 +77,12 @@ flowchart LR
     D --> T[Translation<br/>pool workers]
     T --> G{Guard<br/>audit}
     G -->|PASS| M[Commit<br/>ordered]
-    G -->|FAIL| R[Repair<br/>1 span/turn]
-    R --> M
-    G -. selective mode<br/>risk gate .-> V[LLM reviewer<br/>fail-open]
-    V --> M
+    G -->|FAIL: repair, then commit| M
     SCH[(Provider scheduler<br/>Retry-After + lanes)] -. gate .-> D
     SCH -. gate .-> T
-    B[(Volume bible<br/>digests → map/reduce)] -. static prefix .-> T
 ```
 
-The volume bible path runs beside the main flow: digests accumulate per
-chapter and merge into a static prefix the provider can cache. The
-selective-review gate only exists when `review_mode` is `selective`: a
-risk-scored clean draft bypasses the reviewer, anything uncertain fails
-open to it. The provider scheduler gates every LLM attempt and feeds the
-dispatch stagger.
+The FAIL edge compresses the repair loop; the full decision — span repair vs full draft, reviewer rounds, selective-review bypass — lives in the [guard, repair, and review decision](#guard-repair-and-review-decision) below. The volume bible path runs beside the main flow: digests accumulate per chapter and merge into a static prefix the provider can cache. The selective-review gate only exists when `review_mode` is `selective`: a risk-scored clean draft bypasses the reviewer, anything uncertain fails open to it. The provider scheduler gates every LLM attempt and feeds the dispatch stagger.
 
 ## Agents and model slots
 
@@ -272,7 +263,7 @@ counted in each record), `src/debug_session.rs` (per-project
 `session-*.log`, `SESSION_KEEP = 20`), `src/lockfile.rs` (PID lock, stale
 locks removed, exactly one winner on races), and
 `src/agents/pipeline/watchdog.rs` with `src/agents/pipeline/flow.rs`
-(pause/stop honored between chunks; a tripped watchdog re-translates the
+(pause/stop honored between chapters; a tripped watchdog re-translates the
 chapter whole, up to `max_chapter_retranslates`).
 
 ## Observed timings
