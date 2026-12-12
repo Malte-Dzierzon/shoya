@@ -1,6 +1,6 @@
 [package]
 name = "shoya"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 description = "A terminal app for AI-assisted English→German light-novel translation (EPUB import + a three-agent LLM pipeline over OpenAI-compatible providers)."
 license = "Apache-2.0"
