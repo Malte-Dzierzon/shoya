@@ -3,6 +3,12 @@
 Compact manual for `shoya`, the Rust TUI app for consistent book and
 web-novel translation. Start here, then follow one page per topic.
 
+Scope: one manual for the whole app (TUI, pipeline, config, ops tooling) —
+a Tier-2 structured surface. Markdown on GitHub is the whole manual: no
+mdBook, because this page count earns no extra build step. Commands and
+defaults below were checked against the current `main` tree; anything
+still unverified is marked as a gap on its page.
+
 ## Contents
 
 1. [Getting started](getting-started.md) — install, first launch, sample project

@@ -2,6 +2,10 @@
 
 What to do when a run stalls, a chapter flags review, or the app misbehaves.
 
+## Quick links
+
+[Doctor](#doctor) | [Markers](#review-markers) | [Stalls](#stalls-and-retries) | [Locks](#run-locks) | [Import](#import-failures) | [Recovery](#config-recovery)
+
 ## Contents
 
 1. [Doctor](#doctor)
@@ -9,7 +13,9 @@ What to do when a run stalls, a chapter flags review, or the app misbehaves.
 3. [Stalls and retries](#stalls-and-retries)
 4. [Run locks](#run-locks)
 5. [Keys and providers](#keys-and-providers)
-6. [Config recovery](#config-recovery)
+6. [Import failures](#import-failures)
+7. [Dashboard won't start](#dashboard-wont-start)
+8. [Config recovery](#config-recovery)
 
 ## Doctor
 
@@ -78,6 +84,34 @@ provider: check `shoya doctor`, then the env override
 A `410 Gone` names a retired model id — pick a current one in Settings →
 Agents (Enter opens the picker over the cached provider catalog; the list
 revalidates in the background and keeps working offline from cache).
+
+## Import failures
+
+Import fails for two different reasons, and they need different fixes.
+
+- **Unsupported file**: the shelf rescan ignores files outside the
+  supported list — EPUB, PDF, Word (`.docx`), HTML, Markdown/Text, CSV,
+  JSON, XML. Convert first, then re-import.
+- **Degraded conversion**: a non-EPUB import whose format has no clean
+  text layer completes but warns (`MarkItDown reported a degraded
+  conversion`) — the chapters exist but need a manual read before
+  translating. When the converter finds nothing at all the import aborts
+  instead of scaffolding an empty project.
+- **EPUB structure problems** surface as app events during the
+  extract/parse/classify steps, not as silent logs — check the TUI event
+  view or re-run with `shoya --import` to see them in the terminal.
+
+## Dashboard won't start
+
+`sha web` needs more than the TUI: Python 3 with `venv` (the installer
+warns when it is missing — the TUI is unaffected), plus `curl` or `wget`
+for the first provisioning. The first run downloads `web_ui/` for the
+installed tag (pinned in `<prefix>/.shoya-tag`) into
+`~/.local/share/shoya/<tag>/` and reuses it offline afterwards, so a
+failing first run is usually the network, not the dashboard. Behind a
+mirror or in tests, `SHOYA_WEB_UI_SOURCE` (directory or URL base)
+overrides the download source. `sha web --port N` moves the dashboard
+when the default port is taken.
 
 ## Config recovery
 
