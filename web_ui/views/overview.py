@@ -10,7 +10,7 @@ import streamlit as st
 from components import ui
 from components.actions import (
     IMPORT_EXTS,
-    export_epub,
+    export_volume,
     import_command_text,
     run_import,
     stop_run,
@@ -235,20 +235,25 @@ def _card(proj: dict) -> None:
 
 
 def _export_popover(proj_dir: Path, pid: str) -> None:
-    """Bilingual + EPUB export + direct download (CLI only offers EPUB)."""
+    """Bilingual export + direct downloads (the CLI writes Markdown · EPUB · DOCX)."""
     with st.popover(":material/download: Export", width="stretch"):
         bilingual = st.toggle("Bilingual", value=True, key=f"ov-bi-{pid}")
-        if st.button("Export EPUB", icon=":material/download:",
+        if st.button("Export all formats", icon=":material/download:",
                      key=f"ov-epub-{pid}", width="stretch"):
-            ok, msg = export_epub(proj_dir, None, bool(bilingual))
+            ok, msg = export_volume(proj_dir, None, bool(bilingual))
             (st.success if ok else st.warning)(msg)
-        try:
-            epubs = sorted(proj_dir.glob("*.epub"),
-                           key=lambda p: p.stat().st_mtime, reverse=True)
-        except OSError:
-            epubs = []
-        if epubs:
-            st.download_button("Download EPUB", data=epubs[0].read_bytes(),
-                               file_name=epubs[0].name,
-                               mime="application/epub+zip",
-                               key=f"ov-dl-{pid}", width="stretch")
+        for ext, label, mime in (
+            ("epub", "EPUB", "application/epub+zip"),
+            ("md", "Markdown", "text/markdown"),
+            ("docx", "DOCX",
+             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        ):
+            try:
+                files = sorted((proj_dir / "exports").glob(f"*.{ext}"),
+                               key=lambda p: p.stat().st_mtime, reverse=True)
+            except OSError:
+                files = []
+            if files:
+                st.download_button(f"Download {label}", data=files[0].read_bytes(),
+                                   file_name=files[0].name, mime=mime,
+                                   key=f"ov-dl-{pid}-{ext}", width="stretch")

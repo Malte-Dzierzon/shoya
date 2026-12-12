@@ -304,8 +304,8 @@ def render(shelf: Path) -> None:
     st.divider()
     if running:
         cp = session_checkpoint(proj_dir) or {}
-        if cp.get("volume") not in (None, vol_no):
-            st.caption(f"Worker is on vol `{cp.get('volume')}` — "
+        if cp.get("vol") not in (None, vol_no):
+            st.caption(f"Worker is on vol `{cp.get('vol')}` — "
                        f"showing Vol {vol_no:02} here.")
         _live_fragment(str(proj_dir), pid, vol_no, done, total, needs)
         if not run_state(proj_dir).get("running"):

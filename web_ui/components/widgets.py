@@ -65,7 +65,7 @@ def live_status_widget(proj_dir: str) -> None:
                               "Start the worker to see live status here.")
         return
     state = session_checkpoint(Path(proj_dir))
-    vol = (state or {}).get("volume", "?")
+    vol = (state or {}).get("vol", "?")
     chapters = (state or {}).get("chapters", [])
     st.markdown(f"**Live** - pid `{pid}` - vol `{vol}` - "
                 f"queue `{len(chapters)} ch`")

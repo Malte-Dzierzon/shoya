@@ -14,8 +14,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::model::{
-    AgentRole, AppEvent, ChapterKind, ChapterStatus, ModelSet, ReviewVerdict, ServiceTier,
-    ThoughtProcess, ThoughtProcessField, UsageStats,
+    AgentRole, AppEvent, ChapterKind, ChapterStatus, ChunkState, ModelSet, ReviewVerdict,
+    ServiceTier, ThoughtProcess, ThoughtProcessField, UsageStats,
 };
 use crate::theme::{self, Theme, agent_badge, status_glyph};
 use crate::ui::glyphs;
@@ -82,6 +82,15 @@ pub struct TranslateScreen {
     /// Pool progress: currently translating chunks, high-water mark (= pool
     /// size), and committed chunks this chapter. Rendered as
     /// `workers x/y · done n/m`.
+    ///
+    /// `pool_inflight` is the truth: every in-flight chunk index, fed by
+    /// `ChunkStateChanged{Translating|Reviewing}` (the pool never emits
+    /// `ChunkStarted`) as well as `ChunkStarted` itself, so serial and pool
+    /// runs count identically and retries never double-count. Terminal events
+    /// (`ChunkCommitted`, `ChunkNeedsReview` — needs-review travels with a
+    /// `ChunkCommitted`) settle the entry exactly once, which also keeps the
+    /// `done` counter honest.
+    pool_inflight: std::collections::BTreeSet<(u32, usize)>,
     pub(crate) pool_active: usize,
     pub(crate) pool_max: usize,
     pub(crate) pool_done: usize,
@@ -141,6 +150,7 @@ impl TranslateScreen {
             chapter: UsageStats::default(),
             retries: 0,
             last_note: String::new(),
+            pool_inflight: std::collections::BTreeSet::new(),
             pool_active: 0,
             pool_max: 0,
             pool_done: 0,
@@ -262,6 +272,7 @@ impl TranslateScreen {
                 self.clear_thought_process();
                 self.scroll = 0;
                 self.chunk = (0, 0);
+                self.pool_inflight.clear();
                 self.pool_active = 0;
                 self.pool_max = 0;
                 self.pool_done = 0;
@@ -279,6 +290,7 @@ impl TranslateScreen {
             } => {
                 self.current_chapter = Some(*chapter);
                 self.chunk = (self.chunk.0, *total_chunks);
+                self.pool_inflight.clear();
                 self.pool_active = 0;
                 self.pool_done = 0;
                 self.agent_lines[0] = format!("chunked into {total_chunks}");
@@ -292,8 +304,24 @@ impl TranslateScreen {
             } => {
                 self.current_chapter = Some(*chapter);
                 self.chunk = (chunk + 1, *total);
-                self.pool_active = self.pool_active.saturating_add(1);
-                self.pool_max = self.pool_max.max(self.pool_active);
+                self.mark_chunk_live(*chapter, *chunk);
+            }
+            AppEvent::ChunkStateChanged {
+                chapter,
+                chunk,
+                state,
+            } => {
+                // The pool's only start signal: serial runs re-send it per
+                // attempt, so the set keeps both paths at exactly one entry
+                // per chunk. Transient states (Queued/Rejected/Approved) and
+                // the terminal states (Committed/NeedsReview, which always
+                // arrive with their `ChunkCommitted` event) need no counting.
+                if matches!(
+                    state,
+                    ChunkState::Translating | ChunkState::Reviewing
+                ) {
+                    self.mark_chunk_live(*chapter, *chunk);
+                }
             }
             AppEvent::TranslatorRequested { chunk, attempt, .. } => {
                 self.active_agent = 1;
@@ -358,15 +386,16 @@ impl TranslateScreen {
                 );
             }
             AppEvent::ChunkCommitted {
+                chapter,
                 chunk,
                 bytes_written,
                 ..
             } => {
                 self.last_note = format!("chunk {} committed · {bytes_written} B", chunk + 1);
-                self.pool_active = self.pool_active.saturating_sub(1);
-                self.pool_done = self.pool_done.saturating_add(1);
+                self.mark_chunk_settled(*chapter, *chunk);
             }
             AppEvent::ChunkNeedsReview {
+                chapter,
                 chunk,
                 attempts,
                 reason,
@@ -378,8 +407,7 @@ impl TranslateScreen {
                     truncate_one_line(reason, 36)
                 );
                 self.last_note = format!("chunk {} needs review", chunk + 1);
-                self.pool_active = self.pool_active.saturating_sub(1);
-                self.pool_done = self.pool_done.saturating_add(1);
+                self.mark_chunk_settled(*chapter, *chunk);
             }
             AppEvent::ToolInvoked { tool, summary, .. } => {
                 self.active_agent = 0;
@@ -439,6 +467,25 @@ impl TranslateScreen {
             }
             _ => {}
         }
+    }
+
+    /// One entry per in-flight chunk: retries re-send Translating, serial and
+    /// pool both start the same chunk, so the set (not a counter) is what
+    /// keeps `pool_active` and the high-water `pool_max` honest.
+    fn mark_chunk_live(&mut self, chapter: u32, chunk: usize) {
+        self.pool_inflight.insert((chapter, chunk));
+        self.pool_active = self.pool_inflight.len();
+        self.pool_max = self.pool_max.max(self.pool_active);
+    }
+
+    /// Settle exactly once: needs-review chunks travel with a `ChunkCommitted`
+    /// plus a `ChunkNeedsReview`, so only the first terminal event for an
+    /// entry moves the `done` counter.
+    fn mark_chunk_settled(&mut self, chapter: u32, chunk: usize) {
+        if self.pool_inflight.remove(&(chapter, chunk)) {
+            self.pool_done = self.pool_done.saturating_add(1);
+        }
+        self.pool_active = self.pool_inflight.len();
     }
 
     fn append_preview(&mut self, s: &str) {
@@ -766,10 +813,13 @@ impl TranslateScreen {
         // The band under the pipeline header carries the run controls, and the
         // tier disclaimer shares it when one is configured — the trade-off
         // stays visible mid-run rather than only back in Settings.
+        // Short terminals compact the pipeline head (head + gauge only) so the
+        // preview keeps its rows; the density is already resolved per frame.
+        let pipe_h = if ui.metrics.density.is_compact() { 4 } else { 9 };
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(9),
+                Constraint::Length(pipe_h),
                 Constraint::Length(1),
                 Constraint::Min(6),
             ])
@@ -787,8 +837,13 @@ impl TranslateScreen {
                 },
             );
 
-        // Hide the queue on narrow terminals so the preview stays usable.
-        let (preview_col, queue_col) = if !self.queue.is_empty() && body.width >= 56 {
+        // Hide the queue on narrow terminals so the preview stays usable: the
+        // same `Breakpoint::Narrow` the Project and Reader screens collapse on,
+        // instead of the old ad-hoc 56-column threshold that left a squeezed
+        // ~22-column preview in the 56–79 band.
+        let (preview_col, queue_col) = if !self.queue.is_empty()
+            && !ui.metrics.breakpoint.is_narrow()
+        {
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Min(40), Constraint::Length(34)])
@@ -1177,23 +1232,28 @@ impl TranslateScreen {
         let inner = block.inner(area);
         f.render_widget(block, area);
 
-        if inner.height < 5 {
+        if inner.height == 0 {
             return;
         }
-
+        // Short terminals compact the pipeline panel (see `render`): the head
+        // and gauge rows stay, agent lines and the usage meter drop.
+        let compact = area.height < 9;
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // chunk header
                 Constraint::Length(1), // bounded gauge + chunk N/M · %
-                Constraint::Length(3), // 3 agent lines (badge + model + activity)
-                Constraint::Length(1), // usage meter (run + chapter, one line)
+                Constraint::Length(if compact { 0 } else { 3 }), // agent lines
+                Constraint::Length(if compact { 0 } else { 1 }), // usage meter
                 Constraint::Min(0),
             ])
             .split(inner);
 
         // Chunk header: title + "chunk N / M  ⠹ working".
-        let (cur, total) = self.chunk;
+        // `cur` is the last started chunk; the pool never sends `ChunkStarted`,
+        // so settled chunks stand in — the gauge then reads fertig/gesamt.
+        let (started, total) = self.chunk;
+        let cur = started.max(self.pool_done.min(total));
         let working = match self.phase {
             RunPhase::Idle => match self.pending_identity(0) {
                 Some((vol, ch)) => format!(
@@ -1397,10 +1457,13 @@ impl TranslateScreen {
         meter_spans.extend(usage_spans("chap", &self.chapter));
 
         let meter = vec![Line::from(meter_spans)];
-        f.render_widget(
-            Paragraph::new(meter).style(Style::default().bg(theme.bg_panel)),
-            parts[3],
-        );
+        // Compact panels give this row zero height; there is nothing to draw.
+        if parts[3].height > 0 {
+            f.render_widget(
+                Paragraph::new(meter).style(Style::default().bg(theme.bg_panel)),
+                parts[3],
+            );
+        }
     }
 
     fn render_preview(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
@@ -2161,5 +2224,139 @@ mod queue_panel_tests {
 
         screen.handle_mouse(at(MouseGesture::RightClick), None);
         assert!(!screen.queue_focused, "right-click backs out of the queue");
+    }
+
+    /// E1: the pool never sends `ChunkStarted` — three `Translating` states
+    /// with no start event must still read `workers 3/3`, and one commit
+    /// must move both the counter and the done tally.
+    #[test]
+    fn pool_counters_come_from_chunk_state_changed() {
+        let mut screen = TranslateScreen::new();
+        screen.on_app_event(&AppEvent::ChapterStarted { chapter: 1 });
+        screen.on_app_event(&AppEvent::ChapterChunked {
+            chapter: 1,
+            total_chunks: 3,
+            est_tokens_total: 0,
+        });
+        for chunk in 0..3 {
+            screen.on_app_event(&AppEvent::ChunkStateChanged {
+                chapter: 1,
+                chunk,
+                state: ChunkState::Translating,
+            });
+        }
+        assert_eq!(screen.pool_active, 3, "all three pool chunks live");
+        assert_eq!(screen.pool_max, 3, "high-water mark tracks the pool");
+        assert_eq!(screen.pool_done, 0);
+        // A retry re-sends Translating for the same chunk: still one entry.
+        screen.on_app_event(&AppEvent::ChunkStateChanged {
+            chapter: 1,
+            chunk: 1,
+            state: ChunkState::Translating,
+        });
+        assert_eq!((screen.pool_active, screen.pool_max), (3, 3));
+        screen.on_app_event(&AppEvent::ChunkCommitted {
+            chapter: 1,
+            chunk: 0,
+            bytes_written: 10,
+        });
+        assert_eq!(screen.pool_active, 2);
+        assert_eq!(screen.pool_max, 3);
+        assert_eq!(screen.pool_done, 1);
+
+        let models = ModelSet::default();
+        let (lines, _) = crate::ui::kit::ctx::draw_test(90, 20, |ui, area| {
+            screen.render_pipeline(ui.frame, area, 0, ui.theme, &models);
+        });
+        assert!(
+            lines[1].contains("workers 2/3") && lines[1].contains("done 1/3"),
+            "head must show the pool truth: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("1/3"),
+            "gauge reads fertig/gesamt without ChunkStarted: {:?}",
+            lines[2]
+        );
+        // Needs-review travels with `ChunkCommitted` + `ChunkNeedsReview`:
+        // the pair settles the chunk exactly once.
+        screen.on_app_event(&AppEvent::ChunkStateChanged {
+            chapter: 1,
+            chunk: 1,
+            state: ChunkState::NeedsReview,
+        });
+        screen.on_app_event(&AppEvent::ChunkCommitted {
+            chapter: 1,
+            chunk: 1,
+            bytes_written: 10,
+        });
+        screen.on_app_event(&AppEvent::ChunkNeedsReview {
+            chapter: 1,
+            chunk: 1,
+            attempts: 2,
+            reason: "guard".into(),
+            salvaged: true,
+        });
+        assert_eq!(screen.pool_active, 1);
+        assert_eq!(screen.pool_done, 2, "no double-count on needs-review");
+    }
+
+    /// Serial runs send both `ChunkStarted` and per-attempt states for the
+    /// same chunk: still exactly one in-flight entry, settled exactly once.
+    #[test]
+    fn serial_start_and_state_share_one_inflight_entry() {
+        let mut screen = TranslateScreen::new();
+        screen.on_app_event(&AppEvent::ChapterStarted { chapter: 1 });
+        screen.on_app_event(&AppEvent::ChapterChunked {
+            chapter: 1,
+            total_chunks: 3,
+            est_tokens_total: 0,
+        });
+        screen.on_app_event(&AppEvent::ChunkStarted {
+            chapter: 1,
+            chunk: 0,
+            total: 3,
+            est_tokens: 0,
+        });
+        screen.on_app_event(&AppEvent::ChunkStateChanged {
+            chapter: 1,
+            chunk: 0,
+            state: ChunkState::Translating,
+        });
+        screen.on_app_event(&AppEvent::ChunkStateChanged {
+            chapter: 1,
+            chunk: 0,
+            state: ChunkState::Reviewing,
+        });
+        assert_eq!((screen.pool_active, screen.pool_max), (1, 1));
+        screen.on_app_event(&AppEvent::ChunkCommitted {
+            chapter: 1,
+            chunk: 0,
+            bytes_written: 10,
+        });
+        assert_eq!((screen.pool_active, screen.pool_done), (0, 1));
+    }
+
+    /// The compact pipeline head (short terminals) keeps the header + gauge
+    /// rows and drops agents/meter without touching the frame.
+    #[test]
+    fn compact_pipeline_head_keeps_header_and_gauge() {
+        let mut screen = TranslateScreen::new();
+        screen.phase = RunPhase::Running;
+        screen.current_chapter = Some(1);
+        screen.chunk = (1, 3);
+        let models = ModelSet::default();
+        // Narrow would also hide the queue in `render`; 100 cols keeps the
+        // readout next to the bounded bar while height 6 takes the compact path.
+        let (lines, _) = crate::ui::kit::ctx::draw_test(100, 6, |ui, area| {
+            screen.render_pipeline(ui.frame, area, 0, ui.theme, &models);
+        });
+        assert_eq!(lines.len(), 6);
+        assert!(
+            lines[1].contains("chunk 1 / 3"),
+            "compact head keeps the chunk line: {:?}",
+            lines[1]
+        );
+        assert!(lines[2].contains("1/3"), "compact gauge stays: {:?}", lines[2]);
     }
 }
