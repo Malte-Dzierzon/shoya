@@ -239,6 +239,11 @@ fn render_crumbs(ui: &mut Ui, area: Rect, crumbs: &[Crumb]) {
 }
 
 /// Draw the right-hand cluster and return the columns it used.
+///
+/// Narrow terminals (<80) shed load: only the percent, non-zero tallies with
+/// Working/Failed first, and the remote glyph without its watcher count, at a
+/// single-column gap — the breadcrumb keeps its budget instead of losing
+/// segments to zero-count badges.
 fn render_header_right(
     ui: &mut Ui,
     row: Rect,
@@ -247,28 +252,43 @@ fn render_header_right(
 ) -> u16 {
     use crate::remote::protocol::RemoteState;
 
+    let narrow = ui.metrics.breakpoint.is_narrow();
     // Measure first, then place, so everything is right-aligned as one block.
     let pct = format!("{}%", tally.percent());
+    let order: &[TallySlot] = if narrow {
+        // Working/Failed first: the two states that need attention mid-run.
+        &[
+            TallySlot::Working,
+            TallySlot::Failed,
+            TallySlot::Done,
+            TallySlot::Pending,
+        ]
+    } else {
+        &TallySlot::ALL
+    };
     let mut widths: Vec<(TallySlot, u16)> = Vec::with_capacity(4);
-    for slot in TallySlot::ALL {
-        let (glyph, _) = tally_look(slot, ui.theme);
-        let n = tally.count(slot);
-        widths.push((slot, glyph.cols() + digits(n)));
+    for slot in order {
+        if narrow && tally.count(*slot) == 0 {
+            continue;
+        }
+        let (glyph, _) = tally_look(*slot, ui.theme);
+        let n = tally.count(*slot);
+        widths.push((*slot, glyph.cols() + digits(n)));
     }
     let (state, watchers) = remote;
     let remote_label = (state != RemoteState::Disconnected).then(|| {
-        if watchers > 0 {
+        if watchers > 0 && !narrow {
             format!("{}{watchers}", glyphs::REMOTE_LINK.as_str())
         } else {
             glyphs::REMOTE_LINK.as_str().to_string()
         }
     });
 
-    const GAP: u16 = 2;
+    let gap: u16 = if narrow { 1 } else { 2 };
     let mut total = col_width(&pct) as u16 + 1;
-    total += widths.iter().map(|&(_, w)| w + GAP).sum::<u16>();
+    total += widths.iter().map(|&(_, w)| w + gap).sum::<u16>();
     if let Some(r) = &remote_label {
-        total += col_width(r) as u16 + GAP;
+        total += col_width(r) as u16 + gap;
     }
     if total >= row.width {
         return 0;
@@ -295,7 +315,7 @@ fn render_header_right(
             sty = sty.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
         }
         ui.text(rect, label, sty);
-        x += w + GAP;
+        x += w + gap;
     }
 
     for (slot, w) in widths {
@@ -313,7 +333,7 @@ fn render_header_right(
                     height: 1,
                 },
             );
-        x += w + GAP;
+        x += w + gap;
     }
 
     ui.text(
@@ -777,6 +797,52 @@ mod tests {
             cell.style().fg,
             Some(theme.status_failed),
             "an empty failure column must not be vermilion"
+        );
+    }
+
+    #[test]
+    fn narrow_header_sheds_zero_tallies_and_the_watcher_count() {
+        let cs = crumbs();
+        // Zero counts draw no badges below 80 columns, but the percent stays.
+        let zero = StatusTally::default();
+        let (lines, zones) = paint(60, 1, |ui, area| {
+            render_header(ui, area, &cs, &zero, (RemoteState::Disconnected, 0));
+        });
+        assert!(
+            lines[0].contains("0%"),
+            "percent must survive shedding: {:?}",
+            lines[0]
+        );
+        for slot in TallySlot::ALL {
+            assert!(!zones.contains(ZoneId::tally(slot)), "{slot:?} shed at 60");
+        }
+        // Non-zero slots stay; the zero failed badge goes.
+        let (lines, zones) = paint(60, 1, |ui, area| {
+            render_header(ui, area, &cs, &tally(), (RemoteState::Disconnected, 0));
+        });
+        assert!(lines[0].contains("~1"), "working survives: {:?}", lines[0]);
+        assert!(
+            !zones.contains(ZoneId::tally(TallySlot::Failed)),
+            "zero failed shed at 60"
+        );
+        assert!(zones.contains(ZoneId::tally(TallySlot::Working)));
+        // Roomy widths keep every badge, including the zero failed one.
+        let (_, zones) = paint(120, 1, |ui, area| {
+            render_header(ui, area, &cs, &zero, (RemoteState::Disconnected, 0));
+        });
+        for slot in TallySlot::ALL {
+            assert!(zones.contains(ZoneId::tally(slot)), "{slot:?} kept at 120");
+        }
+        // Narrow drops the watcher count off the remote chip (no '7' anywhere:
+        // crumbs, glyphs and "0%" carry none).
+        let (lines, zones) = paint(60, 1, |ui, area| {
+            render_header(ui, area, &cs, &zero, (RemoteState::Connected, 7));
+        });
+        assert!(zones.contains(ZoneId::bare(ZoneKind::RemoteChip)));
+        assert!(
+            !lines[0].contains('7'),
+            "watcher count shed at 60: {:?}",
+            lines[0]
         );
     }
 }

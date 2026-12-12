@@ -143,8 +143,12 @@ def stop_run(proj_dir: Path) -> tuple[bool, str]:
     return False, "no live run for this project"
 
 
-def export_epub(proj_dir: Path, volume: int | None, bilingual: bool) -> tuple[bool, str]:
-    """Export one volume (or the whole project) to EPUB via the CLI."""
+def export_volume(proj_dir: Path, volume: int | None, bilingual: bool) -> tuple[bool, str]:
+    """Export one volume (or the whole project) via the CLI.
+
+    The CLI renders every format (`ExportFormat::ALL`: Markdown · EPUB · DOCX)
+    into `<project>/exports/`; Streamlit only triggers the run and reports it.
+    """
     if not binary_available():
         return False, f"CLI binary not found — run manually: {' '.join(export_args(proj_dir, volume, bilingual))}"
     try:
@@ -157,7 +161,7 @@ def export_epub(proj_dir: Path, volume: int | None, bilingual: bool) -> tuple[bo
     if out.returncode != 0:
         tail = (out.stderr or out.stdout or "").strip().splitlines()[-5:]
         return False, "export failed: " + " / ".join(tail)
-    return True, "EPUB export finished"
+    return True, "Export finished (Markdown · EPUB · DOCX)"
 
 
 def export_args(proj_dir: Path, volume: int | None, bilingual: bool) -> list[str]:
