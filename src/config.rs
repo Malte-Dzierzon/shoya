@@ -1063,21 +1063,41 @@ mod tests {
         #[test]
         fn config_dir_recipe_honya_then_absolute_xdg_then_home() {
             let pb = PathBuf::from;
-            assert_eq!(
-                config_dir_from(Some(pb("/h")), Some(pb("/xdg")), None, Some(pb("/home/u"))),
-                pb("/h")
+            // Absolute samples that are absolute on this platform: "/xdg" is
+            // not absolute on Windows (drive-relative), so build the XDG and
+            // HOME samples per platform. HOME itself needs no absoluteness
+            // check in `config_dir_from`, but keep it absolute for realism.
+            #[cfg(windows)]
+            let (h, xdg, xdg_honya, home, home_honya) = (
+                pb("C:\\h"),
+                pb("C:\\xdg"),
+                pb("C:\\xdg\\honya"),
+                pb("C:\\home\\u"),
+                pb("C:\\home\\u\\.config\\honya"),
+            );
+            #[cfg(not(windows))]
+            let (h, xdg, xdg_honya, home, home_honya) = (
+                pb("/h"),
+                pb("/xdg"),
+                pb("/xdg/honya"),
+                pb("/home/u"),
+                pb("/home/u/.config/honya"),
             );
             assert_eq!(
-                config_dir_from(None, Some(pb("/xdg")), None, Some(pb("/home/u"))),
-                pb("/xdg/honya")
+                config_dir_from(Some(h.clone()), Some(xdg.clone()), None, Some(home.clone())),
+                h
             );
             assert_eq!(
-                config_dir_from(None, Some(pb("relative-xdg")), None, Some(pb("/home/u"))),
-                pb("/home/u/.config/honya")
+                config_dir_from(None, Some(xdg.clone()), None, Some(home.clone())),
+                xdg_honya
             );
             assert_eq!(
-                config_dir_from(Some(pb("")), None, None, Some(pb("/home/u"))),
-                pb("/home/u/.config/honya")
+                config_dir_from(None, Some(pb("relative-xdg")), None, Some(home.clone())),
+                home_honya
+            );
+            assert_eq!(
+                config_dir_from(Some(pb("")), None, None, Some(home.clone())),
+                home_honya
             );
             assert_eq!(
                 config_dir_from(None, None, None, None),

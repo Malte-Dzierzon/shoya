@@ -48,7 +48,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()>
         {
             let _ = mode;
         }
-        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, path)?;
         #[cfg(unix)]
         {
