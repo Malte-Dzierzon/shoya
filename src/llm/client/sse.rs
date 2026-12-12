@@ -333,3 +333,120 @@ pub fn parse_retry_after_headers(headers: &reqwest::header::HeaderMap) -> u64 {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(1)
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn drive(lines: &[&str]) -> (StreamResponse, Vec<String>, Vec<String>) {
+        let mut resp = StreamResponse::default();
+        let mut content = Vec::new();
+        let mut reasoning = Vec::new();
+        {
+            let mut on_delta = |d: StreamDelta<'_>| match d {
+                StreamDelta::Content(c) => content.push(c.to_string()),
+                StreamDelta::Reasoning(r) => reasoning.push(r.to_string()),
+            };
+            for line in lines {
+                handle_sse_line(line.as_bytes(), &mut on_delta, &mut resp).unwrap();
+            }
+        }
+        (resp, content, reasoning)
+    }
+
+    #[test]
+    fn content_and_role_accumulate_across_lines() {
+        let (resp, content, reasoning) = drive(&[
+            ": keep-alive",
+            "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hallo\"}}]}",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Welt\",\"reasoning\":\"leise\"}}]}",
+            "data: [DONE]",
+        ]);
+        assert_eq!(resp.content, "Hallo Welt");
+        assert_eq!(resp.id.as_deref(), Some("c1"));
+        assert_eq!(resp.model.as_deref(), Some("m"));
+        assert_eq!(content, vec!["Hallo".to_string(), " Welt".to_string()]);
+        assert_eq!(reasoning, vec!["leise".to_string()]);
+    }
+
+    #[test]
+    fn stream_errors_and_bad_lines_surface_as_api_zero() {
+        let mut resp = StreamResponse::default();
+        let mut noop = |_d: StreamDelta<'_>| {};
+        let err = handle_sse_line(b"data: {\"error\":{\"message\":\"boom\"}}", &mut noop, &mut resp).unwrap_err();
+        assert!(matches!(err, LlmError::Api { status: 0, .. }));
+        let err = handle_sse_line(b"data: {\"choices\":[{\"finish_reason\":\"error\"}]}", &mut noop, &mut resp).unwrap_err();
+        assert!(matches!(err, LlmError::Api { status: 0, .. }));
+        let err = handle_sse_line(b"data: {broken json", &mut noop, &mut resp).unwrap_err();
+        assert!(matches!(err, LlmError::Api { status: 0, .. }));
+        // Non-data lines and DONE are no-ops.
+        assert!(handle_sse_line(b"", &mut noop, &mut resp).is_ok());
+        assert!(handle_sse_line(b"data: [DONE]", &mut noop, &mut resp).is_ok());
+    }
+
+    #[test]
+    fn tool_call_fragments_reassemble_into_whole_calls() {
+        let (resp, _, _) = drive(&[
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"lookup\"}}]}}]}",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"q\\\":1}\"}}]}}]}",
+        ]);
+        let out = resp.into_response();
+        let calls = out.choices[0].message.tool_calls.clone().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "t1");
+        assert_eq!(calls[0].function.name, "lookup");
+        assert_eq!(calls[0].function.arguments, "{\"q\":1}");
+        assert_eq!(out.choices[0].message.content, None);
+    }
+
+    #[test]
+    fn usage_line_lands_on_response() {
+        let (resp, _, _) = drive(&[
+            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
+        ]);
+        let usage = resp.usage.unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (10, 5, 15));
+    }
+
+    #[test]
+    fn error_envelope_maps_codes_and_hints() {
+        let err = parse_error_envelope("{\"error\":{\"message\":\"slow\",\"code\":429}}").unwrap();
+        assert!(matches!(err, LlmError::Api { status: 429, .. }));
+        let err = parse_error_envelope("{\"error\":{\"message\":\"gone\",\"code\":\"410\"}}").unwrap();
+        match err {
+            LlmError::Api { status: 410, message } => assert!(message.contains("410"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        let err = parse_error_envelope("{\"error\":{\"message\":\"x\",\"code\":9999}}").unwrap();
+        assert!(matches!(err, LlmError::Api { status: 0, .. }));
+        assert!(parse_error_envelope("{\"choices\":[]}").is_none());
+    }
+
+    #[test]
+    fn retry_after_header_parses_or_defaults() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after_headers(&headers), 1);
+        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("7"));
+        assert_eq!(parse_retry_after_headers(&headers), 7);
+        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("soon"));
+        assert_eq!(parse_retry_after_headers(&headers), 1);
+    }
+
+    #[test]
+    fn delta_sink_helpers_forward_and_mark() {
+        let seen = AtomicBool::new(false);
+        let mut count = 0usize;
+        {
+            let mut cb = |_d: StreamDelta<'_>| {
+                count += 1;
+            };
+            let sink = delta_sink(&mut cb);
+            let mut fwd = tracking(&sink, &seen);
+            fwd(StreamDelta::Content("x"));
+        }
+        assert_eq!(count, 1);
+        assert!(seen.load(Ordering::Relaxed));
+    }
+}

@@ -77,3 +77,71 @@ pub async fn review_chunk(
     }
     Ok((out, usage))
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+    use crate::llm::providers::mock::MockClient;
+    use crate::llm::{ChatResponse, Choice, ResponseMessage};
+    use crate::model::{ReviewVerdict, SourceLanguage};
+
+    struct RejectClient;
+
+    #[async_trait::async_trait]
+    impl LlmClient for RejectClient {
+        async fn chat(&self, _req: &ChatRequest) -> Result<ChatResponse> {
+            Ok(ChatResponse {
+                id: None,
+                model: None,
+                choices: vec![Choice {
+                    index: 0,
+                    message: ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: Some(
+                            serde_json::json!({
+                                "status": "reject",
+                                "feedback": ["one", "two", "three", "four"]
+                            })
+                            .to_string(),
+                        ),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: None,
+                service_tier: None,
+            })
+        }
+    }
+
+    fn args() -> (AgentModel, TargetLanguage, SourceLanguage) {
+        (AgentModel::openrouter("test-model"), TargetLanguage::German, SourceLanguage::Japanese)
+    }
+
+    #[tokio::test]
+    async fn approve_collapses_feedback_to_pass() {
+        let client = MockClient::new("egal");
+        let (model, target, source) = args();
+        let (out, _usage) = review_chunk(
+            &client, &model, target, source, "style", "bible", "源", "Text", "ctx", &[], &[], &[], 1, None,
+        )
+        .await
+        .unwrap();
+        assert!(out.approved());
+        assert_eq!(out.feedback, vec!["PASS".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn reject_truncates_feedback_to_two_bullets() {
+        let client = RejectClient;
+        let (model, target, source) = args();
+        let (out, _usage) = review_chunk(
+            &client, &model, target, source, "style", "bible", "源", "Text", "ctx", &["a".to_string()], &["b".to_string()], &["c".to_string()], 2, None,
+        )
+        .await
+        .unwrap();
+        assert!(!out.approved());
+        assert!(matches!(out.status, ReviewVerdict::Reject));
+        assert_eq!(out.feedback, vec!["one".to_string(), "two".to_string()]);
+    }
+}

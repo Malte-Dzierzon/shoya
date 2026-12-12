@@ -595,3 +595,181 @@ fn collect_gloss_candidates(
         });
     }
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+
+    fn de_char(id: &str, speech_style: &str) -> Character {
+        Character {
+            id: id.to_string(),
+            jp_name: "テスト".to_string(),
+            translated_name: "Test".to_string(),
+            romaji: None,
+            gender: None,
+            honorific: None,
+            speech_style: Some(speech_style.to_string()),
+            relationships: Vec::new(),
+            aliases: Vec::new(),
+            also_called: Vec::new(),
+            notes: None,
+            first_seen_chapter: None,
+        }
+    }
+
+    fn term(jp: &str, translated: &str, policy: TermPolicy) -> GlossaryTerm {
+        GlossaryTerm {
+            jp_term: jp.to_string(),
+            translated_term: translated.to_string(),
+            policy: Some(policy),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn residue_mapping_matches_normalizer_contract() {
+        assert_eq!(
+            normalize_japanese_punctuation_residue("「Hallo」、Welt。"),
+            "\"Hallo\",Welt."
+        );
+    }
+
+    #[test]
+    fn residue_detectors_agree_on_scope() {
+        assert!(japanese_punctuation_residue("Text、mit Rest").is_some());
+        assert!(hard_japanese_punctuation_residue("Text、mit Rest").is_some());
+        // Soft-only marks (？！) are residue but not hard residue.
+        assert!(japanese_punctuation_residue("Was？！").is_some());
+        assert_eq!(hard_japanese_punctuation_residue("Was？！"), None);
+        assert_eq!(japanese_punctuation_residue("Sauberer Text."), None);
+    }
+
+    #[test]
+    fn formal_register_flags_du_in_dialogue() {
+        let chars = vec![de_char("a", "Ansprache: Sie (siezt, formal)")];
+        let out = german_register_findings("„Du musst gehen.“", &chars);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("Sie"));
+    }
+
+    #[test]
+    fn informal_register_flags_sie_in_dialogue() {
+        let chars = vec![de_char("a", "Ansprache: Du (duzt, informal)")];
+        let out = german_register_findings("„Kommen Sie bitte herein.“", &chars);
+        assert_eq!(out.len(), 1, "{out:?}");
+    }
+
+    #[test]
+    fn register_guard_quiet_without_rules_or_dialogue() {
+        let chars = vec![de_char("a", "Ansprache: Sie (siezt)")];
+        assert!(
+            german_register_findings("Erzähltext ohne Dialog mit du darin.", &chars).is_empty()
+        );
+        assert!(german_register_findings("„Du musst gehen.“", &[]).is_empty());
+        let neutral = de_char("b", "spricht gern");
+        assert!(german_register_findings("„Du musst gehen.“", &[neutral]).is_empty());
+    }
+
+    #[test]
+    fn untranslated_english_chunk_flags_english_prose() {
+        let english = "The morning sun rose over the mountains and the traveler walked slowly along the quiet river valley toward the distant village";
+        assert!(untranslated_english_chunk(english).is_some());
+        let german = "Die Morgensonne ging über den Bergen auf und der Reisende wanderte langsam durch das Tal";
+        assert_eq!(untranslated_english_chunk(german), None);
+        assert_eq!(untranslated_english_chunk("Kurz."), None);
+        assert_eq!(untranslated_english_chunk("彼女は静かに笑った。四月の風が桜の花びらを運んでいた。とても美しい日だった。the tail is english but the source is clearly japanese prose"), None);
+    }
+
+    #[test]
+    fn digit_runs_normalize_fullwidth_and_dedup() {
+        assert_eq!(
+            digit_runs("２０２４ und 2024, dann 7"),
+            vec!["2024".to_string(), "7".to_string()]
+        );
+        assert!(digit_runs("keine Zahlen").is_empty());
+    }
+
+    #[test]
+    fn terminology_flags_missing_hard_lock_and_forbidden_use() {
+        let locked = term("魔法", "Magie", TermPolicy::HardLocked);
+        let mut out = Vec::new();
+        audit_terminology(&mut out, "魔法を使った", "Er nutzte Zauber.", &[locked]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("Magie"));
+
+        let mut forbidden = term("竜", "Drache", TermPolicy::Forbidden);
+        forbidden.forbidden_translations = vec!["Wurm".to_string()];
+        let mut out = Vec::new();
+        audit_terminology(&mut out, "竜が来た", "Ein Wurm kam.", &[forbidden]);
+        assert!(out.iter().any(|f| f.contains("Wurm")), "{out:?}");
+    }
+
+    #[test]
+    fn character_names_flag_missing_rendering_once() {
+        let mut c = de_char("y", "spricht ruhig");
+        c.jp_name = "勇".to_string();
+        c.translated_name = "Yuu".to_string();
+        let mut out = Vec::new();
+        audit_character_names(
+            &mut out,
+            "勇が走った。勇は強い。",
+            "Er rannte. Er war stark.",
+            &[c],
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].contains("Yuu"));
+    }
+
+    #[test]
+    fn gloss_parenthetical_detects_japanese_only_content() {
+        assert_eq!(
+            japanese_parenthetical_gloss("Er ging (たなか) nach Hause.").as_deref(),
+            Some("(たなか)")
+        );
+        assert_eq!(
+            japanese_parenthetical_gloss("Er ging (schnell) nach Hause."),
+            None
+        );
+        assert_eq!(japanese_parenthetical_gloss("Kein Einschub."), None);
+    }
+
+    #[test]
+    fn semantic_candidates_cap_and_findings_shape() {
+        let text = "Held (たなか) trifft Magier (すずき) im Dorf.";
+        let cands = semantic_candidates(TargetLanguage::German, text, &[]);
+        assert!(cands.len() >= 2, "{cands:?}");
+        assert!(cands.iter().all(|c| c.check == SemanticCheck::Gloss));
+        assert!(cands.len() <= 12);
+        let findings = semantic_findings(&cands, |_, _| true);
+        assert_eq!(findings.len(), 1, "one finding per check");
+        assert!(findings[0].message.contains("たなか"));
+        assert!(!findings[0].advisory);
+
+        let empty = semantic_candidates(TargetLanguage::German, "   ", &["Vorlauf".to_string()]);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn semantic_continuity_candidate_uses_heuristic_path() {
+        let prev =
+            vec!["Der lange vorübersetzte Absatz über den Fluss und das Tal damals".to_string()];
+        let cands =
+            semantic_candidates(TargetLanguage::German, "Neuer Text zum Übersetzen.", &prev);
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.check == SemanticCheck::ContinuityEcho),
+            "{cands:?}"
+        );
+        // Deduplicated: one continuity finding even when confirmed twice over.
+        let doubled = [cands.clone(), cands.clone()].concat();
+        let findings = semantic_findings(&doubled, |_, _| true);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.message.contains("continuity"))
+                .count(),
+            1
+        );
+    }
+}

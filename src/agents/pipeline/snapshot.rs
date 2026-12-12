@@ -142,3 +142,65 @@ impl ChapterContextSnapshot {
         self.volume_bible.clone()
     }
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+
+    #[test]
+    fn volume_number_parses_vol_dir_name() {
+        let ws = Workspace::new("/root".into(), 3);
+        assert_eq!(volume_number(&ws), 3);
+        let zero = Workspace {
+            root: "/r".into(),
+            vol_dir: "/r/Vol_01".into(),
+        };
+        assert_eq!(volume_number(&zero), 1);
+        let plain = Workspace {
+            root: "/r".into(),
+            vol_dir: "/r/something".into(),
+        };
+        assert_eq!(volume_number(&plain), 1);
+    }
+
+    #[test]
+    fn snapshot_load_on_empty_workspace_filters_to_empty() {
+        let root = std::env::temp_dir().join(format!("shoya_snap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ws = Workspace::new(root.clone(), 1);
+        let snap = ChapterContextSnapshot::load(&ws, TargetLanguage::German, 1);
+        assert!(snap.glossary_matches("irgendein Text").is_empty());
+        assert!(snap
+            .glossary_terms_for_chunk("irgendein Text", 10)
+            .is_empty());
+        let (named, _rest) = snap.character_matches("irgendein Text", None);
+        assert!(named.is_empty());
+        assert!(snap.character_lookup(None, None).is_empty());
+        assert!(snap.style_block().starts_with("Target language: English."));
+        assert!(snap.project_body().is_empty());
+        assert!(snap.style_examples().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_load_reads_style_and_matches_terms() {
+        let root = std::env::temp_dir().join(format!("shoya_snap2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("STYLE.md"),
+            "2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ\n",
+        )
+        .unwrap();
+        let ws = Workspace::new(root.clone(), 2);
+        let snap = ChapterContextSnapshot::load(&ws, TargetLanguage::Thai, 2);
+        assert!(
+            snap.style_block().contains("หลีกเลี่ยง"),
+            "{}",
+            snap.style_block()
+        );
+        assert_eq!(volume_number(&ws), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

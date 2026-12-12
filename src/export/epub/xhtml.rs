@@ -151,3 +151,90 @@ pub(crate) fn content_opf(book: &ExportBook, cover: Option<&PathBuf>) -> String 
         spine = spine,
     )
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+    use crate::export::book::ExportChapter;
+
+    fn book() -> ExportBook {
+        ExportBook {
+            project_title: "Roman".to_string(),
+            project_id: "roman".to_string(),
+            volume_number: 2,
+            volume_label: Some("Band 2".to_string()),
+            translated_synopsis: "Erste Zeile.\n\nZweite Zeile.".to_string(),
+            language: "de".to_string(),
+            chapters: vec![
+                ExportChapter {
+                    number: 1,
+                    title: "Anfang & Ende".to_string(),
+                    markdown: String::new(),
+                    spine_hrefs: Vec::new(),
+                },
+                ExportChapter {
+                    number: 12,
+                    title: "Weiter".to_string(),
+                    markdown: String::new(),
+                    spine_hrefs: Vec::new(),
+                },
+            ],
+            images_dir: std::path::PathBuf::from("/tmp/img"),
+            images: vec!["a.png".to_string()],
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn chapter_href_zero_pads() {
+        assert_eq!(chapter_href(1), "chap_001.xhtml");
+        assert_eq!(chapter_href(12), "chap_012.xhtml");
+    }
+
+    #[test]
+    fn chapter_xhtml_escapes_and_wraps() {
+        let html = chapter_xhtml("Anfang & Ende", "<p>Text</p>", "de");
+        assert!(html.contains("<h1>Anfang &amp; Ende</h1>"), "{html}");
+        assert!(html.contains("<p>Text</p>"), "{html}");
+        assert!(html.contains("xml:lang=\"de\""), "{html}");
+    }
+
+    #[test]
+    fn front_xhtml_lists_title_label_and_synopsis() {
+        let html = front_xhtml(&book());
+        assert!(html.contains("Roman — Volume 02"), "{html}");
+        assert!(html.contains("Band 2"), "{html}");
+        assert!(html.contains("Synopsis"), "{html}");
+        assert!(html.contains("Erste Zeile."), "{html}");
+    }
+
+    #[test]
+    fn nav_xhtml_links_every_chapter() {
+        let html = nav_xhtml(&book());
+        assert!(html.contains("chap_001.xhtml"), "{html}");
+        assert!(html.contains("chap_012.xhtml"), "{html}");
+        assert!(html.contains("Anfang &amp; Ende"), "{html}");
+    }
+
+    #[test]
+    fn content_opf_manifests_nav_front_chapters_images() {
+        let opf = content_opf(&book(), None);
+        assert!(opf.contains("urn:honya:roman:vol02"), "{opf}");
+        assert!(
+            opf.contains("chap_001.xhtml") && opf.contains("chap_012.xhtml"),
+            "{opf}"
+        );
+        assert!(opf.contains("images/a.png"), "{opf}");
+        assert!(!opf.contains("cover-image"), "{opf}");
+        assert!(opf.contains("2024-01-01T00:00:00Z"), "{opf}");
+    }
+
+    #[test]
+    fn content_opf_adds_cover_only_when_not_in_images() {
+        let opf = content_opf(&book(), Some(&std::path::PathBuf::from("/r/cover.jpg")));
+        assert!(opf.contains("cover-image"), "{opf}");
+        assert!(opf.contains("image/jpeg"), "{opf}");
+        let dup = content_opf(&book(), Some(&std::path::PathBuf::from("/r/a.png")));
+        assert!(!dup.contains("cover-image"), "{dup}");
+    }
+}
