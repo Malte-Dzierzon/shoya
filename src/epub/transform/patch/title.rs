@@ -224,3 +224,57 @@ pub fn opf_manifest_items(opf: &str) -> Vec<OpfManifestItem> {
     }
     out
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn titles(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn opf_language_is_replaced_in_place() {
+        let opf = "<package><metadata><dc:language>en</dc:language></metadata></package>";
+        assert!(set_opf_language(opf, "de").contains("<dc:language>de</dc:language>"));
+        assert_eq!(set_opf_language("<package/>", "de"), "<package/>");
+    }
+
+    #[test]
+    fn nav_links_take_translated_titles_hrefs_untouched() {
+        let nav = "<nav><ol><li><a href=\"Text/ch1.xhtml\">Old</a></li><li><a href=\"other.xhtml\">Keep</a></li></ol></nav>";
+        let out = update_nav_xhtml(nav, &titles(&[("OEBPS/Text/ch1.xhtml", "Neu & <f>")]));
+        assert!(out.contains("<a href=\"Text/ch1.xhtml\">Neu &amp; &lt;f&gt;</a>"), "{out}");
+        assert!(out.contains("<a href=\"other.xhtml\">Keep</a>"), "{out}");
+    }
+
+    #[test]
+    fn ncx_labels_update_without_touching_src() {
+        let ncx = "<navMap><navPoint id=\"n1\"><navLabel><text>Old</text></navLabel><content src=\"Text/ch1.xhtml\"/></navPoint></navMap>";
+        let out = update_ncx(ncx, &titles(&[("Text/ch1.xhtml", "Neu")]));
+        assert!(out.contains("<text>Neu</text>"), "{out}");
+        assert!(out.contains("<content src=\"Text/ch1.xhtml\"/>"), "{out}");
+        let missing = update_ncx(ncx, &titles(&[]));
+        assert!(missing.contains("<text>Old</text>"), "{missing}");
+    }
+
+    #[test]
+    fn cover_and_container_probes() {
+        assert!(opf_has_cover_image("<item properties=\"cover-image\"/>"));
+        assert!(!opf_has_cover_image("<item properties=\"nav\"/>"));
+        let container = "<?xml version=\"1.0\"?><container><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>";
+        assert_eq!(container_opf_path(container).as_deref(), Some("OEBPS/content.opf"));
+        assert_eq!(container_opf_path("<container/>"), None);
+    }
+
+    #[test]
+    fn manifest_scan_handles_both_quote_styles() {
+        let opf = "<manifest><item id=\"a\" href=\"x.xhtml\" media-type=\"application/xhtml+xml\"/><item properties='nav' href='n.xhtml' media-type='application/xhtml+xml'/></manifest>";
+        let items = opf_manifest_items(opf);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].href, "x.xhtml");
+        assert_eq!(items[1].properties, "nav");
+        assert!(opf_manifest_items("no items here").is_empty());
+    }
+}

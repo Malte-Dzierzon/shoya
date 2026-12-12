@@ -605,3 +605,150 @@ impl SourceLanguage {
         Self::English
     }
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+
+    #[test]
+    fn gate_modes_cycle_and_report() {
+        assert_eq!(ReviewGateMode::default(), ReviewGateMode::Off);
+        assert!(!ReviewGateMode::Off.is_on());
+        assert!(ReviewGateMode::Gate.is_on() && ReviewGateMode::Standalone.is_on());
+        assert_eq!(ReviewGateMode::Off.label(), "off");
+        assert_eq!(ReviewGateMode::Standalone.cycled(true), ReviewGateMode::Off);
+        assert_eq!(
+            ReviewGateMode::Off.cycled(false),
+            ReviewGateMode::Standalone
+        );
+        assert_eq!(ReviewGateMode::ALL.len(), 3);
+    }
+
+    #[test]
+    fn review_and_orchestrator_modes_cycle() {
+        assert_eq!(ReviewMode::default(), ReviewMode::GuardFallback);
+        assert_eq!(ReviewMode::GuardFallback.label(), "guard-fallback");
+        assert_eq!(
+            ReviewMode::Selective.cycled(true),
+            ReviewMode::GuardFallback
+        );
+        assert_eq!(ReviewMode::Always.cycled(true), ReviewMode::Selective);
+        assert_eq!(
+            OrchestratorMode::default(),
+            OrchestratorMode::ChapterPreSync
+        );
+        assert_eq!(OrchestratorMode::PerChunk.label(), "per-chunk");
+        assert_eq!(
+            OrchestratorMode::PerChunk.cycled(true),
+            OrchestratorMode::ChapterPreSync
+        );
+    }
+
+    #[test]
+    fn system_one_features_cover_all_rows() {
+        assert_eq!(SystemOneFeature::ALL.len(), 5);
+        let labels: Vec<_> = SystemOneFeature::ALL
+            .iter()
+            .map(|f| (f.label(), f.desc()))
+            .collect();
+        assert!(labels.iter().all(|(l, d)| !l.is_empty() && !d.is_empty()));
+        let mut seen = std::collections::HashSet::new();
+        assert!(labels.iter().all(|(l, _)| seen.insert(l.to_string())));
+    }
+
+    #[test]
+    fn system_one_default_is_opt_in_armed_suite() {
+        let sys = SystemOne::default();
+        assert!(!sys.enabled);
+        assert!(!sys.any_feature_on());
+        assert!(SystemOneFeature::ALL.iter().all(|f| sys.armed(*f)));
+        assert_eq!(sys.review_gate_mode(), ReviewGateMode::Off);
+        assert!((sys.confidence_threshold() - 0.8).abs() < f64::EPSILON);
+        let mut enabled = sys;
+        enabled.enabled = true;
+        assert!(enabled.any_feature_on());
+        assert_eq!(enabled.review_gate_mode(), ReviewGateMode::Off);
+    }
+
+    #[test]
+    fn system_one_deserializes_modern_and_legacy_shapes() {
+        let modern: SystemOne = serde_json::from_str(
+            "{\"enabled\":true,\"review_gate\":\"standalone\",\"audit\":false}",
+        )
+        .unwrap();
+        assert!(modern.enabled && modern.review_gate == ReviewGateMode::Standalone);
+        assert!(!modern.audit && modern.continuity);
+        // Legacy `mode` shape: gate preserved, judgements default off.
+        let legacy: SystemOne = serde_json::from_str("{\"mode\":\"gate\"}").unwrap();
+        assert_eq!(legacy.review_gate, ReviewGateMode::Gate);
+        assert!(legacy.enabled);
+        assert!(!legacy.audit && !legacy.reference_scope);
+        // Empty object: enabled default true, gate off, features on.
+        let empty: SystemOne = serde_json::from_str("{}").unwrap();
+        assert!(empty.enabled && empty.review_gate == ReviewGateMode::Off && empty.audit);
+    }
+
+    #[test]
+    fn settings_enums_label_cycle_and_toggle() {
+        assert_eq!(ThemeId::default(), ThemeId::Washi);
+        assert_eq!(GlyphId::default(), GlyphId::Unicode);
+        assert_eq!(GlyphId::Unicode.cycled(true), GlyphId::Ascii);
+        assert_eq!(GlyphId::Unicode.cycled(false), GlyphId::Nerd);
+        assert_eq!(GlyphId::Nerd.index(), 2);
+        assert_eq!(UpdateMode::default(), UpdateMode::Auto);
+        assert_eq!(UpdateMode::Auto.toggled(), UpdateMode::Notify);
+        assert_eq!(UpdateMode::Notify.toggled(), UpdateMode::Auto);
+        assert_eq!(ReleaseChannel::default(), ReleaseChannel::Stable);
+        assert_eq!(ReleaseChannel::Stable.toggled(), ReleaseChannel::Dev);
+        assert_eq!(ServiceTier::label(None), "Off");
+        assert_eq!(ServiceTier::cycled(None), Some(ServiceTier::Flex));
+        assert_eq!(ServiceTier::cycled(Some(ServiceTier::Priority)), None);
+        assert!(!ServiceTier::desc(None).is_empty());
+    }
+
+    #[test]
+    fn target_language_codes_and_cycle() {
+        assert_eq!(TargetLanguage::default(), TargetLanguage::German);
+        assert_eq!(TargetLanguage::German.code(), "de");
+        assert_eq!(TargetLanguage::English.label(), "English");
+        assert_eq!(TargetLanguage::German.cycled(), TargetLanguage::English);
+        assert_eq!(TargetLanguage::English.cycled(), TargetLanguage::German);
+        assert_eq!(TargetLanguage::Thai.cycled(), TargetLanguage::English);
+    }
+
+    #[test]
+    fn source_language_detects_scripts_and_resolves_legacy() {
+        assert_eq!(
+            SourceLanguage::detect("彼女は笑った"),
+            SourceLanguage::Japanese
+        );
+        assert_eq!(
+            SourceLanguage::detect("한글 테스트"),
+            SourceLanguage::Korean
+        );
+        assert_eq!(
+            SourceLanguage::detect("这是中文测试内容"),
+            SourceLanguage::Chinese
+        );
+        assert_eq!(
+            SourceLanguage::detect("Heute ist schön und das Wetter ist gut"),
+            SourceLanguage::German
+        );
+        assert_eq!(SourceLanguage::detect("123 !@#"), SourceLanguage::Auto);
+        assert_eq!(SourceLanguage::Auto.effective(), SourceLanguage::Japanese);
+        assert!(SourceLanguage::Auto.is_japanese());
+        assert!(!SourceLanguage::English.is_japanese());
+        assert_eq!(SourceLanguage::German.raw_label(), "German (Source)");
+    }
+
+    #[test]
+    fn mode_enums_serde_round_trip_kebab_case() {
+        let mode = ReviewGateMode::Standalone;
+        let s = serde_json::to_string(&mode).unwrap();
+        assert_eq!(s, "\"standalone\"");
+        assert_eq!(serde_json::from_str::<ReviewGateMode>(&s).unwrap(), mode);
+        let tier = ServiceTier::Priority;
+        let s = serde_json::to_string(&tier).unwrap();
+        assert_eq!(serde_json::from_str::<ServiceTier>(&s).unwrap(), tier);
+    }
+}

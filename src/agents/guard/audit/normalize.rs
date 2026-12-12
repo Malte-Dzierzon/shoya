@@ -36,3 +36,41 @@ pub fn normalize_inner(s: &str, ja_residue: bool, fold_case: bool) -> String {
     }
     if fold_case { out.to_lowercase() } else { out }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_inner;
+
+    #[test]
+    fn residue_maps_japanese_punctuation_to_ascii() {
+        assert_eq!(
+            normalize_inner("。、？！「」『』（）", true, false),
+            ".,?!\"\"''()"
+        );
+    }
+
+    #[test]
+    fn residue_leaves_other_text_untouched() {
+        assert_eq!(
+            normalize_inner("Hallo, Welt! 123", true, false),
+            "Hallo, Welt! 123"
+        );
+    }
+
+    #[test]
+    fn identity_mapping_changes_nothing() {
+        let s = "。、？！「Test ÄÖÜ";
+        assert_eq!(normalize_inner(s, false, false), s);
+    }
+
+    #[test]
+    fn fold_case_lowercases_after_mapping() {
+        assert_eq!(normalize_inner("ＡＢC ÄÖÜ SS", false, true), "ａｂc äöü ss");
+        assert_eq!(normalize_inner("「A」", true, true), "\"a\"");
+    }
+
+    #[test]
+    fn empty_stays_empty() {
+        assert_eq!(normalize_inner("", true, true), "");
+    }
+}

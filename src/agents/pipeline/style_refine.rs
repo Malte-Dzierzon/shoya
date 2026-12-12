@@ -124,3 +124,48 @@ pub(super) async fn maybe_refine_style(ctx: &PipelineCtx, acc: &mut Acc, chapter
         }
     }
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+
+    fn ws_with_style(name: &str, body: Option<&str>) -> Workspace {
+        let root = std::env::temp_dir().join(format!("shoya_style_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        if let Some(body) = body {
+            std::fs::write(root.join("STYLE.md"), body).unwrap();
+        }
+        Workspace::new(root, 1)
+    }
+
+    #[test]
+    fn thai_target_returns_body_verbatim() {
+        let ws = ws_with_style("th", Some("Anweisungen mit \"Zitaten\" -- Strichen."));
+        assert_eq!(
+            target_style_context(&ws, TargetLanguage::Thai),
+            "Anweisungen mit \"Zitaten\" -- Strichen."
+        );
+    }
+
+    #[test]
+    fn german_target_replaces_legacy_thai_line_and_prefixes() {
+        let ws = ws_with_style(
+            "de",
+            Some("1. Regel\n2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ\n3. Regel"),
+        );
+        let ctx = target_style_context(&ws, TargetLanguage::German);
+        assert!(ctx.starts_with("Target language: English."), "{ctx}");
+        assert!(ctx.contains("2. Avoid literal translation"), "{ctx}");
+        assert!(!ctx.contains("หลีกเลี่ยง"), "{ctx}");
+    }
+
+    #[test]
+    fn missing_style_file_yields_prefix_or_empty() {
+        let ws = ws_with_style("missing", None);
+        let de = target_style_context(&ws, TargetLanguage::German);
+        assert!(de.starts_with("Target language: English."), "{de}");
+        assert_eq!(target_style_context(&ws, TargetLanguage::Thai), "");
+        let _ = std::fs::remove_dir_all(&ws.root);
+    }
+}

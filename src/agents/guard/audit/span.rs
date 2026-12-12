@@ -414,3 +414,127 @@ pub(super) fn japanese_char_count(text: &str) -> usize {
         })
         .count()
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+
+    fn sie_speaker() -> Character {
+        Character {
+            id: "a".to_string(),
+            jp_name: "A".to_string(),
+            translated_name: "A".to_string(),
+            speech_style: Some("Register: Sie".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dialogue_spans_extract_quoted_runs() {
+        assert_eq!(
+            extract_dialogue_spans("„Hallo“, sagte er."),
+            vec!["Hallo".to_string()]
+        );
+        assert_eq!(
+            extract_dialogue_spans("„Eins“ und \"Zwei\" Ende."),
+            vec!["Eins".to_string(), "Zwei".to_string()]
+        );
+        assert!(extract_dialogue_spans("Kein Dialog.").is_empty());
+        assert!(extract_dialogue_spans("„ “").is_empty());
+    }
+
+    #[test]
+    fn word_matchers_respect_boundaries() {
+        assert!(contains_word_case_sensitive("Kommen Sie bitte", &["Sie"]));
+        assert!(!contains_word_case_sensitive("Siebzehn", &["Sie"]));
+        assert!(contains_word_lowercased("du musst", &["du"]));
+        assert!(!contains_word_lowercased("dudelsack", &["du"]));
+    }
+
+    #[test]
+    fn dialogue_register_flags_expected_violations() {
+        let speaker = sie_speaker();
+        let bad = "Erste Zeile.\n\n„Du musst gehen“, sagte sie.";
+        let out = audit_dialogue_register(TargetLanguage::German, bad, Some(&speaker), None);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].p_idx, 1);
+        assert!(out[0].message.contains("Sie"));
+
+        let good = "„Kommen Sie bitte“, sagte sie.";
+        assert!(
+            audit_dialogue_register(TargetLanguage::German, good, Some(&speaker), None).is_empty()
+        );
+        // Non-German targets and rule-less pairs stay quiet.
+        assert!(
+            audit_dialogue_register(TargetLanguage::English, bad, Some(&speaker), None).is_empty()
+        );
+        assert!(audit_dialogue_register(TargetLanguage::German, bad, None, None).is_empty());
+    }
+
+    #[test]
+    fn context_window_clips_around_span() {
+        let text = "abcdefghij KLMNOP qrstuvwxyz";
+        let ctx = context_around(text, 11, 17);
+        assert!(ctx.contains("KLMNOP"), "{ctx}");
+    }
+
+    #[test]
+    fn continuity_strip_removes_copied_tail() {
+        let prev = vec!["Der lange bereits übersetzte Absatz über den Fluss damals".to_string()];
+        let translated =
+            "Der lange bereits übersetzte Absatz über den Fluss damals Neuer Satz danach.";
+        assert!(copied_continuity(TargetLanguage::German, &prev, translated));
+        let stripped =
+            strip_copied_continuity_for_language(TargetLanguage::German, &prev, translated);
+        assert!(!stripped.contains("lange bereits"), "{stripped}");
+        assert!(stripped.contains("Neuer Satz"), "{stripped}");
+        // Whole-output copies are kept for the audit to flag, not silently emptied.
+        assert_eq!(
+            strip_copied_continuity_for_language(TargetLanguage::German, &prev, &prev[0]),
+            prev[0]
+        );
+        assert!(!copied_continuity(TargetLanguage::German, &[], translated));
+    }
+
+    #[test]
+    fn counts_compare_and_scene_dividers() {
+        let mut findings = Vec::new();
+        compare_count(&mut findings, "dialogue", 2, 1, "fix it");
+        assert_eq!(findings.len(), 1);
+        compare_count(&mut findings, "dialogue", 1, 1, "fix it");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(count_scene_dividers("a\n\n---\n\nb\n---\nc"), 2);
+    }
+
+    #[test]
+    fn script_classifiers_cover_cjk_and_aliens() {
+        assert!(is_cjk_ideograph('漢'));
+        assert!(!is_cjk_ideograph('ä'));
+        assert!(is_non_cjk_alien('Ж'));
+        assert!(is_non_cjk_alien('한'));
+        assert!(!is_non_cjk_alien('ä'));
+        assert_eq!(japanese_char_count("あア漢a"), 3);
+        assert!(target_script_char_count(TargetLanguage::Thai, "สวัสดี") >= 5);
+        assert_eq!(
+            target_script_char_count(TargetLanguage::English, "Hello, World!"),
+            10
+        );
+        assert!(target_script_char_count(TargetLanguage::German, "Grüße") >= 5);
+    }
+
+    #[test]
+    fn mojibake_and_glyph_filters_report_samples() {
+        let sample =
+            mojibake_sample("Sauberer Anfang und dann Ã¼ble Reste danach mit langem Schwanz")
+                .unwrap();
+        assert!(sample.contains('Ã'), "{sample}");
+        assert_eq!(mojibake_sample("Sauberer Text ohne Fehler."), None);
+
+        let sample = glyphs_absent_from_source("source", "текст Ж here", is_non_cjk_alien).unwrap();
+        assert!(sample.contains('Ж'), "{sample}");
+        assert_eq!(
+            glyphs_absent_from_source("source текст Ж", "текст Ж", is_non_cjk_alien),
+            None
+        );
+    }
+}

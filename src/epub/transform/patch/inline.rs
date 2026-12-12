@@ -441,3 +441,149 @@ pub fn set_xhtml_title(xhtml: &str, title: &str, lang: &str) -> String {
         &xhtml[content_end..]
     )
 }
+
+#[cfg(test)]
+mod tranche_one_tests {
+    use super::*;
+
+    #[test]
+    fn review_markers_are_stripped() {
+        assert_eq!(
+            strip_review_markers(
+                "a [REVIEW NEEDED] b [ÜBERPRÜFUNG ERFORDERLICH] c [REVIEW-NEEDED] d"
+            ),
+            "a  b  c  d"
+        );
+    }
+
+    #[test]
+    fn xml_escaper_handles_quotes_flag() {
+        assert_eq!(
+            escape_xml_inner("a&b<c>d\"e", false),
+            "a&amp;b&lt;c&gt;d\"e"
+        );
+        assert_eq!(escape_xml("a&b<c>d\"e"), "a&amp;b&lt;c&gt;d&quot;e");
+    }
+
+    #[test]
+    fn german_target_detection_by_prefix() {
+        assert!(is_german_target("de"));
+        assert!(is_german_target("de-DE"));
+        assert!(!is_german_target("en"));
+        assert!(!is_german_target("th"));
+    }
+
+    #[test]
+    fn german_typography_quotes_dashes_and_apostrophes() {
+        assert_eq!(
+            german_typography("Er sagte \"Hallo\" -- wirklich."),
+            "Er sagte „Hallo“ — wirklich."
+        );
+        assert_eq!(german_typography("don't stop"), "don't stop");
+        // Idempotent: a second pass changes nothing.
+        let once = german_typography("\"Test\" -- ok");
+        assert_eq!(german_typography(&once), once);
+        // URLs pass through untouched, even with quote-like characters.
+        assert_eq!(
+            german_typography("siehe https://x.de/\"a\" Ende"),
+            "siehe https://x.de/\"a\" Ende"
+        );
+    }
+
+    #[test]
+    fn localize_plain_only_localizes_german() {
+        assert_eq!(localize_plain("\"Hi\" --", "de"), "„Hi“ —");
+        assert_eq!(localize_plain("\"Hi\" --", "en"), "\"Hi\" --");
+    }
+
+    #[test]
+    fn markdown_inline_renders_emphasis_and_alt_text() {
+        assert_eq!(
+            markdown_inline_to_xml_lang("**fett** und *kursiv*", "en"),
+            "<strong>fett</strong> und <em>kursiv</em>"
+        );
+        assert_eq!(
+            markdown_inline_to_xml_lang("![Alt](http://x/y.png) Text", "en"),
+            "Alt Text"
+        );
+        assert_eq!(markdown_inline_to_xml_lang("a * b", "en"), "a * b");
+        // Unbalanced runs pair greedily; the pairing itself is deterministic.
+        assert_eq!(
+            markdown_inline_to_xml_lang("un*closed und **offen", "en"),
+            "un<em>closed und *</em>offen"
+        );
+        assert_eq!(
+            markdown_inline_to_xml_lang("**\"Hi\"**", "de"),
+            "<strong>„Hi“</strong>"
+        );
+    }
+
+    #[test]
+    fn split_blocks_drops_rules_and_joins_lines() {
+        assert_eq!(
+            split_markdown_blocks("# Titel\n\nText **fett**\nmehr\n\n---\n\n![Nur](bild.png)"),
+            vec![
+                "Titel".to_string(),
+                "Text **fett** mehr".to_string(),
+                "![Nur](bild.png)".to_string()
+            ]
+        );
+        assert!(split_markdown_blocks("---\n\n***").is_empty());
+    }
+
+    #[test]
+    fn patch_xhtml_maps_blocks_onto_containers() {
+        let original = "<html><body><p>Alt1</p><p>Alt2</p></body></html>";
+        let patched = patch_xhtml(original, &["Neu1".to_string(), "Neu2".to_string()], "en");
+        assert!(
+            patched.contains("<p>Neu1</p>") && patched.contains("<p>Neu2</p>"),
+            "{patched}"
+        );
+        assert!(!patched.contains("Alt1"), "{patched}");
+        assert!(patched.contains("lang=\"en\""), "{patched}");
+    }
+
+    #[test]
+    fn patch_xhtml_drops_surplus_and_appends_extras() {
+        let original = "<html><body><p>A</p><p>B</p></body></html>";
+        let fewer = patch_xhtml(original, &["Neu".to_string()], "en");
+        assert!(
+            fewer.contains("Neu") && !fewer.contains("<p>B</p>"),
+            "{fewer}"
+        );
+        let more = patch_xhtml(
+            original,
+            &["E1".to_string(), "E2".to_string(), "E3".to_string()],
+            "en",
+        );
+        assert!(
+            more.contains("<p>E3</p>") && more.contains("</body>"),
+            "{more}"
+        );
+        // Media-only containers keep the document untouched apart from the lang.
+        let media = "<html><body><div><img src=\"a.png\"/></div></body></html>";
+        assert!(patch_xhtml(media, &["X".to_string()], "en").contains("<img src=\"a.png\"/>"));
+    }
+
+    #[test]
+    fn html_lang_and_title_setters_preserve_rest() {
+        let tagged = set_html_lang("<html lang=\"en\"><head></head></html>", "de");
+        assert!(
+            tagged.contains("lang=\"de\"") && tagged.contains("xml:lang=\"de\""),
+            "{tagged}"
+        );
+        assert!(!tagged.contains("lang=\"en\""), "{tagged}");
+        assert_eq!(set_html_lang("<head></head>", "de"), "<head></head>");
+
+        let titled = set_xhtml_title(
+            "<html><head><title>Old & Raw</title></head></html>",
+            "\"Neu\" --",
+            "de",
+        );
+        assert!(titled.contains("<title>„Neu“ —</title>"), "{titled}");
+        assert_eq!(
+            set_xhtml_title("<html></html>", "Neu", "de"),
+            "<html></html>"
+        );
+    }
+}

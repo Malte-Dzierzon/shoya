@@ -67,3 +67,67 @@ pub fn lane_label(base_url: &str, index: usize) -> String {
     let host = after_scheme.split('/').next().unwrap_or(after_scheme);
     format!("lane-{} ({host})", index + 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_ses_id(id: &str) -> bool {
+        id.len() == 36
+            && id.starts_with("ses_")
+            && id[4..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }
+
+    #[test]
+    fn session_id_is_deterministic_per_seed() {
+        assert_eq!(opencode_session_id("book-a"), opencode_session_id("book-a"));
+    }
+
+    #[test]
+    fn session_id_differs_per_seed_and_has_shape() {
+        let a = opencode_session_id("book-a");
+        let b = opencode_session_id("book-b");
+        assert!(is_ses_id(&a), "{a}");
+        assert!(is_ses_id(&b), "{b}");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn session_id_handles_empty_seed() {
+        assert!(is_ses_id(&opencode_session_id("")));
+    }
+
+    #[test]
+    fn normalize_endpoint_trims_trailing_slashes() {
+        assert_eq!(normalize_endpoint("https://x.ai/v1///"), "https://x.ai/v1");
+        assert_eq!(normalize_endpoint("https://x.ai/v1"), "https://x.ai/v1");
+    }
+
+    #[test]
+    fn lane_label_is_stable_per_index_and_host() {
+        assert_eq!(
+            lane_label("https://api.openrouter.ai/api/v1", 0),
+            "lane-1 (api.openrouter.ai)"
+        );
+        assert_eq!(
+            lane_label("https://api.openrouter.ai/api/v1", 1),
+            "lane-2 (api.openrouter.ai)"
+        );
+        assert_eq!(
+            lane_label("no-scheme-host/v1", 0),
+            "lane-1 (no-scheme-host)"
+        );
+    }
+
+    #[test]
+    fn session_for_url_only_on_opencode_endpoints() {
+        assert_eq!(
+            opencode_session_for_url("https://api.openrouter.ai/api/v1"),
+            None
+        );
+        let some = opencode_session_for_url("https://opencode.ai/zen/go/v1");
+        assert!(some.as_deref().is_some_and(is_ses_id), "{some:?}");
+    }
+}
