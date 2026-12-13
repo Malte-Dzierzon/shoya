@@ -200,10 +200,10 @@ components/widgets.py"
 # WEB_FILES-END
 SHOYA_REPO="Malte-Dzierzon/shoya"
 
-# version_to_tag prints vX.Y.Z for exact `honya X.Y.Z`, else fails (never latest).
+# version_to_tag prints vX.Y.Z for `shoya X.Y.Z` (current) or legacy `honya X.Y.Z`, else fails (never latest).
 version_to_tag() {
-  case "$1" in honya\ *) ;; *) return 1 ;; esac
-  _v=${1#honya }
+  case "$1" in shoya\ *|honya\ *) ;; *) return 1 ;; esac
+  _v=${1#* }
   case "$_v" in *[!0-9.]*) return 1 ;; esac
   case "$_v" in *.*.*) ;; *) return 1 ;; esac
   case "$_v" in *.*.*.*) return 1 ;; esac
@@ -280,7 +280,7 @@ open_second_terminal() {
   ensure_binary || return 1
   if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
     vlog "debug in new tmux window"
-    tmux new-window -n honya-debug "$BIN" debug-monitor && return 0
+    tmux new-window -n shoya-debug "$BIN" debug-monitor && return 0
   fi
   case "$(uname -s 2>/dev/null)" in
     Darwin)
@@ -322,11 +322,11 @@ open_second_terminal() {
     MINGW*|MSYS*|CYGWIN*|Windows_NT)
       if command -v wt.exe >/dev/null 2>&1; then
         vlog "debug in Windows Terminal"
-        wt.exe new-tab --title honya-debug "$BIN" debug-monitor && return 0
+        wt.exe new-tab --title shoya-debug "$BIN" debug-monitor && return 0
       fi
       if command -v cmd.exe >/dev/null 2>&1; then
         vlog "debug in cmd window"
-        cmd.exe /c start "honya-debug" "$BIN" debug-monitor && return 0
+        cmd.exe /c start "shoya-debug" "$BIN" debug-monitor && return 0
       fi
       ;;
   esac

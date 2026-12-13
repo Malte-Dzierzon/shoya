@@ -224,17 +224,19 @@ pub fn make_run_id(started_at: DateTime<Utc>) -> String {
 
 /// Directory holding per-project recovery checkpoints.
 ///
-/// Honors `HONYA_SESSION_DIR` (absolute directory override). For older tests /
-/// scripts, `HONYA_SESSION_FILE` pointing at a `…/session.json` path redirects
-/// into that file's parent directory (the basename is ignored).
+/// Honors `SHOYA_SESSION_DIR` (absolute directory override;
+/// `HONYA_SESSION_DIR` is the deprecated fallback). For older tests /
+/// scripts, `SHOYA_SESSION_FILE` (or `HONYA_SESSION_FILE`) pointing at a
+/// `…/session.json` path redirects into that file's parent directory (the
+/// basename is ignored).
 pub fn dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("HONYA_SESSION_DIR") {
+    if let Some(p) = crate::config::env_var("HONYA_SESSION_DIR") {
         let p = PathBuf::from(p);
         if !p.as_os_str().is_empty() {
             return p;
         }
     }
-    if let Some(p) = std::env::var_os("HONYA_SESSION_FILE") {
+    if let Some(p) = crate::config::env_var("HONYA_SESSION_FILE") {
         let p = PathBuf::from(p);
         if !p.as_os_str().is_empty() {
             if let Some(parent) = p.parent()
@@ -364,15 +366,15 @@ pub fn clear_for(project_dir: &Path) {
 /// slot once and delete the legacy file.
 fn migrate_legacy_session_file() {
     let legacy = legacy_path();
-    // When tests redirect via HONYA_SESSION_FILE/DIR, skip touching the real
+    // When tests redirect via SHOYA_/HONYA_SESSION_FILE/DIR, skip touching the
     // config-dir legacy path — only migrate when we're on the default layout
     // and the legacy file sits beside the new sessions directory.
-    if std::env::var_os("HONYA_SESSION_DIR").is_some()
-        || std::env::var_os("HONYA_SESSION_FILE").is_some()
+    if crate::config::env_var("HONYA_SESSION_DIR").is_some()
+        || crate::config::env_var("HONYA_SESSION_FILE").is_some()
     {
         // Still accept a bare SessionCheckpoint written at the redirected path
         // basename used by older tests (`…/session.json`).
-        if let Some(p) = std::env::var_os("HONYA_SESSION_FILE") {
+        if let Some(p) = crate::config::env_var("HONYA_SESSION_FILE") {
             let p = PathBuf::from(p);
             if p.is_file()
                 && let Some(cp) = load_at(&p)

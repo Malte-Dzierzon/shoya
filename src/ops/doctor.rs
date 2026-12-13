@@ -1,10 +1,10 @@
-//! `honya doctor` — what this terminal can actually do, and what to do about it.
+//! `shoya doctor` — what this terminal can actually do, and what to do about it.
 //!
 //! The UI adapts to the terminal in several ways that are invisible when they
 //! work and baffling when they do not: colours are quantized to the detected
 //! depth, mouse reporting depends on the terminal passing events through, and
 //! several glyphs are East Asian *Ambiguous*, meaning they occupy one column in
-//! a Latin locale and two in a CJK one. When honya looks wrong, the cause is
+//! a Latin locale and two in a CJK one. When shoya looks wrong, the cause is
 //! almost always one of those, and none of them are things a user can be
 //! expected to guess at.
 //!
@@ -78,7 +78,7 @@ fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-/// Which multiplexer, if any, is between honya and the terminal.
+/// Which multiplexer, if any, is between shoya and the terminal.
 ///
 /// Worth naming because both re-encode mouse events into their own stream, so
 /// a mouse problem inside one is usually the multiplexer's configuration
@@ -99,7 +99,9 @@ fn check_color() -> Check {
     let depth = ColorDepth::detect();
     let signals = [
         env("NO_COLOR").map(|v| format!("NO_COLOR={v}")),
-        env("HONYA_COLOR_DEPTH").map(|v| format!("HONYA_COLOR_DEPTH={v}")),
+        ["SHOYA_COLOR_DEPTH", "HONYA_COLOR_DEPTH"]
+            .into_iter()
+            .find_map(|k| env(k).map(|v| format!("{k}={v}"))),
         env("COLORTERM").map(|v| format!("COLORTERM={v}")),
         env("TERM").map(|v| format!("TERM={v}")),
     ]
@@ -139,7 +141,7 @@ fn check_size() -> Check {
         Err(e) => Check::bad(
             "terminal size",
             format!("unreadable ({e})"),
-            "honya needs a real TTY. Run it directly rather than through a pipe.",
+            "shoya needs a real TTY. Run it directly rather than through a pipe.",
         ),
     }
 }
@@ -230,7 +232,7 @@ fn check_glyph_width() -> Check {
                 sample.cols()
             ),
             "your locale treats East Asian Ambiguous characters as wide, which \
-             shifts every column after them. Set HONYA_GLYPHS=ascii for an \
+             shifts every column after them. Set SHOYA_GLYPHS=ascii for an \
              unambiguously single-column glyph set.",
         )
     }
@@ -268,7 +270,7 @@ pub fn run() -> anyhow::Result<()> {
         check_keyboard(),
     ];
 
-    println!("honya {}", crate::update::version_string());
+    println!("shoya {}", crate::update::version_string());
     if let Some(mux) = multiplexer() {
         println!("running inside {mux}");
     }

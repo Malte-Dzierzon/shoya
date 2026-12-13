@@ -1,4 +1,4 @@
-# honya ops: model rotation + shelf watchdog (Python stdlib only)
+# shoya ops: model rotation + shelf watchdog (Python stdlib only)
 
 Scope: top-level `ops/` (Python). `src/ops/` (Rust: doctor/update) is a
 different module and stays untouched. No secrets are stored here or in
@@ -10,7 +10,7 @@ different module and stays untouched. No secrets are stored here or in
   `check-and-rotate`, `rotate-next`, `reset-cooldowns`).
 - `health_watchdog.py` — periodic shelf watchdog (locks, log, disk,
   optional rotator hook, per-project + global status JSON).
-- `systemd/honya-worker.service` — template for `honya --headless`.
+- `systemd/honya-worker.service` — template for `shoya --headless`.
 - `systemd/honya-watchdog.{service,timer}` — watchdog every ~2.5h.
 - `free_models.json` — NOT in git; created per-machine under
   `~/.config/honya/` on first `model_rotator` run.

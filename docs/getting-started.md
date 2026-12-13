@@ -86,18 +86,18 @@ mkdir -p ~/books && cd ~/books
 shoya
 ```
 
-Because no key is configured yet, the in-app Welcome (`Welcome to honya`) opens with four rows:
+Because no key is configured yet, the in-app Welcome (`Welcome to shoya`) opens with four rows:
 
 - **Create a sample project** — explore offline, no API key needed.
 - **Import a file** — EPUB · PDF · HTML · Markdown.
 - **Set OpenRouter API key** — needed to translate; other providers work too (see [Providers and keys](configuration.md#providers-and-keys)).
 - **Skip** — explore on your own.
 
-Keys can also be entered later in Settings → Account; they persist to `~/.config/honya/config.json`. Environment variables (`HONYA_API_KEY`, provider equivalents) override the saved file without touching it.
+Keys can also be entered later in Settings → Account; they persist to `~/.config/honya/config.json`. Environment variables (`SHOYA_API_KEY`, provider equivalents) override the saved file without touching it.
 
 ## Open the sample project
 
-Choose the sample row. `shoya` creates `honya-sample/`, an original mini light novel with a Japanese source: two chapters already translated into Thai, one chapter still pending. No network call happens; everything is local.
+Choose the sample row. `shoya` creates `shoya-sample/`, an original mini light novel with a Japanese source: two chapters already translated into Thai, one chapter still pending. No network call happens; everything is local.
 
 Screens are numbered — `1` Shelf, `2` Project, `3` Translate, `4` Reader, `5` Lexicon, `6` Refine — and the number keys switch between them. For the first visible result, open the Reader (`4`): chapters 1 and 2 are there with review markings where the guard flagged something, and the Lexicon (`5`) already holds the characters and glossary terms the presync discovered. That is the whole loop in miniature: source in, pipeline artifacts out, browsable without a key.
 

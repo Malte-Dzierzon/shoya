@@ -62,7 +62,7 @@ export. Details: [docs/architecture.md](docs/architecture.md) and
 ## Configuration
 
 One JSON file (`~/.config/honya/config.json`) plus per-provider env
-overrides (`HONYA_API_KEY`, …), per-agent provider/model/effort slots, and
+overrides (`SHOYA_API_KEY`, …), per-agent provider/model/effort slots, and
 chapter sizing, retry, and review-mode knobs. Full reference (every key +
 default): [docs/configuration.md](docs/configuration.md).
 

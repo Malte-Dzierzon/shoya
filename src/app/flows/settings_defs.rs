@@ -295,7 +295,7 @@ pub const ORDER: &[Def] = &[
         "OpenRouter key",
         Group::Providers,
         Kind::Secret,
-        "HONYA_API_KEY or OPENROUTER_API_KEY override this.",
+        "SHOYA_API_KEY (or HONYA_API_KEY / OPENROUTER_API_KEY) overrides this.",
     ),
     def(
         SField::TokenrouterKey,
@@ -309,7 +309,7 @@ pub const ORDER: &[Def] = &[
         "OpenCodeGo key",
         Group::Providers,
         Kind::Secret,
-        "HONYA_OPENCODE_API_KEY or OPENCODE_API_KEY override this.",
+        "SHOYA_OPENCODE_API_KEY (or HONYA_OPENCODE_API_KEY / OPENCODE_API_KEY) override this.",
     ),
     def(
         SField::GoogleKey,

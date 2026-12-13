@@ -1,7 +1,7 @@
-"""Filesystem coupling layer for the honya Streamlit UI.
+"""Filesystem coupling layer for the shoya Streamlit UI.
 
 The Rust core stays Python-free: everything here talks to it only via the
-filesystem (PROJECT.md, Vol_NN/, ~/.config/honya/*) and the `honya` CLI.
+filesystem (PROJECT.md, Vol_NN/, ~/.config/honya/*) and the `shoya` CLI.
 
 Resource rules (do not weaken):
 - No threads, no polling here. All reads go through `@st.cache_data` with the
@@ -38,10 +38,11 @@ DEBUG_TAIL_LINES = 12
 
 
 def honya_config_dir() -> Path:
-    """Mirror of `crate::config::config_dir_from` (keep identical): 
-    1. HONYA_CONFIG_DIR (non-empty), 2. absolute XDG_CONFIG_HOME/honya,
-    3. Windows %APPDATA%/honya, 4. ~/.config/honya."""
-    override = os.environ.get("HONYA_CONFIG_DIR")
+    """Mirror of `crate::config::config_dir_from` (keep identical):
+    1. SHOYA_CONFIG_DIR (HONYA_CONFIG_DIR fallback, non-empty),
+    2. absolute XDG_CONFIG_HOME/honya, 3. Windows %APPDATA%/honya,
+    4. ~/.config/honya. The leaf stays `honya`: runtime data, never migrated."""
+    override = os.environ.get("SHOYA_CONFIG_DIR") or os.environ.get("HONYA_CONFIG_DIR")
     if override:
         return Path(override)
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -55,8 +56,9 @@ def honya_config_dir() -> Path:
 
 
 def session_dir() -> Path:
-    """Per-project run checkpoints (`HONYA_SESSION_DIR` wins, like the core)."""
-    override = os.environ.get("HONYA_SESSION_DIR") or os.environ.get("HONYA_SESSION_FILE")
+    """Per-project run checkpoints (`SHOYA_SESSION_DIR` wins, like the core)."""
+    override = (os.environ.get("SHOYA_SESSION_DIR") or os.environ.get("HONYA_SESSION_DIR")
+                or os.environ.get("SHOYA_SESSION_FILE") or os.environ.get("HONYA_SESSION_FILE"))
     if override:
         p = Path(override)
         return p if p.suffix != ".json" else (p.parent or Path("."))
@@ -70,10 +72,10 @@ def config_paths() -> tuple[Path, Path, Path]:
 
 
 def resolve_shelf(explicit: str = "") -> Path:
-    """Shelf root: explicit picker value, else HONYA_SHELF, else the cwd."""
+    """Shelf root: explicit picker value, else SHOYA_SHELF (HONYA_SHELF fallback), else the cwd."""
     if explicit.strip():
         return Path(explicit.strip()).expanduser()
-    env = os.environ.get("HONYA_SHELF")
+    env = os.environ.get("SHOYA_SHELF") or os.environ.get("HONYA_SHELF")
     if env:
         return Path(env).expanduser()
     return Path.cwd()

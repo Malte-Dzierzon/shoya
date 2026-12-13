@@ -9,15 +9,23 @@ pub mod relay;
 
 /// Public GitHub OAuth App client id; Device Flow uses no client secret.
 /// CI bakes in the real value, while the placeholder keeps local builds working.
-pub const GITHUB_CLIENT_ID: &str = match option_env!("HONYA_GITHUB_CLIENT_ID") {
+/// `SHOYA_*` is current; `HONYA_*` is the deprecated fallback.
+pub const GITHUB_CLIENT_ID: &str = match option_env!("SHOYA_GITHUB_CLIENT_ID") {
     Some(id) => id,
-    None => "Ov23li8xAEUqrNraq98z",
+    None => match option_env!("HONYA_GITHUB_CLIENT_ID") {
+        Some(id) => id,
+        None => "Ov23li8xAEUqrNraq98z",
+    },
 };
 
 /// Relay backend base URL, overridable at build time for staging.
-pub const RELAY_BASE: &str = match option_env!("HONYA_RELAY_BASE") {
+/// `SHOYA_*` is current; `HONYA_*` is the deprecated fallback.
+pub const RELAY_BASE: &str = match option_env!("SHOYA_RELAY_BASE") {
     Some(url) => url,
-    None => "https://api.honya.altqx.com",
+    None => match option_env!("HONYA_RELAY_BASE") {
+        Some(url) => url,
+        None => "https://api.honya.altqx.com",
+    },
 };
 
 pub fn github_login_configured() -> bool {
@@ -143,7 +151,7 @@ pub(crate) fn enc(s: &str) -> String {
 
 /// GitHub expects CLI clients to send a User-Agent.
 pub fn user_agent() -> String {
-    format!("honya/{}", env!("CARGO_PKG_VERSION"))
+    format!("shoya/{}", env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]

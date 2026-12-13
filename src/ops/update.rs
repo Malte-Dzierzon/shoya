@@ -9,8 +9,9 @@
 //! Two release channels: `Stable` installs prebuilt release binaries; `Dev`
 //! tracks the latest `main` commit and builds it from source on this machine
 //! (requires a local Rust toolchain). Dev builds bake their source commit in via
-//! the `HONYA_BUILD_COMMIT` env var, which is how a binary knows whether it is a
-//! dev build and which commit it was built from.
+//! the `SHOYA_BUILD_COMMIT` env var (with `HONYA_BUILD_COMMIT` as deprecated
+//! fallback), which is how a binary knows whether it is a dev build and which
+//! commit it was built from.
 
 use std::path::Path;
 use std::process::Command;
@@ -28,10 +29,11 @@ pub fn current_version() -> &'static str {
 }
 
 /// The `main` commit this binary was built from, when it is a dev-channel build
-/// (the updater bakes it in via `HONYA_BUILD_COMMIT` at `cargo build` time).
+/// (the updater bakes it in via `SHOYA_BUILD_COMMIT` at `cargo build` time,
+/// with `HONYA_BUILD_COMMIT` as deprecated fallback).
 /// `None` for release binaries and ordinary local builds.
 pub fn built_commit() -> Option<&'static str> {
-    option_env!("HONYA_BUILD_COMMIT")
+    option_env!("SHOYA_BUILD_COMMIT").or(option_env!("HONYA_BUILD_COMMIT"))
 }
 
 /// Human version string: `0.2.2` for stable builds, `0.2.2 (dev abc1234)` for
@@ -182,10 +184,10 @@ fn stable_wants(tag: &str) -> bool {
 
 /// Best-effort startup check. Returns a display version (`0.2.3` or
 /// `dev abc1234`) when an update is available, else `None`. Never errors — a
-/// failed/blocked network, an unknown platform, or `HONYA_NO_UPDATE_CHECK` all
+/// failed/blocked network, an unknown platform, or `SHOYA_NO_UPDATE_CHECK` all
 /// yield `None`.
 pub async fn check_for_update(channel: ReleaseChannel) -> Option<String> {
-    if std::env::var_os("HONYA_NO_UPDATE_CHECK").is_some() {
+    if crate::config::env_var("HONYA_NO_UPDATE_CHECK").is_some() {
         return None;
     }
     match channel {
@@ -208,10 +210,10 @@ pub enum AutoUpdate {
     Installed(String),
     /// A newer release exists but it could not be installed automatically (e.g.
     /// no write permission for the install dir). Fall back to notifying the user
-    /// so a manual `honya update` still works. Carries the version (no `v`).
+    /// so a manual `shoya update` still works. Carries the version (no `v`).
     Available(String),
     /// Nothing to do: already current, an unknown platform, a blocked/failed
-    /// network, or `HONYA_NO_UPDATE_CHECK`.
+    /// network, or `SHOYA_NO_UPDATE_CHECK` (with `HONYA_NO_UPDATE_CHECK` fallback).
     UpToDate,
 }
 
@@ -241,7 +243,7 @@ async fn auto_update_stable() -> AutoUpdate {
 /// Reports back over `tx` only; never blocks the UI and never errors.
 pub fn spawn_background_update(tx: EventTx, mode: UpdateMode, channel: ReleaseChannel) {
     tokio::spawn(async move {
-        if std::env::var_os("HONYA_NO_UPDATE_CHECK").is_some() {
+        if crate::config::env_var("HONYA_NO_UPDATE_CHECK").is_some() {
             return;
         }
         match (channel, mode) {
@@ -250,7 +252,7 @@ pub fn spawn_background_update(tx: EventTx, mode: UpdateMode, channel: ReleaseCh
                     tx.send(AppEvent::UpdateInstalled { version });
                 }
                 // Found but couldn't install (e.g. read-only install dir);
-                // fall back to notifying so `honya update` is still offered.
+                // fall back to notifying so `shoya update` is still offered.
                 AutoUpdate::Available(version) => {
                     tx.send(AppEvent::UpdateAvailable { version });
                 }
@@ -263,7 +265,7 @@ pub fn spawn_background_update(tx: EventTx, mode: UpdateMode, channel: ReleaseCh
                 let version = format!("dev {}", short_sha(&sha));
                 tx.send(AppEvent::Log {
                     level: LogLevel::Info,
-                    msg: format!("building honya {version} from source in the background…"),
+                    msg: format!("building shoya {version} from source in the background…"),
                 });
                 match install_dev_build(&sha).await {
                     Ok(()) => tx.send(AppEvent::UpdateInstalled { version }),
@@ -285,7 +287,7 @@ pub fn spawn_background_update(tx: EventTx, mode: UpdateMode, channel: ReleaseCh
     });
 }
 
-/// `honya update`: bring this install up to date on `channel` — download the
+/// `shoya update`: bring this install up to date on `channel` — download the
 /// latest release (stable) or build the latest `main` commit from source (dev) —
 /// and replace the running executable in place. Prints progress to stdout;
 /// returns an error with actionable guidance on failure.
@@ -298,7 +300,7 @@ pub async fn run_self_update(channel: ReleaseChannel) -> Result<()> {
 
 async fn run_self_update_stable() -> Result<()> {
     let current = current_version();
-    println!("honya {} — checking for updates…", version_string());
+    println!("shoya {} — checking for updates…", version_string());
 
     let target = target_triple().ok_or_else(|| {
         anyhow!(
@@ -315,20 +317,20 @@ async fn run_self_update_stable() -> Result<()> {
         .ok_or_else(|| anyhow!("no published release found for {REPO}"))?;
 
     if !stable_wants(&tag) {
-        println!("Already up to date (honya {current}).");
+        println!("Already up to date (shoya {current}).");
         return Ok(());
     }
-    println!("Updating honya {} → {tag} …", version_string());
+    println!("Updating shoya {} → {tag} …", version_string());
 
     install_release(&tag, target).await?;
 
-    println!("✓ honya is now {tag}. Restart it to use the new version.");
+    println!("✓ shoya is now {tag}. Restart it to use the new version.");
     Ok(())
 }
 
 async fn run_self_update_dev() -> Result<()> {
     println!(
-        "honya {} (dev channel) — checking the latest git commit…",
+        "shoya {} (dev channel) — checking the latest git commit…",
         version_string()
     );
 
@@ -342,14 +344,14 @@ async fn run_self_update_dev() -> Result<()> {
         return Ok(());
     }
     println!(
-        "Building honya dev {} from source — this can take a few minutes…",
+        "Building shoya dev {} from source — this can take a few minutes…",
         short_sha(&sha)
     );
 
     install_dev_build(&sha).await?;
 
     println!(
-        "✓ honya is now dev {}. Restart it to use the new version.",
+        "✓ shoya is now dev {}. Restart it to use the new version.",
         short_sha(&sha)
     );
     Ok(())
@@ -395,7 +397,7 @@ async fn install_dev_build(sha: &str) -> Result<()> {
     let out = tokio::process::Command::new("cargo")
         .args(["build", "--release", "--locked"])
         .env("CARGO_TARGET_DIR", &target_dir)
-        .env("HONYA_BUILD_COMMIT", sha)
+        .env("SHOYA_BUILD_COMMIT", sha)
         .current_dir(&src_root)
         .output()
         .await
@@ -436,7 +438,7 @@ fn find_cargo_root(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Download the release for `target` at `tag`, verify its checksum, and replace
-/// the running executable in place. The quiet core shared by the `honya update`
+/// the running executable in place. The quiet core shared by the `shoya update`
 /// subcommand and the background [`auto_update`] — it writes nothing to stdout,
 /// so it is safe to call from inside the TUI.
 async fn install_release(tag: &str, target: &str) -> Result<()> {
@@ -613,7 +615,7 @@ fn replace_executable(new_bin: &Path, current_exe: &Path) -> Result<()> {
             let _ = std::fs::remove_file(&staged);
             anyhow!(
                 "could not replace {}: {e}\n\
-                 If honya is installed system-wide, re-run with sudo, or reinstall:\n  \
+                 If shoya is installed system-wide, re-run with sudo, or reinstall:\n  \
                  curl -fsSL {INSTALL_SH_URL} | sh",
                 current_exe.display(),
             )
@@ -660,7 +662,7 @@ fn old_exe_path(current_exe: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
-/// Reap the `honya.exe.old` left behind by a previous Windows self-update.
+/// Reap the `<binary>.old` sidecar left behind by a previous Windows self-update.
 #[cfg(windows)]
 pub fn cleanup_stale_old_exe() {
     if let Ok(current_exe) = std::env::current_exe() {

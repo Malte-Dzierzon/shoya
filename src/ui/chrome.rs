@@ -528,7 +528,7 @@ mod tests {
 
     fn crumbs() -> Vec<Crumb> {
         vec![
-            Crumb::new("honya 本屋", Screen::Shelf),
+            Crumb::new("shoya 本屋", Screen::Shelf),
             Crumb::new("ある夏の物語", Screen::Project),
             Crumb::new("Vol.02 夏", Screen::Project),
         ]

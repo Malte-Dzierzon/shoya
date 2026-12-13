@@ -456,7 +456,7 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
             st.markdown(f":orange[{total} / {STYLE_LINE_CAP} lines used]")
         else:
             st.markdown(f":red[{total} / {STYLE_LINE_CAP} lines used — "
-                        "over the limit, honya truncates the KV prefix!]")
+                        "over the limit, shoya truncates the KV prefix!]")
     with top_a:
         new_key = f"{skey}-new-v{ver}"
         with st.popover("+ Add Rule", width="stretch"):

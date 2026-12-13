@@ -249,7 +249,7 @@ def _log_tools(pid: str) -> None:
     dl_c, cl_c = st.columns(2)
     with dl_c:
         st.download_button("Download log", data="\n".join(lines),
-                           file_name=f"honya-{pid}.log",
+                           file_name=f"shoya-{pid}.log",
                            mime="text/plain", key="mon-log-dl",
                            width="stretch")
     with cl_c:

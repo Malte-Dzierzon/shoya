@@ -315,8 +315,7 @@ pub(super) struct ToolExecution {
 }
 
 pub(super) fn refine_tool_parallelism() -> usize {
-    std::env::var("HONYA_REFINE_PARALLELISM")
-        .ok()
+    crate::config::env_var("HONYA_REFINE_PARALLELISM")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| *n > 0)
         .unwrap_or_else(|| {

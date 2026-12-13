@@ -189,7 +189,7 @@ async fn register_device(
         .json(&serde_json::json!({ "label": label }))
         .send()
         .await
-        .map_err(|e| format!("could not reach the honya relay: {e}"))?;
+        .map_err(|e| format!("could not reach the shoya relay: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("relay rejected sign-in ({})", resp.status()));
     }
@@ -203,7 +203,7 @@ pub(crate) fn device_label() -> String {
         .ok()
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "honya".to_string())
+        .unwrap_or_else(|| "shoya".to_string())
 }
 
 #[cfg(test)]

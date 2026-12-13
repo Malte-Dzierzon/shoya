@@ -24,18 +24,18 @@ override the global `models` block.
 
 ## Providers and keys
 
-Each provider resolves its credential in the same order: `HONYA_*` env (or
-the provider's own env name) → saved `config.json` field → interactive
-startup prompt. Key names only:
+Each provider resolves its credential in the same order: `SHOYA_*` env (or
+the provider's own env name) → deprecated `HONYA_*` env → saved
+`config.json` field → interactive startup prompt. Key names only:
 
 | Provider | Env override | Config field |
 |----------|--------------|--------------|
-| OpenRouter | `HONYA_API_KEY` / `OPENROUTER_API_KEY` | `api_key` |
-| Tokenrouter | `HONYA_TOKENROUTER_API_KEY` / `TOKENROUTER_API_KEY` | `tokenrouter_api_key` |
-| OpenCode Go | `HONYA_OPENCODE_API_KEY` / `OPENCODE_API_KEY` | `opencode_api_key` |
-| Google Gemini | `HONYA_GOOGLE_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `google_api_key` |
-| Cloudflare Workers AI | `HONYA_CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_ACCOUNT_ID` (+ `HONYA_CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_API_TOKEN`) | `cloudflare_account_id`, `cloudflare_api_token` |
-| TypeSafe (System One gate) | `HONYA_TYPESAFE_API_KEY` / `TYPESAFE_API_KEY` | `typesafe_api_key` |
+| OpenRouter | `SHOYA_API_KEY` / `OPENROUTER_API_KEY` | `api_key` |
+| Tokenrouter | `SHOYA_TOKENROUTER_API_KEY` / `TOKENROUTER_API_KEY` | `tokenrouter_api_key` |
+| OpenCode Go | `SHOYA_OPENCODE_API_KEY` / `OPENCODE_API_KEY` | `opencode_api_key` |
+| Google Gemini | `SHOYA_GOOGLE_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `google_api_key` |
+| Cloudflare Workers AI | `SHOYA_CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_ACCOUNT_ID` (+ `SHOYA_CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_API_TOKEN`) | `cloudflare_account_id`, `cloudflare_api_token` |
+| TypeSafe (System One gate) | `SHOYA_TYPESAFE_API_KEY` / `TYPESAFE_API_KEY` | `typesafe_api_key` |
 
 HTTP identity headers `referer` / `title` are sent to OpenRouter for ranking.
 
@@ -71,7 +71,7 @@ whoever fetches first (TUI or backend) supplies both UIs.
 
 ## System One (Jev)
 
-Optional typed-decision backend: a System One model never generates text — it answers state-plus-questions with calibrated probabilities, so it can never stand in for a translator. Every judgement below falls back to its deterministic code path when off, unconfident, or unreachable; a missing key is not an error. Keys and transports: `open-router` speaks `https://openrouter.ai/api/decisions` over the existing OpenRouter key, `type-safe` speaks `https://api.typesafe.ai/v1/systemone` over `HONYA_TYPESAFE_API_KEY` / `TYPESAFE_API_KEY` (or saved `typesafe_api_key`). Calls time out after 15 s with at most one retry.
+Optional typed-decision backend: a System One model never generates text — it answers state-plus-questions with calibrated probabilities, so it can never stand in for a translator. Every judgement below falls back to its deterministic code path when off, unconfident, or unreachable; a missing key is not an error. Keys and transports: `open-router` speaks `https://openrouter.ai/api/decisions` over the existing OpenRouter key, `type-safe` speaks `https://api.typesafe.ai/v1/systemone` over `SHOYA_TYPESAFE_API_KEY` / `TYPESAFE_API_KEY` (or saved `typesafe_api_key`). Calls time out after 15 s with at most one retry.
 
 | Key (`system_one.*`) | Default | Means |
 |---|---|---|

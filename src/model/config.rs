@@ -34,11 +34,11 @@ fn default_schema_version() -> u32 {
 }
 
 fn default_referer() -> Option<String> {
-    Some("https://github.com/altqx/honya".into())
+    Some("https://github.com/Malte-Dzierzon/shoya".into())
 }
 
 fn default_title() -> Option<String> {
-    Some("honya".into())
+    Some("shoya".into())
 }
 
  /// Global, persisted app configuration.
@@ -123,33 +123,34 @@ fn default_title() -> Option<String> {
     #[serde(default = "default_title")]
     pub title: Option<String>,
     /// Persisted OpenRouter API key, captured at first launch. The environment
-    /// variables HONYA_API_KEY / OPENROUTER_API_KEY override this when set.
+    /// variables SHOYA_API_KEY / HONYA_API_KEY / OPENROUTER_API_KEY override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Persisted Tokenrouter API key. Env HONYA_TOKENROUTER_API_KEY /
-    /// TOKENROUTER_API_KEY override this when set.
+    /// Persisted Tokenrouter API key. Env SHOYA_TOKENROUTER_API_KEY /
+    /// HONYA_TOKENROUTER_API_KEY / TOKENROUTER_API_KEY override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenrouter_api_key: Option<String>,
-    /// Persisted OpenCodeGo API key. Env HONYA_OPENCODE_API_KEY /
-    /// OPENCODE_API_KEY override this when set.
+    /// Persisted OpenCodeGo API key. Env SHOYA_OPENCODE_API_KEY /
+    /// HONYA_OPENCODE_API_KEY / OPENCODE_API_KEY override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_api_key: Option<String>,
-    /// Persisted Google Gemini API key. Env HONYA_GOOGLE_API_KEY / GEMINI_API_KEY
-    /// / GOOGLE_API_KEY override this when set.
+    /// Persisted Google Gemini API key. Env SHOYA_GOOGLE_API_KEY /
+    /// HONYA_GOOGLE_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_api_key: Option<String>,
     /// Persisted Cloudflare account id for Workers AI. Env
-    /// HONYA_CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_ACCOUNT_ID / CF_ACCOUNT_ID
-    /// override this when set.
+    /// SHOYA_CLOUDFLARE_ACCOUNT_ID / HONYA_CLOUDFLARE_ACCOUNT_ID /
+    /// CLOUDFLARE_ACCOUNT_ID / CF_ACCOUNT_ID override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare_account_id: Option<String>,
     /// Persisted Cloudflare API token for Workers AI. Env
-    /// HONYA_CLOUDFLARE_API_TOKEN / CLOUDFLARE_API_TOKEN / CLOUDFLARE_API_KEY /
-    /// CF_API_TOKEN override this when set.
+    /// SHOYA_CLOUDFLARE_API_TOKEN / HONYA_CLOUDFLARE_API_TOKEN /
+    /// CLOUDFLARE_API_TOKEN / CLOUDFLARE_API_KEY / CF_API_TOKEN override this when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudflare_api_token: Option<String>,
     /// Persisted TypeSafe API key for the System One review gate. Env
-    /// HONYA_TYPESAFE_API_KEY / TYPESAFE_API_KEY override this when set. Only
+    /// SHOYA_TYPESAFE_API_KEY / HONYA_TYPESAFE_API_KEY / TYPESAFE_API_KEY
+    /// override this when set. Only
     /// needed for the TypeSafe transport; the OpenRouter one reuses `api_key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typesafe_api_key: Option<String>,

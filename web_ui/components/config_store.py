@@ -72,24 +72,25 @@ def _backup_if_corrupt(path: Path) -> None:
 
 #: (config key, label, env vars that override it) for the Providers tab.
 KEY_FIELDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("api_key", "OpenRouter API key", ("HONYA_API_KEY", "OPENROUTER_API_KEY")),
+    ("api_key", "OpenRouter API key", ("SHOYA_API_KEY", "HONYA_API_KEY", "OPENROUTER_API_KEY")),
     ("tokenrouter_api_key", "Tokenrouter API key",
-     ("HONYA_TOKENROUTER_API_KEY", "TOKENROUTER_API_KEY")),
+     ("SHOYA_TOKENROUTER_API_KEY", "HONYA_TOKENROUTER_API_KEY", "TOKENROUTER_API_KEY")),
     ("opencode_api_key", "OpenCodeGo API key",
-     ("HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY")),
+     ("SHOYA_OPENCODE_API_KEY", "HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY")),
     ("google_api_key", "Google Gemini API key",
-     ("HONYA_GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")),
+     ("SHOYA_GOOGLE_API_KEY", "HONYA_GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")),
     ("cloudflare_api_token", "Cloudflare API token",
-     ("HONYA_CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN",
-      "CLOUDFLARE_API_KEY", "CF_API_TOKEN")),
+     ("SHOYA_CLOUDFLARE_API_TOKEN", "HONYA_CLOUDFLARE_API_TOKEN",
+      "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CF_API_TOKEN")),
     ("typesafe_api_key", "TypeSafe API key (System One gate)",
-     ("HONYA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY")),
+     ("SHOYA_TYPESAFE_API_KEY", "HONYA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY")),
 )
 
 #: (config key, label, env vars) for plain-text provider settings.
 TEXT_FIELDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("cloudflare_account_id", "Cloudflare account id",
-     ("HONYA_CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID")),
+     ("SHOYA_CLOUDFLARE_ACCOUNT_ID", "HONYA_CLOUDFLARE_ACCOUNT_ID",
+      "CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID")),
 )
 
 

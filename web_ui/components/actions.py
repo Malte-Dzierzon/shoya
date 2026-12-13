@@ -43,12 +43,12 @@ def find_cli_binary() -> str | None:
     return _pick_binary(candidates)
 
 
-HONYA_BIN = find_cli_binary() or "shoya"
+CLI_BIN = find_cli_binary() or "shoya"
 
 # Flag shapes are centralized here so a CLI rename touches one place.
-START_CMD = [HONYA_BIN, "--headless", "--project"]
-EXPORT_CMD = [HONYA_BIN, "export", "--project"]
-RESUME_HINT = f"{HONYA_BIN} --headless --project"
+START_CMD = [CLI_BIN, "--headless", "--project"]
+EXPORT_CMD = [CLI_BIN, "export", "--project"]
+RESUME_HINT = f"{CLI_BIN} --headless --project"
 
 #: Source extensions the Rust importer accepts (`--import <file>`).
 IMPORT_EXTS = (".epub", ".pdf", ".docx", ".html", ".txt", ".md")
@@ -58,19 +58,20 @@ def find_import_binary() -> str | None:
     """Locate the CLI for `--import`: PATH first, then the repo targets.
 
     Contract: `<bin> --import <file> [--project <name>]`, exit 0 = project
-    created, exit 1 = error on stderr. The repo binary is `honya`; `shoya`
-    is accepted as a fallback name.
+    created, exit 1 = error on stderr. The repo binary is `shoya`; `honya`
+    is accepted as a legacy fallback name.
     """
-    candidates = [os.environ.get("HONYA_BIN"), shutil.which("honya"), shutil.which("shoya")]
+    candidates = [os.environ.get("SHOYA_BIN"), os.environ.get("HONYA_BIN"),
+                  shutil.which("shoya"), shutil.which("honya")]
     root = _repo_root()
-    for name in ("honya", "shoya"):
+    for name in ("shoya", "honya"):
         candidates.append(str(root / "target" / "release" / name))
         candidates.append(str(root / "target" / "debug" / name))
     return _pick_binary(candidates)
 
 
 def import_args(source: Path, project: str | None) -> list[str]:
-    cmd = [find_import_binary() or "honya", "--import", str(source)]
+    cmd = [find_import_binary() or "shoya", "--import", str(source)]
     if project and project.strip():
         cmd += ["--project", project.strip()]
     return cmd
@@ -101,9 +102,9 @@ def run_import(source: Path, project: str | None) -> tuple[bool, str]:
 
 
 def binary_available() -> bool:
-    if shutil.which(HONYA_BIN) is not None:
+    if shutil.which(CLI_BIN) is not None:
         return True
-    return os.path.isfile(HONYA_BIN) and os.access(HONYA_BIN, os.X_OK)
+    return os.path.isfile(CLI_BIN) and os.access(CLI_BIN, os.X_OK)
 
 
 def start_headless(proj_dir: Path) -> tuple[bool, str]:

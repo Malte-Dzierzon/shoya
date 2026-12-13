@@ -196,7 +196,7 @@ impl Overlay {
             ui,
             Line::from(vec![
                 Span::styled(format!("{} ", moon.as_str()), accent),
-                Span::styled("honya", accent),
+                Span::styled("shoya", accent),
             ]),
         );
         put(
@@ -270,7 +270,9 @@ impl Overlay {
         put(ui, Line::from(pipeline));
         put(ui, Line::raw(""));
 
-        let commit = option_env!("HONYA_BUILD_COMMIT").unwrap_or("dev");
+        let commit = option_env!("SHOYA_BUILD_COMMIT")
+            .or(option_env!("HONYA_BUILD_COMMIT"))
+            .unwrap_or("dev");
         put(
             ui,
             Line::from(vec![
@@ -415,7 +417,7 @@ impl Overlay {
         let frame = modal_frame(
             ui,
             area,
-            "Welcome to honya",
+            "Welcome to shoya",
             Sizing::medium()
                 .fit_height(5 + WELCOME_ITEMS as u16 + 4)
                 .fit_width(64),

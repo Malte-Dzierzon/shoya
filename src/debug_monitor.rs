@@ -329,7 +329,7 @@ fn render(f: &mut Frame, m: &Monitor) {
     let uptime = m.started_at.elapsed().as_secs();
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
-            " honya debug ",
+            " shoya debug ",
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
@@ -627,7 +627,7 @@ mod tests {
                 }
                 text.push('\n');
             }
-            for want in ["CALLS", "LOG", "DETAIL", "honya debug"] {
+            for want in ["CALLS", "LOG", "DETAIL", "shoya debug"] {
                 assert!(text.contains(want), "{w}x{h} missing {want}");
             }
         }

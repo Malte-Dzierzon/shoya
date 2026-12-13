@@ -13,7 +13,7 @@ from components.config_store import load_pool_raw, pool_entries
 from components.fs import bust_and_rerun, resolve_shelf, shelf_projects
 from views import lexicon, monitor, overview, qa, settings
 
-st.set_page_config(page_title="honya", layout="wide")
+st.set_page_config(page_title="shoya", layout="wide")
 
 st.markdown(
     """<style>
@@ -51,7 +51,7 @@ span[data-baseweb="tag"] { background-color: rgba(59, 130, 246, 0.18) !important
 
 def _shelf_str() -> str:
     qp = st.query_params
-    default = os.environ.get("HONYA_SHELF", str(Path.cwd()))
+    default = os.environ.get("SHOYA_SHELF", os.environ.get("HONYA_SHELF", str(Path.cwd())))
     if "shelf" not in st.session_state:
         st.session_state["shelf"] = qp.get("shelf", default)
     return str(st.session_state["shelf"])
@@ -99,7 +99,7 @@ pg_settings = st.Page(_settings_page, title="Settings", icon=":material/tune:",
 st.session_state["_pages"] = {"monitor": pg_monitor, "overview": pg_overview,
                                "project": pg_project, "qa": pg_qa}
 
-st.sidebar.markdown("# :material/auto_stories: honya")
+st.sidebar.markdown("# :material/auto_stories: shoya")
 
 st.sidebar.text_input("Shelf directory", value=_shelf_str(), key="shelf-input")
 shelf_c1, shelf_c2 = st.sidebar.columns(2, gap="small")

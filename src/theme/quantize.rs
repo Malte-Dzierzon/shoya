@@ -36,7 +36,8 @@ impl ColorDepth {
     ///
     /// 1. `NO_COLOR` (any non-empty value) forces [`ColorDepth::Mono`] — the
     ///    informal standard, honoured before anything else.
-    /// 2. `HONYA_COLOR_DEPTH` lets a user override the guess outright.
+    /// 2. `SHOYA_COLOR_DEPTH` lets a user override the guess outright
+    ///    (`HONYA_COLOR_DEPTH` is the deprecated fallback).
     /// 3. `COLORTERM` of `truecolor`/`24bit` is the usual positive signal.
     /// 4. `TERM` containing `256color`, or a known-truecolor terminal name.
     /// 5. `TERM` of `dumb`/unset means no color.
@@ -49,7 +50,12 @@ impl ColorDepth {
         if env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
             return ColorDepth::Mono;
         }
-        if let Some(forced) = env("HONYA_COLOR_DEPTH").and_then(|v| Self::parse(&v)) {
+        // SHOYA_* wins; a value that does not parse falls through to HONYA_*,
+        // then to detection.
+        let forced = env("SHOYA_COLOR_DEPTH")
+            .and_then(|v| Self::parse(&v))
+            .or_else(|| env("HONYA_COLOR_DEPTH").and_then(|v| Self::parse(&v)));
+        if let Some(forced) = forced {
             return forced;
         }
         let colorterm = env("COLORTERM").unwrap_or_default().to_ascii_lowercase();
@@ -306,6 +312,25 @@ mod tests {
     fn the_explicit_override_beats_detection() {
         let e = env_of(&[("HONYA_COLOR_DEPTH", "16"), ("COLORTERM", "truecolor")]);
         assert_eq!(ColorDepth::detect_from(e), ColorDepth::Ansi16);
+    }
+
+    #[test]
+    fn shoya_override_wins_over_honya_fallback() {
+        let e = env_of(&[
+            ("SHOYA_COLOR_DEPTH", "16"),
+            ("HONYA_COLOR_DEPTH", "truecolor"),
+            ("COLORTERM", "truecolor"),
+        ]);
+        assert_eq!(ColorDepth::detect_from(e), ColorDepth::Ansi16);
+        let e = env_of(&[
+            ("SHOYA_COLOR_DEPTH", "banana"),
+            ("HONYA_COLOR_DEPTH", "16"),
+        ]);
+        assert_eq!(
+            ColorDepth::detect_from(e),
+            ColorDepth::Ansi16,
+            "an unparsable SHOYA_* falls through to HONYA_*"
+        );
     }
 
     #[test]

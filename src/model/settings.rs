@@ -370,7 +370,7 @@ impl GlyphId {
     }
 }
 
-/// How honya handles a newer release found at startup.
+/// How shoya handles a newer release found at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateMode {
@@ -378,7 +378,7 @@ pub enum UpdateMode {
     /// new binary goes live on the next start. This is the default.
     #[default]
     Auto,
-    /// Leave the install to the user — only surface a "honya update" hint when a
+    /// Leave the install to the user — only surface a "shoya update" hint when a
     /// newer release exists (the pre-0.1.12 behavior).
     Notify,
 }

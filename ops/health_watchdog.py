@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parallel watchdog for honya project shelves (stdlib only, tiny footprint).
+"""Parallel watchdog for shoya project shelves (stdlib only, tiny footprint).
 
 Runs every 2-3h via ops/systemd/honya-watchdog.timer and performs:
 
@@ -41,6 +41,12 @@ ERR_FREE_BYTES = 1 * 1024**3
 
 
 def honya_dir():
+    # Unified recipe (src/config.rs, web_ui/components/fs.py):
+    # SHOYA_CONFIG_DIR (HONYA_CONFIG_DIR fallback) -> absolute XDG/honya ->
+    # HOME/.config/honya -> ./.config/honya. Leaf stays `honya` (runtime data).
+    override = os.environ.get("SHOYA_CONFIG_DIR") or os.environ.get("HONYA_CONFIG_DIR")
+    if override:
+        return override
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg and os.path.isabs(xdg):
         return os.path.join(xdg, "honya")
@@ -210,9 +216,9 @@ def run_rotator_hook(ops_dir, minutes):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="honya shelf watchdog (stdlib only)")
-    ap.add_argument("--shelf", default=os.environ.get("HONYA_SHELF") or os.getcwd())
-    ap.add_argument("--honya-dir", default=None)
+    ap = argparse.ArgumentParser(description="shoya shelf watchdog (stdlib only)")
+    ap.add_argument("--shelf", default=os.environ.get("SHOYA_SHELF", os.environ.get("HONYA_SHELF")) or os.getcwd())
+    ap.add_argument("--shoya-dir", "--honya-dir", default=None)
     ap.add_argument("--minutes", type=int, default=180)
     ap.add_argument("--error-threshold", type=int, default=20)
     ap.add_argument("--no-sweep", action="store_true",
@@ -221,7 +227,7 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
-    hdir = args.honya_dir or honya_dir()
+    hdir = args.shoya_dir or honya_dir()
     checked_at = utcnow_iso()
     notes, errors = [], []
 

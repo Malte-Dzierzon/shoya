@@ -435,10 +435,10 @@ async fn run_inner(project_filter: Option<String>, sel: HeadlessSelection) -> an
     Ok(())
 }
 
-/// Non-interactive import: `honya --import <file> [--project <name>]`.
+/// Non-interactive import: `shoya --import <file> [--project <name>]`.
 /// Reuses `import_flow::run_import` with Vol.01 defaults; `--project` overrides
 /// the project title (default: the file stem). Exit `0` = project created.
-/// Non-interactive export: `honya export --project <dir|name> [--volume <n>] [--bilingual]`.
+/// Non-interactive export: `shoya export --project <dir|name> [--volume <n>] [--bilingual]`.
 /// Renders Markdown + EPUB + DOCX under `<project>/exports/`.
 /// Exit `0` = done, `1` = fatal error on stderr.
 pub async fn run_export_headless(
@@ -453,7 +453,7 @@ pub async fn run_export_headless(
                 log_line(&format!("exported {}", p.display()));
             }
         },
-        |e| eprintln!("honya: export failed: {e:#}"),
+        |e| eprintln!("shoya: export failed: {e:#}"),
     )
     .await
 }
@@ -468,7 +468,7 @@ async fn export_inner(
     let project = match project_filter {
         Some(ref want) if Path::new(want).is_dir() => {
             crate::workspace::scan::scan_one_project(Path::new(want))
-                .ok_or_else(|| anyhow::anyhow!("not a honya project: '{want}'"))?
+                .ok_or_else(|| anyhow::anyhow!("not a shoya project: '{want}'"))?
         }
         filter => {
             let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -533,7 +533,7 @@ pub async fn run_import_headless(source: PathBuf, title_override: Option<String>
     exit_code(
         import_inner(source, title_override),
         |slug| log_line(&format!("imported project '{slug}'")),
-        |e| eprintln!("honya: import failed: {e:#}"),
+        |e| eprintln!("shoya: import failed: {e:#}"),
     )
     .await
 }

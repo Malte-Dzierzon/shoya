@@ -741,7 +741,7 @@ fn onboarding_shows_welcome_on_first_run_only() {
 }
 
 /// remove_project_dir deletes a real project directory but refuses anything that is
-/// not a honya project (no PROJECT.md), guarding the recursive delete.
+/// not a shoya project (no PROJECT.md), guarding the recursive delete.
 #[test]
 fn remove_project_dir_guards_non_projects() {
     let base = std::env::temp_dir().join(format!("honya-rmguard-{}", std::process::id()));
@@ -1264,12 +1264,12 @@ fn live_foreign_run_suppresses_resume_and_blocks_open() {
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
         assert!(
             app.active.is_none(),
-            "cannot open a project owned by another live honya"
+            "cannot open a project owned by another live shoya"
         );
         assert!(
             app.toast
                 .as_ref()
-                .is_some_and(|t| t.msg.contains("another honya")),
+                .is_some_and(|t| t.msg.contains("another shoya")),
             "opening is refused with a clear toast"
         );
     });

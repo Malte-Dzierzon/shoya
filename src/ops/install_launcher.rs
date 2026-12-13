@@ -313,7 +313,7 @@ mod tests {
             .expect("chmod sha");
         std::fs::write(
             layout.join("shoya"),
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo honya 0.10.0; else echo stub-shoya; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo shoya 0.10.0; else echo stub-shoya; fi\n",
         )
         .expect("write stub shoya");
         std::fs::set_permissions(layout.join("shoya"), std::fs::Permissions::from_mode(0o755))
@@ -425,7 +425,7 @@ mod tests {
         .expect("copy sha");
         std::fs::set_permissions(layout.join("sha"), std::fs::Permissions::from_mode(0o755))
             .expect("chmod sha");
-        std::fs::write(layout.join("shoya"), "#!/bin/sh\necho honya 0.10.0\n")
+        std::fs::write(layout.join("shoya"), "#!/bin/sh\necho shoya 0.10.0\n")
             .expect("write stub shoya");
         std::fs::set_permissions(layout.join("shoya"), std::fs::Permissions::from_mode(0o755))
             .expect("chmod stub shoya");
@@ -669,7 +669,7 @@ mod tests {
             .expect("chmod sha");
         std::fs::write(
             layout.join("shoya"),
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo honya 0.10.0; else echo stub-shoya; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo shoya 0.10.0; else echo stub-shoya; fi\n",
         )
         .expect("write stub shoya");
         std::fs::set_permissions(layout.join("shoya"), std::fs::Permissions::from_mode(0o755))
@@ -812,7 +812,7 @@ mod tests {
         .expect("copy sha");
         std::fs::set_permissions(layout.join("sha"), std::fs::Permissions::from_mode(0o755))
             .expect("chmod sha");
-        std::fs::write(layout.join("shoya"), "#!/bin/sh\necho honya 0.10.0\n")
+        std::fs::write(layout.join("shoya"), "#!/bin/sh\necho shoya 0.10.0\n")
             .expect("write stub shoya");
         std::fs::set_permissions(layout.join("shoya"), std::fs::Permissions::from_mode(0o755))
             .expect("chmod stub shoya");

@@ -9,9 +9,9 @@ use crate::model::{Character, GlossaryTerm, ModelSet, ReaderAnnotation, Relation
 use crate::workspace::{Workspace, characters, glossary, scaffold, translation, volume};
 
 /// Bundled sample project slug.
-pub const SAMPLE_SLUG: &str = "honya-sample";
+pub const SAMPLE_SLUG: &str = "shoya-sample";
 
-const SAMPLE_TITLE: &str = "星詠みの図書館 ・ honya sample";
+const SAMPLE_TITLE: &str = "星詠みの図書館 ・ shoya sample";
 
 /// True if the bundled sample has already been created.
 pub fn sample_exists(root: &Path) -> bool {

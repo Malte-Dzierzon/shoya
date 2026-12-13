@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automatic free-model rotation for honya (stdlib only).
+"""Automatic free-model rotation for shoya (stdlib only).
 
 Pool file:  ~/.config/honya/free_models.json  (auto-seeded from the
 distinct models of the current config.json ModelSet — never invented).
@@ -13,7 +13,7 @@ the ModelSet of src/model/config.rs via src/model/models.rs), and
 config.json is rewritten atomically (tmp + fsync + rename; only the
 "models" object changes).
 
-Reload of a running `honya --headless` happens ONLY with --signal:
+Reload of a running `shoya --headless` happens ONLY with --signal:
 `systemctl --user restart honya-worker.service` when the unit exists,
 else SIGTERM to live headless PIDs found in shelf .honya.lock files
 ({pid, mode, started_at} — format owned by the Rust lane).
@@ -59,10 +59,10 @@ TS_RX = re.compile(r"\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 
 def honya_dir():
     # Unified recipe, mirror of src/config.rs config_dir_from and
-    # web_ui/components/fs.py honya_config_dir: HONYA_CONFIG_DIR ->
-    # absolute XDG_CONFIG_HOME/honya -> Windows APPDATA/honya ->
-    # HOME/.config/honya -> ./.config/honya.
-    override = os.environ.get("HONYA_CONFIG_DIR")
+    # web_ui/components/fs.py honya_config_dir: SHOYA_CONFIG_DIR (HONYA_CONFIG_DIR
+    # fallback) -> absolute XDG_CONFIG_HOME/honya -> Windows APPDATA/honya ->
+    # HOME/.config/honya -> ./.config/honya. Leaf stays `honya` (runtime data).
+    override = os.environ.get("SHOYA_CONFIG_DIR") or os.environ.get("HONYA_CONFIG_DIR")
     if override:
         return override
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -649,7 +649,7 @@ def main(argv=None):
     ap.add_argument("--cooldown", type=int, default=0,
                     help="cooldown seconds (default: pool default, 6h)")
     ap.add_argument("--roles", nargs="+", default=list(ROLES))
-    ap.add_argument("--shelf", default=os.environ.get("HONYA_SHELF", "."))
+    ap.add_argument("--shelf", default=os.environ.get("SHOYA_SHELF", os.environ.get("HONYA_SHELF", ".")))
     ap.add_argument("--signal", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--probe", action="store_true")

@@ -60,12 +60,12 @@ Per-format conversion (`src/ingest/document_import.rs`; supported-summary string
 |---|---|---|
 | `.pdf` | `pdf-extract` text layer | scanned/image-only PDFs yield a placeholder comment plus a degraded flag — never silence |
 | `.docx` | `word/document.xml` via `roxmltree` | headings, lists and tables map to Markdown; comments or math set the degraded flag |
-| `.html` `.htm` `.xhtml` | `htmd` (script/style skipped) | pages with `<ruby>`/gaiji go through the honya cleanser instead, so furigana survives |
+| `.html` `.htm` `.xhtml` | `htmd` (script/style skipped) | pages with `<ruby>`/gaiji go through the shoya cleanser instead, so furigana survives |
 | `.csv` | flexible CSV reader | header + rows become a Markdown table |
 | `.xml` | `roxmltree` | element tree renders to nested Markdown, root tag as title |
 | `.txt` `.text` `.md` `.markdown` `.json` `.jsonl` | read as text | JSON/JSONL import as raw text, not parsed |
 
-Encoding comes from the BOM when present, otherwise auto-detection handles Shift-JIS and friends. Non-EPUB chapters split at `#` level-1 headings (a missing leading title is prepended from the file stem); image-only chapters are detected as on the EPUB path. A degraded conversion still imports but logs `<file>: MarkItDown reported a degraded conversion`. Failures stay explicit: `unsupported import format: .xyz`, `converter produced no Markdown content`, `EPUB uses honya's spine-aware importer`. Extension matching is case-insensitive.
+Encoding comes from the BOM when present, otherwise auto-detection handles Shift-JIS and friends. Non-EPUB chapters split at `#` level-1 headings (a missing leading title is prepended from the file stem); image-only chapters are detected as on the EPUB path. A degraded conversion still imports but logs `<file>: MarkItDown reported a degraded conversion`. Failures stay explicit: `unsupported import format: .xyz`, `converter produced no Markdown content`, `EPUB uses shoya's spine-aware importer`. Extension matching is case-insensitive.
 
 ```mermaid
 flowchart TD
@@ -122,7 +122,7 @@ $ shoya export --project demo-proj
 
 ```text
 $ shoya export --help
-honya export — render a project without a terminal
+shoya export — render a project without a terminal
 
 USAGE:
     shoya export --project <dir|name> [--volume <n>] [--bilingual]
@@ -208,13 +208,13 @@ The monitor shows three panes — `CALLS` (live calls with estimated t/s plus re
 Every translation run also writes a human-readable session log into the project directory (`session-YYYYMMDD-HHMMSS-pid<PID>.log`, newest 20 kept): one timestamped line per API call (chapter context, tokens, exact t/s, duration, cost) and tool execution, plus a totals footer — so a hanging or slow run can be reconstructed afterwards:
 
 ```text
-=== honya session "demo-proj vol 1" · started 2026-12-11 12:16:50 · pid 318095 ===
+=== shoya session "demo-proj vol 1" · started 2026-12-11 12:16:50 · pid 318095 ===
 [12:16:50.123] ch21 c2 a0 API translator → openrouter/m · stream
 [12:17:18.023] ch21 c2 a0 API translator ✓ openrouter/m · 2008 in / 412 out · 11.1 t/s · 27.9s · $0.000123
 === session end · 2026-12-11 12:17:20 · 30.1s · 1 api · 0 tools · 0 errors · 2420 tok · $0.000123 ===
 ```
 
-The live feed behind the monitor (`<config dir>/debug-bus.jsonl`, `<config dir>/debug.log` at mode `0600`, rotated past 5 MiB) and the session logs share one switch: `HONYA_DEBUG=0` disables all file-backed debug output and the monitor idles.
+The live feed behind the monitor (`<config dir>/debug-bus.jsonl`, `<config dir>/debug.log` at mode `0600`, rotated past 5 MiB) and the session logs share one switch: `SHOYA_DEBUG=0` (or deprecated `HONYA_DEBUG=0`) disables all file-backed debug output and the monitor idles.
 
 Installed without a checkout (`install.sh`/`install.ps1`), `sha` runs the sibling binary from any directory — no build is attempted. `--rebuild` needs a checkout; outside one it refuses with a hint instead of building. `sha web` self-provisions the dashboard on first run: it downloads `web_ui/` for the installed tag (pinned in `<prefix>/.shoya-tag`) into `~/.local/share/shoya/<tag>/` and reuses it offline afterwards. `SHOYA_WEB_UI_SOURCE` (dir path or URL base) overrides the download source, e.g. for mirrors or tests.
 

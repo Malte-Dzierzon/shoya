@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::model::AppConfig;
 
-/// Resolve honya's config directory.
+/// Resolve shoya's config directory.
 ///
 /// Under `cargo test`, a test that has not redirected `XDG_CONFIG_HOME` gets a
 /// scratch directory rather than the developer's own. Two tests already
@@ -16,10 +16,12 @@ use crate::model::AppConfig;
 /// API key with it.
 /// The one config-dir recipe, mirrored by `web_ui/components/fs.py`
 /// (`honya_config_dir`) and `ops/model_rotator.py` (`honya_dir`) — keep all
-/// three identical: 1. `$HONYA_CONFIG_DIR` (non-empty, as given);
+/// three identical: 1. `$SHOYA_CONFIG_DIR` (non-empty, as given;
+/// `$HONYA_CONFIG_DIR` is the deprecated fallback);
 /// 2. `$XDG_CONFIG_HOME/honya` (absolute only, per the XDG spec);
 /// 3. Windows only: `%APPDATA%/honya`; 4. `$HOME/.config/honya`;
-/// 5. `./.config/honya`.
+/// 5. `./.config/honya`. The leaf directory stays `honya`: runtime data that
+/// is never migrated by a rename.
 fn config_dir_from(
     honya_dir: Option<PathBuf>,
     xdg: Option<PathBuf>,
@@ -44,15 +46,34 @@ fn config_dir_from(
     PathBuf::from(".config").join("honya")
 }
 
+/// Read an env var with the deprecated `HONYA_*` fallback: `SHOYA_*` wins
+/// whenever it is present (even empty — callers decide what absence means),
+/// otherwise the `HONYA_*` value applies, if present.
+fn env_raw(name: &str) -> Option<std::ffi::OsString> {
+    if let Some(rest) = name.strip_prefix("HONYA_") {
+        let primary = format!("SHOYA_{rest}");
+        if let Some(v) = std::env::var_os(&primary) {
+            return Some(v);
+        }
+    }
+    std::env::var_os(name)
+}
+
+/// String variant of [`env_raw`]; non-Unicode values count as absent.
+pub fn env_var(name: &str) -> Option<String> {
+    env_raw(name).and_then(|v| v.into_string().ok())
+}
+
 fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).map(PathBuf::from)
+    env_raw(name).map(PathBuf::from)
 }
 
 pub fn config_dir() -> PathBuf {
     // A test that redirected XDG_CONFIG_HOME still wins; other tests get a
     // scratch dir rather than the developer's own (see the module note).
-    // HONYA_CONFIG_DIR is deliberately ignored under `cfg(test)` so a
-    // developer's exported override cannot leak into the suite.
+    // SHOYA_CONFIG_DIR (and its HONYA_CONFIG_DIR fallback) is deliberately
+    // ignored under `cfg(test)` so a developer's exported override cannot
+    // leak into the suite.
     if let Some(xdg) = env_path("XDG_CONFIG_HOME").filter(|p| p.is_absolute()) {
         #[cfg(not(test))]
         if let Some(dir) =
@@ -460,17 +481,32 @@ fn apply_diff(target: &mut serde_json::Value, diff: &Diff) {
     }
 }
 
-const OPENROUTER_VARS: &[&str] = &["HONYA_API_KEY", "OPENROUTER_API_KEY"];
-const TOKENROUTER_VARS: &[&str] = &["HONYA_TOKENROUTER_API_KEY", "TOKENROUTER_API_KEY"];
-const OPENCODE_VARS: &[&str] = &["HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY"];
-const TYPESAFE_VARS: &[&str] = &["HONYA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"];
-const GOOGLE_VARS: &[&str] = &["HONYA_GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"];
+const OPENROUTER_VARS: &[&str] = &["SHOYA_API_KEY", "HONYA_API_KEY", "OPENROUTER_API_KEY"];
+const TOKENROUTER_VARS: &[&str] = &[
+    "SHOYA_TOKENROUTER_API_KEY",
+    "HONYA_TOKENROUTER_API_KEY",
+    "TOKENROUTER_API_KEY",
+];
+const OPENCODE_VARS: &[&str] = &[
+    "SHOYA_OPENCODE_API_KEY",
+    "HONYA_OPENCODE_API_KEY",
+    "OPENCODE_API_KEY",
+];
+const TYPESAFE_VARS: &[&str] = &["SHOYA_TYPESAFE_API_KEY", "HONYA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"];
+const GOOGLE_VARS: &[&str] = &[
+    "SHOYA_GOOGLE_API_KEY",
+    "HONYA_GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+];
 const CLOUDFLARE_ACCOUNT_VARS: &[&str] = &[
+    "SHOYA_CLOUDFLARE_ACCOUNT_ID",
     "HONYA_CLOUDFLARE_ACCOUNT_ID",
     "CLOUDFLARE_ACCOUNT_ID",
     "CF_ACCOUNT_ID",
 ];
 const CLOUDFLARE_TOKEN_VARS: &[&str] = &[
+    "SHOYA_CLOUDFLARE_API_TOKEN",
     "HONYA_CLOUDFLARE_API_TOKEN",
     "CLOUDFLARE_API_TOKEN",
     "CLOUDFLARE_API_KEY",
@@ -487,8 +523,9 @@ fn resolve_key(vars: &[&str], saved: Option<&str>) -> Option<String> {
     first_env(vars).or_else(|| saved.and_then(non_empty))
 }
 
-/// Resolve the OpenRouter API key. The environment wins (HONYA_API_KEY, then
-/// OPENROUTER_API_KEY); otherwise the key persisted in the config is used.
+/// Resolve the OpenRouter API key. The environment wins (SHOYA_API_KEY, then
+/// the deprecated HONYA_API_KEY, then OPENROUTER_API_KEY); otherwise the key
+/// persisted in the config is used.
 /// Empty/whitespace values are treated as absent.
 pub fn resolve_api_key(cfg: &AppConfig) -> Option<String> {
     resolve_key(OPENROUTER_VARS, cfg.api_key.as_deref())
@@ -508,8 +545,8 @@ fn first_env(vars: &[&str]) -> Option<String> {
         .find_map(|var| std::env::var(var).ok().as_deref().and_then(non_empty))
 }
 
-/// The API key supplied via the environment (HONYA_API_KEY, then
-/// OPENROUTER_API_KEY), if any. When this is set it overrides the saved config
+/// The API key supplied via the environment (SHOYA_API_KEY, then HONYA_API_KEY,
+/// then OPENROUTER_API_KEY), if any. When this is set it overrides the saved config
 /// key, so the in-app Settings editor surfaces it as read-only.
 pub fn api_key_from_env() -> Option<String> {
     first_env(OPENROUTER_VARS)
@@ -523,11 +560,11 @@ pub fn tokenrouter_key_from_env() -> Option<String> {
     first_env(TOKENROUTER_VARS)
 }
 
-/// OpenCodeGo key: the environment (HONYA_OPENCODE_API_KEY, then
-/// OPENCODE_API_KEY) wins, then the key saved in `config.json`, then the
-/// `opencode.key` fallback file. Empty/whitespace values count as absent at
-/// every step, so persisting an emptied provider field never shadows a
-/// fallback with a blank.
+/// OpenCodeGo key: the environment (SHOYA_OPENCODE_API_KEY, then the
+/// deprecated HONYA_OPENCODE_API_KEY, then OPENCODE_API_KEY) wins, then the
+/// key saved in `config.json`, then the `opencode.key` fallback file.
+/// Empty/whitespace values count as absent at every step, so persisting an
+/// emptied provider field never shadows a fallback with a blank.
 pub fn resolve_opencode_key(cfg: &AppConfig) -> Option<String> {
     resolve_opencode_key_from(
         opencode_key_from_env(),
@@ -548,7 +585,7 @@ fn resolve_opencode_key_from(
 
 /// Sibling fallback file `<config dir>/opencode.key`: one line holding the raw
 /// key. It survives a `config.json` that is ever re-created or migrated from a
-/// schema that did not know the field, and honya never writes it — create it
+/// schema that did not know the field, and shoya never writes it — create it
 /// once (e.g. `install -m 600 <(printf 'sk-...') ~/.config/honya/opencode.key`)
 /// outside the git repo.
 pub fn opencode_key_file() -> PathBuf {
@@ -613,7 +650,9 @@ fn first_env_live(vars: &[&str]) -> Option<String> {
 /// never be written into a tracked file.
 #[cfg(test)]
 pub fn live_opencode_key() -> Option<String> {
-    if let Some(key) = first_env_live(&["HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY"]) {
+    if let Some(key) =
+        first_env_live(&["SHOYA_OPENCODE_API_KEY", "HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY"])
+    {
         return Some(key);
     }
     if let Ok(bytes) = std::fs::read(real_config_dir().join("config.json"))
@@ -688,22 +727,29 @@ pub fn any_provider_key(cfg: &AppConfig) -> bool {
         || resolve_cloudflare_credentials(cfg).is_some()
 }
 
-/// Truthiness helper for opt-in env flags.
+/// Truthiness helper for opt-in env flags. `SHOYA_*` wins when present;
+/// `HONYA_*` is the deprecated fallback (same presence rule as [`env_var`]).
 pub fn env_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    if let Some(rest) = name.strip_prefix("HONYA_") {
+        let primary = format!("SHOYA_{rest}");
+        if let Ok(v) = std::env::var(&primary) {
+            return is_truthy(&v);
+        }
+    }
+    std::env::var(name).map(|v| is_truthy(&v)).unwrap_or(false)
+}
+
+fn is_truthy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        any_provider_key, api_key_from_env, env_truthy, first_env, read_key_file,
+        any_provider_key, api_key_from_env, env_truthy, env_var, first_env, read_key_file,
         resolve_opencode_key, resolve_opencode_key_from,
     };
     use crate::model::AppConfig;
@@ -721,6 +767,32 @@ mod tests {
         }
         unsafe { std::env::remove_var("HONYA_TEST_TRUTHY") };
         assert!(!env_truthy("HONYA_TEST_TRUTHY"));
+    }
+
+    #[test]
+    fn env_fallback_prefers_shoya_over_honya() {
+        // SAFETY: single-threaded test; unique names restored afterward.
+        unsafe { std::env::set_var("HONYA_TEST_FALLBACK", "yes") };
+        assert_eq!(
+            env_var("HONYA_TEST_FALLBACK").as_deref(),
+            Some("yes"),
+            "HONYA_* alone still resolves"
+        );
+        assert!(env_truthy("HONYA_TEST_FALLBACK"), "HONYA_* alone still counts");
+        unsafe { std::env::set_var("SHOYA_TEST_FALLBACK", "primary") };
+        assert_eq!(
+            env_var("HONYA_TEST_FALLBACK").as_deref(),
+            Some("primary"),
+            "SHOYA_* wins when both are set"
+        );
+        unsafe { std::env::set_var("SHOYA_TEST_FALLBACK", "0") };
+        assert!(
+            !env_truthy("HONYA_TEST_FALLBACK"),
+            "a present SHOYA_* shadows even a truthy HONYA_*"
+        );
+        unsafe { std::env::remove_var("SHOYA_TEST_FALLBACK") };
+        unsafe { std::env::remove_var("HONYA_TEST_FALLBACK") };
+        assert!(env_var("HONYA_TEST_FALLBACK").is_none());
     }
 
     /// CLAUDE.md promises the suite runs offline. A developer with a real key
@@ -1058,8 +1130,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
 
-        /// The unified config-dir recipe: HONYA_CONFIG_DIR wins, absolute
-        /// XDG next, relative XDG ignored, HOME fallback last.
+        /// The unified config-dir recipe: SHOYA_CONFIG_DIR wins (with the
+        /// HONYA_CONFIG_DIR fallback), absolute XDG next, relative XDG
+        /// ignored, HOME fallback last.
         #[test]
         fn config_dir_recipe_honya_then_absolute_xdg_then_home() {
             let pb = PathBuf::from;

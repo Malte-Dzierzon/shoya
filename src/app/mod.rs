@@ -784,7 +784,7 @@ impl App {
                 String::new()
             };
             self.toast = Some(Toast::info(format!(
-                "「{title}」 is translating in another honya (pid {pid}){more}"
+                "「{title}」 is translating in another shoya (pid {pid}){more}"
             )));
         }
 
@@ -856,14 +856,14 @@ impl App {
             .map(|cp| (cp.project_title, cp.pid))
     }
 
-    /// True when another live honya owns an in-flight run on `project_dir`.
+    /// True when another live shoya owns an in-flight run on `project_dir`.
     /// Other projects may still be started in parallel.
     fn foreign_run_blocks_start(&mut self, project_dir: &std::path::Path) -> bool {
         let Some((title, pid)) = self.foreign_owner(project_dir) else {
             return false;
         };
         self.toast = Some(Toast::warn(format!(
-            "「{title}」 is translating in another honya (pid {pid}) — finish or stop that run first"
+            "「{title}」 is translating in another shoya (pid {pid}) — finish or stop that run first"
         )));
         true
     }
@@ -874,7 +874,7 @@ impl App {
             return false;
         };
         self.toast = Some(Toast::warn(format!(
-            "「{title}」 is translating in another honya (pid {pid}) — cannot open it here"
+            "「{title}」 is translating in another shoya (pid {pid}) — cannot open it here"
         )));
         true
     }
@@ -1108,9 +1108,9 @@ impl App {
             AppEvent::UpdateAvailable { version } => {
                 self.update_available = Some(version.clone());
                 self.toast = Some(Toast::info(format!(
-                    "honya {version} available — run `honya update`"
+                    "shoya {version} available — run `shoya update`"
                 )));
-                self.push_log(LogLevel::Info, format!("update available: honya {version}"));
+                self.push_log(LogLevel::Info, format!("update available: shoya {version}"));
             }
             AppEvent::UpdateInstalled { version } => {
                 // The new binary is on disk; the running process is still the old
@@ -1118,11 +1118,11 @@ impl App {
                 self.update_installed = Some(version.clone());
                 self.update_available = None;
                 self.toast = Some(Toast::info(format!(
-                    "updated to honya {version} — restart to apply"
+                    "updated to shoya {version} — restart to apply"
                 )));
                 self.push_log(
                     LogLevel::Info,
-                    format!("auto-updated to honya {version}; restart to apply"),
+                    format!("auto-updated to shoya {version}; restart to apply"),
                 );
             }
             AppEvent::PipelinePaused => {
@@ -2367,7 +2367,7 @@ impl App {
                 chrome::HELP_HINT => Some(Action::show_overlay(Overlay::Help(0))),
                 chrome::PALETTE_HINT => Some(Action::show_overlay(Overlay::palette())),
                 chrome::LOG_HINT => Some(Action::show_overlay(Overlay::Log(0))),
-                // The update is applied by the `honya update` command, so the
+                // The update is applied by the `shoya update` command, so the
                 // badge says what to run rather than pretending to run it.
                 chrome::UPDATE_HINT => Some(Action::None),
                 _ => None,
@@ -3073,7 +3073,7 @@ impl App {
                 let cwd = std::env::current_dir()
                     .ok()
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .unwrap_or_else(|| "honya".into());
+                    .unwrap_or_else(|| "shoya".into());
                 format!("shelf {cwd}")
             }
         };
@@ -4035,7 +4035,7 @@ impl App {
     /// The breadcrumb as clickable segments, outermost first. Each names a
     /// place you can go back to, which a single formatted string could not.
     pub(crate) fn crumb_segments(&self) -> Vec<chrome::Crumb> {
-        let mut out = vec![chrome::Crumb::new("honya", Screen::Shelf)];
+        let mut out = vec![chrome::Crumb::new("shoya", Screen::Shelf)];
         let Some(active) = self.active.as_ref() else {
             return out;
         };
@@ -4114,13 +4114,13 @@ impl App {
 }
 
 /// Recursively delete a project directory, refusing anything that is not actually a
-/// honya project (must contain `PROJECT.md`). This guard keeps a stale/mis-set path
+/// shoya project (must contain `PROJECT.md`). This guard keeps a stale/mis-set path
 /// from turning a delete into an arbitrary `rm -rf`.
 pub(crate) fn remove_project_dir(dir: &std::path::Path) -> std::io::Result<()> {
     if !dir.join("PROJECT.md").is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "not a honya project directory",
+            "not a shoya project directory",
         ));
     }
     std::fs::remove_dir_all(dir)

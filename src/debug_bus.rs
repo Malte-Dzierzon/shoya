@@ -11,7 +11,8 @@
 //! temp→rename, rewritten twice a second). Both are 0600 on Unix. Prompt
 //! bodies, responses and full tool arguments are never recorded — only
 //! counts, previews (capped), timings and already user-visible log lines.
-//! `HONYA_DEBUG=0` disables the producer; the monitor then idles.
+//! `SHOYA_DEBUG=0` disables the producer (`HONYA_DEBUG=0` is the deprecated
+//! fallback); the monitor then idles.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
@@ -267,7 +268,7 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn with_paths(feed_path: std::path::PathBuf, snapshot_path: std::path::PathBuf) -> Self {
-        let enabled = std::env::var("HONYA_DEBUG")
+        let enabled = crate::config::env_var("HONYA_DEBUG")
             .map(|v| v != "0")
             .unwrap_or(true);
         Self {
@@ -370,7 +371,7 @@ impl Recorder {
         *self.inner.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let rec = self.clone();
         std::thread::Builder::new()
-            .name("honya-debug-bus".to_string())
+            .name("shoya-debug-bus".to_string())
             .spawn(move || crate::debug_writer::writer_loop(rec, rx))
             .ok();
     }
@@ -591,7 +592,7 @@ static GLOBAL: LazyLock<Recorder> = LazyLock::new(|| {
     rec
 });
 
-/// Process-global bus (file-backed unless `HONYA_DEBUG=0`).
+/// Process-global bus (file-backed unless `SHOYA_DEBUG=0` / `HONYA_DEBUG=0`).
 pub fn global() -> &'static Recorder {
     &GLOBAL
 }

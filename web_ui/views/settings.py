@@ -528,23 +528,23 @@ def _persist_pool(entries: list, default_cd: int, raw: dict) -> None:
 
 
 def _doctor_block() -> None:
-    """Compact `honya doctor` runner: click-to-run, output in an expander.
+    """Compact `shoya doctor` runner: click-to-run, output in an expander.
 
     Zero idle overhead — the binary runs only on button click, the result
     is cached in session state across reruns."""
-    if st.button("Run Diagnostics (honya doctor)",
+    if st.button("Run Diagnostics (shoya doctor)",
                  icon=":material/health_and_safety:", key="gen-doctor",
                  width="stretch"):
-        cands = [shutil.which("honya"), shutil.which("shoya"),
+        cands = [shutil.which("shoya"), shutil.which("honya"),
                  str(Path(__file__).resolve().parents[2]
-                     / "target" / "release" / "honya"),
+                     / "target" / "release" / "shoya"),
                  str(Path(__file__).resolve().parents[2]
-                     / "target" / "debug" / "honya")]
+                     / "target" / "debug" / "shoya")]
         exe = next((c for c in cands
                     if c and (shutil.which(c) is not None or Path(c).is_file())),
                    None)
         if exe is None:
-            st.session_state["_doctor_out"] = (False, "honya binary not found")
+            st.session_state["_doctor_out"] = (False, "shoya binary not found")
         else:
             try:
                 out = subprocess.run([exe, "doctor"], capture_output=True,

@@ -221,7 +221,7 @@ impl SessionLog {
         };
         let _ = writeln!(
             s.file,
-            "=== honya session \"{label}\" · started {} · pid {} ===",
+            "=== shoya session \"{label}\" · started {} · pid {} ===",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
             std::process::id(),
         );
@@ -414,7 +414,7 @@ mod tests {
             "session log with footer appears"
         );
         for want in [
-            "honya session \"test run\"",
+            "shoya session \"test run\"",
             "chapter 21 started",
             "API unknown",
             "1 api",

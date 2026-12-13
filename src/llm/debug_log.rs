@@ -2,7 +2,8 @@
 //!
 //! Append-only log at `<config dir>/debug.log` (Unix mode `0600`), rotated to
 //! `debug.log.1` once it passes 5 MiB. Enabled by default so a failing run
-//! already carries its diagnosis; `HONYA_DEBUG=0` disables it entirely.
+//! already carries its diagnosis; `SHOYA_DEBUG=0` disables it entirely
+//! (`HONYA_DEBUG=0` is the deprecated fallback).
 //! Under `cargo test` the config dir points at a sandbox, so the suite never
 //! touches the real log.
 
@@ -13,12 +14,13 @@ pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Raw body bytes kept per failure entry.
 pub const SNIPPET_BYTES: usize = 2048;
 
-/// False only when `HONYA_DEBUG=0` is set. Cached after the first read: the
-/// switch is a process-launch decision, and callers format log lines only
-/// after this check, so a per-line environment lookup would be pure cost.
+/// False only when `SHOYA_DEBUG=0` (or the deprecated `HONYA_DEBUG=0`) is set.
+/// Cached after the first read: the switch is a process-launch decision, and
+/// callers format log lines only after this check, so a per-line environment
+/// lookup would be pure cost.
 pub fn enabled() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("HONYA_DEBUG")
+        crate::config::env_var("HONYA_DEBUG")
             .map(|v| v != "0")
             .unwrap_or(true)
     });

@@ -24,4 +24,3 @@ __pycache__/
 .venv/
 web_ui/.venv/
 PLAN_UPGRADE.md
-CHANGELOG.md

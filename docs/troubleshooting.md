@@ -29,13 +29,13 @@ specific thing to change when it fails. Run it when rendering looks wrong
 before changing anything else. It never touches keys, providers, or the
 shelf; for those, see [Keys and providers](#keys-and-providers).
 
-Six checks, one per line as `<mark>  <name>  <found>` with marks `ok` / `note` / `FAIL`; fixes print below the list, and the exit code stays 0 unless a check actually `FAIL`s. A `running inside <multiplexer>` line names tmux/screen when one sits between honya and the terminal. Clean run ends with `No problems found.`
+Six checks, one per line as `<mark>  <name>  <found>` with marks `ok` / `note` / `FAIL`; fixes print below the list, and the exit code stays 0 unless a check actually `FAIL`s. A `running inside <multiplexer>` line names tmux/screen when one sits between shoya and the terminal. Clean run ends with `No problems found.`
 
 | Check | What `note` / `FAIL` means |
 |---|---|
 | `terminal size` | below 80 columns the layout goes single-pane (Project hides its side panel, Reader shows the translation pane only); narrower than 60 columns `FAIL`s, and fewer than 24 rows compacts density — widen toward 120×24+ for the full layout |
 | `color depth` | 256-colour, 16-colour or mono palettes map by hue instead (`COLORTERM=truecolor` / a `256color` `TERM` / unsetting `NO_COLOR` restores exact colours) |
-| `glyph width` | `FAIL`s when the locale measures East Asian Ambiguous glyphs wide and shifts every column after them — set `HONYA_GLYPHS=ascii` |
+| `glyph width` | `FAIL`s when the locale measures East Asian Ambiguous glyphs wide and shifts every column after them — set `SHOYA_GLYPHS=ascii` |
 | `locale` | non-UTF-8 or unset locale mangles Japanese/Thai text — set `LANG` to a UTF-8 variant |
 | `mouse` | inside tmux/screen clicks may need `set -g mouse on` (or the multiplexer’s own mouse switch) |
 | `keyboard protocol` | legacy encoding cannot tell `Ctrl+Tab` from unmodified keys — everything has an alternative binding, press `?` for the list |
@@ -90,7 +90,7 @@ refuses with a clear message instead of translating twice.
 
 `401`/`403` on every call means the key is missing or wrong for that
 provider: check `shoya doctor`, then the env override
-(`HONYA_API_KEY`, `HONYA_OPENCODE_API_KEY`, …), then Settings → Providers.
+(`SHOYA_API_KEY`, `SHOYA_OPENCODE_API_KEY`, …), then Settings → Providers.
 A `410 Gone` names a retired model id — pick a current one in Settings →
 Agents (Enter opens the picker over the cached provider catalog; the list
 revalidates in the background and keeps working offline from cache).

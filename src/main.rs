@@ -1,4 +1,4 @@
-//! honya — a Ratatui TUI for AI-assisted Japanese→Thai/English/German light-novel translation.
+//! shoya — a Ratatui TUI for AI-assisted Japanese→Thai/English/German light-novel translation.
 //! Owns config load, terminal lifecycle, and async event fan-in.
 
 // Needed for the refine agent's large `json!` tool schema.
@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
             return update::run_self_update(config::load().release_channel).await;
         }
         Some("--version" | "-V" | "version") => {
-            println!("honya {}", update::version_string());
+            println!("shoya {}", update::version_string());
             return Ok(());
         }
         Some("--help" | "-h" | "help") => {
@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
         .iter()
         .any(|a| a == "--import" || a.starts_with("--import="))
     {
-        eprintln!("honya: import failed: --import needs a file path");
+        eprintln!("shoya: import failed: --import needs a file path");
         std::process::exit(1);
     }
     if args.get(1).is_some_and(|first| first == "export") {
@@ -101,10 +101,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // An unambiguously single-column glyph set, for a locale that widens the
-    // geometric shapes. `honya doctor` recommends this when it detects one.
+    // geometric shapes. `shoya doctor` recommends this when it detects one.
     // A Nerd Font-patched terminal can opt into icons instead; the saved
     // Appearance choice applies when neither override is set.
-    let glyphs_var = std::env::var("HONYA_GLYPHS").unwrap_or_default();
+    let glyphs_var = config::env_var("HONYA_GLYPHS").unwrap_or_default();
     let glyphs_env: Option<ui::glyphs::GlyphSet> = if glyphs_var.eq_ignore_ascii_case("nerd")
         || config::env_truthy("HONYA_GLYPHS_NERD")
     {
@@ -168,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
     ratatui::restore();
 
     if let Err(err) = &result {
-        eprintln!("honya: fatal error: {err:?}");
+        eprintln!("shoya: fatal error: {err:?}");
     }
     result
 }
@@ -287,9 +287,9 @@ fn import_source(args: &[String]) -> Option<String> {
 }
 
 fn print_export_help() {
-    println!("honya export — render a project without a terminal\n");
+    println!("shoya export — render a project without a terminal\n");
     println!("USAGE:");
-    println!("    honya export --project <dir|name> [--volume <n>] [--bilingual]\n");
+    println!("    shoya export --project <dir|name> [--volume <n>] [--bilingual]\n");
     println!("    Renders Markdown + EPUB + DOCX into <project>/exports/.");
     println!("    --project takes a project directory or a shelf filter;");
     println!("    without --volume every volume with chapters is exported.");
@@ -297,10 +297,10 @@ fn print_export_help() {
 }
 
 fn print_help() {
-    println!("honya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
+    println!("shoya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
     println!("USAGE:");
-    println!("    honya             Launch the TUI in the current directory");
-    println!("    honya --headless [--project <name>] [--volume <n>] [--chapter <n>]");
+    println!("    shoya             Launch the TUI in the current directory");
+    println!("    shoya --headless [--project <name>] [--volume <n>] [--chapter <n>]");
     println!(
         "                      Run the shelf queue without a terminal, then exit (0 = done, 1 = fatal)."
     );
@@ -308,59 +308,59 @@ fn print_help() {
         "                      --volume / --chapter / --chapters <csv> restrict the run to those"
     );
     println!("                      chapters (explicit chapters run whatever their status).");
-    println!("    honya --import <file> [--project <name>]");
+    println!("    shoya --import <file> [--project <name>]");
     println!("                      Import <file> as a new project without a terminal, then exit");
-    println!("    honya export --project <dir|name> [--volume <n>] [--bilingual]");
+    println!("    shoya export --project <dir|name> [--volume <n>] [--bilingual]");
     println!(
         "                      Render Markdown + EPUB + DOCX into <project>/exports/ without a terminal"
     );
-    println!("    honya --remote    Launch and enable web remote control for this session");
+    println!("    shoya --remote    Launch and enable web remote control for this session");
     println!(
-        "    honya update      Update honya to the latest release (aliases: self-update, upgrade)"
+        "    shoya update      Update shoya to the latest release (aliases: self-update, upgrade)"
     );
     println!(
         "                      On the dev channel (Settings), builds the latest git commit from source"
     );
-    println!("    honya --version   Print the version");
-    println!("    honya install-launcher [--prefix DIR] [--force] [--dry-run]");
+    println!("    shoya --version   Print the version");
+    println!("    shoya install-launcher [--prefix DIR] [--force] [--dry-run]");
     println!(
         "                      Link the sha launcher into ~/.local/bin (once for cargo-install users)"
     );
-    println!("    honya debug-monitor");
+    println!("    shoya debug-monitor");
     println!(
         "                      Second-terminal live monitor (events, API calls, tool calls); started via `sha debug`"
     );
-    println!("    honya --help      Show this help\n");
+    println!("    shoya --help      Show this help\n");
     println!("FIRST RUN:");
     println!("    No API key? Just launch — the in-app Welcome guides you through setup,");
     println!("    or try the bundled sample project to explore offline.\n");
-    println!("ENVIRONMENT:");
-    println!("    HONYA_API_KEY / OPENROUTER_API_KEY   OpenRouter key (overrides saved config)");
+    println!("ENVIRONMENT (SHOYA_* is current; HONYA_* still works as a deprecated fallback):");
+    println!("    SHOYA_API_KEY / OPENROUTER_API_KEY   OpenRouter key (overrides saved config)");
     println!(
-        "    HONYA_TOKENROUTER_API_KEY / TOKENROUTER_API_KEY   Tokenrouter key (overrides saved config)"
+        "    SHOYA_TOKENROUTER_API_KEY / TOKENROUTER_API_KEY   Tokenrouter key (overrides saved config)"
     );
     println!(
-        "    HONYA_OPENCODE_API_KEY / OPENCODE_API_KEY         OpenCodeGo key (overrides saved config)"
+        "    SHOYA_OPENCODE_API_KEY / OPENCODE_API_KEY         OpenCodeGo key (overrides saved config)"
     );
-    println!("    HONYA_GOOGLE_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY   Google Gemini key");
-    println!("    HONYA_CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_ACCOUNT_ID     Cloudflare account id");
+    println!("    SHOYA_GOOGLE_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY   Google Gemini key");
+    println!("    SHOYA_CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_ACCOUNT_ID     Cloudflare account id");
     println!(
-        "    HONYA_CLOUDFLARE_API_TOKEN / CLOUDFLARE_API_TOKEN       Cloudflare Workers AI token"
-    );
-    println!(
-        "    HONYA_TYPESAFE_API_KEY / TYPESAFE_API_KEY               TypeSafe key (System One review gate)"
+        "    SHOYA_CLOUDFLARE_API_TOKEN / CLOUDFLARE_API_TOKEN       Cloudflare Workers AI token"
     );
     println!(
-        "    HONYA_NO_UPDATE_CHECK                Disable the startup update check / auto-update"
+        "    SHOYA_TYPESAFE_API_KEY / TYPESAFE_API_KEY               TypeSafe key (System One review gate)"
     );
     println!(
-        "    HONYA_REMOTE                         Enable web remote control for this session (= --remote)"
+        "    SHOYA_NO_UPDATE_CHECK                Disable the startup update check / auto-update"
     );
     println!(
-        "    HONYA_SESSION_DIR                    Override the crash-recovery checkpoint directory"
+        "    SHOYA_REMOTE                         Enable web remote control for this session (= --remote)"
     );
     println!(
-        "    HONYA_SESSION_FILE                   Legacy: use the file's parent as HONYA_SESSION_DIR"
+        "    SHOYA_SESSION_DIR                    Override the crash-recovery checkpoint directory"
+    );
+    println!(
+        "    SHOYA_SESSION_FILE                   Legacy: use the file's parent as SHOYA_SESSION_DIR"
     );
 }
 

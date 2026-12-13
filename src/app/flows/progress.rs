@@ -247,7 +247,7 @@ pub(crate) fn recovery_body(
         format!("Vol.{:02}", cp.vol)
     };
     format!(
-        "honya didn't shut down cleanly during a translation run — «{}» {scope} · {progress}. Resume picks up from the last committed chunk (finished chunks are skipped, so no tokens are re-spent). Discard forgets this run; Esc keeps it for next launch.",
+        "shoya didn't shut down cleanly during a translation run — «{}» {scope} · {progress}. Resume picks up from the last committed chunk (finished chunks are skipped, so no tokens are re-spent). Discard forgets this run; Esc keeps it for next launch.",
         cp.project_title
     )
 }

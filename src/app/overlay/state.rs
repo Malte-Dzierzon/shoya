@@ -692,7 +692,7 @@ pub struct SettingsState {
     pub repair_provider_models: std::collections::BTreeMap<crate::model::Provider, String>,
     /// The config-stored OpenRouter key, editable here (masked). Empty = none.
     pub openrouter_key: String,
-    /// True when an env var (HONYA_API_KEY / OPENROUTER_API_KEY) supplies the key;
+    /// True when an env var (SHOYA_API_KEY / HONYA_API_KEY / OPENROUTER_API_KEY)
     /// it overrides config, so the field is shown read-only.
     pub api_key_env: bool,
     /// The config-stored Tokenrouter key, editable here (masked). Empty = none.

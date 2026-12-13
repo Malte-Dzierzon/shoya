@@ -179,7 +179,7 @@ impl Theme {
         .into_theme()
     }
 
-    /// Sumi (墨) — honya-native dark: warm ink ground, the 藍 accent lifted for dark.
+    /// Sumi (墨) — shoya-native dark: warm ink ground, the 藍 accent lifted for dark.
     pub fn sumi() -> Self {
         Base {
             bg: rgb(24, 23, 28),
