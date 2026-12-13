@@ -3654,7 +3654,7 @@ mod tests {
                 "raw SARA AM leaked into the About card at frame {frame}"
             );
             assert!(
-                glyphs.contains("honya"),
+                glyphs.contains("shoya"),
                 "brand line missing at frame {frame}"
             );
             if glyphs.contains("เหลือเกินนะ") {

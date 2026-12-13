@@ -2,23 +2,32 @@
 
 ## v0.13.0 (2026-12-13)
 
-- Product branding `honya` → `shoya`: binary already `shoya`; now `--help`,
-  `--version`, `doctor`/`update`/export output, error messages, update notes,
-  the Settings/doctor surfaces, the dashboard, and the docs all say `shoya`.
-- Env vars: `SHOYA_*` is the new standard, `HONYA_*` stays as a deprecated
-  fallback (keys, `SHOYA_CONFIG_DIR`, `SHOYA_SESSION_DIR/_FILE`,
-  `SHOYA_SHELF`, `SHOYA_DEBUG`, `*_GLYPHS*`, `SHOYA_REMOTE`,
-  `SHOYA_NO_UPDATE_CHECK`, `SHOYA_REFINE_PARALLELISM`, `SHOYA_COLOR_DEPTH`,
-  `SHOYA_GITHUB_CLIENT_ID`, `SHOYA_RELAY_BASE`, `SHOYA_BUILD_COMMIT`).
-  This also fixes release builds ignoring `SHOYA_GITHUB_CLIENT_ID` from CI.
-- Rest queue on top of v0.12.0: Windows CI config/env test repair, TUI slice
-  (live counters from `ChunkStateChanged`, narrow shedding, compact pipeline,
-  Streamlit volume key + export parity), hygiene, test tranche 1
-  (15 highest-risk modules), 7 documentation gaps closed.
-- Data-compatible: `~/.config/honya/` (+ `~/.cache/honya/`), `honya:` file
-  markers, `honya:data` blocks, `.honya.lock`, and `honya_version`
-  checkpoint fields are unchanged. Rename of `systemd/` unit files and the
-  `api.honya.altqx.com` relay default are follow-up options, not this release.
+Branding release: the product is now `shoya` everywhere users see it.
+Upgrade note: fully data-compatible — `~/.config/honya/` (+ `~/.cache/honya/`),
+file markers, `honya:data` blocks, `.honya.lock`, and checkpoint fields are
+unchanged. Nothing to do: update and keep working.
+
+### Added
+
+- `SHOYA_*` environment variables as the new standard across API keys,
+  config/session/shelf paths, display, remote control, and update behavior;
+  existing `HONYA_*` variables keep working as a deprecated fallback.
+
+### Changed
+
+- Product branding `honya` → `shoya` across `--help`, `--version`,
+  `doctor`/`update`/export output, error messages, update notes, the Settings
+  and doctor surfaces, the dashboard, and the docs.
+- Package repository and homepage now point to
+  `github.com/Malte-Dzierzon/shoya`; the About card links there instead of
+  the old brand domain.
+
+### Fixed
+
+- Release builds now honor `SHOYA_GITHUB_CLIENT_ID` from CI.
+- Windows CI configuration and environment handling repaired.
+- TUI: live progress counters, narrow-terminal layout, and export parity.
+- Closed documentation gaps carried over from the previous release.
 
 ## v0.12.0 (2026-12-12)
 
