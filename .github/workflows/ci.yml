@@ -1,14 +1,16 @@
 name: ci
 
-# Lint, test, and build on every push to main and on PRs — with the Cargo build
+# Lint, test, and build on release tags (v*) and on PRs — with the Cargo build
 # cached (registry + compiled dependencies), so runs after the first only
-# recompile what actually changed.
+# recompile what actually changed. Plain pushes to main do not trigger CI;
+# releases are cut by publish.yml on Cargo.toml version bumps.
 
 on:
   push:
-    branches:
-      - main
+    tags:
+      - 'v*'
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -40,7 +42,7 @@ jobs:
           components: clippy
 
       # Caches ~/.cargo (registry/git) and ./target, keyed on Cargo.lock + rustc.
-      # The cache is shared across runs on main; the first run populates it.
+      # The cache is shared across runs on the same ref; the first run populates it.
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
