@@ -3,6 +3,7 @@
 
 pub mod align;
 pub mod entity;
+pub mod language;
 pub mod scope;
 
 pub use align::*;

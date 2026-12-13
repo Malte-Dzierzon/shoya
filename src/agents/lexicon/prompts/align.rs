@@ -105,7 +105,7 @@ fn build_reviewer_user_thai(
             s.push_str(finding.trim());
             s.push('\n');
         }
-        s.push_str("These are hints, not verdicts: a number may be legitimately spelled out in Thai, Thai length varies, and a name may contain the same syllables as a flagged particle. For exact `วะ/ว่ะ`, reject only when it is an ordinary casual particle; do not treat `หว่า/หวา` realization/self-question endings such as `นี่หว่า`, `อะไรหว่า`, `ทำไมหว่า`, `ยังไงหว่า`, or `งั้นเหรอหว่า` as banned `วะ/ว่ะ`. Do not reject `ฉัน` solely because SOURCE_JP uses `俺`; for reciprocal-bond hints, reject only when Thai has actually made the relation one-way or gift-like.\n");
+        s.push_str("These are hints, not verdicts: a number may be legitimately spelled out in Thai, Thai length varies, and a name may contain the same syllables as a flagged particle. For exact `วะ/ว่ะ`, reject only when it is an ordinary casual particle; do not treat `หว่า/หวา` realization/self-question endings such as `นี่หว่า`, `อะไรหว่า`, `ทำไมหว่า`, `ยังไงหว่า`, or `งั้นเหรอหว่า` as banned `วะ/ว่ะ`. Do not reject `ฉัน` solely because SOURCE uses `俺`; for reciprocal-bond hints, reject only when Thai has actually made the relation one-way or gift-like.\n");
         s.push_str("<<END_ADVISORY_CHECKS>>\n\n");
     }
     if !previous_translation.is_empty() {
@@ -173,7 +173,7 @@ fn build_reviewer_user_english(
     s.push_str(source_jp.trim_end());
     s.push_str("\n<<END_SOURCE_JP>>\n\n<<TRANSLATION_EN>>\n");
     s.push_str(english.trim_end());
-    s.push_str("\n<<END_TRANSLATION_EN>>\n\nCompare the English translation with SOURCE_JP and return review_result.");
+    s.push_str("\n<<END_TRANSLATION_EN>>\n\nCompare the English translation with SOURCE and return review_result.");
     s
 }
 
@@ -227,7 +227,7 @@ fn build_reviewer_user_german(
     s.push_str(source_jp.trim_end());
     s.push_str("\n<<END_SOURCE_JP>>\n\n<<TRANSLATION_DE>>\n");
     s.push_str(german.trim_end());
-    s.push_str("\n<<END_TRANSLATION_DE>>\n\nCompare the German translation with SOURCE_JP and return review_result.");
+    s.push_str("\n<<END_TRANSLATION_DE>>\n\nCompare the German translation with SOURCE and return review_result.");
     s
 }
 
