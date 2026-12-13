@@ -7,8 +7,9 @@ mod io;
 mod markers;
 #[allow(unused_imports)] // test-only names also resolve here
 pub use self::body::{
-    REVIEW_NEEDED_MARKER, clear_review_needed_for_changed_chunks, export_prose, prose_only,
-    replace_chunk_body,
+    REVIEW_NEEDED_MARKER, clear_review_needed_for_changed_chunks, contains_review_banner,
+    export_prose, is_review_banner_line, prose_only, replace_chunk_body,
+    review_banner_line_indices,
 };
 #[allow(unused_imports)] // test-only names also resolve here
 pub use self::io::{

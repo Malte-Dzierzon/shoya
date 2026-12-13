@@ -212,21 +212,8 @@ pub async fn append_chunk_needs_review(
 ) -> std::io::Result<usize> {
     let marker = chunk_marker(chunk_index);
 
-    let (tag, detail) = match target_language {
-        TargetLanguage::German => (
-            "ÜBERPRÜFUNG ERFORDERLICH",
-            format!(
-                "automatische Übersetzung nach {attempts} Versuchen nicht freigegeben (manuell prüfen)"
-            ),
-        ),
-        // English, and legacy Thai projects that never picked a new target.
-        _ => (
-            "REVIEW NEEDED",
-            format!(
-                "automatic translation not approved after {attempts} attempts (needs manual review)"
-            ),
-        ),
-    };
+    let tag = crate::agents::language::review_needed_tag(target_language);
+    let detail = crate::agents::language::review_needed_detail(target_language, attempts);
 
     let mut block = String::new();
     block.push_str(&marker);

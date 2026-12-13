@@ -4,6 +4,7 @@ use super::presync::term_in_chunk;
 use crate::agents::audit;
 use crate::model::{GlossaryTerm, TargetLanguage};
 use crate::workspace::glossary;
+use crate::workspace::translation::contains_review_banner;
 
 /// Guard bounds for the parallel single-pass path.
 const PARALLEL_GUARD_MIN_RATIO: f64 = 0.85;
@@ -50,17 +51,15 @@ pub(super) fn guard_parallel_translation(
             "paragraph count {translated_paras} != source {source_paras}: translate every paragraph exactly once, no merging, no splitting"
         ));
     }
-    for marker in [
-        "[REVIEW NEEDED]",
-        "<!-- honya:",
-        "REVIEWER_FEEDBACK",
-        "SOURCE_WINDOW",
-    ] {
+    for marker in ["<!-- honya:", "REVIEWER_FEEDBACK", "SOURCE_WINDOW"] {
         if translated.contains(marker) {
             errors.push(format!(
                 "remove leftover block `{marker}` from translated_text"
             ));
         }
+    }
+    if contains_review_banner(translated) {
+        errors.push("remove leftover review banner from translated_text".to_string());
     }
     if target == TargetLanguage::German && german_address_mix(translated) {
         errors.push(

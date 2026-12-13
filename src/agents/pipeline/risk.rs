@@ -10,6 +10,7 @@
 use crate::model::{GlossaryTerm, TargetLanguage};
 
 use super::repair::{german_address_mix, missing_glossary_stems, paragraph_block_count};
+use crate::workspace::translation::contains_review_banner;
 
 /// Length-ratio bounds shared with the parallel guard (`repair.rs`): a chunk
 /// with enough source text to judge must land inside this band.
@@ -87,17 +88,16 @@ pub(super) fn assess_review_risk(
     }
 
     // Leftover machine blocks are never clean output.
-    for marker in [
-        "[REVIEW NEEDED]",
-        "<!-- honya:",
-        "REVIEWER_FEEDBACK",
-        "SOURCE_WINDOW",
-    ] {
+    for marker in ["<!-- honya:", "REVIEWER_FEEDBACK", "SOURCE_WINDOW"] {
         if translated.contains(marker) {
             score += 25;
             factors.push(format!("leftover block `{marker}` in translation"));
             break;
         }
+    }
+    if contains_review_banner(translated) {
+        score += 25;
+        factors.push("leftover review banner in translation".to_string());
     }
 
     if target == TargetLanguage::German {

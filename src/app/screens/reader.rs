@@ -296,16 +296,16 @@ impl ReaderScreen {
         };
     }
 
-    /// Cache the (0-based) source lines carrying a visible `[REVIEW NEEDED]` banner,
-    /// in document order, so `r` can cycle through them and the status bar can count.
+    /// Cache the (0-based) source lines carrying a visible review banner, in
+    /// document order, so `r` can cycle through them and the status bar can
+    /// count. Detection is structural (see `is_review_banner_line`), so German
+    /// banners are anchored exactly like English ones.
     fn recompute_review_lines(&mut self) {
-        self.review_lines = self
-            .translated_text
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| l.contains("[REVIEW NEEDED]"))
-            .map(|(i, _)| i as u16)
-            .collect();
+        self.review_lines =
+            crate::workspace::translation::review_banner_line_indices(&self.translated_text)
+                .into_iter()
+                .map(|line| line as u16)
+                .collect();
     }
 
     /// Build the rerun comparison for the current chapter from its run records and
@@ -1910,9 +1910,13 @@ mod tests {
 
     #[test]
     fn jump_next_review_walks_banners_and_wraps() {
-        let translated = "<!-- honya:chunk 0 -->\nclean prose\n\n<!-- honya:chunk 1 -->\n> ⚠️ **[REVIEW NEEDED]** chunk 2\nflagged\n\nmore\n> a second [REVIEW NEEDED] here\n";
+        let translated = "<!-- honya:chunk 0 -->\nclean prose\n\n<!-- honya:chunk 1 -->\n> ⚠️ **[REVIEW NEEDED]** chunk 2\nflagged\n\nmore\n> ⚠️ **[ÜBERPRÜFUNG ERFORDERLICH]** chunk 3\n> a second [REVIEW NEEDED] here\n";
         let mut r = screen_with("raw", translated);
-        assert_eq!(r.review_lines.len(), 2, "two banner lines detected");
+        assert_eq!(
+            r.review_lines.len(),
+            2,
+            "one English and one German banner detected; the prose mention is not"
+        );
 
         r.translation_scroll = 0;
         r.sync = false;

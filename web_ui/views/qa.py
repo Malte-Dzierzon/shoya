@@ -11,17 +11,16 @@ import streamlit as st
 
 from components import ui
 from components.fs import (
-    lexicon_highlights, mtime, read_json_cached, read_text_cached,
-    shelf_projects,
+    REVIEW_BANNER_RE, lexicon_highlights, mtime, read_json_cached,
+    read_text_cached, shelf_projects,
 )
 
 _MARKER_RE = re.compile(r"<!--\s*honya:(?:chunk|chunks-total|review-needed)\b.*?-->")
 _REVIEW_NEEDED_RE = re.compile(r"<!--\s*honya:review-needed\b.*?-->")
 # Rust emits a human-readable review banner into translated output, e.g.
-# `> ⚠ **[ÜBERPRÜFUNG ERFORDERLICH]** …` or `> ⚠ **[REVIEW NEEDED]** …`
-# plus `>`-quoted diagnosis lines — display-only, never part of prose.
-_REVIEW_BANNER_RE = re.compile(
-    r"^\s*>\s*⚠.*\b(REVIEW\s+NEEDED|ÜBERPRÜFUNG\s+ERFORDERLICH)\b.*$")
+# `> ⚠️ **[ÜBERPRÜFUNG ERFORDERLICH]** …` or `> ⚠️ **[REVIEW NEEDED]** …`
+# plus `>`-quoted diagnosis lines. The shared pattern matches the banner's
+# structure, not a language's wording, so every catalog language is covered.
 _QUOTE_RE = re.compile(r"^\s*>")
 # Legacy Thai auto-fail boilerplate + reviewer prefix: stripped from display.
 _THAI_SENTENCE_RE = re.compile(r"แปลอัตโนมัติ[^\n/]*(\([^)]*\)[^\n/]*)?")
@@ -140,7 +139,7 @@ def _display_lines(text: str, show_markers: bool) -> list[str]:
     out: list[str] = []
     i, n = 0, len(lines)
     while i < n:
-        if _REVIEW_BANNER_RE.match(lines[i]):
+        if REVIEW_BANNER_RE.match(lines[i]):
             # Drop the banner block (banner + `>` diagnoses + blank padding)
             # and the blank line that separated it from the prose above.
             while out and not out[-1].strip():
@@ -174,7 +173,7 @@ def _review_banner_blocks(text: str) -> list[list[str]]:
     lines = (text or "").splitlines()
     i, n = 0, len(lines)
     while i < n:
-        if _REVIEW_BANNER_RE.match(lines[i]):
+        if REVIEW_BANNER_RE.match(lines[i]):
             blk = [lines[i]]
             i += 1
             while i < n and (_QUOTE_RE.match(lines[i]) or not lines[i].strip()):
@@ -212,7 +211,7 @@ def _clear_review_flags(text: str) -> str:
     lines: list[str] = []
     i, n = 0, len(raw)
     while i < n:
-        if _REVIEW_BANNER_RE.match(raw[i]):
+        if REVIEW_BANNER_RE.match(raw[i]):
             # Skip the whole banner block (banner + `>` diagnoses + padding).
             i += 1
             while i < n and (_QUOTE_RE.match(raw[i]) or not raw[i].strip()):

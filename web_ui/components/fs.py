@@ -24,7 +24,12 @@ from pathlib import Path
 
 import streamlit as st
 
-REVIEW_MARKERS = ("<!-- honya:review-needed -->", "[REVIEW NEEDED]")
+# Review-needed is flagged by the machine marker; the visible banner is
+# recognised structurally below (blockquote + warning glyph + bold bracketed
+# tag), so German banners count exactly like English ones.
+REVIEW_MARKERS = ("<!-- honya:review-needed -->",)
+REVIEW_BANNER_RE = re.compile(
+    r"^\s*>\s*⚠\uFE0F?\s*\*\*\[[^\]]+\]\*\*", re.MULTILINE)
 CHUNK_RE = re.compile(r"<!--\s*honya:chunk\s+(\d+)\s*-->")
 TOTAL_RE = re.compile(r"<!--\s*honya:chunks-total\s+(\d+)\s*-->")
 DATA_OPEN = "<!-- honya:data"
@@ -200,7 +205,7 @@ def chapter_status(vol_dir: Path, number: int) -> dict:
             status = "Pending" if not committed else "Partial"
             return {"status": status, "kind": "prose", "title": title,
                     "total": total, "committed": len(committed)}
-    if any(m in translated for m in REVIEW_MARKERS):
+    if any(m in translated for m in REVIEW_MARKERS) or REVIEW_BANNER_RE.search(translated):
         return {"status": "NeedsReview", "kind": "prose", "title": title,
                 "total": len(committed), "committed": len(committed)}
     return {"status": "Done", "kind": "prose", "title": title,

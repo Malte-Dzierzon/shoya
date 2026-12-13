@@ -97,12 +97,41 @@ pub fn prose_only(text: &str) -> String {
     out.trim_matches('\n').to_string()
 }
 
-/// Like [`prose_only`], but also strips the visible `[REVIEW NEEDED]` banner so an
-/// exported deliverable carries clean Thai with no internal QA scaffolding. The
-/// banner is the contiguous blockquote introduced by the `**[REVIEW NEEDED]**` line
-/// (its spacer/reason `>` lines follow); everything else — including any legitimate
-/// blockquote the translator produced — is preserved. Used only by the export
-/// module; the QA panel and Reader diff keep the banner via [`prose_only`].
+/// Lead line of the visible review banner: a blockquote that opens with the
+/// warning glyph and a bold bracketed tag. Language-neutral by design: the tag
+/// is rendered from the UI catalog, so matching `[REVIEW NEEDED]` would miss
+/// German (and any other) banners.
+pub fn is_review_banner_line(line: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix('>') else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix('⚠') else {
+        return false;
+    };
+    let rest = rest.trim_start_matches('\u{fe0f}').trim_start();
+    rest.starts_with("**[") && rest.contains("]**")
+}
+
+/// True when `text` carries any visible review banner.
+pub fn contains_review_banner(text: &str) -> bool {
+    text.lines().any(is_review_banner_line)
+}
+
+/// 0-based line indices of visible review-banner lead lines, in document order.
+pub fn review_banner_line_indices(text: &str) -> Vec<u32> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| is_review_banner_line(line))
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+/// Like [`prose_only`], but also strips the visible review banner so an
+/// exported deliverable carries clean prose with no internal QA scaffolding.
+/// The banner is recognised structurally (blockquote + warning glyph + bold
+/// bracketed tag), never by its language-specific text, so German banners are
+/// stripped exactly like English ones. Used only by the export module; the QA
+/// panel and Reader diff keep the banner via [`prose_only`].
 pub fn export_prose(text: &str) -> String {
     let stripped = prose_only(text);
     let mut out = String::with_capacity(stripped.len());
@@ -110,7 +139,7 @@ pub fn export_prose(text: &str) -> String {
     let mut blank_run = 0u32;
     for line in stripped.lines() {
         let t = line.trim_start();
-        if t.starts_with('>') && t.contains("[REVIEW NEEDED]") {
+        if is_review_banner_line(line) {
             in_banner = true; // drop the banner's lead line …
             continue;
         }
@@ -271,5 +300,35 @@ mod tests {
             out.contains(&hex),
             "human/agentic edits keep the source binding"
         );
+    }
+
+    #[test]
+    fn review_banner_detection_is_language_neutral() {
+        let de = "> ⚠️ **[ÜBERPRÜFUNG ERFORDERLICH]** chunk 1 — automatische Übersetzung nicht freigegeben";
+        let en = "> ⚠️ **[REVIEW NEEDED]** chunk 1 — automatic translation not approved";
+        assert!(is_review_banner_line(de), "German banner detected");
+        assert!(is_review_banner_line(en), "English banner detected");
+        assert!(!is_review_banner_line("> ein normales Zitat"));
+        assert!(!is_review_banner_line(
+            "⚠️ **[REVIEW NEEDED]** ohne Blockquote"
+        ));
+        assert_eq!(
+            review_banner_line_indices(&format!("prosa\n{de}\nmehr\n{en}")),
+            vec![1, 3]
+        );
+        assert!(contains_review_banner(de));
+        assert!(!contains_review_banner("nur prosa"));
+    }
+
+    #[test]
+    fn export_prose_strips_german_banner() {
+        let text = format!(
+            "{}\n{}\n> ⚠️ **[ÜBERPRÜFUNG ERFORDERLICH]** chunk 1 — manuell prüfen\n>\n> Grund\n\nDer Text.\n",
+            chunk_marker(0),
+            REVIEW_NEEDED_MARKER
+        );
+        let out = export_prose(&text);
+        assert_eq!(out, "Der Text.");
+        assert!(!out.contains("ÜBERPRÜFUNG"));
     }
 }

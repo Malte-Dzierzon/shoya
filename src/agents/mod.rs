@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod guard;
+pub mod language;
 pub mod lexicon;
 pub mod pipeline;
 pub mod refine;
