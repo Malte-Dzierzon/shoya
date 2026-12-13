@@ -159,4 +159,9 @@ Runtime `~/.config/honya/`: `config.json`, `opencode.key`, `debug.log`
    --release --locked`
    (+ optional `cargo test -- --ignored` with `SHOYA_LIVE_SHELF`,
    key via `live_opencode_key()`).
+
+Hooks enforce the gate per worktree: `sh .githooks/install.sh` once per
+checkout sets `core.hooksPath=.githooks` (pre-commit: `rustfmt --check`
+on staged Rust files; pre-push: the full gate above). Bypass for one
+command: `SHOYA_SKIP_HOOKS=1 git ...`.
 [slim: 1.8 KB of this argument elided]

@@ -1,0 +1,9 @@
+#!/bin/sh
+# pre-push: AGENT.md §5 gate, zero exceptions. Bypass: SHOYA_SKIP_HOOKS=1.
+set -eu
+
+if [ "${SHOYA_SKIP_HOOKS:-0}" = 1 ]; then exit 0; fi
+
+cargo test --all-targets --locked \
+  && cargo clippy --all-targets --locked -- -D warnings \
+  && cargo build --release --locked

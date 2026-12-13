@@ -1,0 +1,22 @@
+#!/bin/sh
+# pre-commit: fast checks only (keeps commits fluid in every Orca worktree).
+# Formatting is checked on the staged Rust files only: main still carries
+# pre-existing `cargo fmt` drift, so a repo-wide check would block every
+# commit. Run `cargo fmt --all` when you touch an unformatted file.
+# Full AGENT.md §5 gate runs on pre-push. Bypass: SHOYA_SKIP_HOOKS=1.
+set -eu
+
+if [ "${SHOYA_SKIP_HOOKS:-0}" = 1 ]; then exit 0; fi
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')
+[ -n "$staged" ] || exit 0
+
+status=0
+for f in $staged; do
+  [ -f "$f" ] || continue
+  rustfmt --check --edition 2024 "$f" || status=1
+done
+if [ "$status" -ne 0 ]; then
+  echo "pre-commit: formatting drift in staged files — run 'cargo fmt --all'" >&2
+  exit 1
+fi
