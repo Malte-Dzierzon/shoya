@@ -290,6 +290,90 @@ async fn a_draft_can_be_assessed_without_a_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn canonical_name_miss_blocks_recovers_history_and_preferred_is_advisory() {
+    let (dir, ws) = temp_ws("canonical_preferred_assess");
+    glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+    let (ctx, _rx) = audit_only_ctx(&ws);
+    let wd = Watchdog::new(&ctx.cfg);
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+    let chars = vec![character("ai", "清水愛", "ชิมิซุ ไอ")];
+    let source = chunk_of("清水愛は聖剣を見た。");
+
+    let miss = assess_draft(
+        &ctx,
+        &snap,
+        &source,
+        "เธอมองดูดาบเทพ",
+        &[],
+        &chars,
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        miss.blocking
+            .iter()
+            .any(|f| f.contains("canonical") && f.contains("ชิมิซุ ไอ")),
+        "canonical miss must block: {:?}",
+        miss.blocking
+    );
+    assert!(
+        miss.advisory
+            .iter()
+            .any(|f| f.contains("preferred glossary term") && f.contains("ดาบศักดิ์สิทธิ์")),
+        "preferred miss must reach the Reviewer as advisory: {:?}",
+        miss.advisory
+    );
+    assert!(
+        !miss
+            .blocking
+            .iter()
+            .any(|f| f.contains("preferred glossary term")),
+        "preferred miss must never block: {:?}",
+        miss.blocking
+    );
+
+    // The hard finding enters the existing retry-feedback history unchanged:
+    // audit text → effective feedback → combined past-review contract.
+    let fb = crate::agents::pipeline::attempt::effective_feedback_text(
+        &miss.blocking,
+        &ReviewerOut {
+            status: ReviewVerdict::Approve,
+            feedback: Vec::new(),
+        },
+    );
+    let history = combine_review_feedback(&[], &fb);
+    assert!(history.contains("Local audit"), "{history}");
+    assert!(history.contains("ชิมิซุ ไอ"), "{history}");
+
+    let ok = assess_draft(
+        &ctx,
+        &snap,
+        &source,
+        "ชิมิซุ ไอมองดูดาบศักดิ์สิทธิ์",
+        &[],
+        &chars,
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        !ok.blocking.iter().any(|f| f.contains("canonical")),
+        "canonical present must not block: {:?}",
+        ok.blocking
+    );
+    assert!(
+        !ok.advisory
+            .iter()
+            .any(|f| f.contains("preferred glossary term")),
+        "preferred rendering present must not flag: {:?}",
+        ok.advisory
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn term(jp: &str, translated: &str) -> GlossaryTerm {
     GlossaryTerm {
         jp_term: jp.into(),

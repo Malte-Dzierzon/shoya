@@ -69,6 +69,15 @@ pub(super) async fn assess_draft(
         pov,
         audit_characters,
     ));
+    // Canonical character surfaces are a hard tier like HardLocked: the
+    // roster pins the exact jp_name to one rendering, so a miss blocks and
+    // reaches the translator through the existing feedback history
+    // (`effective_feedback_text` → `combine_review_feedback`, worker retry).
+    blocking.extend(audit::hard_character_name_findings(
+        &chunk.text,
+        translated,
+        audit_characters,
+    ));
 
     // The judgement-shaped checks are decided separately: System One when it
     // is on, otherwise the same hand-tuned predicates as before.
@@ -99,7 +108,11 @@ pub(super) async fn assess_draft(
             .map(|f| f.message.clone()),
     );
 
-    // Non-gating signals for the Reviewer to verify.
+    // Non-gating signals for the Reviewer to verify. Preferred/
+    // ContextDependent term misses join here (never `blocking`): both
+    // policies allow context-sensitive variation, so the deterministic
+    // absence is flagged for the Reviewer's judgement instead of forcing a
+    // retry — if it rejects, that verdict enters the same feedback history.
     let advisory = audit::advisory_findings_with_references_mechanical(
         ctx.target_language,
         &chunk.text,
@@ -108,6 +121,12 @@ pub(super) async fn assess_draft(
         {
             let mut base =
                 audit::advisory_findings_mechanical(ctx.target_language, &chunk.text, translated);
+            base.extend(audit::preferred_term_findings(
+                ctx.target_language,
+                &chunk.text,
+                translated,
+                &audit_terms,
+            ));
             base.extend(
                 semantic
                     .iter()
