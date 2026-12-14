@@ -11,8 +11,8 @@ use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, discard_prepared_lookahead, spawn_lookahead,
 };
 use super::pool::{
-    ParallelChunkResult, ParallelSnapshot, PressureKind, should_skip_orchestrator_turn,
-    translate_chunk_parallel_worker,
+    ParallelChunkResult, ParallelSnapshot, PressureKind, SharedChapterPool,
+    should_skip_orchestrator_turn, translate_chunk_parallel_worker,
 };
 use super::presync::{run_orchestrator_metadata_turn, sync_lexicon_for_needs_review};
 use super::review::{
@@ -346,8 +346,24 @@ pub(super) async fn process_chapter_parallel(
     clean_committed: &BTreeSet<u32>,
     total: usize,
     context: std::sync::Arc<ChapterContextSnapshot>,
+    shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
 ) -> anyhow::Result<bool> {
-    let workers = ctx.cfg.parallel_workers_clamped();
+    // Concurrent-chapter driver: one volume-wide AIMD budget (`shared_pool`)
+    // caps translator streams across the whole chapter window; the serial
+    // driver keeps the historical per-chapter limiter.
+    let (workers, semaphore, aimd) = match &shared_pool {
+        Some(shared) => (
+            shared.workers(),
+            shared.semaphore().clone(),
+            shared.aimd().clone(),
+        ),
+        None => {
+            let workers = ctx.cfg.parallel_workers_clamped();
+            let aimd = std::sync::Arc::new(AimdLimiter::new(workers));
+            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(aimd.slots().max(1)));
+            (workers, semaphore, aimd)
+        }
+    };
     let pending: Vec<(usize, &Chunk)> = chunks
         .iter()
         .enumerate()
@@ -365,13 +381,9 @@ pub(super) async fn process_chapter_parallel(
         // (no signature churn; the chapter watchdog owns the handle).
         telemetry: wd.telemetry(),
     }));
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
-        AimdLimiter::new(workers).slots(),
-    ));
-    // AIMD admission: start at the configured worker ceiling, halve on
-    // provider pressure, regrow +1 every 4th clean chunk. Commit order stays
-    // index-ordered (`BTreeMap`). Atomics — no lock needed.
-    let aimd = std::sync::Arc::new(AimdLimiter::new(workers));
+    // AIMD admission (see above): start at the configured worker ceiling,
+    // halve on provider pressure, regrow +1 every 4th clean chunk. Chunk
+    // commit order stays index-ordered (`BTreeMap`). Atomics — no lock.
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
