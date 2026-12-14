@@ -205,6 +205,13 @@ pub(super) fn untranslated_english_chunk(text: &str) -> Option<String> {
     None
 }
 
+/// Advisory character-name tier: address forms (`also_called`, each with its
+/// own rendering) and JP `aliases` (variants of the canonical name). The
+/// canonical `jp_name` surface is NOT here — it is the hard tier in
+/// [`hard_character_name_findings`]. Alias/address occurrences stay advisory
+/// because whether that form is required depends on speaker and relation
+/// (`AltName.by`); each finding therefore carries a deterministic confidence
+/// for the Reviewer to weigh instead of a bare string match.
 pub(super) fn audit_character_names(
     findings: &mut Vec<String>,
     source: &str,
@@ -214,14 +221,6 @@ pub(super) fn audit_character_names(
     let mut reported: Vec<(String, String)> = Vec::new();
     for c in characters {
         let canonical = c.translated_name.trim();
-        audit_character_surface(
-            findings,
-            &mut reported,
-            source,
-            translated,
-            c.jp_name.trim(),
-            canonical,
-        );
         for alt in &c.also_called {
             let expected = if alt.translated_name.trim().is_empty() {
                 canonical
@@ -235,11 +234,107 @@ pub(super) fn audit_character_names(
                 translated,
                 alt.jp.trim(),
                 expected,
+                "alias/address form, confidence=medium; verify speaker/context before rewriting",
             );
+        }
+        if canonical.is_empty() || translated.contains(canonical) {
+            continue;
+        }
+        // Longer surfaces of the same character cover alias occurrences
+        // inside them (alias 雨野 inside 雨野君 / the full jp_name).
+        let mut longer: Vec<&str> = vec![c.jp_name.trim()];
+        longer.extend(c.also_called.iter().map(|a| a.jp.trim()));
+        for alias in &c.aliases {
+            let alias = alias.trim();
+            if alias.is_empty()
+                || !contains_japanese_text(alias)
+                || !alias_occurrence_uncovered(source, alias, &longer)
+            {
+                continue;
+            }
+            let key = (alias.to_string(), canonical.to_string());
+            if reported.contains(&key) {
+                continue;
+            }
+            reported.push(key);
+            let confidence = if alias.chars().count() >= 3 {
+                "medium"
+            } else {
+                "low"
+            };
+            findings.push(format!(
+                "character/name alias surface `{alias}` appears in SOURCE_JP but translated_text does not contain canonical rendering `{canonical}` from CHARACTERS.md (alias form, confidence={confidence}; verify this occurrence names that character before rewriting)"
+            ));
         }
     }
 }
 
+/// Hard character tier: the exact canonical surface (`jp_name`) is pinned to
+/// `translated_name` in CHARACTERS.md, the same contract as a HardLocked
+/// glossary term (exact source surface → exact rendering). Absence therefore
+/// blocks like a hard-lock miss; alias/address forms above stay advisory
+/// because their occurrence does not by itself prove that form was required.
+pub fn hard_character_name_findings(
+    source: &str,
+    translated: &str,
+    characters: &[Character],
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    let mut reported: Vec<String> = Vec::new();
+    for c in characters {
+        let surface = c.jp_name.trim();
+        let expected = c.translated_name.trim();
+        if surface.is_empty()
+            || expected.is_empty()
+            || !contains_japanese_text(surface)
+            || !source.contains(surface)
+            || translated.contains(expected)
+            || reported.iter().any(|s| s == surface)
+        {
+            continue;
+        }
+        reported.push(surface.to_string());
+        findings.push(format!(
+            "character/name canonical surface `{surface}` appears in SOURCE_JP but translated_text does not contain canonical rendering `{expected}` from CHARACTERS.md (hard, like HardLocked: the roster pins this exact surface to this rendering)"
+        ));
+    }
+    findings
+}
+
+/// Address suffixes that turn an alias occurrence into an address form
+/// (雨野 + 君): governed by the `also_called` tier / Reviewer judgement, not
+/// by the alias tier, so such occurrences never flag the alias.
+const ALIAS_HONORIFIC_SUFFIXES: &[&str] = &[
+    "君",
+    "さん",
+    "様",
+    "ちゃん",
+    "くん",
+    "先生",
+    "先輩",
+    "殿",
+    "嬢",
+];
+
+fn alias_occurrence_uncovered(source: &str, alias: &str, longer_surfaces: &[&str]) -> bool {
+    source.match_indices(alias).any(|(idx, _)| {
+        let end = idx + alias.len();
+        let covered_by_longer = longer_surfaces
+            .iter()
+            .filter(|long| long.len() > alias.len())
+            .any(|long| {
+                source
+                    .match_indices(long)
+                    .any(|(li, _)| li <= idx && end <= li + long.len())
+            });
+        let covered_by_honorific = ALIAS_HONORIFIC_SUFFIXES
+            .iter()
+            .any(|suf| source[end..].starts_with(suf));
+        !covered_by_longer && !covered_by_honorific
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn audit_character_surface(
     findings: &mut Vec<String>,
     reported: &mut Vec<(String, String)>,
@@ -247,6 +342,7 @@ fn audit_character_surface(
     translated: &str,
     surface: &str,
     expected: &str,
+    note: &str,
 ) {
     if surface.is_empty()
         || expected.is_empty()
@@ -262,8 +358,94 @@ fn audit_character_surface(
     }
     reported.push(key);
     findings.push(format!(
-        "character/name surface `{surface}` appears in SOURCE_JP but translated_text does not contain required rendering `{expected}` from CHARACTERS.md"
+        "character/name surface `{surface}` appears in SOURCE_JP but translated_text does not contain required rendering `{expected}` from CHARACTERS.md ({note})"
     ));
+}
+
+/// Advisory terminology tier for `Preferred` / `ContextDependent` terms: the
+/// saved rendering is absent although the JP term occurs in the source.
+///
+/// Deliberately NOT a hard fail. By policy definition a Preferred rendering
+/// is the default with natural context-sensitive variation allowed, and a
+/// ContextDependent rendering by construction depends on context this
+/// substring scan cannot see — a meaning-correct synonym or inflection would
+/// otherwise burn retry attempts and eventually commit worse text as
+/// NeedsReview. The string-level fact is certain (`confidence=high` that the
+/// rendering is absent); whether that is a violation is the LLM Reviewer's
+/// judgement, which receives this finding as advisory feedback and whose
+/// rejection then enters the retry-feedback history. HardLocked remains the
+/// hard tier (`audit_terminology`), Forbidden stays hard there too.
+pub fn preferred_term_findings(
+    target_language: TargetLanguage,
+    source: &str,
+    translated: &str,
+    terms: &[GlossaryTerm],
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    for term in terms {
+        let jp = term.jp_term.trim();
+        if jp.is_empty() || !source.contains(jp) {
+            continue;
+        }
+        let context_dependent = match glossary::effective_policy(term) {
+            TermPolicy::Preferred => false,
+            TermPolicy::ContextDependent => true,
+            TermPolicy::HardLocked | TermPolicy::Forbidden => continue,
+        };
+        let expected = expected_hard_locked_rendering(term);
+        if expected.is_empty() || preferred_rendering_present(target_language, translated, expected)
+        {
+            continue;
+        }
+        let kind = if context_dependent {
+            "context-dependent"
+        } else {
+            "preferred"
+        };
+        let mut finding = format!(
+            "{kind} glossary term `{jp}`: preferred rendering `{expected}` is absent from translated_text (confidence=high that the string is absent; advisory for the Reviewer, not a hard fail — context-sensitive variation may be correct, verify against SOURCE_JP)"
+        );
+        if context_dependent
+            && let Some(rule) = term
+                .context_rule
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+        {
+            finding.push_str(&format!("; context_rule: {rule}"));
+        }
+        findings.push(finding);
+    }
+    findings
+}
+
+fn preferred_rendering_present(
+    target_language: TargetLanguage,
+    translated: &str,
+    expected: &str,
+) -> bool {
+    if translated.contains(expected) {
+        return true;
+    }
+    if target_language != TargetLanguage::German {
+        return false;
+    }
+    // Mirror the German stem acceptance of the parallel guard
+    // (`pipeline::repair::missing_glossary_stems`, not importable from the
+    // guard layer): a single-word alphabetic stem present in the
+    // ß-normalized lowercase text covers inflected and compound forms whose
+    // stem is a prefix ("Nachtschwingen" satisfies "Nachtschwinge"), so an
+    // advisory never fires on a correctly inflected rendering. Multi-word
+    // renderings stay exact-substring, as there.
+    let stem = expected.trim().to_lowercase();
+    if stem.is_empty()
+        || stem.chars().any(char::is_whitespace)
+        || !stem.chars().all(char::is_alphabetic)
+    {
+        return false;
+    }
+    let hay = translated.to_lowercase().replace('ß', "ss");
+    hay.contains(&stem.replace('ß', "ss"))
 }
 
 /// Distinct numeric tokens written with ASCII or fullwidth digits, normalized to
@@ -316,6 +498,9 @@ pub(super) fn audit_terminology(
                 }
             }
             TermPolicy::Forbidden => {}
+            // Preferred/ContextDependent are intentionally absent here: they
+            // are the advisory tier in `preferred_term_findings`, because
+            // both policies allow context-sensitive variation.
             TermPolicy::Preferred | TermPolicy::ContextDependent => {}
         }
 
@@ -677,7 +862,12 @@ mod tranche_one_tests {
         let german = "Die Morgensonne ging über den Bergen auf und der Reisende wanderte langsam durch das Tal";
         assert_eq!(untranslated_english_chunk(german), None);
         assert_eq!(untranslated_english_chunk("Kurz."), None);
-        assert_eq!(untranslated_english_chunk("彼女は静かに笑った。四月の風が桜の花びらを運んでいた。とても美しい日だった。the tail is english but the source is clearly japanese prose"), None);
+        assert_eq!(
+            untranslated_english_chunk(
+                "彼女は静かに笑った。四月の風が桜の花びらを運んでいた。とても美しい日だった。the tail is english but the source is clearly japanese prose"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -709,15 +899,26 @@ mod tranche_one_tests {
         let mut c = de_char("y", "spricht ruhig");
         c.jp_name = "勇".to_string();
         c.translated_name = "Yuu".to_string();
-        let mut out = Vec::new();
+        // Canonical surface: hard tier, flagged exactly once; the advisory
+        // tier must not duplicate it.
+        let hard = hard_character_name_findings(
+            "勇が走った。勇は強い。",
+            "Er rannte. Er war stark.",
+            &[c.clone()],
+        );
+        assert_eq!(hard.len(), 1, "{hard:?}");
+        assert!(
+            hard[0].contains("Yuu") && hard[0].contains("canonical"),
+            "{hard:?}"
+        );
+        let mut advisory = Vec::new();
         audit_character_names(
-            &mut out,
+            &mut advisory,
             "勇が走った。勇は強い。",
             "Er rannte. Er war stark.",
             &[c],
         );
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert!(out[0].contains("Yuu"));
+        assert!(advisory.is_empty(), "{advisory:?}");
     }
 
     #[test]
