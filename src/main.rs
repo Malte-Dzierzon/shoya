@@ -312,6 +312,8 @@ fn print_help() {
         "                      --volume / --chapter / --chapters <csv> restrict the run to those"
     );
     println!("                      chapters (explicit chapters run whatever their status).");
+    println!("    shoya --no-translation-memory");
+    println!("                      Disable the exact-match translation memory (default: on).");
     println!("    shoya --import <file> [--project <name>]");
     println!("                      Import <file> as a new project without a terminal, then exit");
     println!("    shoya export --project <dir|name> [--volume <n>] [--bilingual]");

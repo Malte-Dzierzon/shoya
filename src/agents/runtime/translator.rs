@@ -177,6 +177,76 @@ where
     }
 }
 
+/// TM key for one translator input: normalized source + languages +
+/// model, versioned by the full non-source prompt context (style,
+/// bible, chunk-filtered glossary/characters, continuity, window, POV).
+fn tm_key_for_input(input: &TranslatorInput) -> String {
+    let version = crate::llm::translation_memory::context_version(
+        &input.style_md,
+        &input.bible_md,
+        &input.reference_ctx,
+        &input.previous_translation,
+        &input.prev_source_tail,
+        &input.next_source_head,
+        input.current_pov.as_deref(),
+    );
+    crate::llm::translation_memory::tm_key(
+        &input.raw_chunk,
+        input.source_language,
+        input.target_language,
+        &input.model,
+        &version,
+    )
+}
+
+/// [`translate_chunk_streaming`] behind the exact-match translation
+/// memory: a hit replays the stored draft (one `on_delta` with the full
+/// text) and skips the LLM call; a miss fills the cache after a
+/// successful call. Feedback-conditioned retries bypass the cache
+/// entirely, so review/guard repair always reaches the model.
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_chunk_streaming_cached<F>(
+    client: &dyn LlmClient,
+    input: &TranslatorInput,
+    tm: Option<&crate::llm::translation_memory::TranslationMemory>,
+    mut on_delta: F,
+    on_reasoning_delta: impl for<'a> FnMut(&'a str) + Send,
+    on_thought_delta: impl for<'a> FnMut(ThoughtProcessField, &'a str) + Send,
+    scope: Option<crate::debug_bus::DebugScope>,
+) -> std::result::Result<(TranslatorOut, Usage, bool), TranslatorStreamError>
+where
+    F: for<'a> FnMut(&'a str) + Send,
+{
+    let cacheable = tm.is_some() && input.feedback.is_none();
+    let key = cacheable.then(|| tm_key_for_input(input));
+    if let (Some(mem), Some(key)) = (tm, key.as_deref())
+        && let Some(payload) = mem.get(key, &input.raw_chunk)
+        && let Ok(out) = serde_json::from_str::<TranslatorOut>(&payload)
+        && !out.translated_text.is_empty()
+    {
+        on_delta(&out.translated_text);
+        return Ok((out, Usage::default(), true));
+    }
+    let res = translate_chunk_streaming(
+        client,
+        input,
+        on_delta,
+        on_reasoning_delta,
+        on_thought_delta,
+        scope,
+    )
+    .await;
+    if cacheable
+        && let Ok((out, _, _)) = &res
+        && !out.translated_text.is_empty()
+        && let (Some(mem), Some(key)) = (tm, key.as_deref())
+        && let Ok(payload) = serde_json::to_string(out)
+    {
+        mem.store(key.to_string(), payload);
+    }
+    res
+}
+
 /// Lenient fallback for a `translation_result` payload that failed strict
 /// parsing: extract `translated_text` (plus `pov` when present) and fill the
 /// rest with defaults.
@@ -660,5 +730,91 @@ mod tests {
             partial_translated_text: String::new(),
         };
         assert!(!bad_request.is_provider_pressure());
+    }
+
+    #[tokio::test]
+    async fn tm_hit_skips_call_and_feedback_bypasses_cache() {
+        use crate::llm::mock::MockClient;
+        use crate::llm::translation_memory::TranslationMemory;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "shoya-tm-translator-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let tm = TranslationMemory::open(dir.join("translation-memory.json"));
+        let client = MockClient::new("cached translation");
+        let input = canonical_input();
+
+        async fn run_cached(
+            client: &MockClient,
+            tm: &TranslationMemory,
+            input: &TranslatorInput,
+        ) -> (
+            std::result::Result<(TranslatorOut, Usage, bool), TranslatorStreamError>,
+            Arc<Mutex<Vec<String>>>,
+        ) {
+            let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen2 = Arc::clone(&seen);
+            let res = translate_chunk_streaming_cached(
+                client,
+                input,
+                Some(tm),
+                move |delta| {
+                    seen2
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(delta.into())
+                },
+                |_| {},
+                |_, _| {},
+                None,
+            )
+            .await;
+            (res, seen)
+        }
+
+        // Miss fills the cache and calls the client once.
+        let (first, _) = run_cached(&client, &tm, &input).await;
+        let (out, _, _) = first.expect("first call must succeed");
+        assert_eq!(out.translated_text, "cached translation");
+        assert_eq!(client.chat_calls(), 1);
+
+        // Identical input hits: no second client call, draft replayed via delta.
+        let (second, seen) = run_cached(&client, &tm, &input).await;
+        let (out, _, streamed) = second.expect("cached call must succeed");
+        assert_eq!(out.translated_text, "cached translation");
+        assert!(streamed);
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).as_slice(),
+            ["cached translation"]
+        );
+        assert_eq!(client.chat_calls(), 1, "TM hit must skip the LLM call");
+
+        // A glossary rename changes the reference context → new version → miss.
+        let renamed = TranslatorInput {
+            reference_ctx: "reference with renamed term".into(),
+            ..input.clone()
+        };
+        let (third, _) = run_cached(&client, &tm, &renamed).await;
+        third.expect("renamed call must succeed");
+        assert_eq!(client.chat_calls(), 2, "rename must invalidate the entry");
+
+        // Feedback retries bypass the cache: they call and never fill.
+        let feedback = TranslatorInput {
+            feedback: Some("reviewer objection".into()),
+            ..input.clone()
+        };
+        let misses_before = tm.stats().misses;
+        let (fourth, _) = run_cached(&client, &tm, &feedback).await;
+        fourth.expect("feedback call must succeed");
+        assert_eq!(client.chat_calls(), 3, "feedback must reach the client");
+        assert_eq!(tm.stats().misses, misses_before);
+        assert_eq!(tm.stats().hits, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### Added
+
 - Added `shoya consistency-scan <project>`: post-hoc whole-work drift scan
   against the canonical CHARACTERS/GLOSSARY mappings (forbidden renderings,
   refused glossary attempts, same-reading renames, `also_called` alias
@@ -9,6 +11,12 @@
   repairs are dry-run by default and `--apply` writes chapter-bounded
   replacements (archived under `reruns/`, logged to
   `consistency-fixes.jsonl`).
+- Exact-match translation memory: successful translator drafts are cached
+  per project (`translation-memory.json`, SHA-256 key over normalized
+  source, languages, model, and a glossary/bible/style context version)
+  and replayed across chapters and reruns, skipping the LLM call on a
+  hit. Feedback retries always bypass the cache. Disable with
+  `--no-translation-memory` or `SHOYA_NO_TRANSLATION_MEMORY=1`.
 
 ## v0.13.0 (2026-12-13)
 

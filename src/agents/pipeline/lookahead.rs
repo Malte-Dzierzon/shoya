@@ -227,6 +227,7 @@ pub(super) fn spawn_lookahead(
     let task_input = input.clone();
     let cfg = ctx.cfg.clone();
     let ctl = ctx.ctl.clone();
+    let tm = ctx.translation_memory();
     let events = Arc::new(Mutex::new(Vec::new()));
     let task_events = Arc::clone(&events);
     let chunk_index = chunk.index;
@@ -241,6 +242,7 @@ pub(super) fn spawn_lookahead(
         let run = run_translator_attempt(
             client.as_ref(),
             &task_input,
+            tm.as_deref(),
             &wd,
             &ctl,
             TranslatorEventSink::Buffered(Arc::clone(&task_events)),

@@ -271,9 +271,11 @@ async fn translate_chunk_parallel_worker_inner(
         // M3: pick the healthy egress slot per attempt (direct fallback when
         // the pool is off); a dead endpoint is skipped inside the retry loop.
         let (attempt_client, routed) = crate::llm::egress::route_client(&client);
+        let tm = ctx.translation_memory();
         let run = run_translator_attempt(
             attempt_client.as_ref(),
             &input,
+            tm.as_deref(),
             &wd,
             &ctx.ctl,
             sink.clone(),
@@ -455,6 +457,7 @@ async fn translate_chunk_parallel_worker_inner(
                     let repair_run = run_translator_attempt(
                         client.as_ref(),
                         &repair,
+                        tm.as_deref(),
                         &wd,
                         &ctx.ctl,
                         repair_sink,
