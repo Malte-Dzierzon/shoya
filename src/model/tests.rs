@@ -471,8 +471,14 @@ fn app_config_defaults_parallel_pool_fields() {
     assert_eq!(ReviewMode::Selective.label(), "selective");
     assert_eq!(ReviewMode::GuardFallback.cycled(true), ReviewMode::Always);
     assert_eq!(ReviewMode::Always.cycled(true), ReviewMode::Selective);
-    assert_eq!(ReviewMode::Selective.cycled(true), ReviewMode::GuardFallback);
-    assert_eq!(ReviewMode::GuardFallback.cycled(false), ReviewMode::Selective);
+    assert_eq!(
+        ReviewMode::Selective.cycled(true),
+        ReviewMode::GuardFallback
+    );
+    assert_eq!(
+        ReviewMode::GuardFallback.cycled(false),
+        ReviewMode::Selective
+    );
     assert_eq!(OrchestratorMode::ChapterPreSync.label(), "chapter-pre-sync");
     assert_eq!(OrchestratorMode::PerChunk.label(), "per-chunk");
     assert_eq!(
@@ -484,6 +490,36 @@ fn app_config_defaults_parallel_pool_fields() {
         OrchestratorMode::default(),
         OrchestratorMode::ChapterPreSync
     );
+}
+
+#[test]
+fn app_config_defaults_and_clamps_parallel_chapters() {
+    let cfg = AppConfig::default();
+    assert_eq!(
+        cfg.parallel_chapters, 2,
+        "default window overlaps two chapters"
+    );
+    assert_eq!(cfg.parallel_chapters_clamped(), 2);
+
+    let over = AppConfig {
+        parallel_chapters: 99,
+        ..AppConfig::default()
+    };
+    assert_eq!(over.parallel_chapters_clamped(), 4, "hard cap is 4");
+    let under = AppConfig {
+        parallel_chapters: 0,
+        ..AppConfig::default()
+    };
+    assert_eq!(
+        under.parallel_chapters_clamped(),
+        1,
+        "floor is the serial driver"
+    );
+
+    // Legacy config files without the field migrate to the default.
+    let legacy: AppConfig =
+        serde_json::from_value(serde_json::json!({ "parallel_workers": 3 })).unwrap();
+    assert_eq!(legacy.parallel_chapters, 2);
 }
 
 #[test]
@@ -655,7 +691,6 @@ fn repair_model_prefers_repair_then_reviewer() {
     set.repair = Some(AgentModel::openrouter("custom/repair"));
     assert_eq!(set.repair_model().model, "custom/repair");
 }
-
 
 #[test]
 fn modelset_loads_without_curator_slot_and_falls_back() {
