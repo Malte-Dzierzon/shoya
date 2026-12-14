@@ -1,5 +1,17 @@
 # Changelog
 
+
+## Unreleased
+
+### Added
+
+- Exact-match translation memory: successful translator drafts are cached
+  per project (`translation-memory.json`, SHA-256 key over normalized
+  source, languages, model, and a glossary/bible/style context version)
+  and replayed across chapters and reruns, skipping the LLM call on a
+  hit. Feedback retries always bypass the cache. Disable with
+  `--no-translation-memory` or `SHOYA_NO_TRANSLATION_MEMORY=1`.
+
 ## v0.13.0 (2026-12-13)
 
 Branding release: the product is now `shoya` everywhere users see it.
