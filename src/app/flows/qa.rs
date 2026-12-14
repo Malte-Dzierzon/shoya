@@ -182,6 +182,28 @@ pub fn collect(active: &ActiveProject) -> QaReport {
         });
     }
 
+    // Post-hoc whole-work drift for the active volume: renderings decided
+    // after a chapter shipped (rename/alias) are invisible to per-chunk review.
+    let scan = crate::consistency_scan::scan_project(&active.workspace.root, Some(vol));
+    for f in scan.findings {
+        let expected = f.expected.as_deref().unwrap_or("—");
+        report.issues.push(QaIssue {
+            chapter: Some(f.chapter),
+            title: String::new(),
+            kind: QaKind::Consistency,
+            detail: format!(
+                "consistency-scan {:?} {} `{}` found `{}` (expected `{}`) at line {}{}",
+                f.kind,
+                f.entity_kind,
+                f.entity_id,
+                f.found,
+                expected,
+                f.line,
+                f.chunk.map(|c| format!(" chunk {c}")).unwrap_or_default(),
+            ),
+        });
+    }
+
     // Group by chapter for the overlay's per-chapter rendering. A stable sort keeps
     // each chapter's failed→review→continuity insertion order; unanchored notes last.
     report.issues.sort_by_key(|i| i.chapter.unwrap_or(u32::MAX));
