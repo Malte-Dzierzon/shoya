@@ -23,7 +23,8 @@ use self::span::{
 pub use self::normalize::normalize_inner;
 pub use self::rules::{
     SemanticCandidate, SemanticCheck, SemanticFinding, audit_character_pronoun_rules,
-    normalize_japanese_punctuation_residue, semantic_candidates, semantic_findings,
+    hard_character_name_findings, normalize_japanese_punctuation_residue, preferred_term_findings,
+    semantic_candidates, semantic_findings,
 };
 pub use self::span::{
     SpanViolation, audit_dialogue_register, strip_copied_continuity_for_language,

@@ -966,6 +966,113 @@ fn audit_enforces_hard_locked_and_forbidden_terms() {
 }
 
 #[test]
+fn preferred_term_miss_is_advisory_not_hard() {
+    let terms = vec![term("聖剣", "ดาบศักดิ์สิทธิ์", TermPolicy::Preferred)];
+    let source = "聖剣が光った。";
+    let translated = "ดาบเทพส่องแสง";
+
+    let flagged = preferred_term_findings(TargetLanguage::Thai, source, translated, &terms);
+    assert_eq!(flagged.len(), 1, "{flagged:?}");
+    assert!(flagged[0].contains("聖剣") && flagged[0].contains("ดาบศักดิ์สิทธิ์"));
+    assert!(flagged[0].contains("confidence=high"), "{flagged:?}");
+
+    let hard = audit_translation_with_terms(source, translated, &[], &terms);
+    assert!(
+        !hard.iter().any(|f| f.contains("preferred glossary term")),
+        "preferred misses must never enter the hard tier: {hard:?}"
+    );
+
+    let ok = preferred_term_findings(TargetLanguage::Thai, source, "ดาบศักดิ์สิทธิ์ส่องแสง", &terms);
+    assert!(ok.is_empty(), "rendering present must not flag: {ok:?}");
+}
+
+#[test]
+fn context_dependent_miss_is_advisory_with_rule() {
+    let mut miss_term = term("魔法", "เวทมนตร์", TermPolicy::ContextDependent);
+    miss_term.context_rule = Some("戦闘では攻撃魔法、日常では奇跡と訳し分ける".to_string());
+    let miss = preferred_term_findings(
+        TargetLanguage::Thai,
+        "魔法を使った。",
+        "ร่ายคาถาแล้ว",
+        &[miss_term],
+    );
+    assert_eq!(miss.len(), 1, "{miss:?}");
+    assert!(miss[0].contains("context-dependent"), "{miss:?}");
+    assert!(miss[0].contains("奇跡と訳し分ける"), "{miss:?}");
+}
+
+#[test]
+fn preferred_german_inflection_satisfies_stem() {
+    let terms = vec![term("魔法", "Magie", TermPolicy::Preferred)];
+    let source = "魔法を使った。";
+    let inflected = preferred_term_findings(
+        TargetLanguage::German,
+        source,
+        "Er nutzte Magien der Nacht.",
+        &terms,
+    );
+    assert!(
+        inflected.is_empty(),
+        "inflected stem must not flag: {inflected:?}"
+    );
+    let missing =
+        preferred_term_findings(TargetLanguage::German, source, "Er nutzte Zauber.", &terms);
+    assert_eq!(missing.len(), 1, "{missing:?}");
+}
+
+#[test]
+fn canonical_character_name_is_hard_and_present_rendering_passes() {
+    let character = Character {
+        id: "amano".to_string(),
+        jp_name: "雨野景太".to_string(),
+        translated_name: "อามาโนะ เคย์ตะ".to_string(),
+        romaji: None,
+        gender: Some("male".to_string()),
+        honorific: None,
+        speech_style: None,
+        relationships: Vec::new(),
+        aliases: Vec::new(),
+        also_called: Vec::new(),
+        notes: None,
+        first_seen_chapter: None,
+    };
+    let missing = hard_character_name_findings(
+        "雨野景太は慌てた。",
+        "เขาลนลาน",
+        std::slice::from_ref(&character),
+    );
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(missing[0].contains("canonical") && missing[0].contains("อามาโนะ เคย์ตะ"));
+    let ok = hard_character_name_findings("雨野景太は慌てた。", "อามาโนะ เคย์ตะลนลาน", &[character]);
+    assert!(ok.is_empty(), "canonical present must pass: {ok:?}");
+}
+
+#[test]
+fn alias_character_name_is_advisory_with_confidence() {
+    let character = Character {
+        id: "amano".to_string(),
+        jp_name: "雨野景太".to_string(),
+        translated_name: "อามาโนะ เคย์ตะ".to_string(),
+        romaji: None,
+        gender: Some("male".to_string()),
+        honorific: None,
+        speech_style: None,
+        relationships: Vec::new(),
+        aliases: vec!["ケータ".to_string()],
+        also_called: Vec::new(),
+        notes: None,
+        first_seen_chapter: None,
+    };
+    let findings = advisory_findings_with_references("ケータは慌てた。", "เขาลนลาน", &[character]);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("ケータ") && f.contains("confidence=")),
+        "uncovered alias occurrence must flag with confidence: {findings:?}"
+    );
+}
+
+#[test]
 fn english_audit_accepts_clean_english_and_skips_thai_only_rules() {
     let findings = audit_translation_for_language(
         TargetLanguage::English,

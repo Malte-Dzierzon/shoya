@@ -290,6 +290,90 @@ async fn a_draft_can_be_assessed_without_a_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn canonical_name_miss_blocks_recovers_history_and_preferred_is_advisory() {
+    let (dir, ws) = temp_ws("canonical_preferred_assess");
+    glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+    let (ctx, _rx) = audit_only_ctx(&ws);
+    let wd = Watchdog::new(&ctx.cfg);
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+    let chars = vec![character("ai", "清水愛", "ชิมิซุ ไอ")];
+    let source = chunk_of("清水愛は聖剣を見た。");
+
+    let miss = assess_draft(
+        &ctx,
+        &snap,
+        &source,
+        "เธอมองดูดาบเทพ",
+        &[],
+        &chars,
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        miss.blocking
+            .iter()
+            .any(|f| f.contains("canonical") && f.contains("ชิมิซุ ไอ")),
+        "canonical miss must block: {:?}",
+        miss.blocking
+    );
+    assert!(
+        miss.advisory
+            .iter()
+            .any(|f| f.contains("preferred glossary term") && f.contains("ดาบศักดิ์สิทธิ์")),
+        "preferred miss must reach the Reviewer as advisory: {:?}",
+        miss.advisory
+    );
+    assert!(
+        !miss
+            .blocking
+            .iter()
+            .any(|f| f.contains("preferred glossary term")),
+        "preferred miss must never block: {:?}",
+        miss.blocking
+    );
+
+    // The hard finding enters the existing retry-feedback history unchanged:
+    // audit text → effective feedback → combined past-review contract.
+    let fb = crate::agents::pipeline::attempt::effective_feedback_text(
+        &miss.blocking,
+        &ReviewerOut {
+            status: ReviewVerdict::Approve,
+            feedback: Vec::new(),
+        },
+    );
+    let history = combine_review_feedback(&[], &fb);
+    assert!(history.contains("Local audit"), "{history}");
+    assert!(history.contains("ชิมิซุ ไอ"), "{history}");
+
+    let ok = assess_draft(
+        &ctx,
+        &snap,
+        &source,
+        "ชิมิซุ ไอมองดูดาบศักดิ์สิทธิ์",
+        &[],
+        &chars,
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        !ok.blocking.iter().any(|f| f.contains("canonical")),
+        "canonical present must not block: {:?}",
+        ok.blocking
+    );
+    assert!(
+        !ok.advisory
+            .iter()
+            .any(|f| f.contains("preferred glossary term")),
+        "preferred rendering present must not flag: {:?}",
+        ok.advisory
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn term(jp: &str, translated: &str) -> GlossaryTerm {
     GlossaryTerm {
         jp_term: jp.into(),
@@ -5024,20 +5108,24 @@ fn parallel_guard_passes_clean_and_catches_blocks() {
     assert!(
         guard_parallel_translation(
             &guard_terms_for(&ws, TargetLanguage::Thai, src),
+            &[],
             TargetLanguage::Thai,
             src,
             thai
         )
+        .errors
         .is_empty()
     );
     let leftover = format!("{thai} <<SOURCE_JP>>");
     assert!(
         !guard_parallel_translation(
             &guard_terms_for(&ws, TargetLanguage::Thai, src),
+            &[],
             TargetLanguage::Thai,
             src,
             &leftover
         )
+        .errors
         .is_empty()
     );
     let _ = std::fs::remove_dir_all(&base);
@@ -5054,20 +5142,24 @@ fn parallel_guard_reports_missing_glossary_stem() {
     let src = "夜鷹が空を舞った。";
     let dropped = guard_parallel_translation(
         &guard_terms_for(&ws, TargetLanguage::German, src),
+        &[],
         TargetLanguage::German,
         src,
         "Ein Vogel tanzte am Himmel.",
-    );
+    )
+    .errors;
     assert!(
         dropped.iter().any(|e| e.contains("Nachtschwinge")),
         "a dropped stem must fail with the term list: {dropped:?}"
     );
     let inflected = guard_parallel_translation(
         &guard_terms_for(&ws, TargetLanguage::German, src),
+        &[],
         TargetLanguage::German,
         src,
         "Die Nachtschwingen tanzten am Himmel.",
-    );
+    )
+    .errors;
     assert!(
         !inflected.iter().any(|e| e.contains("Nachtschwinge")),
         "an inflected stem must pass: {inflected:?}"
@@ -5079,10 +5171,12 @@ fn parallel_guard_reports_missing_glossary_stem() {
     let src_road = "街道を歩いた。";
     let swapped = guard_parallel_translation(
         &guard_terms_for(&ws, TargetLanguage::German, src_road),
+        &[],
         TargetLanguage::German,
         src_road,
         "Er ging die Strasse entlang.",
-    );
+    )
+    .errors;
     assert!(
         !swapped.iter().any(|e| e.contains("Straße")),
         "a ß/ss swap must pass: {swapped:?}"
@@ -5270,10 +5364,12 @@ fn parallel_guard_catches_dropped_paragraph() {
     assert!(
         !guard_parallel_translation(
             &guard_terms_for(&ws, TargetLanguage::German, source),
+            &[],
             TargetLanguage::German,
             source,
             full
         )
+        .errors
         .iter()
         .any(|e| e.contains("paragraph count")),
         "matching paragraphs pass the exact check"
@@ -5281,10 +5377,12 @@ fn parallel_guard_catches_dropped_paragraph() {
     assert!(
         guard_parallel_translation(
             &guard_terms_for(&ws, TargetLanguage::German, source),
+            &[],
             TargetLanguage::German,
             source,
             dropped
         )
+        .errors
         .iter()
         .any(|e| e.contains("paragraph count")),
         "a dropped paragraph must fail, not fuzzy-match through"
@@ -5359,10 +5457,12 @@ fn guard_enforces_compound_stems_for_german_only() {
     assert!(
         guard_parallel_translation(
             &guard_terms_for(&ws, TargetLanguage::German, source),
+            &[],
             TargetLanguage::German,
             source,
             "das Nachtfalkenmitglied erschien"
         )
+        .errors
         .iter()
         .all(|e| !e.contains("missing glossary stem")),
         "Locked compound must satisfy the stem guard"
@@ -5371,10 +5471,12 @@ fn guard_enforces_compound_stems_for_german_only() {
     assert!(
         guard_parallel_translation(
             &guard_terms_for(&ws, TargetLanguage::German, source),
+            &[],
             TargetLanguage::German,
             source,
             "der Falke erschien"
         )
+        .errors
         .iter()
         .any(|e| e.contains("missing glossary stem")),
         "Locked true miss must still fail"
@@ -5383,15 +5485,148 @@ fn guard_enforces_compound_stems_for_german_only() {
     assert!(
         guard_parallel_translation(
             &guard_terms_for(&ws, TargetLanguage::Thai, source),
+            &[],
             TargetLanguage::Thai,
             source,
             "เหยี่ยวปรากฏตัว"
         )
+        .errors
         .iter()
         .all(|e| !e.contains("missing glossary stem")),
         "stem guard is German-only"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_guard_canonical_hard_alias_advisory() {
+    let character = Character {
+        jp_name: "雨野景太".to_string(),
+        translated_name: "อามาโนะ เคย์ตะ".to_string(),
+        also_called: vec![crate::model::AltName {
+            jp: "雨野君".to_string(),
+            translated_name: "อามาโนะคุง".to_string(),
+            by: None,
+        }],
+        ..Default::default()
+    };
+    // Canonical present: no hard error (and no alias surface in source).
+    let ok = guard_parallel_translation(
+        &[],
+        std::slice::from_ref(&character),
+        TargetLanguage::Thai,
+        "雨野景太は慌てた。",
+        "อามาโนะ เคย์ตะลนลาน",
+    );
+    assert!(
+        ok.errors.is_empty(),
+        "canonical present passes: {:?}",
+        ok.errors
+    );
+    // Canonical missing: hard error, enters Guard→Repair→Re-Guard.
+    let missing = guard_parallel_translation(
+        &[],
+        std::slice::from_ref(&character),
+        TargetLanguage::Thai,
+        "雨野景太は慌てた。",
+        "เขาลนลาน",
+    );
+    assert!(
+        missing
+            .errors
+            .iter()
+            .any(|e| e.contains("canonical surface `雨野景太`") && e.contains("อามาโนะ เคย์ตะ")),
+        "missing canonical must hard-fail: {:?}",
+        missing.errors
+    );
+    // Alias surface used but alias rendering absent: advisory only, never hard.
+    let alias = guard_parallel_translation(
+        &[],
+        std::slice::from_ref(&character),
+        TargetLanguage::Thai,
+        "雨野景太は来た。雨野君は慌てた。",
+        "อามาโนะ เคย์ตะมาแล้ว เขาลนลาน",
+    );
+    assert!(
+        alias.errors.is_empty(),
+        "alias must not block: {:?}",
+        alias.errors
+    );
+    assert!(
+        alias
+            .advisory
+            .iter()
+            .any(|a| a.contains("雨野君") && a.contains("อามาโนะคุง") && a.contains("confidence")),
+        "alias flagged advisory with confidence: {:?}",
+        alias.advisory
+    );
+}
+
+#[test]
+fn parallel_guard_preferred_advisory_and_german_stem_suppression() {
+    let mut preferred = term("聖剣", "ดาบศักดิ์สิทธิ์");
+    preferred.policy = Some(crate::model::TermPolicy::Preferred);
+    let verdict = guard_parallel_translation(
+        std::slice::from_ref(&preferred),
+        &[],
+        TargetLanguage::Thai,
+        "聖剣が光った。",
+        "มันส่องแสง",
+    );
+    assert!(
+        verdict.errors.is_empty(),
+        "Preferred must not hard-fail: {:?}",
+        verdict.errors
+    );
+    assert!(
+        verdict
+            .advisory
+            .iter()
+            .any(|a| a.contains("preferred glossary term `聖剣`")),
+        "Preferred deviation is advisory: {:?}",
+        verdict.advisory
+    );
+    // German: the hard DE stem guard already covers Preferred misses, so
+    // no duplicate advisory copy is emitted.
+    let mut de_preferred = term("聖剣", "Heiliges Schwert");
+    de_preferred.policy = Some(crate::model::TermPolicy::Preferred);
+    let de = guard_parallel_translation(
+        std::slice::from_ref(&de_preferred),
+        &[],
+        TargetLanguage::German,
+        "聖剣が光った。",
+        "Es glänzte hell.",
+    );
+    assert!(
+        de.errors
+            .iter()
+            .any(|e| e.contains("missing glossary stem")),
+        "DE stem miss stays hard: {:?}",
+        de.errors
+    );
+    assert!(
+        !de.advisory
+            .iter()
+            .any(|a| a.contains("preferred glossary term")),
+        "DE Preferred advisory suppressed (stem superset): {:?}",
+        de.advisory
+    );
+    // Forbidden regression: still a hard mechanical error in the pool guard.
+    let mut forbidden = term("黒炎", "ไฟดำ");
+    forbidden.policy = Some(crate::model::TermPolicy::Forbidden);
+    forbidden.forbidden_translations = vec!["เปลวไฟทมิฬ".to_string()];
+    let bad = guard_parallel_translation(
+        std::slice::from_ref(&forbidden),
+        &[],
+        TargetLanguage::Thai,
+        "黒炎が燃えた。",
+        "เปลวไฟทมิฬลุกไหม้",
+    );
+    assert!(
+        bad.errors.iter().any(|e| e.contains("forbidden glossary")),
+        "Forbidden stays hard: {:?}",
+        bad.errors
+    );
 }
 
 /// Minimal orchestrator mock for the pre-sync overlap test: never emits a
