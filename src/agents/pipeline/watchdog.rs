@@ -268,6 +268,25 @@ impl Watchdog {
         }
     }
 
+    /// Fresh watchdog with this watchdog's stall configuration (and
+    /// telemetry handle): the concurrent-chapter driver gives every chapter
+    /// task its own stall tracker derived from the volume watchdog, instead
+    /// of rebuilding one from `cfg` (which would drop injected windows).
+    pub(super) fn new_like(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            stall: self.stall,
+            last_progress: Mutex::new(Instant::now()),
+            first_feed: Mutex::new(None),
+            telemetry: Mutex::new(self.telemetry()),
+            external_waits: AtomicU32::new(0),
+            repeat_buf: Mutex::new(String::new()),
+            since_check: Mutex::new(0),
+            repetition: AtomicBool::new(false),
+            source_budget: AtomicUsize::new(0),
+        }
+    }
+
     /// Construct with an explicit stall window, watchdog enabled (tests use a
     /// sub-second value so the stall arm trips without a real multi-second wait).
     #[cfg(test)]
@@ -296,18 +315,12 @@ impl Watchdog {
 
     /// Install (or replace, per volume) the M1 telemetry handle.
     pub(super) fn set_telemetry(&self, handle: super::telemetry::TelemetryHandle) {
-        *self
-            .telemetry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *self.telemetry.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     /// First streamed delta of the current attempt, if any delta arrived.
     pub(super) fn first_feed(&self) -> Option<Instant> {
-        *self
-            .first_feed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        *self.first_feed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Record pipeline progress (resets the stall timer).
@@ -362,12 +375,12 @@ impl Watchdog {
 
     /// Reset the per-chunk repetition state (new chunk, same chapter).
     pub(super) fn reset_chunk(&self) {
-        self.repeat_buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        *self.since_check.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *self
-            .first_feed
+        self.repeat_buf
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.since_check.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *self.first_feed.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.repetition.store(false, Ordering::Relaxed);
         self.source_budget.store(0, Ordering::Relaxed);
         self.ping();
@@ -436,7 +449,11 @@ impl Watchdog {
                 continue;
             }
             if let Some(stall) = self.stall {
-                let idle = self.last_progress.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                let idle = self
+                    .last_progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .elapsed();
                 let external_waiting = self.external_waits.load(Ordering::Relaxed) > 0;
                 let deadline = if external_waiting && include_external_waits {
                     stall.saturating_mul(STALL_EXTERNAL_WAIT_GRACE)

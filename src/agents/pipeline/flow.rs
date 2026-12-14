@@ -1,18 +1,19 @@
 //! Chapter flow: volume loop, chapter runner and gate (from pipeline.rs; unchanged).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::time::Duration;
 
-use super::commit::process_chapter_parallel;
+use super::commit::{pop_contiguous_ready, process_chapter_parallel};
+use super::curator::{CuratorHandle, join_and_apply_curator, spawn_curator, volume_end_condense};
 use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, abort_owned_lookahead,
     discard_prepared_lookahead,
 };
+use super::pool::SharedChapterPool;
 use super::presync::{
     PresyncOutcome, fold_presync_outcome, run_chapter_presync, spawn_next_chapter_presync,
 };
-use super::curator::{CuratorHandle, join_and_apply_curator, spawn_curator, volume_end_condense};
 use super::review::run_coherence_sweep;
 use super::snapshot::ChapterContextSnapshot;
 use super::style_refine::maybe_refine_style;
@@ -151,6 +152,13 @@ pub(super) async fn run_volume_chapters(
     totals: &mut Totals,
     lookahead: &mut LookaheadState,
 ) -> Halt {
+    // Bounded inter-chapter concurrency (`parallel_chapters`, default 2):
+    // chapters compute in a small window, but every commit below — usage
+    // persistence, totals, chapter events, curator apply — still lands
+    // strictly in queue order. `1` keeps the historical serial loop.
+    if ctx.cfg.parallel_chapters_clamped() > 1 {
+        return run_volume_chapters_parallel(ctx, vol_scope, wd, acc, totals).await;
+    }
     // M1: one append-only JSONL sidecar per volume (`telemetry.jsonl`). Workers
     // read the handle from the chapter watchdog / shared snapshot; a full
     // channel drops + counts instead of ever blocking the pipeline. Skipped in
@@ -256,8 +264,18 @@ pub(super) async fn run_volume_chapters(
             state: ChapterStatus::Chunking,
         });
 
-        let outcome =
-            process_chapter_watched(ctx, chapter, acc, wd, lookahead, &mut next_presync, &mut next_curator).await;
+        let outcome = process_chapter_watched(
+            ctx,
+            chapter,
+            acc,
+            wd,
+            lookahead,
+            &mut next_presync,
+            &mut next_curator,
+            None,
+            true,
+        )
+        .await;
 
         // Persist this chapter's spend to VOLUME.md (cumulative lifetime accounting)
         // however it ended, then reset the per-chapter sub-total for the next one.
@@ -369,10 +387,277 @@ pub(super) async fn run_volume_chapters(
     }
 }
 
+/// One finished chapter task in the concurrent driver: its outcome plus the
+/// usage tallies and curator handle the ordered commit stage applies.
+struct ChapterTaskResult {
+    chapter: u32,
+    outcome: anyhow::Result<Outcome>,
+    acc_run: UsageStats,
+    acc_chapter: UsageStats,
+    tier_noted: HashSet<String>,
+    curator: Option<CuratorHandle>,
+}
+
+/// Concurrent-chapter driver (`parallel_chapters > 1`): up to `window`
+/// chapter tasks compute at once, each with its own accumulator, watchdog,
+/// lookahead state and chapter-start-frozen snapshot (built inside
+/// `process_chapter` after its foreground pre-sync — a neighbour's
+/// mid-chapter discoveries never enter an in-flight snapshot). Translator
+/// concurrency stays bounded by ONE volume-wide AIMD budget
+/// ([`SharedChapterPool`]), so the window cannot raise provider load.
+/// Finished results buffer in a `BTreeMap` and commit strictly in queue
+/// order via the same `pop_contiguous_ready` discipline as the chunk pool:
+/// usage persistence, totals, chapter events and the curator apply all
+/// land in chapter order even when a later chapter finishes first.
+/// (Files a finished-but-uncommitted chapter already wrote — its own
+/// `translated/ch_NN.md` — are per-chapter and stay; resume skips their
+/// clean chunks exactly as after a serial stop.)
+async fn run_volume_chapters_parallel(
+    ctx: &PipelineCtx,
+    vol_scope: Option<u32>,
+    wd: &Watchdog,
+    acc: &mut Acc,
+    totals: &mut Totals,
+) -> Halt {
+    if !cfg!(test) {
+        wd.set_telemetry(TelemetryHandle::start(
+            ctx.ws.vol_dir.join("telemetry.jsonl"),
+        ));
+    }
+    let window = ctx.cfg.parallel_chapters_clamped();
+    let shared_pool =
+        std::sync::Arc::new(SharedChapterPool::new(ctx.cfg.parallel_workers_clamped()));
+    let mut inflight: BTreeMap<usize, (u32, tokio::task::JoinHandle<ChapterTaskResult>)> =
+        BTreeMap::new();
+    let mut buffered: BTreeMap<usize, ChapterTaskResult> = BTreeMap::new();
+    let mut expected: Vec<usize> = Vec::new();
+    let mut next_commit = 0usize;
+    let mut exhausted = false;
+    loop {
+        if ctx.ctl.is_stopped() && inflight.is_empty() {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: "run stopped before chapter".to_string(),
+            });
+            return Halt::Stopped;
+        }
+        // Refill the window one chapter at a time (staggered, never a
+        // burst): each spawn foreground-pre-syncs, so spacing the spawns by
+        // the worker stagger keeps simultaneous provider calls bounded.
+        while !exhausted && inflight.len() < window && !ctx.ctl.is_stopped() {
+            let chapter = match vol_scope {
+                Some(vol) => ctx.queue.next_for(vol).map(|(_, c)| c),
+                None => ctx.queue.next().map(|(_, c)| c),
+            };
+            let Some(chapter) = chapter else {
+                exhausted = true;
+                break;
+            };
+            if !expected.is_empty() && ctx.cfg.worker_stagger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ctx.cfg.worker_stagger_ms)).await;
+            }
+            if ctx.ctl.is_stopped() {
+                break;
+            }
+            ctx.tx.send(AppEvent::ChapterStarted { chapter });
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::Chunking,
+            });
+            let position = expected.len();
+            expected.push(position);
+            let task_ctx = ctx.clone();
+            let task_wd = wd.new_like();
+            let task_pool = shared_pool.clone();
+            let handle = tokio::spawn(async move {
+                let mut task_acc = Acc::default();
+                let mut task_presync: Option<tokio::task::JoinHandle<PresyncOutcome>> = None;
+                let mut task_curator: Option<CuratorHandle> = None;
+                let mut task_lookahead = LookaheadState::new(&task_ctx.cfg);
+                let outcome = process_chapter_watched(
+                    &task_ctx,
+                    chapter,
+                    &mut task_acc,
+                    &task_wd,
+                    &mut task_lookahead,
+                    &mut task_presync,
+                    &mut task_curator,
+                    Some(task_pool),
+                    false,
+                )
+                .await;
+                ChapterTaskResult {
+                    chapter,
+                    outcome,
+                    acc_run: task_acc.run,
+                    acc_chapter: task_acc.chapter,
+                    tier_noted: std::mem::take(&mut task_acc.tier_noted),
+                    curator: task_curator,
+                }
+            });
+            inflight.insert(position, (chapter, handle));
+        }
+        // Harvest finished tasks into the reorder buffer.
+        let finished: Vec<usize> = inflight
+            .iter()
+            .filter(|(_, (_, h))| h.is_finished())
+            .map(|(&pos, _)| pos)
+            .collect();
+        for pos in finished {
+            let (chapter, handle) = inflight.remove(&pos).expect("harvested position");
+            let res = match handle.await {
+                Ok(res) => res,
+                Err(e) => ChapterTaskResult {
+                    chapter,
+                    outcome: Err(anyhow::anyhow!("chapter task panicked: {e}")),
+                    acc_run: UsageStats::default(),
+                    acc_chapter: UsageStats::default(),
+                    tier_noted: HashSet::new(),
+                    curator: None,
+                },
+            };
+            buffered.insert(pos, res);
+        }
+        // Ordered commit: only the queue-contiguous prefix lands.
+        for res in pop_contiguous_ready(&mut buffered, &expected, &mut next_commit) {
+            if commit_chapter_result(ctx, acc, totals, res).await {
+                for (_, handle) in inflight.values() {
+                    handle.abort();
+                }
+                return Halt::Stopped;
+            }
+        }
+        if inflight.is_empty() && exhausted {
+            break;
+        }
+        if inflight.is_empty() && ctx.ctl.is_stopped() {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: "run stopped before chapter".to_string(),
+            });
+            return Halt::Stopped;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    volume_end_condense(ctx);
+    Halt::Completed
+}
+
+/// Ordered-commit stage for one finished chapter (concurrent driver):
+/// folds its usage into the run totals, persists the chapter spend, joins
+/// its curator, then applies the same outcome mapping as the serial loop.
+/// Returns `true` when the run must halt (stopped, or loop-aborted).
+async fn commit_chapter_result(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    totals: &mut Totals,
+    res: ChapterTaskResult,
+) -> bool {
+    let chapter = res.chapter;
+    acc.run.add(&res.acc_run);
+    acc.tier_noted.extend(res.tier_noted);
+    acc.chapter = res.acc_chapter;
+    if !acc.chapter.is_zero() {
+        if let Err(e) = volume::add_chapter_usage(&ctx.ws, chapter, &acc.chapter) {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("could not persist usage for chapter {chapter}: {e}"),
+            });
+        }
+        ctx.tx.send(AppEvent::ChapterUsage {
+            chapter,
+            delta: acc.chapter,
+        });
+    }
+    acc.chapter = UsageStats::default();
+    emit_usage(ctx, acc);
+    if let Some(handle) = res.curator {
+        join_and_apply_curator(ctx, acc, handle).await;
+    }
+    match res.outcome {
+        Ok(Outcome::Completed) => {
+            totals.done += 1;
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::Done,
+            });
+            ctx.tx.send(AppEvent::ChapterCompleted { chapter });
+            false
+        }
+        Ok(Outcome::NeedsReview) => {
+            totals.done += 1;
+            totals.need_review += 1;
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::NeedsReview,
+            });
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("chapter {chapter} completed with chunk(s) needing manual review"),
+            });
+            false
+        }
+        Ok(Outcome::Stopped) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("run stopped during chapter {chapter}"),
+            });
+            true
+        }
+        Ok(Outcome::Aborted { reason }) => {
+            totals.failed += 1;
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::Failed,
+            });
+            ctx.tx.send(AppEvent::ChapterFailed {
+                chapter,
+                reason: reason.clone(),
+            });
+            if let Err(e) = crate::workspace::backlog::append(&ctx.ws, chapter, &reason) {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!("backlog write failed: {e}"),
+                });
+            }
+            ctx.tx.send(AppEvent::Error {
+                context: format!("chapter {chapter}"),
+                msg: reason,
+            });
+            ctx.ctl.stop();
+            true
+        }
+        Err(e) => {
+            totals.failed += 1;
+            let reason = e.to_string();
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::Failed,
+            });
+            ctx.tx.send(AppEvent::ChapterFailed {
+                chapter,
+                reason: reason.clone(),
+            });
+            if let Err(e) = crate::workspace::backlog::append(&ctx.ws, chapter, &reason) {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!("backlog write failed: {e}"),
+                });
+            }
+            ctx.tx.send(AppEvent::Error {
+                context: format!("chapter {chapter}"),
+                msg: reason,
+            });
+            false
+        }
+    }
+}
+
 /// Process a chapter under the outer stall watchdog. Active model-call stalls are
 /// retried inside the current chunk; if the chapter stalls outside that tracked
 /// chunk work, the in-flight chapter is cancelled and re-translated whole — up to
 /// `cfg.max_chapter_retranslates` times, after which the run halts.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn process_chapter_watched(
     ctx: &PipelineCtx,
     chapter: u32,
@@ -381,6 +666,8 @@ pub(super) async fn process_chapter_watched(
     lookahead: &mut LookaheadState,
     next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
     next_curator: &mut Option<CuratorHandle>,
+    shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
+    overlap: bool,
 ) -> anyhow::Result<Outcome> {
     let max_retranslates = ctx.cfg.max_chapter_retranslates;
     let mut retranslates = 0u32;
@@ -389,7 +676,7 @@ pub(super) async fn process_chapter_watched(
         let owner = LookaheadOwner::default();
         let run = tokio::select! {
             biased;
-            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync, next_curator) => ChapterRun::Finished(res),
+            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync, next_curator, shared_pool.clone(), overlap) => ChapterRun::Finished(res),
             reason = wd.watch(&ctx.ctl) => ChapterRun::Looped(reason),
         };
 
@@ -462,6 +749,8 @@ pub(super) async fn process_chapter(
     owner: &LookaheadOwner,
     next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
     next_curator: &mut Option<CuratorHandle>,
+    shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
+    overlap: bool,
 ) -> anyhow::Result<Outcome> {
     let raw_path = ctx.ws.raw(chapter);
     let raw = tokio::fs::read_to_string(&raw_path)
@@ -616,9 +905,12 @@ pub(super) async fn process_chapter(
         ctx.target_language,
         ctx.vol_number(),
     ));
-    // OVERLAP: fire chapter N+1's pre-sync once, now that N's own seed is in
-    // and the long pool drain starts — it runs on a cloned ctx beside N.
-    if next_presync.is_none() {
+    // OVERLAP (serial driver only): fire chapter N+1's pre-sync once, now
+    // that N's own seed is in and the long pool drain starts. The concurrent
+    // driver (`overlap == false`) disables this chaining — each chapter
+    // foreground-pre-syncs itself and builds its own frozen snapshot, so no
+    // chapter's discoveries can leak into a neighbour already in flight.
+    if overlap && next_presync.is_none() {
         *next_presync = spawn_next_chapter_presync(ctx, chapter);
     }
     if ctx.cfg.review_mode == crate::model::ReviewMode::GuardFallback && !ctx.ctl.is_stopped() {
@@ -632,6 +924,7 @@ pub(super) async fn process_chapter(
             &clean_committed,
             total,
             snapshot.clone(),
+            shared_pool.clone(),
         )
         .await?;
         if drained {

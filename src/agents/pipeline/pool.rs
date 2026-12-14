@@ -26,6 +26,43 @@ use crate::model::{
     TranslatorOut,
 };
 
+/// Volume-wide parallel-pool budget shared by concurrently running
+/// chapters: ONE AIMD limiter + admission semaphore for the whole window,
+/// so inter-chapter concurrency never multiplies translator streams (no
+/// 429 storm) — a pressure event in any chapter halves admission for all,
+/// and every clean chunk regrows the shared streak. Constructed once per
+/// volume run by the chapter driver; `None` (serial driver) keeps the
+/// historical per-chapter limiter in `commit.rs`.
+pub(super) struct SharedChapterPool {
+    workers: usize,
+    aimd: std::sync::Arc<crate::agents::aimd::AimdLimiter>,
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl SharedChapterPool {
+    pub(super) fn new(workers: usize) -> Self {
+        let aimd = std::sync::Arc::new(crate::agents::aimd::AimdLimiter::new(workers));
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(aimd.slots().max(1)));
+        Self {
+            workers,
+            aimd,
+            semaphore,
+        }
+    }
+
+    pub(super) fn workers(&self) -> usize {
+        self.workers
+    }
+
+    pub(super) fn aimd(&self) -> &std::sync::Arc<crate::agents::aimd::AimdLimiter> {
+        &self.aimd
+    }
+
+    pub(super) fn semaphore(&self) -> &std::sync::Arc<tokio::sync::Semaphore> {
+        &self.semaphore
+    }
+}
+
 /// Phase-stable inputs the parallel workers read through a shared lock.
 /// Per-chapter domain data (glossary, characters, style, bible) arrives via
 /// the immutable chapter snapshot passed alongside — never re-read here.

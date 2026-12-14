@@ -41,9 +41,9 @@ fn default_title() -> Option<String> {
     Some("shoya".into())
 }
 
- /// Global, persisted app configuration.
- #[derive(Debug, Clone, Serialize, Deserialize)]
- pub struct AppConfig {
+/// Global, persisted app configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
     /// On-disk schema version; missing in pre-versioning files, which
     /// migrate to [`CURRENT_SCHEMA_VERSION`] on load.
     #[serde(default = "default_schema_version")]
@@ -72,6 +72,13 @@ fn default_title() -> Option<String> {
     /// Parallel translator workers per chapter (JoinSet + Semaphore).
     #[serde(default = "default_parallel_workers")]
     pub parallel_workers: usize,
+    /// Chapters processed concurrently (bounded window; commit stays in
+    /// queue order). Default 2: overlaps one chapter's commit/presync tail
+    /// with the next chapter's dispatch without multiplying provider load —
+    /// the GuardFallback pool keeps one volume-wide AIMD budget regardless.
+    /// `1` restores the historical strictly-serial driver.
+    #[serde(default = "default_parallel_chapters")]
+    pub parallel_chapters: usize,
     /// Stagger between worker starts, in milliseconds.
     #[serde(default = "default_worker_stagger_ms")]
     pub worker_stagger_ms: u64,
@@ -262,6 +269,10 @@ fn default_parallel_workers() -> usize {
     3
 }
 
+fn default_parallel_chapters() -> usize {
+    2
+}
+
 fn default_worker_stagger_ms() -> u64 {
     400
 }
@@ -306,6 +317,7 @@ impl Default for AppConfig {
             continuity_sentences: default_continuity_sentences(),
             parallel_lookahead: true,
             parallel_workers: default_parallel_workers(),
+            parallel_chapters: default_parallel_chapters(),
             worker_stagger_ms: default_worker_stagger_ms(),
             review_mode: ReviewMode::default(),
             orchestrator_mode: OrchestratorMode::default(),
@@ -347,6 +359,12 @@ impl AppConfig {
     /// Worker count clamped to the supported range (spec: 1..=8).
     pub fn parallel_workers_clamped(&self) -> usize {
         self.parallel_workers.clamp(1, 8)
+    }
+
+    /// Chapter-concurrency window clamped to the supported range (spec:
+    /// 1..=4). `1` is the historical strictly-serial driver.
+    pub fn parallel_chapters_clamped(&self) -> usize {
+        self.parallel_chapters.clamp(1, 4)
     }
 
     /// Active per-request HTTP timeout, honoring the persisted config.
