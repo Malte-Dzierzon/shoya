@@ -2,7 +2,7 @@
 
 use super::presync::term_in_chunk;
 use crate::agents::audit;
-use crate::model::{GlossaryTerm, TargetLanguage};
+use crate::model::{Character, GlossaryTerm, TargetLanguage};
 use crate::workspace::glossary;
 use crate::workspace::translation::contains_review_banner;
 
@@ -19,12 +19,22 @@ const PARALLEL_GUARD_RATIO_MIN_CHARS: usize = 50;
 /// the failure list (empty means PASS). Never calls a model. Terms arrive
 /// pre-filtered for the chunk (see the chapter snapshot): the guard itself
 /// performs no file reads.
+/// Verdict of the parallel guard: `errors` block (repair / needs-review),
+/// `advisory` findings never block — the pool has no LLM Reviewer, so they
+/// ride along in the repair prompt when a repair happens anyway and are
+/// logged otherwise (same tier rationale as the serial `assess_draft`).
+pub(super) struct ParallelGuardVerdict {
+    pub(super) errors: Vec<String>,
+    pub(super) advisory: Vec<String>,
+}
+
 pub(super) fn guard_parallel_translation(
     terms: &[GlossaryTerm],
+    characters: &[Character],
     target: TargetLanguage,
     source: &str,
     translated: &str,
-) -> Vec<String> {
+) -> ParallelGuardVerdict {
     let mut errors = audit::audit_translation_mechanical(target, source, translated, terms);
     if target == TargetLanguage::German {
         // The stem verdict supersedes the audit's exact-substring complaints
@@ -39,6 +49,12 @@ pub(super) fn guard_parallel_translation(
             ));
         }
     }
+    // Canonical character names are hard here exactly as in `assess_draft`:
+    // the roster pins `jp_name` to `translated_name` like a HardLocked term,
+    // so a missing canonical rendering enters Guard→Repair→Re-Guard.
+    errors.extend(audit::hard_character_name_findings(
+        source, translated, characters,
+    ));
     // Exact paragraph mapping first: one source paragraph in, one out. A
     // dropped or merged paragraph is an omission no ratio can excuse, and
     // block counting never fuzzy-matches.
@@ -76,7 +92,23 @@ pub(super) fn guard_parallel_translation(
             ));
         }
     }
-    errors
+    // Advisory tier: alias/address forms (confidence-graded; speaker/context
+    // decides) and Preferred/ContextDependent deviations. For German the DE
+    // stem guard above is already the hard superset for Preferred terms, so
+    // the advisory copy would only duplicate it.
+    let mut advisory = audit::advisory_findings_with_references_mechanical(
+        target,
+        source,
+        translated,
+        characters,
+        Vec::new(),
+    );
+    if target != TargetLanguage::German {
+        advisory.extend(audit::preferred_term_findings(
+            target, source, translated, terms,
+        ));
+    }
+    ParallelGuardVerdict { errors, advisory }
 }
 
 /// Blank-line paragraph blocks in a chunk; a lone trailing newline is not a

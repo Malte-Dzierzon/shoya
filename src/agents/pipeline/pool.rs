@@ -5,10 +5,10 @@ use std::time::Instant;
 use super::PipelineCtx;
 use super::attempt::{
     TranslatorFail, build_scoped_reference_ctx, classify_translator_fail, run_translator_attempt,
-    translator_input,
+    target_characters, target_glossary_terms, translator_input,
 };
 use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
-use super::presync::MAX_GLOSSARY_IN_CTX;
+use super::presync::{MAX_CHARACTERS_IN_CTX, MAX_GLOSSARY_IN_CTX};
 use super::repair::{
     DialogueSpanPlan, dialogue_span_plan, guard_parallel_translation, paragraph_blocks,
     span_repair_target, splice_span_repair,
@@ -22,7 +22,8 @@ use crate::agents::translator::TranslatorStreamError;
 use crate::agents::{audit, continuity};
 use crate::llm::Usage;
 use crate::model::{
-    AgentModel, AppEvent, ChapterStatus, ChunkState, TargetLanguage, ThoughtProcess, TranslatorOut,
+    AgentModel, AppEvent, ChapterStatus, ChunkState, LogLevel, TargetLanguage, ThoughtProcess,
+    TranslatorOut,
 };
 
 /// Phase-stable inputs the parallel workers read through a shared lock.
@@ -310,14 +311,27 @@ async fn translate_chunk_parallel_worker_inner(
                         },
                     });
                     let g0 = Instant::now();
-                    let guard_terms =
-                        context.glossary_terms_for_chunk(&chunk.text, MAX_GLOSSARY_IN_CTX);
-                    let mut errors = guard_parallel_translation(
+                    let guard_terms = target_glossary_terms(
+                        context.glossary_terms_for_chunk(&chunk.text, MAX_GLOSSARY_IN_CTX),
+                        ctx.target_language,
+                    );
+                    let guard_characters = target_characters(
+                        context.characters_for_chunk(
+                            &chunk.text,
+                            prev_text.as_deref(),
+                            MAX_CHARACTERS_IN_CTX,
+                        ),
+                        ctx.target_language,
+                    );
+                    let verdict = guard_parallel_translation(
                         &guard_terms,
+                        &guard_characters,
                         ctx.target_language,
                         &chunk.text,
                         &out.translated_text,
                     );
+                    let mut errors = verdict.errors;
+                    let advisory = verdict.advisory;
                     span.add_guard_ms(g0.elapsed().as_millis() as u64);
                     // TEIL 3: dialogue-register audit for German. The pipeline only
                     // resolves a speaker (translator POV tag → snapshot roster); the
@@ -354,10 +368,27 @@ async fn translate_chunk_parallel_worker_inner(
                         }
                     }
                     if errors.is_empty() {
+                        if !advisory.is_empty() {
+                            ctx.tx.send(AppEvent::Log {
+                                level: LogLevel::Warn,
+                                msg: format!(
+                                    "ch{chapter} chunk{} parallel guard advisory ({}): {}",
+                                    chunk.index,
+                                    advisory.len(),
+                                    advisory.join("; ")
+                                ),
+                            });
+                        }
                         result.out = Some(out);
                         return result;
                     }
-                    let findings = errors.join("\n");
+                    let mut findings = errors.join("\n");
+                    if !advisory.is_empty() {
+                        findings.push_str(
+                            "\n\nAdvisory findings (not hard failures; apply only where source/context requires):\n",
+                        );
+                        findings.push_str(&advisory.join("\n"));
+                    }
                     ctx.tx.send(AppEvent::ChunkRetry {
                         chapter,
                         chunk: chunk.index,
@@ -459,12 +490,17 @@ async fn translate_chunk_parallel_worker_inner(
                                         expected,
                                     ) {
                                         Some(spliced) => {
+                                            // Re-Guard: only the hard tier decides
+                                            // the verdict; advisory was already in
+                                            // the repair findings above.
                                             let repair_errors = guard_parallel_translation(
                                                 &guard_terms,
+                                                &guard_characters,
                                                 ctx.target_language,
                                                 &chunk.text,
                                                 &spliced,
-                                            );
+                                            )
+                                            .errors;
                                             let mut fixed = repaired;
                                             fixed.translated_text = spliced;
                                             result.guard_errors = repair_errors;
@@ -478,10 +514,12 @@ async fn translate_chunk_parallel_worker_inner(
                                 } else {
                                     let repair_errors = guard_parallel_translation(
                                         &guard_terms,
+                                        &guard_characters,
                                         ctx.target_language,
                                         &chunk.text,
                                         &repaired.translated_text,
-                                    );
+                                    )
+                                    .errors;
                                     result.guard_errors = repair_errors;
                                     result.out = Some(repaired);
                                 }
