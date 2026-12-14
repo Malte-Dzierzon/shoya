@@ -16,7 +16,6 @@ pub mod debug_monitor;
 pub mod debug_session;
 pub mod debug_writer;
 pub mod config;
-pub mod consistency_scan;
 pub mod epub;
 pub mod export;
 pub mod fs;

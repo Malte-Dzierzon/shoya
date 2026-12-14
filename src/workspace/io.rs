@@ -1,6 +1,7 @@
 use std::path::Path;
 
 pub mod backlog;
+pub mod consistency_scan;
 pub mod refine_session;
 pub mod sample;
 pub mod scaffold;

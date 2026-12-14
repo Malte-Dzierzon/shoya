@@ -9,7 +9,9 @@ pub mod io;
 
 pub(crate) use domain::kana;
 pub use domain::{characters, consistency, data_block, glossary, style, volume, volume_bible};
-pub use io::{backlog, refine_session, sample, scaffold, scan, session, translation};
+pub use io::{
+    backlog, consistency_scan, refine_session, sample, scaffold, scan, session, translation,
+};
 
 /// Resolves every path honya touches for a single project + active volume.
 #[derive(Debug, Clone)]
