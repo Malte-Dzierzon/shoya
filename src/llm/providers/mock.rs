@@ -18,6 +18,7 @@ pub struct MockClient {
     /// Scheduler key, derived once from this instance's address so parallel
     /// tests stay isolated without reformatting on every call.
     scheduler_key: std::sync::OnceLock<String>,
+    chat_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for MockClient {
@@ -25,6 +26,7 @@ impl Default for MockClient {
         Self {
             canned_translation: "(ข้อความแปลจำลอง — ไม่มีคีย์ API จึงใช้ไคลเอนต์จำลอง)".to_string(),
             scheduler_key: std::sync::OnceLock::new(),
+            chat_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -34,7 +36,13 @@ impl MockClient {
         Self {
             canned_translation: canned_translation.into(),
             scheduler_key: std::sync::OnceLock::new(),
+            chat_calls: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Number of `chat` calls served (cache tests assert a TM hit keeps this flat).
+    pub fn chat_calls(&self) -> usize {
+        self.chat_calls.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn stop_with(content: String) -> ChatResponse {
@@ -80,6 +88,8 @@ impl LlmClient for MockClient {
     }
 
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        self.chat_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let schema_name = match &req.response_format {
             Some(ResponseFormat::JsonSchema { json_schema }) => Some(json_schema.name.as_str()),
             _ => None,

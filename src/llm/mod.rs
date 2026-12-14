@@ -17,6 +17,7 @@ pub mod models;
 pub mod providers;
 pub mod structured;
 pub mod tool_loop;
+pub mod translation_memory;
 pub use providers::google;
 /// Test-only canned-response client for the offline e2e suite (not in the binary).
 #[cfg(test)]
