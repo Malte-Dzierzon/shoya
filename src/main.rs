@@ -51,6 +51,10 @@ async fn main() -> anyhow::Result<()> {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return install_launcher::run(&rest);
         }
+        Some("consistency-scan") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            std::process::exit(shoya::workspace::consistency_scan::run_cli(&rest));
+        }
         _ => {}
     }
 
@@ -313,6 +317,15 @@ fn print_help() {
     println!("    shoya export --project <dir|name> [--volume <n>] [--bilingual]");
     println!(
         "                      Render Markdown + EPUB + DOCX into <project>/exports/ without a terminal"
+    );
+    println!(
+        "    shoya consistency-scan <project> [--apply] [--strict] [--volume <n>] [--json <path>] [--md <path>]"
+    );
+    println!(
+        "                      Post-hoc drift scan of translated chapters vs CHARACTERS/GLOSSARY renderings (dry-run default; --apply retro-fixes)"
+    );
+    println!(
+        "                      Writes consistency-report.md/.json into the project; --strict exits 1 when drift is found"
     );
     println!("    shoya --remote    Launch and enable web remote control for this session");
     println!(

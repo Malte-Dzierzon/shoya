@@ -174,6 +174,7 @@ shoya                 # TUI in the current directory (the shelf)
 shoya --headless [--project <name>] [--volume <n>] [--chapter <n> | --chapters 3,4,5]
 shoya --import <file> [--project <name>]
 shoya export --project <dir|name> [--volume <n>] [--bilingual]
+shoya consistency-scan <project> [--apply] [--strict] [--volume <n>] [--json <path>] [--md <path>]
 shoya --remote        # enable web remote control for this session
 shoya update          # self-update (aliases: self-update, upgrade)
 shoya install-launcher [--prefix DIR] [--force] [--dry-run]   # link the sha launcher (once, for cargo-install users)
@@ -181,6 +182,16 @@ shoya --version, -V   # print the version
 shoya --help, -h      # show help
 shoya doctor          # environment and config diagnostics
 ```
+
+`consistency-scan` re-checks every translated chapter against the canonical
+character/glossary mappings after the fact (the in-pipeline review does not
+enforce Preferred/ContextDependent renderings, and character names only
+advisorially) and reports drift — forbidden renderings, refused glossary
+attempts, same-reading renames, and `also_called` alias forms rendered with
+the canonical name — with chapter/chunk/line spans. Repairs are dry-run by
+default; `--apply` writes only the flagged literal replacements, archives
+each touched chapter under `reruns/`, and logs every applied group to
+`consistency-fixes.jsonl`. `--strict` exits 1 when findings exist.
 
 ## Launcher (`sha`)
 

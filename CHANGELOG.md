@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Added `shoya consistency-scan <project>`: post-hoc whole-work drift scan
+  against the canonical CHARACTERS/GLOSSARY mappings (forbidden renderings,
+  refused glossary attempts, same-reading renames, `also_called` alias
+  forms). Writes `consistency-report.json` + `.md` into the project;
+  repairs are dry-run by default and `--apply` writes chapter-bounded
+  replacements (archived under `reruns/`, logged to
+  `consistency-fixes.jsonl`).
+
 ## v0.13.0 (2026-12-13)
 
 Branding release: the product is now `shoya` everywhere users see it.
