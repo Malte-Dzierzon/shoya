@@ -5206,6 +5206,7 @@ async fn parallel_pool_commits_two_chunks_in_order() {
         &empty,
         2,
         std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+        None,
     )
     .await
     .unwrap();
@@ -6419,6 +6420,7 @@ async fn bench_parallel_chapter_pipeline() {
         &std::collections::BTreeSet::new(),
         chunks.len(),
         std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+        None,
     )
     .await
     .unwrap();
@@ -6854,6 +6856,7 @@ async fn parallel_m2_ordered_commit_byte_identical_on_clean_runs() {
                 &std::collections::BTreeSet::new(),
                 chunks.len(),
                 std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+                None,
             )
             .await
             .unwrap();
@@ -7043,4 +7046,98 @@ async fn chapter_snapshot_shares_across_tasks_without_locks() {
     }
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Inter-chapter ordered commit: chapter results finishing out of order
+/// (later chapter first) must pop in queue order and never early — the
+/// chapter-level reuse of the chunk pool's `pop_contiguous_ready`.
+#[test]
+fn inter_chapter_ordered_commit_pops_in_queue_order() {
+    use std::collections::BTreeMap;
+    // Positions 0,1,2 = chapters 11,12,13 in queue order.
+    let mut buffered: BTreeMap<usize, u32> = BTreeMap::from([(2, 13), (1, 12)]);
+    let expected = [0usize, 1, 2];
+    let mut next = 0usize;
+    assert!(
+        pop_contiguous_ready(&mut buffered, &expected, &mut next).is_empty(),
+        "no commit before the queue head finishes"
+    );
+    buffered.insert(0, 11);
+    assert_eq!(
+        pop_contiguous_ready(&mut buffered, &expected, &mut next),
+        vec![11, 12, 13],
+        "out-of-order finishes commit in chapter order"
+    );
+    assert_eq!(next, 3);
+    assert!(buffered.is_empty());
+}
+
+/// Snapshot isolation under inter-chapter concurrency: a discovery filed
+/// by chapter N after chapter N+1's snapshot was built must not enter
+/// N+1's frozen view (a fresh snapshot does see it — the file write landed).
+#[test]
+fn chapter_snapshot_ignores_later_discoveries() {
+    let (base, ws) = temp_ws("snapshot_discovery_isolation");
+    glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+
+    // Mid-chapter discoveries from a concurrently running neighbour.
+    glossary::upsert(&ws, term("魔剣", "ดาบมาร")).unwrap();
+    characters::upsert(&ws, character("emilia", "エミリア", "เอมิเลียน")).unwrap();
+
+    let text = "魔剣とエミリアと聖剣";
+    let terms = snap.glossary_terms_for_chunk(text, presync::MAX_GLOSSARY_IN_CTX);
+    assert!(
+        terms.iter().any(|t| t.jp_term == "聖剣"),
+        "seeded term stays"
+    );
+    assert!(
+        !terms.iter().any(|t| t.jp_term == "魔剣"),
+        "later discovery must not contaminate the frozen snapshot"
+    );
+    let chars = snap.characters_for_chunk(text, None, presync::MAX_CHARACTERS_IN_CTX);
+    assert!(
+        !chars.iter().any(|c| c.id == "emilia"),
+        "later roster discovery must not contaminate the frozen snapshot"
+    );
+
+    let fresh = chapter_snapshot(&ws, TargetLanguage::Thai);
+    assert!(
+        fresh
+            .glossary_terms_for_chunk(text, presync::MAX_GLOSSARY_IN_CTX)
+            .iter()
+            .any(|t| t.jp_term == "魔剣"),
+        "a snapshot built after the discovery does see it"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// One volume-wide AIMD budget: pressure observed through any chapter's
+/// handle shrinks the slots every concurrent chapter shares.
+#[test]
+fn shared_chapter_pool_shares_one_aimd_budget() {
+    use crate::agents::pipeline::pool::SharedChapterPool;
+    fn assert_send_sync_shared() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SharedChapterPool>();
+    }
+    assert_send_sync_shared();
+    let pool = std::sync::Arc::new(SharedChapterPool::new(3));
+    let neighbour = pool.clone();
+    assert_eq!(pool.aimd().slots(), 3);
+    assert_eq!(neighbour.semaphore().available_permits(), 3);
+    let _ = neighbour.aimd().on_pressure();
+    assert_eq!(
+        pool.aimd().slots(),
+        1,
+        "pressure in one chapter halves admission for the whole window"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(pool.aimd(), neighbour.aimd()),
+        "both chapters hold the same limiter"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(pool.semaphore(), neighbour.semaphore()),
+        "both chapters hold the same admission semaphore"
+    );
 }
