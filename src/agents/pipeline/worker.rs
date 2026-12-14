@@ -212,9 +212,11 @@ async fn process_chunk_with_lookahead_inner(
                 let translator_client = ctx.client_for(&canonical.model)?;
                 // M1: live translator call wall + time-to-first-delta.
                 let t0 = Instant::now();
+                let tm = ctx.translation_memory();
                 let res = run_translator_attempt(
                     translator_client.as_ref(),
                     &canonical,
+                    tm.as_deref(),
                     wd,
                     &ctx.ctl,
                     TranslatorEventSink::Live {

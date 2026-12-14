@@ -283,6 +283,32 @@ impl PipelineCtx {
         })
     }
 
+    /// The exact-match translation memory for this project (process-wide
+    /// per root, shared across volumes), or `None` when disabled via
+    /// `--no-translation-memory` / `SHOYA_NO_TRANSLATION_MEMORY=1`.
+    fn translation_memory(
+        &self,
+    ) -> Option<std::sync::Arc<crate::llm::translation_memory::TranslationMemory>> {
+        if crate::llm::translation_memory::enabled() {
+            Some(crate::llm::translation_memory::for_project(&self.ws.root))
+        } else {
+            None
+        }
+    }
+
+    /// Flush the TM and leave one stats line in the debug log. No-op when
+    /// no cache was opened during this run (never creates the file).
+    fn flush_translation_memory(&self) {
+        if let Some(tm) = crate::llm::translation_memory::existing_for_project(&self.ws.root) {
+            tm.flush();
+            let s = tm.stats();
+            crate::llm::debug_log::append(&format!(
+                "tm stats hits={} misses={} saved_tokens_est={} entries={}",
+                s.hits, s.misses, s.saved_tokens_est, s.entries
+            ));
+        }
+    }
+
     /// Derive the 1-based volume number from the workspace's `Vol_NN` directory
     /// name so the Orchestrator tool executor can rebuild a fresh `Workspace`.
     fn vol_number(&self) -> u32 {
@@ -337,6 +363,7 @@ pub async fn run_pipeline(ctx: PipelineCtx, chapters: Vec<u32>) -> anyhow::Resul
     ensure_bible_before_volume(&ctx).await;
     maybe_run_prepass(&ctx, &mut acc).await;
     let halt = run_volume_chapters(&ctx, None, &wd, &mut acc, &mut totals, &mut lookahead).await;
+    ctx.flush_translation_memory();
     ctx.tx.send(AppEvent::PipelineFinished {
         chapters_done: totals.done,
         chapters_failed: totals.failed,
@@ -422,6 +449,7 @@ pub async fn run_project_pipeline(ctx: PipelineCtx, plan: Vec<VolumePlan>) -> an
         }
     }
 
+    ctx.flush_translation_memory();
     ctx.tx.send(AppEvent::PipelineFinished {
         chapters_done: totals.done,
         chapters_failed: totals.failed,

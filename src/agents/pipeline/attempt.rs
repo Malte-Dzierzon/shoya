@@ -2,7 +2,7 @@
 
 use crate::agents::chunk::Chunk;
 use crate::agents::translator::{
-    TranslatorInput, TranslatorStreamError, translate_chunk_streaming,
+    TranslatorInput, TranslatorStreamError, translate_chunk_streaming_cached,
 };
 use crate::agents::{continuity, reference_scope};
 use crate::llm::Usage;
@@ -586,6 +586,7 @@ pub(super) async fn fresh_translator_input(
 pub(super) async fn run_translator_attempt(
     client: &dyn LlmClient,
     input: &TranslatorInput,
+    tm: Option<&crate::llm::translation_memory::TranslationMemory>,
     wd: &Watchdog,
     ctl: &RunControl,
     sink: TranslatorEventSink,
@@ -597,9 +598,10 @@ pub(super) async fn run_translator_attempt(
     let thought_sink = sink;
     let translate_res = {
         let _wait = wd.external_wait();
-        let translate = translate_chunk_streaming(
+        let translate = translate_chunk_streaming_cached(
             client,
             input,
+            tm,
             move |delta| {
                 wd.feed_stream(delta);
                 stream_sink.stream(delta);
