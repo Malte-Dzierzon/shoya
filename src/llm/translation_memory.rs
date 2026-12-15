@@ -480,4 +480,51 @@ mod tests {
         assert!(s.saved_tokens_est > 0, "hit estimates saved tokens");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn temp_tm_path(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "shoya-tm-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        (dir.clone(), dir.join(TM_FILE))
+    }
+
+    /// Perf proof (not a correctness gate, hence ignored): a realistic
+    /// run over a 500-entry cache stores 500 new entries (periodic
+    /// flushes fire throughout) and ends with one explicit flush.
+    /// Prints total store+flush wall time for before/after comparison:
+    ///   cargo test --locked tm_flush_bench -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing bench: run explicitly with --ignored --nocapture"]
+    fn tm_flush_bench() {
+        const SEED: usize = 500;
+        const RUN: usize = 500;
+        let payload = "x".repeat(800);
+        let (dir, path) = temp_tm_path("bench");
+        {
+            let seeded = TranslationMemory::open(path.clone());
+            for i in 0..SEED {
+                seeded.store(format!("seed-{i:04}"), payload.clone());
+            }
+            seeded.flush();
+        }
+        let tm = TranslationMemory::open(path);
+        assert_eq!(tm.stats().entries, SEED);
+        let start = std::time::Instant::now();
+        for i in 0..RUN {
+            tm.store(format!("run-{i:04}"), payload.clone());
+        }
+        tm.flush();
+        let elapsed = start.elapsed();
+        assert_eq!(tm.stats().entries, SEED + RUN);
+        eprintln!(
+            "TM_FLUSH_BENCH seed={SEED} run={RUN} payload_bytes={} total_store_flush={elapsed:?}",
+            payload.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
