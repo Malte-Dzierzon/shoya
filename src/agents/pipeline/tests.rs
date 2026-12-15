@@ -6388,6 +6388,264 @@ fn splice_span_repair_picks_fixed_window_tail() {
     assert!(splice_span_repair(draft, "a\n\nb", 1, 3).is_none());
 }
 
+/// Span-scoped repair proof: on typical guard findings the narrowed
+/// window prompt costs far fewer estimated input tokens than the
+/// full-draft repair prompt (and than today's all-paragraphs marked-span
+/// prompt), while the spliced result reaches the same guard verdict as
+/// the full-text repair. Token counts use the crate estimator
+/// (`estimate_tokens`) over the repair USER messages only — the part the
+/// pool controls per repair call.
+#[test]
+fn span_repair_plan_narrowing_saves_tokens_and_keeps_guard_verdict() {
+    use super::repair::span_repair_plan;
+    // Filler (source JP, draft DE) paragraph pairs, ratio-safe.
+    let fillers: [(&str, &str); 10] = [
+        (
+            "彼女は朝の光の中で静かに目を開け、深い息を吸い込んでから、窓の外に広がる山並みをしばらく見つめていた。通りの向こうから漂うパンの匂いが、かすかに鼻をくすぐった。",
+            "Sie öffnete die Augen im Morgenlicht, atmete tief durch und blickte lange zu den Bergen hinaus.",
+        ),
+        (
+            "遠くの屋根の上では鳩が羽ばたき、通りの向こうからパン屋の香ばしい匂いが風に乗って漂ってきた。彼女はその音を聞きながら、ゆっくりと身支度を整え始めた。",
+            "Auf fernen Dächern schlugen Tauben, und Brotduft zog von der Bäckerei durch die Straße.",
+        ),
+        (
+            "机の上には昨夜のまま開きっぱなしの手紙が残っていて、彼女はそれに気づくと、静かに手を伸ばして取り上げた。インクの乾いた匂いが、静かな部屋にほのかに残っていた。",
+            "Auf dem Tisch lag der Brief von gestern offen, und als sie ihn bemerkte, hob sie ihn behutsam auf.",
+        ),
+        (
+            "部屋の中はひんやりとしていて、彼女は厚手のカーディガンを羽織り、冷えきった指先を袖口に隠すように包んだ。窓ガラスは薄く曇り、外の景色はぼんやりと滲んで見えた。",
+            "Im Zimmer war es kühl, und sie zog ihre dicke Strickjacke an und verbarg die kalten Finger in den Ärmeln.",
+        ),
+        (
+            "窓の外では細い雨が斜めに降りていて、ガラスを打つ音が、まるで遠いところで誰かが叩いているようだった。彼女は雨音を聞きながら、温かいお茶を両手で包んでいた。",
+            "Draußen fiel feiner Regen schräg herab, und sein Trommeln klang wie fernes Klopfen.",
+        ),
+        (
+            "彼女は階段をゆっくりと降りていき、磨かれた手すりに触れながら、階下から聞こえる話し声に耳を澄ませた。足音を立てないように、そっと一歩ずつ進んでいった。",
+            "Langsam stieg sie die Treppe hinab, berührte das polierte Geländer und lauschte den Stimmen von unten.",
+        ),
+        (
+            "台所では母親がスープをかき混ぜていて、湯気の向こうで振り返り、彼女に小さく微笑んでみせたのだった。彼女も微笑み返して、食卓の椅子に静かに腰を下ろした。",
+            "In der Küche rührte ihre Mutter die Suppe, wandte sich durch den Dampf um und lächelte ihr kurz zu.",
+        ),
+        (
+            "食卓の上には焼きたてのパンと果物が並び、家族の笑い声が部屋いっぱいに満ちて、朝の光に照らされていた。誰もが何気ない朝の時間を、ゆったりと満喫していた。",
+            "Auf dem Tisch standen frisches Brot und Obst, und das Lachen der Familie füllte den Raum im Morgenlicht.",
+        ),
+        (
+            "彼女は温かいスープを一口飲み込み、身体の奥にじんわりと広がる温かさに、思わず小さくため息をついた。窓の外では雨上がりの空が、薄い光の中に静かに広がっていた。",
+            "Sie trank einen Schluck heiße Suppe und seufzte leise über die Wärme, die sich langsam in ihr ausbreitete.",
+        ),
+        (
+            "外では雨もいつの間にか上がっていて、洗われた通りの石畳が朝の光を受けて静かに輝いていた。彼女は玄関の戸を開け、澄んだ空気を胸いっぱいに吸い込んだ。",
+            "Draußen hatte der Regen aufgehört, und das gewaschene Pflaster der Straße glänzte still im Licht.",
+        ),
+    ];
+    struct Fixture {
+        name: &'static str,
+        p_idx: usize,
+        jp: &'static str,
+        de_bad: &'static str,
+        de_fixed: &'static str,
+        terms: Vec<GlossaryTerm>,
+        characters: Vec<Character>,
+    }
+    let fixtures = [
+        Fixture {
+            name: "missing-stem",
+            p_idx: 2,
+            jp: "夜鷹が暗い空を高く舞いながら、冷たい風に乗って遠くの森の上を滑るように進んでいき、やがて朝霧の向こうへ姿を消していった。",
+            de_bad: "Ein Vogel flog hoch am dunklen Himmel und glitt im kalten Wind über den fernen Wald.",
+            de_fixed: "Die Nachtschwinge flog hoch am dunklen Himmel und glitt im kalten Wind über den fernen Wald.",
+            terms: vec![term("夜鷹", "Nachtschwinge")],
+            characters: vec![],
+        },
+        Fixture {
+            name: "html-tag",
+            p_idx: 5,
+            jp: "彼女は勇気を振り絞って、震える声で皆の前にはっきりと自分の決意を告げ、静かに深く頭を下げたのだった。",
+            de_bad: "Sie fasste <b>Mut</b> und erklärte den anderen mit zitternder Stimme laut ihren Entschluss.",
+            de_fixed: "Sie fasste Mut und erklärte den anderen mit zitternder Stimme laut ihren Entschluss.",
+            terms: vec![],
+            characters: vec![],
+        },
+        Fixture {
+            name: "canonical-name",
+            p_idx: 7,
+            jp: "清水海翔は朝食の席で新聞を広げ、コーヒーを一口飲んでから、窓の外を流れる雲をぼんやりと眺めていた。",
+            de_bad: "Er breitete die Zeitung am Frühstückstisch aus, trank einen Schluck Kaffee und blickte zu den Wolken hinaus.",
+            de_fixed: "Kaito Shimizu breitete die Zeitung aus, trank einen Schluck Kaffee und blickte zu den Wolken hinaus.",
+            terms: vec![],
+            characters: vec![character("kaito", "清水海翔", "Kaito Shimizu")],
+        },
+        Fixture {
+            name: "prompt-delimiter",
+            p_idx: 1,
+            jp: "玄関の扉を開けると、冷たい風が足元を撫でていき、彼女はコートの襟を立てて、通りの向こうへと歩き出した。",
+            de_bad: "Sie öffnete die Haustür, kalter Wind strich um ihre Knöchel, und sie schlug den Mantelkragen hoch. <<SOURCE_JP>>",
+            de_fixed: "Sie öffnete die Haustür, kalter Wind strich um ihre Knöchel, und sie schlug den Mantelkragen hoch.",
+            terms: vec![],
+            characters: vec![],
+        },
+    ];
+    for fx in &fixtures {
+        // 16-paragraph chunk (filler pool cycled): the window cost stays
+        // constant while the full-draft prompt grows with the chunk.
+        let mut src_paras: Vec<&str> = (0..16).map(|i| fillers[i % fillers.len()].0).collect();
+        let mut dst_paras: Vec<&str> = (0..16).map(|i| fillers[i % fillers.len()].1).collect();
+        src_paras[fx.p_idx] = fx.jp;
+        dst_paras[fx.p_idx] = fx.de_bad;
+        let source = src_paras.join("\n\n");
+        let draft = dst_paras.join("\n\n");
+        let verdict = guard_parallel_translation(
+            &fx.terms,
+            &fx.characters,
+            TargetLanguage::German,
+            &source,
+            &draft,
+        );
+        assert!(
+            !verdict.errors.is_empty(),
+            "{}: fixture must trip the guard",
+            fx.name
+        );
+        let findings = verdict.errors.join("\n");
+        let plan = span_repair_plan(&source, &draft, &verdict.errors).unwrap_or_else(|| {
+            panic!("{}: span plan must localize: {:?}", fx.name, verdict.errors)
+        });
+        assert_eq!(plan.p_idx, fx.p_idx, "{}: failing paragraph", fx.name);
+        assert_eq!(
+            span_repair_target(&source, &draft, &verdict.errors),
+            Some(fx.p_idx),
+            "{}: pool-facing index agrees with the plan",
+            fx.name
+        );
+        // Before: full-draft repair prompt (pool fallback today) and the
+        // all-paragraphs marked-span prompt (pool generic span today).
+        let before_full = crate::agents::prompts::build_repair_user_for_draft(&draft, &findings);
+        let all_paras = paragraph_blocks(&draft);
+        let before_span = crate::agents::prompts::build_span_repair_user_for_draft(
+            &all_paras, fx.p_idx, &findings,
+        );
+        // After: narrowed window prompt.
+        let refs: Vec<&str> = plan.paras.iter().map(String::as_str).collect();
+        let after_msg = crate::agents::prompts::build_span_repair_user_for_draft(
+            &refs,
+            plan.failing,
+            &plan.finding,
+        );
+        let (tok_full, tok_span_all, tok_after) = (
+            crate::agents::tokenize::estimate_tokens(&before_full),
+            crate::agents::tokenize::estimate_tokens(&before_span),
+            crate::agents::tokenize::estimate_tokens(&after_msg),
+        );
+        eprintln!(
+            "span-repair fixture {}: full={tok_full} all-paras-span={tok_span_all} window={tok_after} (window/full={:.2})",
+            fx.name,
+            tok_after as f64 / tok_full as f64
+        );
+        assert!(
+            tok_after * 5 < tok_full * 3,
+            "{}: window prompt must cost <60% of the full repair prompt ({tok_after} vs {tok_full})",
+            fx.name
+        );
+        assert!(
+            tok_after < tok_span_all,
+            "{}: window must beat the all-paragraphs span prompt",
+            fx.name
+        );
+        // Simulated model reply: the window in order with the failing
+        // paragraph fixed. Splice must land byte-identical to repairing
+        // the full text, and both must clear the same guard verdict.
+        let mut window_blocks = plan.paras.clone();
+        window_blocks[plan.failing] = fx.de_fixed.to_string();
+        let window_response = window_blocks.join("\n\n");
+        let spliced = splice_span_repair(&draft, &window_response, plan.p_idx, plan.paras.len())
+            .unwrap_or_else(|| panic!("{}: window reply must splice", fx.name));
+        let full_fixed = splice_paragraph(&draft, fx.p_idx, fx.de_fixed).unwrap();
+        assert_eq!(spliced, full_fixed, "{}: splice parity", fx.name);
+        let spliced_errors = guard_parallel_translation(
+            &fx.terms,
+            &fx.characters,
+            TargetLanguage::German,
+            &source,
+            &spliced,
+        )
+        .errors;
+        let full_errors = guard_parallel_translation(
+            &fx.terms,
+            &fx.characters,
+            TargetLanguage::German,
+            &source,
+            &full_fixed,
+        )
+        .errors;
+        assert_eq!(
+            spliced_errors, full_errors,
+            "{}: guard verdict parity span vs full repair",
+            fx.name
+        );
+        assert!(
+            spliced_errors.is_empty(),
+            "{}: repaired fixture must clear the guard: {:?}",
+            fx.name,
+            spliced_errors
+        );
+    }
+}
+
+/// No single-paragraph localization (chunk-wide errors, span maps that
+/// hit several paragraphs, count mismatches) keeps the full-draft repair.
+#[test]
+fn span_repair_plan_falls_back_when_span_map_missing() {
+    use super::repair::span_repair_plan;
+    // Chunk-wide ratio error.
+    assert!(
+        span_repair_plan(
+            "eins\n\nzwei",
+            "Erste Zeile hier.\n\nZweite Zeile hier.",
+            &["length ratio 0.50 outside 0.85-1.45: extend".to_string()],
+        )
+        .is_none()
+    );
+    // Source surface in two source paragraphs: no unique span.
+    let hard = vec![
+        "hard-locked glossary term `夜鷹` must use exact rendering `Nachtschwinge` in translated_text"
+            .to_string(),
+    ];
+    assert!(
+        span_repair_plan(
+            "夜鷹が飛んだ。\n\n夜鷹が舞った。",
+            "Ein Vogel flog.\n\nEin Vogel tanzte.",
+            &hard,
+        )
+        .is_none()
+    );
+    // Prompt delimiter in two draft paragraphs: no unique span.
+    assert!(
+        span_repair_plan(
+            "a\n\nb",
+            "Text <<SOURCE_JP>> hier.\n\nMehr <<SOURCE_JP>> Text.",
+            &["remove prompt delimiter text from translated_text".to_string()],
+        )
+        .is_none()
+    );
+    // First paragraph: window has no predecessor context block.
+    let stem = vec![
+        "missing glossary stem(s) in translated_text (inflected forms are fine): `夜鷹` → `Nachtschwinge`; use the listed rendering(s)"
+            .to_string(),
+    ];
+    let plan = span_repair_plan(
+        "夜鷹が飛んだ。\n\n彼女は丘に立った。",
+        "Ein Vogel flog.\n\nSie stand auf dem Hügel.",
+        &stem,
+    )
+    .unwrap();
+    assert_eq!(plan.p_idx, 0);
+    assert_eq!(plan.paras.len(), 2);
+    assert_eq!(plan.failing, 1);
+}
+
 #[test]
 fn paragraph_block_ranges_match_paragraph_blocks() {
     let text = "Erste.\n\n\nZweite mit\nUmbruch.\n\nDritte.";
