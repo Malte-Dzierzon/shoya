@@ -1,9 +1,15 @@
 //! Two-stage volume prescan (TEIL 1): per-chapter digest map + 40-line volume bible.
 //!
 //! Map: one fast-orchestrator chat per raw chapter → ultra-compact JSON digest,
-//! merged into `Vol_NN/digests.json` (resumable: chapters already present are
-//! skipped, file written atomically). Reduce: a single refine-model call over
-//! all digests → `Vol_NN/VOLUME_BIBLE.md` (max 40 lines, atomic write).
+//! merged into `Vol_NN/digests.json` (resumable: chapters whose stored
+//! `source_hash` still matches the raw text are skipped, file written
+//! atomically). The envelope also stores a fingerprint over all chapter
+//! source hashes + the digest version, so a changed/added/removed chapter
+//! (or a legacy file without fingerprint) re-runs the reduce instead of
+//! accepting a stale bible. The envelope is persisted only after the
+//! bible write succeeded, so a failed reduce cannot mark a stale bible
+//! fresh. Reduce: a single refine-model call over all digests →
+//! `Vol_NN/VOLUME_BIBLE.md` (max 40 lines, atomic write).
 //!
 //! The bible is consumed as a STATIC system-prompt prefix (directly after
 //! STYLE.md, see `agents::prompts::with_style_bible_block`) so the KV-cache
@@ -17,6 +23,7 @@ use tokio::task::JoinSet;
 
 use crate::llm::client::LlmClient;
 use crate::llm::structured::strip_fences;
+use crate::llm::translation_memory::hash_fields;
 use crate::llm::{ChatRequest, Message};
 use crate::model::ModelSet;
 
@@ -30,6 +37,10 @@ const BIBLE_MAX_LINES: usize = 40;
 const MAP_WORKERS: usize = 4;
 /// Raw chapter chars sent per map call (keeps the fast-model call cheap).
 const MAP_CLIP_CHARS: usize = 6000;
+/// On-disk digest format version, stored in `digests.json` and bound into
+/// the fingerprint (same pattern as the TM `prompt_version` salt): bumping
+/// it invalidates every stored digest and bible exactly once.
+const DIGEST_VERSION: u32 = 1;
 
 /// Ultra-compact per-chapter digest produced by the map pass.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -38,6 +49,43 @@ pub struct ChapterDigest {
     pub summary_3_sentences: String,
     pub entities: Vec<String>,
     pub persona_shifts: Vec<String>,
+    #[serde(default)]
+    pub source_hash: String,
+}
+
+/// `digests.json` envelope: format version + fingerprint over every chapter
+/// source hash. Legacy flat maps (`{"1": {...}}`) deserialize to the default
+/// (version 0, no fingerprint, no chapters) and are therefore rebuilt once.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct DigestsFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    chapters: BTreeMap<u32, ChapterDigest>,
+}
+
+/// SHA-256 (via the TM `hash_fields` discipline) of one raw chapter's full
+/// text: any source edit, not only edits inside the clipped map excerpt,
+/// invalidates that chapter's digest.
+fn chapter_source_hash(text: &str) -> String {
+    hash_fields(&["shoya-bible-chapter-v1", text])
+}
+
+/// Envelope fingerprint over the digest version and every chapter's
+/// (number, source hash) pair, in ascending chapter order.
+fn digests_fingerprint(hashes: &BTreeMap<u32, String>) -> String {
+    let mut owned: Vec<String> = vec![
+        "shoya-bible-digests-v1".to_string(),
+        DIGEST_VERSION.to_string(),
+    ];
+    for (ch, hash) in hashes {
+        owned.push(ch.to_string());
+        owned.push(hash.clone());
+    }
+    let fields: Vec<&str> = owned.iter().map(String::as_str).collect();
+    hash_fields(&fields)
 }
 
 fn vol_dir(ws: &Workspace, vol: u32) -> PathBuf {
@@ -83,7 +131,7 @@ fn raw_chapters(ws: &Workspace, vol: u32) -> Vec<u32> {
     numbers
 }
 
-fn load_digests(path: &Path) -> BTreeMap<u32, ChapterDigest> {
+fn load_digests_file(path: &Path) -> DigestsFile {
     data_block::read_json_or_default(path)
 }
 
@@ -113,6 +161,7 @@ fn parse_digest(chapter: u32, raw: &str, content: &str) -> ChapterDigest {
         summary_3_sentences: raw.chars().take(500).collect::<String>().trim().to_string(),
         entities: Vec::new(),
         persona_shifts: Vec::new(),
+        source_hash: String::new(),
     }
 }
 
@@ -133,25 +182,47 @@ fn fallback_bible(vol: u32, digests: &BTreeMap<u32, ChapterDigest>) -> String {
     out
 }
 
-/// Build the bible for `vol` when missing. Returns `true` when the bible file
-/// was created by this call, `false` when it already existed (no model calls)
-/// or there is nothing to scan (< 2 raw chapters).
+/// Build the bible for `vol` when missing or stale. Returns `true` when the
+/// bible file was (re)created by this call, `false` when the fingerprint in
+/// `digests.json` still matches every raw chapter (no model calls) or there
+/// is nothing to scan (< 2 raw chapters). A bible without a matching
+/// fingerprint — including legacy flat `digests.json` files — is stale and
+/// rebuilt once; that one-time rebuild is the accepted KV-cache cost.
 pub async fn ensure_volume_bible(
     ws: &Workspace,
     vol: u32,
     models: &ModelSet,
     client: Arc<dyn LlmClient>,
 ) -> anyhow::Result<bool> {
-    let bible = bible_path(ws, vol);
-    if bible.is_file() {
-        return Ok(false);
-    }
     let chapters = raw_chapters(ws, vol);
     if chapters.len() < 2 {
         return Ok(false);
     }
+    let hashes: BTreeMap<u32, String> = chapters
+        .iter()
+        .filter_map(|ch| {
+            std::fs::read_to_string(raw_path(ws, vol, *ch))
+                .ok()
+                .map(|text| (*ch, chapter_source_hash(&text)))
+        })
+        .collect();
+    let current_fingerprint = digests_fingerprint(&hashes);
     let digests_file = digests_path(ws, vol);
-    let mut digests = load_digests(&digests_file);
+    let stored = load_digests_file(&digests_file);
+    let fingerprint_fresh = stored.version == DIGEST_VERSION
+        && !stored.fingerprint.is_empty()
+        && stored.fingerprint == current_fingerprint;
+    // Only digests whose source hash still matches survive; everything else
+    // (changed, legacy/unhashed, removed chapters) is remapped below.
+    let mut digests: BTreeMap<u32, ChapterDigest> = stored
+        .chapters
+        .into_iter()
+        .filter(|(ch, d)| hashes.get(ch) == Some(&d.source_hash) && !d.source_hash.is_empty())
+        .collect();
+    let bible = bible_path(ws, vol);
+    if bible.is_file() && fingerprint_fresh && digests.len() == hashes.len() {
+        return Ok(false);
+    }
 
     // Map pass: one fast-orchestrator call per missing chapter, JoinSet +
     // Semaphore bounded fan-out. Each task holds an `Arc` clone, which is
@@ -170,6 +241,7 @@ pub async fn ensure_volume_bible(
         let Ok(text) = std::fs::read_to_string(raw_path(ws, vol, ch)) else {
             continue;
         };
+        let source_hash = chapter_source_hash(&text);
         let clipped =
             crate::agents::context::excerpt::stratified_excerpt(&text, MAP_CLIP_CHARS).text;
         let model = fast_model.clone();
@@ -211,7 +283,10 @@ pub async fn ensure_volume_bible(
                 Some(parse_digest(ch, &clipped, &content))
             }
             .await;
-            (ch, digest.unwrap_or_else(|| parse_digest(ch, &clipped_fallback, "")))
+            let mut digest =
+                digest.unwrap_or_else(|| parse_digest(ch, &clipped_fallback, ""));
+            digest.source_hash = source_hash;
+            (ch, digest)
         });
     }
     while let Some(joined) = set.join_next().await {
@@ -225,8 +300,6 @@ pub async fn ensure_volume_bible(
     if digests.is_empty() {
         return Ok(false);
     }
-    data_block::atomic_write_json(&digests_file, &digests)?;
-
     // Reduce pass: single call through the refine model (falls back to the
     // orchestrator model when the refine slot is empty) over all digests.
     let reduce_model = if models.refine.model.trim().is_empty() {
@@ -270,12 +343,30 @@ pub async fn ensure_volume_bible(
         out
     };
     data_block::atomic_write(&bible, &body)?;
+    // Persist the envelope (new fingerprint) only after the bible write
+    // succeeded: a failed reduce or a crash before this point leaves the
+    // old fingerprint in place, so the stale bible is never mistaken for a
+    // fresh one and the next run reduces again.
+    let stored_hashes: BTreeMap<u32, String> = digests
+        .iter()
+        .map(|(ch, d)| (*ch, d.source_hash.clone()))
+        .collect();
+    data_block::atomic_write_json(
+        &digests_file,
+        &DigestsFile {
+            version: DIGEST_VERSION,
+            fingerprint: digests_fingerprint(&stored_hashes),
+            chapters: digests.clone(),
+        },
+    )?;
+
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -369,14 +460,30 @@ mod tests {
     #[tokio::test]
     async fn map_writes_digests_and_skips_present_chapters_on_resume() {
         let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
-        // Chapter 1 already digested: resume must not call the model for it.
+        // Chapter 1 already digested with the hash of its current text:
+        // resume must not call the model for it.
+        let hash1 = chapter_source_hash("raw one");
+        let mut hashes1 = BTreeMap::new();
+        hashes1.insert(1, hash1.clone());
+        let mut chapters1 = BTreeMap::new();
+        chapters1.insert(
+            1,
+            ChapterDigest {
+                chapter: 1,
+                summary_3_sentences: "Old summary.".to_string(),
+                entities: vec!["Old".to_string()],
+                persona_shifts: Vec::new(),
+                source_hash: hash1,
+            },
+        );
+        let stored = DigestsFile {
+            version: DIGEST_VERSION,
+            fingerprint: digests_fingerprint(&hashes1),
+            chapters: chapters1,
+        };
         std::fs::write(
             root.join("Vol_01").join("digests.json"),
-            serde_json::to_string(&serde_json::json!({
-                "1": {"chapter": 1, "summary_3_sentences": "Old summary.",
-                      "entities": ["Old"], "persona_shifts": []}
-            }))
-            .unwrap(),
+            serde_json::to_string(&stored).unwrap(),
         )
         .unwrap();
         let client = Arc::new(CountingClient {
@@ -394,15 +501,29 @@ mod tests {
             "only ch 2 mapped"
         );
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
-        let digests: BTreeMap<u32, ChapterDigest> = serde_json::from_str(
+        let file: DigestsFile = serde_json::from_str(
             &std::fs::read_to_string(root.join("Vol_01").join("digests.json")).unwrap(),
         )
         .unwrap();
+        assert_eq!(file.version, DIGEST_VERSION);
+        let mut both_hashes = BTreeMap::new();
+        both_hashes.insert(1, chapter_source_hash("raw one"));
+        both_hashes.insert(2, chapter_source_hash("raw two"));
+        assert_eq!(file.fingerprint, digests_fingerprint(&both_hashes));
+        assert_eq!(file.chapters.len(), 2);
         assert_eq!(
-            digests[&1].summary_3_sentences, "Old summary.",
+            file.chapters[&1].summary_3_sentences, "Old summary.",
             "resume keeps ch 1"
         );
-        assert!(digests[&2].summary_3_sentences.contains("Chapter 2"));
+        assert_eq!(
+            file.chapters[&1].source_hash,
+            chapter_source_hash("raw one")
+        );
+        assert!(file.chapters[&2].summary_3_sentences.contains("Chapter 2"));
+        assert_eq!(
+            file.chapters[&2].source_hash,
+            chapter_source_hash("raw two")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -431,19 +552,20 @@ mod tests {
     #[tokio::test]
     async fn existing_bible_returns_false_without_model_calls() {
         let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
-        std::fs::write(root.join("Vol_01").join("VOLUME_BIBLE.md"), "# done\n").unwrap();
-        let client = Arc::new(CountingClient {
-            map_calls: AtomicUsize::new(0),
-            reduce_calls: AtomicUsize::new(0),
-            reduce_lines: 5,
-        });
+        let client = counting_client();
+        // First run builds bible + fingerprint; the fresh bible is then a no-op.
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
         assert!(
             !ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
                 .await
                 .unwrap()
         );
-        assert_eq!(client.map_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -461,6 +583,187 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn counting_client() -> Arc<CountingClient> {
+        Arc::new(CountingClient {
+            map_calls: AtomicUsize::new(0),
+            reduce_calls: AtomicUsize::new(0),
+            reduce_lines: 5,
+        })
+    }
+
+    #[tokio::test]
+    async fn stale_source_rebuilds_only_changed_chapter_and_bible() {
+        let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
+        let client = counting_client();
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
+        // Unchanged sources: fingerprint fresh, no model calls.
+        assert!(
+            !ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
+        // Changed chapter 1: only its digest is remapped, bible is reduced again.
+        std::fs::write(
+            root.join("Vol_01").join("raw").join("ch_001.md"),
+            "raw one EDITED",
+        )
+        .unwrap();
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            client.map_calls.load(Ordering::SeqCst),
+            3,
+            "only ch 1 remapped"
+        );
+        assert_eq!(
+            client.reduce_calls.load(Ordering::SeqCst),
+            2,
+            "bible re-reduced"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn legacy_flat_digests_and_bible_are_rebuilt_once() {
+        let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
+        std::fs::write(root.join("Vol_01").join("VOLUME_BIBLE.md"), "# done\n").unwrap();
+        std::fs::write(
+            root.join("Vol_01").join("digests.json"),
+            serde_json::json!({
+                "1": {"chapter": 1, "summary_3_sentences": "Old summary.", "entities": ["Old"], "persona_shifts": []},
+                "2": {"chapter": 2, "summary_3_sentences": "Old two.", "entities": [], "persona_shifts": []}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let client = counting_client();
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap(),
+            "unfingerprinted bible is stale"
+        );
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
+        // Rebuilt once: the new fingerprint makes the next run a no-op.
+        assert!(
+            !ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn removed_chapter_reruns_reduce_without_map_calls() {
+        let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two"), (3, "raw three")]);
+        let client = counting_client();
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 3);
+        std::fs::remove_file(root.join("Vol_01").join("raw").join("ch_003.md")).unwrap();
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap(),
+            "fingerprint changed"
+        );
+        assert_eq!(
+            client.map_calls.load(Ordering::SeqCst),
+            3,
+            "no chapter changed"
+        );
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fails the first `REDUCE_BIBLE` call with a client error, delegates
+    /// everything else (including later reduces) to the counting mock.
+    struct FailOnceReduceClient {
+        inner: Arc<CountingClient>,
+        armed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl LlmClient for FailOnceReduceClient {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            let body = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if body.contains("REDUCE_BIBLE") && self.armed.swap(false, Ordering::SeqCst) {
+                return Err(crate::llm::client::LlmError::Canceled);
+            }
+            self.inner.chat(req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reduce_keeps_bible_stale_and_rereduces_next_run() {
+        let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
+        let client = counting_client();
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
+        let bible_before =
+            std::fs::read_to_string(root.join("Vol_01").join("VOLUME_BIBLE.md")).unwrap();
+        // Source edit makes the bible stale; the re-reduce then fails once.
+        std::fs::write(
+            root.join("Vol_01").join("raw").join("ch_001.md"),
+            "raw one EDITED",
+        )
+        .unwrap();
+        let flaky: Arc<dyn LlmClient> = Arc::new(FailOnceReduceClient {
+            inner: Arc::clone(&client),
+            armed: AtomicBool::new(true),
+        });
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Vol_01").join("VOLUME_BIBLE.md")).unwrap(),
+            bible_before,
+            "failed reduce leaves the stale bible untouched"
+        );
+        // Next run must NOT treat the stale bible as fresh: it re-reduces.
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky.clone())
+                .await
+                .unwrap(),
+            "stale bible is re-reduced after a failed reduce"
+        );
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
+        // Only now is the bible fresh again.
+        assert!(
+            !ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky)
+                .await
+                .unwrap()
+        );
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
