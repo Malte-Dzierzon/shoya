@@ -145,6 +145,7 @@ impl ProviderScheduler {
         // Background yields to translation: while a translation is waiting or
         // running, background waits (translation starves background, not vice
         // versa). Polled so a finished translation always releases waiters.
+        let mut waiter = None;
         if lane == Lane::Background {
             while self.translation_waiters.load(Ordering::Relaxed) > 0
                 || self.translation_active.load(Ordering::Relaxed) > 0
@@ -153,12 +154,21 @@ impl ProviderScheduler {
             }
         } else {
             self.translation_waiters.fetch_add(1, Ordering::Relaxed);
+            // RAII: cancelling the acquire while parked in the gate/semaphore
+            // wait below drops this guard and releases the waiter count, so a
+            // cancelled translation can never starve the background lane.
+            waiter = Some(TranslationWaiterGuard {
+                sched: Arc::clone(self),
+                armed: true,
+            });
         }
         // Gate first (shared deadline), then the in-flight semaphore.
         self.wait_retry_gate().await;
         let permit = self.sem.clone().acquire_owned().await.ok();
         if lane == Lane::Translation {
-            self.translation_waiters.fetch_sub(1, Ordering::Relaxed);
+            if let Some(mut guard) = waiter.take() {
+                guard.release();
+            }
             self.translation_active.fetch_add(1, Ordering::Relaxed);
         }
         ProviderGuard {
@@ -166,6 +176,31 @@ impl ProviderScheduler {
             _permit: permit,
             active_token: lane == Lane::Translation,
         }
+    }
+}
+
+/// RAII counter for one parked translation acquire: dropping releases the
+/// `translation_waiters` increment unless `release` already consumed it on
+/// the success path (waiter → active handoff).
+struct TranslationWaiterGuard {
+    sched: Arc<ProviderScheduler>,
+    armed: bool,
+}
+
+impl TranslationWaiterGuard {
+    fn release(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.sched
+                .translation_waiters
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for TranslationWaiterGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -335,6 +370,29 @@ mod tests {
             sched.retry_after_secs(),
             0,
             "hint stale once the gate opens"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_translation_acquire_does_not_leak_waiter() {
+        let sched = Arc::new(ProviderScheduler::new(None));
+        // Gate shut for a minute: the acquire parks inside the gate wait.
+        sched.note_rate_limited(60);
+        let s = Arc::clone(&sched);
+        let task = tokio::spawn(async move { s.acquire(Lane::Translation).await });
+        for _ in 0..200 {
+            if sched.translation_waiters.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sched.translation_waiters.load(Ordering::Relaxed), 1);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            sched.translation_waiters.load(Ordering::Relaxed),
+            0,
+            "cancelled acquire leaked translation_waiters (background lane would starve)"
         );
     }
 }

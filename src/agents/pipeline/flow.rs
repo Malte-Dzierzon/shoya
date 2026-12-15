@@ -27,7 +27,7 @@ use super::{
 use crate::agents::chunk::chunk_chapter;
 use crate::agents::prepass;
 use crate::cleanse;
-use crate::model::{AppEvent, ChapterStatus, LogLevel, UsageStats};
+use crate::model::{AppConfig, AppEvent, ChapterStatus, LogLevel, TargetLanguage, UsageStats};
 use crate::workspace::{translation, volume, volume_bible};
 
 /// TEIL 1 hook: build `Vol_NN/volume_bible.md` once per volume before its
@@ -653,6 +653,26 @@ async fn commit_chapter_result(
     }
 }
 
+/// Clean-committed set after a pool pass that did NOT drain (stall abort,
+/// gate stop): chunks the pool already flushed to disk carry source hashes,
+/// so re-derive the hash-verified clean set from the on-disk text exactly
+/// like chapter resume does. Without this the serial loop re-translates
+/// (and re-spends on) chunks the pool committed before aborting.
+pub(super) fn clean_committed_after_pool_abort(
+    on_disk: &str,
+    sources: &[(u32, &str)],
+    cfg: &AppConfig,
+    lang: TargetLanguage,
+) -> BTreeSet<u32> {
+    translation::hash_verified_clean_indices(
+        on_disk,
+        sources,
+        cfg.chunk_target_tokens,
+        cfg.chunk_hard_cap_tokens,
+        lang,
+    )
+}
+
 /// Process a chapter under the outer stall watchdog. Active model-call stalls are
 /// retried inside the current chunk; if the chapter stalls outside that tracked
 /// chunk work, the in-flight chapter is cancelled and re-translated whole — up to
@@ -931,6 +951,14 @@ pub(super) async fn process_chapter(
             let on_disk = translation::read_translated(&ctx.ws, chapter).await;
             committed = translation::committed_chunk_indices_in(&on_disk);
             clean_committed = committed.clone();
+        } else {
+            // Pool pass aborted/stopped partway: chunks it already flushed
+            // are on disk with source hashes — adopt the hash-verified
+            // clean set so the serial loop below does not re-translate
+            // (double-spend on) them; only genuinely pending chunks rerun.
+            let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+            clean_committed =
+                clean_committed_after_pool_abort(&on_disk, &sources, &ctx.cfg, ctx.target_language);
         }
     }
     // First-person narrator carried chunk-to-chunk within this chapter so a POV

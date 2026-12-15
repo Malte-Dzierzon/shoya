@@ -146,6 +146,27 @@ pub(super) struct ParallelChunkResult {
     pub(super) pressure: Option<PressureKind>,
 }
 
+/// RAII count of translator attempts currently inside
+/// `run_translator_attempt` (streaming or waiting on the transport). The
+/// dispatcher stall guard defers while any attempt is active: the stream
+/// feed pings the per-attempt watchdog, whose active-call stall arm is
+/// authoritative for a quiet stream — the dispatcher only trips when no
+/// attempt is active and nothing completed for the whole guard window.
+pub(super) struct ActiveAttemptGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl ActiveAttemptGuard {
+    pub(super) fn new(counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for ActiveAttemptGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// M1 wrapper: creates the per-chunk telemetry span, derives the outcome
 /// from the inner result and emits exactly one JSONL record on drop —
 /// including early-return paths. `predecessor_translation` is the P2
@@ -162,6 +183,7 @@ pub(super) async fn translate_chunk_parallel_worker(
     stagger_ms: u64,
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     context: std::sync::Arc<ChapterContextSnapshot>,
+    active_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> ParallelChunkResult {
     let chunk_index = chunk.index;
     let handle = snapshot.read().await.telemetry.clone();
@@ -183,6 +205,7 @@ pub(super) async fn translate_chunk_parallel_worker(
         stagger_ms,
         semaphore,
         context,
+        active_attempts,
         &mut span,
     )
     .await;
@@ -215,6 +238,7 @@ async fn translate_chunk_parallel_worker_inner(
     stagger_ms: u64,
     semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     context: std::sync::Arc<ChapterContextSnapshot>,
+    active_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     span: &mut ChunkSpan,
 ) -> ParallelChunkResult {
     let model = ctx.models.translator.clone();
@@ -309,20 +333,23 @@ async fn translate_chunk_parallel_worker_inner(
         // the pool is off); a dead endpoint is skipped inside the retry loop.
         let (attempt_client, routed) = crate::llm::egress::route_client(&client);
         let tm = ctx.translation_memory();
-        let run = run_translator_attempt(
-            attempt_client.as_ref(),
-            &input,
-            tm.as_deref(),
-            &wd,
-            &ctx.ctl,
-            sink.clone(),
-            Some(
-                crate::debug_bus::DebugScope::new("translator")
-                    .with_chapter(chapter)
-                    .with_chunk(chunk.index, attempt_no),
-            ),
-        )
-        .await;
+        let run = {
+            let _active = ActiveAttemptGuard::new(&active_attempts);
+            run_translator_attempt(
+                attempt_client.as_ref(),
+                &input,
+                tm.as_deref(),
+                &wd,
+                &ctx.ctl,
+                sink.clone(),
+                Some(
+                    crate::debug_bus::DebugScope::new("translator")
+                        .with_chapter(chapter)
+                        .with_chunk(chunk.index, attempt_no),
+                ),
+            )
+            .await
+        };
         let gen_ms = t0.elapsed().as_millis() as u64;
         let ttft_ms = wd
             .first_feed()
@@ -491,20 +518,23 @@ async fn translate_chunk_parallel_worker_inner(
                         std::sync::Mutex::new(Vec::new()),
                     ));
                     let r0 = Instant::now();
-                    let repair_run = run_translator_attempt(
-                        client.as_ref(),
-                        &repair,
-                        tm.as_deref(),
-                        &wd,
-                        &ctx.ctl,
-                        repair_sink,
-                        Some(
-                            crate::debug_bus::DebugScope::new("translator")
-                                .with_chapter(chapter)
-                                .with_chunk(chunk.index, attempt_no + 1),
-                        ),
-                    )
-                    .await;
+                    let repair_run = {
+                        let _active = ActiveAttemptGuard::new(&active_attempts);
+                        run_translator_attempt(
+                            client.as_ref(),
+                            &repair,
+                            tm.as_deref(),
+                            &wd,
+                            &ctx.ctl,
+                            repair_sink,
+                            Some(
+                                crate::debug_bus::DebugScope::new("translator")
+                                    .with_chapter(chapter)
+                                    .with_chunk(chunk.index, attempt_no + 1),
+                            ),
+                        )
+                        .await
+                    };
                     // M1: the guard repair is one more translator call.
                     let repair_ms = r0.elapsed().as_millis() as u64;
                     span.add_repair_ms(repair_ms);
