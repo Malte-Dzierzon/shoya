@@ -75,7 +75,10 @@ mod tests {
         }
         // Automatic curator turn suggesting another rendering is refused.
         match curator_upsert(&ws, term("Guild", "Zunft", None)) {
-            Ok(GlossaryUpsertOutcome::Protected { existing, conflict: _ }) => {
+            Ok(GlossaryUpsertOutcome::Protected {
+                existing,
+                conflict: _,
+            }) => {
                 assert_eq!(existing.translated_term, "Gilde");
             }
             other => panic!("protected row must refuse curator write: {other:?}"),

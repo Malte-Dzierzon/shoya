@@ -43,44 +43,12 @@ pub fn metadata_tool_rounds() -> usize {
     CHAPTER_METADATA_MAX_TOOL_ROUNDS.min(ORCHESTRATOR_MAX_TOOL_ROUNDS)
 }
 
-/// Case-insensitive term test with English inflection tolerance: the chunk
-/// matches when it contains the term or the term with an `s`/`es`/`ed`/`ing`
-/// ending (plus the silent-`e` drop for `ing`/`ed`). `to_lowercase` is the
-/// casefold available in Rust std. Japanese terms are unaffected — kana and
-/// kanji have no case and never take these endings.
+/// Case-insensitive, inflection-tolerant chunk term test. The single
+/// implementation lives in [`crate::workspace::glossary::term_in_chunk`] so
+/// the snapshot filter and the Top-K blurb share one matching mechanic by
+/// construction; this wrapper keeps the pipeline-facing name.
 pub fn term_in_chunk(chunk_text_lower: &str, term: &str) -> bool {
-    let needle = term.to_lowercase();
-    let needle = needle.trim();
-    if needle.is_empty() {
-        return false;
-    }
-    if chunk_text_lower.contains(needle) {
-        return true;
-    }
-    // ASCII-only fast path: inflection suffixes only exist on Latin terms.
-    if !needle.is_ascii() || needle.len() < 3 {
-        return false;
-    }
-    // Plain `s` keeps the silent `e` (`makes`); `ed`/`ing` drop it (`making`).
-    for ending in ["s", "es"] {
-        let mut cand = String::with_capacity(needle.len() + 2);
-        cand.push_str(needle);
-        cand.push_str(ending);
-        if chunk_text_lower.contains(&cand) {
-            return true;
-        }
-    }
-    if let Some(stem) = needle.strip_suffix('e') {
-        for ending in ["ed", "ing"] {
-            let mut cand = String::with_capacity(needle.len() + 3);
-            cand.push_str(stem);
-            cand.push_str(ending);
-            if chunk_text_lower.contains(&cand) {
-                return true;
-            }
-        }
-    }
-    false
+    crate::workspace::glossary::term_in_chunk(chunk_text_lower, term)
 }
 
 /// Pure core of the per-chunk term recall over an already-loaded term list:

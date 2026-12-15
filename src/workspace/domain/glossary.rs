@@ -95,6 +95,41 @@ fn log_conflict(ws: &Workspace, record: &GlossaryConflict) {
     let _ = data_block::atomic_write_json(&conflicts_path(ws), &logged);
 }
 
+/// Canonical category for keying: trimmed/lowercased, known free-form
+/// aliases mapped to the closed schema enum (`skill|place|org|item|title|
+/// concept|sfx|other`), everything else normalized like a source form so
+/// distinct personas (`Klein Moretti` vs `Gehrman Sparrow`) stay distinct.
+/// `None`/blank stays empty — an empty category is *unknown*, not a
+/// category of its own; [`upsert_inner`] treats it as a wildcard side.
+fn normalize_category(category: Option<&str>) -> String {
+    let raw = category.unwrap_or("").trim().to_lowercase();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let collapsed = raw
+        .split([' ', '-', '_', '\t'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let canonical = match collapsed.as_str() {
+        "item" | "items" | "object" | "objects" | "weapon" | "weapons" | "artifact"
+        | "artifacts" | "artefact" | "artefacts" | "equipment" | "prop" | "props" => Some("item"),
+        "place" | "places" | "location" | "locations" | "place name" | "setting" | "settings" => {
+            Some("place")
+        }
+        "org" | "orgs" | "organization" | "organizations" | "organisation" | "organisations"
+        | "faction" | "factions" | "group" | "groups" => Some("org"),
+        "skill" | "skills" | "ability" | "abilities" | "technique" | "techniques" | "spell"
+        | "spells" | "magic" | "power" | "powers" => Some("skill"),
+        "title" | "titles" | "epithet" | "epithets" | "honorific" | "honorifics" => Some("title"),
+        "concept" | "concepts" | "term" | "terms" => Some("concept"),
+        "sfx" | "sound effect" | "sound effects" | "onomatopoeia" => Some("sfx"),
+        "other" | "others" | "misc" | "miscellaneous" | "general" | "unknown" => Some("other"),
+        _ => None,
+    };
+    canonical.map_or_else(|| normalize(&collapsed), str::to_string)
+}
+
 /// Compound identity of a term: normalized source plus normalized persona or
 /// category. Separate entries for e.g. Klein Moretti / Der Narr / Sherlock
 /// Moriarty / Gehrman Sparrow never overwrite each other's register or German
@@ -103,7 +138,7 @@ fn log_conflict(ws: &Workspace, record: &GlossaryConflict) {
 fn compound_key(t: &GlossaryTerm) -> (String, String) {
     (
         normalize(&t.jp_term),
-        normalize(t.category.as_deref().unwrap_or("")),
+        normalize_category(t.category.as_deref()),
     )
 }
 
@@ -198,6 +233,51 @@ fn upsert_inner(
                 existing: existing.clone(),
                 conflict,
             });
+        }
+        // Cross-category duplicate guard: an empty category is unknown, not
+        // a persona of its own. When either side has none, a same-source
+        // entry is the same identity for automatic writes — a different
+        // German target is a logged TargetOverwrite, the same target merges
+        // instead of inserting a parallel row. Two distinct non-empty
+        // categories keep their persona split untouched.
+        if respect_protection {
+            let incoming_unknown_category = key.1.is_empty();
+            let same_identity = |e: &GlossaryTerm| {
+                normalize(&e.jp_term) == key.0
+                    && (incoming_unknown_category
+                        || normalize_category(e.category.as_deref()).is_empty())
+            };
+            let attempted_target = normalize(&t.translated_term);
+            let same_target_idx = terms.iter().position(|e| {
+                same_identity(e) && normalize(&e.translated_term) == attempted_target
+            });
+            if let Some(idx) = same_target_idx {
+                merge_into(&mut terms[idx], t);
+                save_all(ws, terms)?;
+                return Ok(GlossaryUpsertOutcome::Updated);
+            }
+            if let Some(idx) = terms.iter().position(same_identity) {
+                if terms[idx].translated_term.trim().is_empty() {
+                    merge_into(&mut terms[idx], t);
+                    save_all(ws, terms)?;
+                    return Ok(GlossaryUpsertOutcome::Updated);
+                }
+                log_conflict(
+                    ws,
+                    &GlossaryConflict {
+                        at_unix: now_unix(),
+                        kind: GlossaryConflictKind::TargetOverwrite,
+                        jp_term: terms[idx].jp_term.clone(),
+                        category: terms[idx].category.clone(),
+                        established: terms[idx].translated_term.clone(),
+                        attempted: t.translated_term.clone(),
+                    },
+                );
+                return Ok(GlossaryUpsertOutcome::Protected {
+                    existing: terms[idx].clone(),
+                    conflict: true,
+                });
+            }
         }
         let attempted_key = normalize(&t.translated_term);
         let colliding = terms.iter().find(|e| {
@@ -299,7 +379,7 @@ pub fn get(
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
     let cat = category
-        .map(|s| s.trim().to_lowercase())
+        .map(|s| normalize_category(Some(s)))
         .filter(|s| !s.is_empty());
 
     let mut out: Vec<GlossaryTerm> = terms
@@ -307,12 +387,7 @@ pub fn get(
         .filter(|t| !protected_only || blocks_automatic_update(t))
         .filter(|t| policy.is_none_or(|want| effective_policy(t) == want))
         .filter(|t| match &cat {
-            Some(want) => t
-                .category
-                .as_deref()
-                .map(|c| c.trim().to_lowercase())
-                .map(|c| c == *want)
-                .unwrap_or(false),
+            Some(want) => normalize_category(t.category.as_deref()) == *want,
             None => true,
         })
         .filter(|t| match &q {
@@ -373,7 +448,6 @@ pub fn render_table(terms: &[GlossaryTerm]) -> String {
     s
 }
 
-
 /// Cap for glossary rows injected into a chunk prompt (Top-K by surface-form
 /// match). The candidate pool is already surface-matched upstream and capped at
 /// 80 (`MAX_GLOSSARY_IN_CTX` in pipeline); the blurb keeps the K most specific
@@ -381,11 +455,80 @@ pub fn render_table(terms: &[GlossaryTerm]) -> String {
 /// `glossary-blurb …B→…B` log line as the speed-vs-accuracy gauge.
 pub const TOP_K_GLOSSARY_BLURB: usize = 20;
 
+/// Case-insensitive term test with English inflection tolerance: the chunk
+/// matches when it contains the term or the term with an `s`/`es`/`ed`/`ing`
+/// ending (plus the silent-`e` drop for `ing`/`ed`). `to_lowercase` is the
+/// casefold available in Rust std. Japanese terms are unaffected — kana and
+/// kanji have no case and never take these endings.
+///
+/// Single home for chunk matching: the pipeline snapshot filter and the
+/// Top-K blurb re-filter both go through here (the pipeline's
+/// `presync::term_in_chunk` delegates), so a term matched upstream can
+/// never be dropped by a divergent plain-contains re-test downstream.
+pub fn term_in_chunk(chunk_text_lower: &str, term: &str) -> bool {
+    let needle = term.to_lowercase();
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if chunk_text_lower.contains(needle) {
+        return true;
+    }
+    // ASCII-only fast path: inflection suffixes only exist on Latin terms.
+    if !needle.is_ascii() || needle.len() < 3 {
+        return false;
+    }
+    // Plain `s` keeps the silent `e` (`makes`); `ed`/`ing` drop it (`making`).
+    for ending in ["s", "es"] {
+        let mut cand = String::with_capacity(needle.len() + 2);
+        cand.push_str(needle);
+        cand.push_str(ending);
+        if chunk_text_lower.contains(&cand) {
+            return true;
+        }
+    }
+    if let Some(stem) = needle.strip_suffix('e') {
+        for ending in ["ed", "ing"] {
+            let mut cand = String::with_capacity(needle.len() + 3);
+            cand.push_str(stem);
+            cand.push_str(ending);
+            if chunk_text_lower.contains(&cand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Blurb priority of a term's effective policy: a hard lock must reach the
+/// prompt whenever its source appears (the audit enforces the locked
+/// rendering), a forbidden rendering must be visible to be avoided, a
+/// context rule carries explicit instructions — all before a mere
+/// preferred default. Length only breaks ties within a rank.
+fn policy_priority(t: &GlossaryTerm) -> u8 {
+    match effective_policy(t) {
+        TermPolicy::HardLocked => 0,
+        TermPolicy::Forbidden => 1,
+        TermPolicy::ContextDependent => 2,
+        TermPolicy::Preferred => 3,
+    }
+}
+
+/// Stable policy-first ordering (HardLocked/Forbidden/ContextDependent
+/// before Preferred, input order kept within a rank). Callers truncating a
+/// matched term list to a prompt cap must sort through here first so a cap
+/// can never cut a short controlled term behind long preferred ones.
+pub fn sort_terms_by_policy_priority(terms: &mut [GlossaryTerm]) {
+    terms.sort_by_key(policy_priority);
+}
+
 /// Glossary rows for the prompt blurb, scoped to the Top-K surface-form
-/// matches in `chunk_text`: keeps rows whose `jp_term` occurs in the chunk
-/// (case-insensitive), longest source form first for specificity (stable for
-/// ties), truncated to `k`. Pure filter — stored terms are never edited,
-/// Protected or otherwise.
+/// matches in `chunk_text`: keeps rows whose `jp_term` matches via
+/// [`term_in_chunk`] (the same inflection-tolerant test the snapshot
+/// matched with), policy first ([`sort_terms_by_policy_priority`] order),
+/// then longest source form for specificity (stable for ties), truncated
+/// to `k`. Pure filter — stored terms are never edited, Protected or
+/// otherwise.
 pub fn top_k_terms_for_chunk(
     terms: &[GlossaryTerm],
     chunk_text: &str,
@@ -394,15 +537,15 @@ pub fn top_k_terms_for_chunk(
     let chunk_lower = chunk_text.to_lowercase();
     let mut matched: Vec<&GlossaryTerm> = terms
         .iter()
-        .filter(|t| {
-            let needle = t.jp_term.trim().to_lowercase();
-            !needle.is_empty() && chunk_lower.contains(&needle)
-        })
+        .filter(|t| term_in_chunk(&chunk_lower, t.jp_term.trim()))
         .collect();
-    matched.sort_by_key(|a| std::cmp::Reverse(a.jp_term.chars().count()));
+    matched.sort_by(|a, b| {
+        policy_priority(a)
+            .cmp(&policy_priority(b))
+            .then_with(|| b.jp_term.chars().count().cmp(&a.jp_term.chars().count()))
+    });
     matched.into_iter().take(k).cloned().collect()
 }
-
 
 fn merge_into(target: &mut GlossaryTerm, incoming: GlossaryTerm) {
     if !incoming.jp_term.trim().is_empty() {
@@ -684,7 +827,6 @@ fn term_matches(t: &GlossaryTerm, needle: &str) -> bool {
     crate::workspace::characters::contains_either(&stored, &reading)
         || crate::workspace::characters::contains_either(&jp_reading.to_lowercase(), &reading)
 }
-
 
 #[cfg(test)]
 mod tests;
