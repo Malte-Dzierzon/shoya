@@ -17,17 +17,17 @@ pub use self::io::{
     max_chapter_number, read_review_reason, read_translated, read_translated_blocking,
     record_total_chunks, reset_chapter, write_image_only, write_raw, write_review_reason,
 };
-#[allow(unused_imports)] // used only under cfg(test)
-use self::markers::{chunk_marker, total_marker};
 #[allow(unused_imports)] // test-only names also resolve here
 pub use self::markers::{
-    ChapterScan, chunk_marker_line_in, chunk_prose_in, chunk_review_reason_in,
+    ChapterScan, ChunkResumeKey, chunk_marker_line_in, chunk_prose_in, chunk_review_reason_in,
     chunk_source_hashes_in, committed_chunk_indices_in, hash_verified_clean_indices,
     parse_chunk_marker, parse_source_hash_marker, parse_total_marker,
     review_needed_chunk_indices_in, review_needed_details_in, scan_chapter_markers,
     skipped_chunk_count_in, skipped_chunk_indices_in, source_chunk_hash, source_hash_marker,
-    total_chunks_in,
+    style_fingerprint, total_chunks_in,
 };
+#[allow(unused_imports)] // used only under cfg(test)
+use self::markers::{chunk_marker, total_marker};
 #[allow(unused_imports)] // used only under cfg(test)
 use crate::model::TargetLanguage;
 #[allow(unused_imports)] // used only under cfg(test)
@@ -323,18 +323,24 @@ mod tests {
     }
 
     /// M3: hash-verified resume. Two hashed chunks land; editing the source of
-    /// exactly one must drop exactly that one from the clean set, changing the
-    /// chunking params must invalidate both, and a legacy marker-only file
-    /// reads as hash-absent (retranslate once) until it is rewritten with
-    /// hashes.
+    /// exactly one must drop exactly that one from the clean set, a
+    /// translator-model or style switch must invalidate both, and a legacy
+    /// marker-only file reads as hash-absent (retranslate once) until it is
+    /// rewritten with hashes.
     #[tokio::test]
     async fn resume_hash_binding_retranslates_only_stale_chunks() {
         let (base, ws) = temp_ws("resume_hash");
         let lang = TargetLanguage::German;
+        let key = |idx: u32| ChunkResumeKey {
+            chunk_index: idx,
+            translator_model: "model-a",
+            style_fingerprint: "style-a",
+            target_language: lang,
+        };
 
         record_total_chunks(&ws, 1, 2).await.unwrap();
         for (idx, src) in [(0u32, "Quelle null"), (1u32, "Quelle eins")] {
-            let hash = source_chunk_hash(src, 1000, 1200, lang);
+            let hash = source_chunk_hash(src, &key(idx));
             append_chunk_with_hash(&ws, 1, idx, "Text", &hash)
                 .await
                 .unwrap();
@@ -346,21 +352,30 @@ mod tests {
         let clean = hash_verified_clean_indices(
             &body,
             &[(0, "Quelle null"), (1, "Quelle eins bearbeitet")],
-            1000,
-            1200,
+            "model-a",
+            "style-a",
             lang,
         );
         assert_eq!(clean, BTreeSet::from([0]));
 
-        // Changing chunk_target_tokens invalidates every affected chunk.
+        // A translator-model (or style) switch drops every chunk: commits
+        // written under another model must not be silently skipped.
         let clean = hash_verified_clean_indices(
             &body,
             &[(0, "Quelle null"), (1, "Quelle eins")],
-            2000,
-            1200,
+            "model-b",
+            "style-a",
             lang,
         );
-        assert!(clean.is_empty(), "param change retranslates affected chunks");
+        assert!(clean.is_empty(), "model switch retranslates");
+        let clean = hash_verified_clean_indices(
+            &body,
+            &[(0, "Quelle null"), (1, "Quelle eins")],
+            "model-a",
+            "style-b",
+            lang,
+        );
+        assert!(clean.is_empty(), "style switch retranslates");
 
         // Legacy marker-only project: hash-absent, never silently trusted.
         let (base_old, ws_old) = temp_ws("resume_legacy");
@@ -371,20 +386,32 @@ mod tests {
         let old_body = read_translated(&ws_old, 1).await;
         assert!(chunk_source_hashes_in(&old_body).is_empty());
         assert!(
-            hash_verified_clean_indices(&old_body, &[(0, "Quelle null")], 1000, 1200, lang)
-                .is_empty(),
+            hash_verified_clean_indices(
+                &old_body,
+                &[(0, "Quelle null")],
+                "model-a",
+                "style-a",
+                lang
+            )
+            .is_empty(),
             "old project retranslates once"
         );
         // After the retranslate lands with hashes, the next resume skips it.
         reset_chapter(&ws_old, 1).unwrap();
         record_total_chunks(&ws_old, 1, 1).await.unwrap();
-        let hash = source_chunk_hash("Quelle null", 1000, 1200, lang);
+        let hash = source_chunk_hash("Quelle null", &key(0));
         append_chunk_with_hash(&ws_old, 1, 0, "Neue Übersetzung", &hash)
             .await
             .unwrap();
         let upgraded = read_translated(&ws_old, 1).await;
         assert_eq!(
-            hash_verified_clean_indices(&upgraded, &[(0, "Quelle null")], 1000, 1200, lang),
+            hash_verified_clean_indices(
+                &upgraded,
+                &[(0, "Quelle null")],
+                "model-a",
+                "style-a",
+                lang
+            ),
             BTreeSet::from([0]),
             "upgraded project resumes cleanly"
         );

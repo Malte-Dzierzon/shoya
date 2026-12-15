@@ -13,8 +13,8 @@ use shoya::llm::client::{Lane, LlmClient, scheduler_for};
 use shoya::llm::{ChatRequest, ChatResponse};
 use shoya::model::{GlossaryTerm, TargetLanguage};
 use shoya::workspace::translation::{
-    hash_verified_clean_indices, read_review_reason, source_chunk_hash, source_hash_marker,
-    total_chunks_in, write_review_reason,
+    ChunkResumeKey, hash_verified_clean_indices, read_review_reason, source_chunk_hash,
+    source_hash_marker, total_chunks_in, write_review_reason,
 };
 use shoya::workspace::{Workspace, data_block, volume_bible};
 
@@ -36,10 +36,14 @@ fn m1_review_reason_sidecar_schema_round_trip() {
     assert_eq!(read_review_reason(&ws, 3, 0), "meaning drift on さくら");
     assert_eq!(read_review_reason(&ws, 3, 1), "");
     // On-disk shape stays a plain JSON string map (golden schema).
-    let raw = std::fs::read_to_string(ws.vol_dir.join("review-reasons-03.json")).expect("sidecar file");
+    let raw =
+        std::fs::read_to_string(ws.vol_dir.join("review-reasons-03.json")).expect("sidecar file");
     let map: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&raw).expect("sidecar is JSON");
-    assert_eq!(map.get("0").map(String::as_str), Some("meaning drift on さくら"));
+    assert_eq!(
+        map.get("0").map(String::as_str),
+        Some("meaning drift on さくら")
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -74,8 +78,14 @@ fn m2_aimd_public_api_never_loses_updates() {
 #[test]
 fn m3_source_edit_invalidates_only_that_chunk() {
     let lang = TargetLanguage::German;
-    let h0 = source_chunk_hash("s0", 1000, 1200, lang);
-    let h1 = source_chunk_hash("s1", 1000, 1200, lang);
+    let key = |idx: u32| ChunkResumeKey {
+        chunk_index: idx,
+        translator_model: "model-a",
+        style_fingerprint: "style-a",
+        target_language: lang,
+    };
+    let h0 = source_chunk_hash("s0", &key(0));
+    let h1 = source_chunk_hash("s1", &key(1));
     let text = format!(
         "<!-- honya:chunks-total 3 -->\n<!-- honya:chunk 0 -->\n{}\nt0\n<!-- honya:chunk 1 -->\n{}\nt1\n<!-- honya:chunk 2 -->\nt2\n",
         source_hash_marker(0, &h0),
@@ -85,8 +95,8 @@ fn m3_source_edit_invalidates_only_that_chunk() {
     let clean = hash_verified_clean_indices(
         &text,
         &[(0, "s0"), (1, "s1 edited"), (2, "s2")],
-        1000,
-        1200,
+        "model-a",
+        "style-a",
         lang,
     );
     assert_eq!(clean, std::collections::BTreeSet::from([0]));
@@ -109,7 +119,10 @@ fn m4_snapshot_serves_views_after_files_vanish() {
     assert!(!hits.iter().any(|t| t.jp_term == "王都"));
     std::fs::remove_file(ws.glossary_md()).expect("fixture removed");
     let again = snap.glossary_terms_for_chunk("王都は遠い。", 80);
-    assert!(again.iter().any(|t| t.jp_term == "王都"), "served from memory");
+    assert!(
+        again.iter().any(|t| t.jp_term == "王都"),
+        "served from memory"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -139,7 +152,10 @@ fn m5_guard_flags_empty_and_clears_clean() {
         "Heute ist schönes Wetter.",
         &terms,
     );
-    assert!(clean.is_empty(), "clean draft carries no findings: {clean:?}");
+    assert!(
+        clean.is_empty(),
+        "clean draft carries no findings: {clean:?}"
+    );
 }
 
 /// M6 (provider scheduler): pressure records per-provider backoff and both

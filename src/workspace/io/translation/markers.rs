@@ -43,11 +43,7 @@ pub fn source_hash_marker(n: u32, hex: &str) -> String {
 /// and the stored hex. `None` for any other line (including legacy
 /// marker-only files, which simply have no such line).
 pub fn parse_source_hash_marker(line: &str) -> Option<(u32, String)> {
-    let inner = marker_inner(
-        line,
-        SOURCE_HASH_MARKER_PREFIX,
-        SOURCE_HASH_MARKER_SUFFIX,
-    )?;
+    let inner = marker_inner(line, SOURCE_HASH_MARKER_PREFIX, SOURCE_HASH_MARKER_SUFFIX)?;
     let mut parts = inner.split_whitespace();
     let idx: u32 = parts.next()?.parse().ok()?;
     let hex = parts.next()?;
@@ -66,24 +62,30 @@ pub fn chunk_source_hashes_in(text: &str) -> BTreeMap<u32, String> {
     text.lines().filter_map(parse_source_hash_marker).collect()
 }
 
-/// Identity of the source a chunk was translated from: its exact text plus
-/// the chunking params and target language that decided its boundaries.
-/// Any of those changing must invalidate the stored chunk on resume.
-pub fn source_chunk_hash(
-    source_text: &str,
-    chunk_target_tokens: usize,
-    chunk_hard_cap_tokens: usize,
-    target_language: TargetLanguage,
-) -> String {
+/// Resume identity of one committed chunk: the conditions it was
+/// translated under, bound into its stored source hash.
+///
+/// The chunk's actual slice — its index plus its exact text — encodes the
+/// boundaries the chunking really produced (including whatever target the
+/// token-budget manager learned for the run). The configured soft target
+/// is deliberately NOT part of the key: it only steers chunking, and
+/// binding it would invalidate every chunk when the learned target moves
+/// even where the realized slices are unchanged. A translator-model or
+/// style switch, by contrast, must invalidate: silently resuming chunks
+/// written by another model or under another style stand is data loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkResumeKey<'a> {
+    pub chunk_index: u32,
+    pub translator_model: &'a str,
+    pub style_fingerprint: &'a str,
+    pub target_language: TargetLanguage,
+}
+
+/// SHA-256 fingerprint of a STYLE.md stand (empty input = no style file).
+pub fn style_fingerprint(style_text: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(source_text.as_bytes());
-    hasher.update([0x00]);
-    hasher.update(chunk_target_tokens.to_le_bytes());
-    hasher.update([0x00]);
-    hasher.update(chunk_hard_cap_tokens.to_le_bytes());
-    hasher.update([0x00]);
-    hasher.update(target_language.code().as_bytes());
+    hasher.update(style_text.as_bytes());
     hasher
         .finalize()
         .iter()
@@ -91,15 +93,40 @@ pub fn source_chunk_hash(
         .collect()
 }
 
-/// Committed, review-clean chunks whose stored source hash still matches the
-/// current sources. Hash-absent entries (legacy files), mismatches (edited
-/// source, changed chunking params or target language) and indices with no
-/// current source all drop out, so the next run retranslates exactly those.
+/// Hash binding one chunk slice to its [`ChunkResumeKey`]: exact source
+/// text (the realized boundaries), index, translator model, style
+/// fingerprint and target language. Any of those changing must invalidate
+/// the stored chunk on resume.
+pub fn source_chunk_hash(source_text: &str, key: &ChunkResumeKey<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(key.chunk_index.to_le_bytes());
+    hasher.update([0x00]);
+    hasher.update(source_text.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(key.translator_model.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(key.style_fingerprint.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(key.target_language.code().as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Committed, review-clean chunks whose stored source hash still matches
+/// the current sources under the current translator model and style
+/// stand. Hash-absent entries (legacy files), mismatches (edited source,
+/// shifted boundaries, model or style change, changed target language)
+/// and indices with no current source all drop out, so the next run
+/// retranslates exactly those.
 pub fn hash_verified_clean_indices(
     text: &str,
     sources: &[(u32, &str)],
-    chunk_target_tokens: usize,
-    chunk_hard_cap_tokens: usize,
+    translator_model: &str,
+    style_fp: &str,
     target_language: TargetLanguage,
 ) -> BTreeSet<u32> {
     let committed = committed_chunk_indices_in(text);
@@ -113,7 +140,13 @@ pub fn hash_verified_clean_indices(
             let (Some(source), Some(hex)) = (current.get(idx), stored.get(idx)) else {
                 return false;
             };
-            hex == &source_chunk_hash(source, chunk_target_tokens, chunk_hard_cap_tokens, target_language)
+            let key = ChunkResumeKey {
+                chunk_index: *idx,
+                translator_model,
+                style_fingerprint: style_fp,
+                target_language,
+            };
+            hex == &source_chunk_hash(source, &key)
         })
         .collect()
 }
@@ -303,44 +336,92 @@ mod tests {
         assert!(chunk_source_hashes_in(&legacy).is_empty());
     }
 
+    fn key<'a>(
+        idx: u32,
+        model: &'a str,
+        style: &'a str,
+        lang: TargetLanguage,
+    ) -> ChunkResumeKey<'a> {
+        ChunkResumeKey {
+            chunk_index: idx,
+            translator_model: model,
+            style_fingerprint: style,
+            target_language: lang,
+        }
+    }
+
     #[test]
-    fn source_chunk_hash_binds_source_params_and_language() {
+    fn source_chunk_hash_binds_slice_index_model_style_and_language() {
         use crate::model::TargetLanguage;
-        let base = source_chunk_hash("source", 1000, 1200, TargetLanguage::German);
+        let de = TargetLanguage::German;
+        let base = source_chunk_hash("source", &key(0, "model-a", "style-a", de));
         assert_eq!(base.len(), 64);
         assert_eq!(
-            source_chunk_hash("source", 1000, 1200, TargetLanguage::German),
+            source_chunk_hash("source", &key(0, "model-a", "style-a", de)),
             base,
             "deterministic"
         );
         assert_ne!(
-            source_chunk_hash("edited", 1000, 1200, TargetLanguage::German),
+            source_chunk_hash("edited", &key(0, "model-a", "style-a", de)),
             base,
             "source edit invalidates"
         );
         assert_ne!(
-            source_chunk_hash("source", 999, 1200, TargetLanguage::German),
+            source_chunk_hash("source", &key(1, "model-a", "style-a", de)),
             base,
-            "chunk_target_tokens change invalidates"
+            "shifted boundary (same text, next index) invalidates"
         );
         assert_ne!(
-            source_chunk_hash("source", 1000, 1199, TargetLanguage::German),
+            source_chunk_hash("source", &key(0, "model-b", "style-a", de)),
             base,
-            "hard cap change invalidates"
+            "translator model switch invalidates"
         );
         assert_ne!(
-            source_chunk_hash("source", 1000, 1200, TargetLanguage::English),
+            source_chunk_hash("source", &key(0, "model-a", "style-b", de)),
+            base,
+            "style stand change invalidates"
+        );
+        assert_ne!(
+            source_chunk_hash(
+                "source",
+                &key(0, "model-a", "style-a", TargetLanguage::English)
+            ),
             base,
             "target language change invalidates"
         );
     }
 
     #[test]
+    fn b10_resume_identity_ignores_chunking_soft_target() {
+        // B10: the key carries no configured/learned soft target at all —
+        // the realized slice (index + exact text) is the identity, so a
+        // target change that leaves a slice unchanged keeps it clean.
+        use crate::model::TargetLanguage;
+        let lang = TargetLanguage::German;
+        let stored = source_chunk_hash("source", &key(0, "model-a", "style-a", lang));
+        let text = format!(
+            "{total}\n{m0}\n{h}\nt0",
+            total = total_marker(1),
+            m0 = chunk_marker(0),
+            h = source_hash_marker(0, &stored),
+        );
+        let clean =
+            hash_verified_clean_indices(&text, &[(0, "source")], "model-a", "style-a", lang);
+        assert_eq!(clean, BTreeSet::from([0]), "identical slice stays clean");
+        let clean =
+            hash_verified_clean_indices(&text, &[(0, "source")], "model-b", "style-a", lang);
+        assert!(clean.is_empty(), "model switch drops the chunk");
+        let clean =
+            hash_verified_clean_indices(&text, &[(0, "source")], "model-a", "style-b", lang);
+        assert!(clean.is_empty(), "style switch drops the chunk");
+    }
+
+    #[test]
     fn hash_verified_clean_keeps_only_matching_chunks() {
         use crate::model::TargetLanguage;
         let lang = TargetLanguage::German;
-        let h0 = source_chunk_hash("s0", 10, 20, lang);
-        let h1 = source_chunk_hash("s1", 10, 20, lang);
+        let h0 = source_chunk_hash("s0", &key(0, "model-a", "style-a", lang));
+        let h1 = source_chunk_hash("s1", &key(1, "model-a", "style-a", lang));
         let text = format!(
             "{total}\n{m0}\n{h0}\nt0\n{m1}\n{h1}\nt1\n{m2}\nt2",
             total = total_marker(3),
@@ -354,8 +435,8 @@ mod tests {
         let clean = hash_verified_clean_indices(
             &text,
             &[(0, "s0"), (1, "s1 edited"), (2, "s2")],
-            10,
-            20,
+            "model-a",
+            "style-a",
             lang,
         );
         assert_eq!(clean, BTreeSet::from([0]));

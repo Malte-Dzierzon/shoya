@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::time::Duration;
 
-use super::commit::{pop_contiguous_ready, process_chapter_parallel};
+use super::commit::{
+    PoolOutcome, pop_contiguous_ready, process_chapter_parallel, resume_style_fingerprint,
+    translator_model_id,
+};
 use super::curator::{CuratorHandle, join_and_apply_curator, spawn_curator, volume_end_condense};
 use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, abort_owned_lookahead,
@@ -27,7 +30,7 @@ use super::{
 use crate::agents::chunk::chunk_chapter;
 use crate::agents::prepass;
 use crate::cleanse;
-use crate::model::{AppConfig, AppEvent, ChapterStatus, LogLevel, TargetLanguage, UsageStats};
+use crate::model::{AppEvent, ChapterStatus, LogLevel, TargetLanguage, UsageStats};
 use crate::workspace::{translation, volume, volume_bible};
 
 /// TEIL 1 hook: build `Vol_NN/volume_bible.md` once per volume before its
@@ -403,6 +406,70 @@ struct ChapterTaskResult {
     curator: Option<CuratorHandle>,
 }
 
+/// Window refill decision: spawn only while fewer than `window` chapters
+/// are ahead of the ordered commit — in-flight plus finished-but-buffered
+/// alike. Counting only in-flight tasks would let finished chapters free
+/// slots and precompute the whole volume behind one slow chapter, work
+/// that is then silently dropped on halt.
+fn window_allows_refill(inflight: usize, buffered: usize, window: usize) -> bool {
+    inflight + buffered < window
+}
+
+/// Discard accounting for chapters that will never commit (halt path):
+/// buffered results fold their usage into the run totals, persist the
+/// chapter spend and join their curator exactly like a committed chapter
+/// — only the done tally is skipped — and every discarded chapter is
+/// logged instead of vanishing silently. In-flight chapters aborted by
+/// the halt have no recoverable usage; they are logged and tallied.
+async fn discard_uncommitted_chapters(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    totals: &mut Totals,
+    buffered: &mut BTreeMap<usize, ChapterTaskResult>,
+    inflight_chapters: Vec<u32>,
+) {
+    while let Some((_, res)) = buffered.pop_first() {
+        let chapter = res.chapter;
+        acc.run.add(&res.acc_run);
+        acc.tier_noted.extend(res.tier_noted);
+        acc.chapter = res.acc_chapter;
+        if !acc.chapter.is_zero() {
+            if let Err(e) = volume::add_chapter_usage(&ctx.ws, chapter, &acc.chapter) {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!("could not persist usage for chapter {chapter}: {e}"),
+                });
+            }
+            ctx.tx.send(AppEvent::ChapterUsage {
+                chapter,
+                delta: acc.chapter,
+            });
+        }
+        let tokens = acc.chapter.tokens.total;
+        acc.chapter = UsageStats::default();
+        emit_usage(ctx, acc);
+        if let Some(handle) = res.curator {
+            join_and_apply_curator(ctx, acc, handle).await;
+        }
+        totals.failed += 1;
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter} discarded uncommitted on halt · buffered result dropped, usage folded into run totals ({tokens} tokens); files stay on disk for resume"
+            ),
+        });
+    }
+    for chapter in inflight_chapters {
+        totals.failed += 1;
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter} discarded in-flight on halt · spend not recoverable, partial files stay on disk for resume"
+            ),
+        });
+    }
+}
+
 /// Concurrent-chapter driver (`parallel_chapters > 1`): up to `window`
 /// chapter tasks compute at once, each with its own accumulator, watchdog,
 /// lookahead state and chapter-start-frozen snapshot (built inside
@@ -444,12 +511,19 @@ async fn run_volume_chapters_parallel(
                 level: LogLevel::Warn,
                 msg: "run stopped before chapter".to_string(),
             });
+            discard_uncommitted_chapters(ctx, acc, totals, &mut buffered, Vec::new()).await;
             return Halt::Stopped;
         }
         // Refill the window one chapter at a time (staggered, never a
         // burst): each spawn foreground-pre-syncs, so spacing the spawns by
         // the worker stagger keeps simultaneous provider calls bounded.
-        while !exhausted && inflight.len() < window && !ctx.ctl.is_stopped() {
+        // Refill is coupled to the ordered commit: finished-but-buffered
+        // chapters still count against the window, so at most `window`
+        // chapters are ever computed ahead of the last commit.
+        while !exhausted
+            && window_allows_refill(inflight.len(), buffered.len(), window)
+            && !ctx.ctl.is_stopped()
+        {
             let chapter = match vol_scope {
                 Some(vol) => ctx.queue.next_for(vol).map(|(_, c)| c),
                 None => ctx.queue.next().map(|(_, c)| c),
@@ -526,9 +600,12 @@ async fn run_volume_chapters_parallel(
         // Ordered commit: only the queue-contiguous prefix lands.
         for res in pop_contiguous_ready(&mut buffered, &expected, &mut next_commit) {
             if commit_chapter_result(ctx, acc, totals, res).await {
+                let aborted_chapters: Vec<u32> = inflight.values().map(|(c, _)| *c).collect();
                 for (_, handle) in inflight.values() {
                     handle.abort();
                 }
+                discard_uncommitted_chapters(ctx, acc, totals, &mut buffered, aborted_chapters)
+                    .await;
                 return Halt::Stopped;
             }
         }
@@ -540,10 +617,12 @@ async fn run_volume_chapters_parallel(
                 level: LogLevel::Warn,
                 msg: "run stopped before chapter".to_string(),
             });
+            discard_uncommitted_chapters(ctx, acc, totals, &mut buffered, Vec::new()).await;
             return Halt::Stopped;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    discard_uncommitted_chapters(ctx, acc, totals, &mut buffered, Vec::new()).await;
     volume_end_condense(ctx);
     Halt::Completed
 }
@@ -666,16 +745,11 @@ async fn commit_chapter_result(
 pub(super) fn clean_committed_after_pool_abort(
     on_disk: &str,
     sources: &[(u32, &str)],
-    cfg: &AppConfig,
+    translator_model: &str,
+    style_fp: &str,
     lang: TargetLanguage,
 ) -> BTreeSet<u32> {
-    translation::hash_verified_clean_indices(
-        on_disk,
-        sources,
-        cfg.chunk_target_tokens,
-        cfg.chunk_hard_cap_tokens,
-        lang,
-    )
+    translation::hash_verified_clean_indices(on_disk, sources, translator_model, style_fp, lang)
 }
 
 /// Process a chapter under the outer stall watchdog. Active model-call stalls are
@@ -855,10 +929,11 @@ pub(super) async fn process_chapter(
     // Resume support: translated files are append-only, chunk-marked logs. If a
     // previous run failed after committing chunk N, a re-run should start at the
     // next missing marker instead of re-spending tokens on chunks already on disk.
-    // A chunk is only skipped when its stored source hash still matches the
-    // current source text, chunking params and target language: edited sources
-    // or changed configs retranslate exactly the affected chunks. Entries
-    // without a stored hash (pre-hash files) are never silently trusted.
+    // A chunk is only skipped when its stored resume hash still matches the
+    // current slice, translator model, style stand and target language:
+    // edited sources, shifted boundaries or a model/style switch
+    // retranslate exactly the affected chunks. Entries without a stored
+    // hash (pre-hash files) are never silently trusted.
     let existing_translation = translation::read_translated(&ctx.ws, chapter).await;
     let mut committed = translation::committed_chunk_indices_in(&existing_translation);
     let needs_review = translation::review_needed_chunk_indices_in(&existing_translation);
@@ -866,11 +941,13 @@ pub(super) async fn process_chapter(
         .iter()
         .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
         .collect();
+    let translator_model_id = translator_model_id(&ctx.models.translator);
+    let style_fp = resume_style_fingerprint(&ctx.ws);
     let mut clean_committed: BTreeSet<u32> = translation::hash_verified_clean_indices(
         &existing_translation,
         &sources,
-        ctx.cfg.chunk_target_tokens,
-        ctx.cfg.chunk_hard_cap_tokens,
+        &translator_model_id,
+        &style_fp,
         ctx.target_language,
     );
     let stale = committed
@@ -939,7 +1016,7 @@ pub(super) async fn process_chapter(
         *next_presync = spawn_next_chapter_presync(ctx, chapter);
     }
     if ctx.cfg.review_mode == crate::model::ReviewMode::GuardFallback && !ctx.ctl.is_stopped() {
-        let drained = process_chapter_parallel(
+        match process_chapter_parallel(
             ctx,
             chapter,
             &chunks,
@@ -951,19 +1028,33 @@ pub(super) async fn process_chapter(
             snapshot.clone(),
             shared_pool.clone(),
         )
-        .await?;
-        if drained {
-            let on_disk = translation::read_translated(&ctx.ws, chapter).await;
-            committed = translation::committed_chunk_indices_in(&on_disk);
-            clean_committed = committed.clone();
-        } else {
-            // Pool pass aborted/stopped partway: chunks it already flushed
-            // are on disk with source hashes — adopt the hash-verified
-            // clean set so the serial loop below does not re-translate
-            // (double-spend on) them; only genuinely pending chunks rerun.
-            let on_disk = translation::read_translated(&ctx.ws, chapter).await;
-            clean_committed =
-                clean_committed_after_pool_abort(&on_disk, &sources, &ctx.cfg, ctx.target_language);
+        .await?
+        {
+            PoolOutcome::Drained => {
+                let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+                committed = translation::committed_chunk_indices_in(&on_disk);
+                clean_committed = committed.clone();
+            }
+            PoolOutcome::Partial => {
+                // Pool pass aborted/stopped partway: chunks it already flushed
+                // are on disk with source hashes — adopt the hash-verified
+                // clean set so the serial loop below does not re-translate
+                // (double-spend on) them; only genuinely pending chunks rerun.
+                let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+                clean_committed = clean_committed_after_pool_abort(
+                    &on_disk,
+                    &sources,
+                    &translator_model_id,
+                    &style_fp,
+                    ctx.target_language,
+                );
+            }
+            PoolOutcome::Aborted { reason } => {
+                // Controlled chapter abort: finished siblings and shells
+                // are already on disk; the run halts here instead of
+                // erroring through to the next chapter.
+                return Ok(Outcome::Aborted { reason });
+            }
         }
     }
     // First-person narrator carried chunk-to-chunk within this chapter so a POV
@@ -1124,4 +1215,27 @@ pub(super) async fn gate(ctx: &PipelineCtx, chapter: u32) -> bool {
         ctx.tx.send(AppEvent::PipelineResumed);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_allows_refill;
+
+    #[test]
+    fn b7_refill_counts_buffered_chapters_against_window() {
+        // Empty pipeline: refill allowed up to the window.
+        assert!(window_allows_refill(0, 0, 3));
+        assert!(window_allows_refill(2, 0, 3));
+        // Full window: inflight alone blocks.
+        assert!(!window_allows_refill(3, 0, 3));
+        // The B7 bug: finished chapters moved to the reorder buffer must
+        // NOT free slots — with 1 inflight + 2 buffered and window 3, no
+        // refill may spawn a fourth chapter ahead of the commit.
+        assert!(!window_allows_refill(1, 2, 3));
+        assert!(!window_allows_refill(0, 3, 3));
+        // One committed chapter frees exactly one slot again.
+        assert!(window_allows_refill(1, 1, 3));
+        assert!(window_allows_refill(0, 0, 1));
+        assert!(!window_allows_refill(0, 1, 1));
+    }
 }
