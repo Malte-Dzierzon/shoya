@@ -100,10 +100,46 @@ fn log_conflict(ws: &Workspace, record: &GlossaryConflict) {
 /// Moriarty / Gehrman Sparrow never overwrite each other's register or German
 /// name, even when they share one source form. Normalization reuses the same
 /// [`normalize`] the file already uses for source matching.
+
+/// Canonical category for keying: trimmed/lowercased, known free-form
+/// aliases mapped to the closed schema enum (`skill|place|org|item|title|
+/// concept|sfx|other`), everything else normalized like a source form so
+/// distinct personas (`Klein Moretti` vs `Gehrman Sparrow`) stay distinct.
+/// `None`/blank stays empty — an empty category is *unknown*, not a
+/// category of its own; [`upsert_inner`] treats it as a wildcard side.
+fn normalize_category(category: Option<&str>) -> String {
+    let raw = category.unwrap_or("").trim().to_lowercase();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let collapsed = raw
+        .split(|c: char| matches!(c, ' ' | '-' | '_' | '\t'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let canonical = match collapsed.as_str() {
+        "item" | "items" | "object" | "objects" | "weapon" | "weapons" | "artifact"
+        | "artifacts" | "artefact" | "artefacts" | "equipment" | "prop" | "props" => Some("item"),
+        "place" | "places" | "location" | "locations" | "place name" | "setting" | "settings" => {
+            Some("place")
+        }
+        "org" | "orgs" | "organization" | "organizations" | "organisation" | "organisations"
+        | "faction" | "factions" | "group" | "groups" => Some("org"),
+        "skill" | "skills" | "ability" | "abilities" | "technique" | "techniques" | "spell"
+        | "spells" | "magic" | "power" | "powers" => Some("skill"),
+        "title" | "titles" | "epithet" | "epithets" | "honorific" | "honorifics" => Some("title"),
+        "concept" | "concepts" | "term" | "terms" => Some("concept"),
+        "sfx" | "sound effect" | "sound effects" | "onomatopoeia" => Some("sfx"),
+        "other" | "others" | "misc" | "miscellaneous" | "general" | "unknown" => Some("other"),
+        _ => None,
+    };
+    canonical.map_or_else(|| normalize(&collapsed), str::to_string)
+}
+
 fn compound_key(t: &GlossaryTerm) -> (String, String) {
     (
         normalize(&t.jp_term),
-        normalize(t.category.as_deref().unwrap_or("")),
+        normalize_category(t.category.as_deref()),
     )
 }
 
@@ -198,6 +234,51 @@ fn upsert_inner(
                 existing: existing.clone(),
                 conflict,
             });
+        }
+        // Cross-category duplicate guard: an empty category is unknown, not
+        // a persona of its own. When either side has none, a same-source
+        // entry is the same identity for automatic writes — a different
+        // German target is a logged TargetOverwrite, the same target merges
+        // instead of inserting a parallel row. Two distinct non-empty
+        // categories keep their persona split untouched.
+        if respect_protection {
+            let incoming_unknown_category = key.1.is_empty();
+            let same_identity = |e: &GlossaryTerm| {
+                normalize(&e.jp_term) == key.0
+                    && (incoming_unknown_category
+                        || normalize_category(e.category.as_deref()).is_empty())
+            };
+            let attempted_target = normalize(&t.translated_term);
+            let same_target_idx = terms.iter().position(|e| {
+                same_identity(e) && normalize(&e.translated_term) == attempted_target
+            });
+            if let Some(idx) = same_target_idx {
+                merge_into(&mut terms[idx], t);
+                save_all(ws, terms)?;
+                return Ok(GlossaryUpsertOutcome::Updated);
+            }
+            if let Some(idx) = terms.iter().position(|e| same_identity(e)) {
+                if terms[idx].translated_term.trim().is_empty() {
+                    merge_into(&mut terms[idx], t);
+                    save_all(ws, terms)?;
+                    return Ok(GlossaryUpsertOutcome::Updated);
+                }
+                log_conflict(
+                    ws,
+                    &GlossaryConflict {
+                        at_unix: now_unix(),
+                        kind: GlossaryConflictKind::TargetOverwrite,
+                        jp_term: terms[idx].jp_term.clone(),
+                        category: terms[idx].category.clone(),
+                        established: terms[idx].translated_term.clone(),
+                        attempted: t.translated_term.clone(),
+                    },
+                );
+                return Ok(GlossaryUpsertOutcome::Protected {
+                    existing: terms[idx].clone(),
+                    conflict: true,
+                });
+            }
         }
         let attempted_key = normalize(&t.translated_term);
         let colliding = terms.iter().find(|e| {
@@ -299,7 +380,7 @@ pub fn get(
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
     let cat = category
-        .map(|s| s.trim().to_lowercase())
+        .map(|s| normalize_category(Some(s)))
         .filter(|s| !s.is_empty());
 
     let mut out: Vec<GlossaryTerm> = terms
@@ -307,12 +388,7 @@ pub fn get(
         .filter(|t| !protected_only || blocks_automatic_update(t))
         .filter(|t| policy.is_none_or(|want| effective_policy(t) == want))
         .filter(|t| match &cat {
-            Some(want) => t
-                .category
-                .as_deref()
-                .map(|c| c.trim().to_lowercase())
-                .map(|c| c == *want)
-                .unwrap_or(false),
+            Some(want) => normalize_category(t.category.as_deref()) == *want,
             None => true,
         })
         .filter(|t| match &q {
@@ -373,7 +449,6 @@ pub fn render_table(terms: &[GlossaryTerm]) -> String {
     s
 }
 
-
 /// Cap for glossary rows injected into a chunk prompt (Top-K by surface-form
 /// match). The candidate pool is already surface-matched upstream and capped at
 /// 80 (`MAX_GLOSSARY_IN_CTX` in pipeline); the blurb keeps the K most specific
@@ -402,7 +477,6 @@ pub fn top_k_terms_for_chunk(
     matched.sort_by_key(|a| std::cmp::Reverse(a.jp_term.chars().count()));
     matched.into_iter().take(k).cloned().collect()
 }
-
 
 fn merge_into(target: &mut GlossaryTerm, incoming: GlossaryTerm) {
     if !incoming.jp_term.trim().is_empty() {
@@ -684,7 +758,6 @@ fn term_matches(t: &GlossaryTerm, needle: &str) -> bool {
     crate::workspace::characters::contains_either(&stored, &reading)
         || crate::workspace::characters::contains_either(&jp_reading.to_lowercase(), &reading)
 }
-
 
 #[cfg(test)]
 mod tests;

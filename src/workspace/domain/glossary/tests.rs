@@ -312,6 +312,148 @@ fn conflict_guard_blocks_new_source_stealing_german_name() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+fn categorized_term(jp: &str, translated: &str, category: Option<&str>) -> GlossaryTerm {
+    GlossaryTerm {
+        jp_term: jp.into(),
+        translated_term: translated.into(),
+        category: category.map(str::to_string),
+        ..GlossaryTerm::default()
+    }
+}
+
+/// Repro: presync terms carry no category. Against an existing categorized
+/// entry with a different German target they must hit the conflict guard
+/// (logged), not insert a silent duplicate with a second spelling.
+#[test]
+fn presync_empty_category_conflicts_with_categorized_entry() {
+    let (base, ws) = temp_ws("empty_cat_vs_item");
+    upsert(
+        &ws,
+        categorized_term("聖剣", "Heiliges Schwert", Some("item")),
+    )
+    .unwrap();
+
+    let outcome =
+        upsert_from_orchestrator(&ws, categorized_term("聖剣", "Holy Sword", None)).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            GlossaryUpsertOutcome::Protected { conflict: true, .. }
+        ),
+        "empty-category rename must be blocked: {outcome:?}"
+    );
+    let terms = load(&ws);
+    assert_eq!(terms.len(), 1, "no duplicate entry: {terms:?}");
+    assert_eq!(terms[0].translated_term, "Heiliges Schwert");
+    let logged = conflicts(&ws);
+    assert_eq!(logged.len(), 1, "conflict logged: {logged:?}");
+    assert_eq!(logged[0].kind, GlossaryConflictKind::TargetOverwrite);
+    assert_eq!(logged[0].established, "Heiliges Schwert");
+    assert_eq!(logged[0].attempted, "Holy Sword");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Mirror image: a categorized automatic write must not duplicate next to an
+/// existing uncategorized (presync-seeded) entry with another spelling.
+#[test]
+fn categorized_write_conflicts_with_uncategorized_entry() {
+    let (base, ws) = temp_ws("weapon_vs_empty");
+    upsert(&ws, categorized_term("聖剣", "Holy Sword", None)).unwrap();
+
+    let outcome = upsert_from_orchestrator(
+        &ws,
+        categorized_term("聖剣", "Heiliges Schwert", Some("Weapon")),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            GlossaryUpsertOutcome::Protected { conflict: true, .. }
+        ),
+        "categorized rename of uncategorized entry must be blocked: {outcome:?}"
+    );
+    assert_eq!(load(&ws).len(), 1, "no duplicate entry");
+    assert_eq!(conflicts(&ws).len(), 1, "conflict logged");
+    assert_eq!(
+        conflicts(&ws)[0].kind,
+        GlossaryConflictKind::TargetOverwrite
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Same German target, empty incoming category: merge into the categorized
+/// entry (filling missing fields) instead of inserting a parallel row or
+/// tripping the target-collision guard.
+#[test]
+fn empty_category_same_target_merges_into_categorized_entry() {
+    let (base, ws) = temp_ws("empty_cat_merge");
+    upsert(
+        &ws,
+        categorized_term("聖剣", "Heiliges Schwert", Some("item")),
+    )
+    .unwrap();
+
+    let mut incoming = categorized_term("聖剣", "Heiliges Schwert", None);
+    incoming.romaji = Some("seiken".into());
+    let outcome = upsert_from_orchestrator(&ws, incoming).unwrap();
+    assert!(
+        matches!(outcome, GlossaryUpsertOutcome::Updated),
+        "same target merges: {outcome:?}"
+    );
+    let terms = load(&ws);
+    assert_eq!(terms.len(), 1, "merged, not duplicated: {terms:?}");
+    assert_eq!(terms[0].romaji.as_deref(), Some("seiken"));
+    assert_eq!(
+        terms[0].category.as_deref(),
+        Some("item"),
+        "established category survives an empty incoming one"
+    );
+    assert!(conflicts(&ws).is_empty(), "no spurious conflict logged");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Category alias: translator free-form "Weapon" is the canonical "item", so
+/// the compound key matches and the write merges instead of duplicating.
+#[test]
+fn category_alias_matches_compound_key() {
+    let (base, ws) = temp_ws("cat_alias");
+    upsert(
+        &ws,
+        categorized_term("聖剣", "Heiliges Schwert", Some("item")),
+    )
+    .unwrap();
+
+    let mut incoming = categorized_term("聖剣", "Heiliges Schwert", Some("Weapon"));
+    incoming.gloss = Some("canonical weapon".into());
+    let outcome = upsert_from_orchestrator(&ws, incoming).unwrap();
+    assert!(
+        matches!(outcome, GlossaryUpsertOutcome::Updated),
+        "alias category merges: {outcome:?}"
+    );
+    let terms = load(&ws);
+    assert_eq!(terms.len(), 1, "alias must not duplicate: {terms:?}");
+    assert_eq!(terms[0].gloss.as_deref(), Some("canonical weapon"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Guard against overreach: two genuinely distinct non-empty categories
+/// (persona split) keep separate entries on the automatic path too.
+#[test]
+fn distinct_personas_still_insert_automatically() {
+    let (base, ws) = temp_ws("persona_auto");
+    let first =
+        upsert_from_orchestrator(&ws, person_term("愚者", "Der Narr", "Klein Moretti")).unwrap();
+    assert!(matches!(first, GlossaryUpsertOutcome::Inserted));
+    let second =
+        upsert_from_orchestrator(&ws, person_term("愚者", "Der Tor", "Gehrman Sparrow")).unwrap();
+    assert!(
+        matches!(second, GlossaryUpsertOutcome::Inserted),
+        "distinct persona inserts: {second:?}"
+    );
+    assert_eq!(load(&ws).len(), 2);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Top-K blurb: only surface-form matches in the chunk reach the prompt,
 /// longest source form first (stable for ties), capped at K. Pure filter —
 /// stored terms are untouched, Protected or otherwise.
