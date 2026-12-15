@@ -591,3 +591,39 @@ fn top_k_matching_tolerates_inflection_like_presync() {
     assert_eq!(top.len(), 1, "inflected match must survive Top-K");
     assert_eq!(top[0].jp_term, "make");
 }
+
+/// Repro (B4 lost update): parallel chapter tasks upsert distinct terms into
+/// the same GLOSSARY.md. Without serialized load→modify→save, last-writer-wins
+/// silently drops the neighbour chapter's entries.
+#[test]
+fn concurrent_upserts_of_distinct_terms_all_survive() {
+    let (base, ws) = temp_ws("concurrent_upserts");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            let barrier = barrier.clone();
+            let ws = &ws;
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..20 {
+                    upsert(
+                        ws,
+                        GlossaryTerm {
+                            jp_term: format!("term-{t}-{i}"),
+                            translated_term: format!("Übersetzung-{t}-{i}"),
+                            ..GlossaryTerm::default()
+                        },
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+    let terms = load(&ws);
+    assert_eq!(
+        terms.len(),
+        160,
+        "every concurrent upsert must survive: {terms:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Character, Relationship};
 use crate::workspace::Workspace;
 use crate::workspace::data_block;
+use crate::workspace::domain::lexicon_lock;
 
 use super::matching::{
     absorb, contains_either, curator_append_notes, dedup_relationships, derive_id, fill_from,
@@ -94,6 +95,8 @@ pub fn upsert(ws: &Workspace, c: Character) -> std::io::Result<CharacterUpsertOu
 /// form is authoritative, including about what should no longer be there, and
 /// merging their edit is what made clearing a field impossible.
 pub fn replace(ws: &Workspace, mut c: Character) -> std::io::Result<()> {
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     ensure_id(&mut c);
     let restored_id = c.id.clone();
     let mut chars = load(ws);
@@ -106,6 +109,18 @@ pub fn replace(ws: &Workspace, mut c: Character) -> std::io::Result<()> {
 
 /// [`upsert`], with a caller-supplied verdict folded into the uncertain tiers.
 pub fn upsert_aligned(
+    ws: &Workspace,
+    c: Character,
+    alignment: &Alignment,
+) -> std::io::Result<CharacterUpsertOutcome> {
+    // Serialize the whole load→modify→save cycle per CHARACTERS.md (B4);
+    // see `lexicon_lock`. Sync IO only — never held across an `.await`.
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    upsert_aligned_inner(ws, c, alignment)
+}
+
+fn upsert_aligned_inner(
     ws: &Workspace,
     mut c: Character,
     alignment: &Alignment,
@@ -190,6 +205,8 @@ pub fn upsert_keep_translation(
     mut c: Character,
     alignment: &Alignment,
 ) -> std::io::Result<CharacterUpsertOutcome> {
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if !c.translated_name.trim().is_empty() {
         ensure_id(&mut c);
         let chars = load(ws);
@@ -199,7 +216,7 @@ pub fn upsert_keep_translation(
             c.translated_name = String::new();
         }
     }
-    upsert_aligned(ws, c, alignment)
+    upsert_aligned_inner(ws, c, alignment)
 }
 
 /// Apply one curator character update additively: aliases are recorded,
@@ -214,6 +231,8 @@ pub fn curator_apply_update(
     notes_append: Option<&str>,
     add_relationships: &[Relationship],
 ) -> std::io::Result<bool> {
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut chars = load(ws);
     let Some(idx) = chars.iter().position(|c| c.id == target_id) else {
         return Ok(false);
@@ -264,11 +283,15 @@ fn save_inner(
 /// Apply `f` to the stored entry with `id` in place (load → mutate → save, so
 /// a compaction pass never clobbers entries edited since its scan). Returns
 /// `false` — no write — when the id is absent.
+/// The closure runs under the file lock: it must only mutate `entry`, never
+/// call back into a lexicon write (the lock is not reentrant).
 pub fn update_entry_fields(
     ws: &Workspace,
     id: &str,
     f: impl FnOnce(&mut Character),
 ) -> std::io::Result<bool> {
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut chars = load(ws);
     let Some(entry) = chars.iter_mut().find(|c| c.id == id) else {
         return Ok(false);
@@ -298,6 +321,8 @@ pub fn merge(ws: &Workspace, from_id: &str, into_id: &str) -> std::io::Result<bo
     if from_id == into_id {
         return Ok(false);
     }
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut chars = load(ws);
     let Some(from_pos) = chars.iter().position(|c| c.id == from_id) else {
         return Ok(false);
@@ -339,6 +364,8 @@ pub fn merge(ws: &Workspace, from_id: &str, into_id: &str) -> std::io::Result<bo
 
 /// Remove the character with the given `id`. No-op if absent.
 pub fn remove(ws: &Workspace, id: &str) -> std::io::Result<()> {
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut chars = load(ws);
     let before = chars.len();
     chars.retain(|c| c.id != id);

@@ -3,6 +3,7 @@ pub mod consistency;
 pub mod data_block;
 pub mod glossary;
 pub(crate) mod kana;
+pub(crate) mod lexicon_lock;
 pub mod style;
 pub mod volume;
 pub mod volume_bible;

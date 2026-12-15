@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{cell, opt_cell as opt};
+use super::{cell, lexicon_lock, opt_cell as opt};
 use crate::model::{GlossaryTerm, TermPolicy};
 use crate::workspace::Workspace;
 use crate::workspace::data_block;
@@ -181,6 +181,11 @@ fn upsert_inner(
     respect_protection: bool,
     force: bool,
 ) -> std::io::Result<GlossaryUpsertOutcome> {
+    // Serialize the whole load→modify→save cycle per GLOSSARY.md: parallel
+    // chapter tasks must not lose each other's terms (B4). Sync IO only —
+    // the guard never spans an `.await`; see `lexicon_lock`.
+    let lock = lexicon_lock::lock_for(&ws.glossary_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     normalize_term_controls(&mut t);
     let key = compound_key(&t);
     let mut terms = load(ws);
@@ -339,6 +344,8 @@ fn save_all(ws: &Workspace, mut terms: Vec<GlossaryTerm>) -> std::io::Result<()>
 /// entry even when two identities share one source name.
 pub fn replace(ws: &Workspace, mut t: GlossaryTerm) -> std::io::Result<()> {
     normalize_term_controls(&mut t);
+    let lock = lexicon_lock::lock_for(&ws.glossary_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let key = compound_key(&t);
     let mut terms = load(ws);
     match terms.iter().position(|e| compound_key(e) == key) {
@@ -354,6 +361,8 @@ pub fn replace(ws: &Workspace, mut t: GlossaryTerm) -> std::io::Result<()> {
 /// identities afterwards when that is not what was meant.
 pub fn remove(ws: &Workspace, jp_term: &str) -> std::io::Result<()> {
     let key = normalize(jp_term);
+    let lock = lexicon_lock::lock_for(&ws.glossary_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut terms = load(ws);
     let before = terms.len();
     terms.retain(|t| normalize(&t.jp_term) != key);
