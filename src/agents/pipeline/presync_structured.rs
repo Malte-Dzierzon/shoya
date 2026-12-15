@@ -96,6 +96,18 @@ pub(super) enum StructuredOutcome {
     UseToolLoop,
 }
 
+/// True when the delta carries at least one concrete entry. `{}` parses via
+/// `serde(default)` to an empty delta, and blank-only rows apply nothing —
+/// neither is evidence the single-shot call actually seeded the chapter, so
+/// both must fall through to the tool loop instead of reporting `Applied`.
+fn delta_has_evidence(delta: &PreSyncDelta) -> bool {
+    delta
+        .new_characters
+        .iter()
+        .any(|c| !c.name.trim().is_empty())
+        || delta.new_terms.iter().any(|t| !t.jp_term.trim().is_empty())
+}
+
 /// Strict `presync_delta` schema for [`PreSyncDelta`].
 pub fn presync_schema() -> serde_json::Value {
     serde_json::json!({
@@ -217,6 +229,17 @@ pub(super) async fn run_structured_presync(
             return StructuredOutcome::Idle;
         }
     };
+    // `{}` (and any evidence-free delta) must not report Applied/spent:
+    // nothing was seeded, so the tool loop gets its chance instead.
+    if !delta_has_evidence(&delta) {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: structured pre-sync returned an empty delta; falling back to tool loop"
+            ),
+        });
+        return StructuredOutcome::UseToolLoop;
+    }
 
     let applied = apply_delta(&ctx.ws, chapter, &delta);
     ctx.tx.send(AppEvent::Log {
@@ -439,5 +462,35 @@ mod tests {
                 || roster.iter().any(|c| c.jp_name == "Miss Justice")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Repro: `{}` parses via `serde(default)` to an empty delta. It carries
+    /// no evidence, so it must not count as an applied (spent) pre-sync —
+    /// the caller falls through to the tool loop instead.
+    #[test]
+    fn empty_delta_carries_no_evidence() {
+        let from_empty_object: PreSyncDelta =
+            serde_json::from_value(serde_json::json!({})).expect("{} parses via serde default");
+        assert!(!delta_has_evidence(&from_empty_object));
+        let explicit_empty: PreSyncDelta = serde_json::from_value(serde_json::json!({
+            "new_characters": [], "new_terms": []
+        }))
+        .expect("explicit empty arrays parse");
+        assert!(!delta_has_evidence(&explicit_empty));
+        // Blank-only rows are no evidence either.
+        let blank_rows = PreSyncDelta {
+            new_characters: vec![NewChar::default()],
+            new_terms: vec![NewTerm::default()],
+        };
+        assert!(!delta_has_evidence(&blank_rows));
+        // One concrete entry is evidence.
+        let seeded = PreSyncDelta {
+            new_terms: vec![NewTerm {
+                jp_term: "聖剣".to_string(),
+                ..NewTerm::default()
+            }],
+            ..PreSyncDelta::default()
+        };
+        assert!(delta_has_evidence(&seeded));
     }
 }
