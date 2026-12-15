@@ -1,3 +1,7 @@
+//! Workspace domain model: characters, glossary, style, volume and
+//! volume bible, consistency checks, and the `honya:data` block format
+//! embedded in project Markdown files.
+
 pub mod characters;
 pub mod consistency;
 pub mod data_block;

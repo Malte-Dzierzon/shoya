@@ -1,3 +1,6 @@
+//! Per-endpoint health for the egress pool: failure counters
+//! (429/5xx/stalls), `Retry-After` honoring, and cooldown windows.
+
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 

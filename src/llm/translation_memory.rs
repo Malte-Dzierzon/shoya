@@ -36,11 +36,11 @@
 //! full snapshots, periodic flushes append only the new deltas to a
 //! sibling `translation-memory.json.journal.jsonl` (one JSON line per
 //! entry, later lines win on replay) instead of rewriting the whole
-//! map — rewriting everything every [`FLUSH_EVERY_NEW`] entries made a
+//! map — rewriting everything every `FLUSH_EVERY_NEW` entries made a
 //! run's persistence cost O(n²) in cache size. The single full flush
 //! (atomic snapshot + journal truncation) happens at the end of a
 //! pipeline run; a crash loses at most the unjournaled tail (under
-//! [`FLUSH_EVERY_NEW`] entries), which only costs a re-translation,
+//! `FLUSH_EVERY_NEW` entries), which only costs a re-translation,
 //! never correctness. A torn final journal line (crash mid-append)
 //! fails to parse and is skipped on replay.
 //! Format v2 additionally persists, per entry, the normalized source text

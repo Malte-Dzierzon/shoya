@@ -293,7 +293,7 @@ fn tm_key_for_input(input: &TranslatorInput) -> String {
 }
 
 /// Cache-telemetry tags for one translator input: the fingerprint of the
-/// exact leading `system` message [`translator_request_for_language`]
+/// exact leading `system` message `translator_request_for_language`
 /// builds (style/bible block over the language pack) and the TM prompt
 /// version over the same pack + schema. Purely observational — computed
 /// from the input, never fed back into the request.
@@ -316,7 +316,6 @@ pub fn input_cache_tags(
 /// replayed. Feedback-conditioned retries bypass the cache entirely
 /// (exact and fuzzy alike), so review/guard repair always reaches
 /// the model unchanged.
-/// [`TranslationMemory::suggest`]: crate::llm::translation_memory::TranslationMemory::suggest
 #[allow(clippy::too_many_arguments)]
 pub async fn translate_chunk_streaming_cached<F>(
     client: &dyn LlmClient,

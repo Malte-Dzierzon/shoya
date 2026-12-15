@@ -75,7 +75,7 @@ pub fn read_parts<T: DeserializeOwned + Default>(path: &Path) -> (String, T) {
 }
 
 /// Read a sidecar JSON file, or `T::default()` on missing/bad content.
-/// Present-but-corrupt content leaves a debug-log trace (see [`warn_corrupt`]).
+/// Present-but-corrupt content leaves a debug-log trace.
 pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
     match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<T>(&text) {
