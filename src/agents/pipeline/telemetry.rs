@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::llm::Usage;
 
 /// Schema version for the JSONL record. Bump on any field change.
-pub(super) const SCHEMA_VERSION: u32 = 3;
+pub(super) const SCHEMA_VERSION: u32 = 4;
 
 /// Bounded telemetry channel depth. Small: chunks are few, LLM calls are slow.
 const CHANNEL_CAP: usize = 256;
@@ -45,6 +45,18 @@ pub(super) struct ChunkTelemetry {
     /// pre-v3 lines, which still parse via the serde default.
     #[serde(default)]
     pub(super) model: Option<String>,
+    /// Prompt kind for calibration grouping (A1-6.4), e.g. `translate_chunk`.
+    /// `None` on pre-v4 lines.
+    #[serde(default)]
+    pub(super) prompt_kind: Option<String>,
+    /// Uncalibrated `estimate_tokens(source chunk)` at call time (A1-6.4):
+    /// the denominator calibration fits real usage against. `None` pre-v4.
+    #[serde(default)]
+    pub(super) source_est_tokens: Option<u32>,
+    /// Per-script-class char counts of the source chunk (A1-6.4), `[cjk,
+    /// thai, other]`; the text itself is never stored. `None` pre-v4.
+    #[serde(default)]
+    pub(super) source_class_chars: Option<[u32; 3]>,
     /// Translator calls for this chunk (initial attempts + guard repairs).
     pub(super) attempts: u32,
     pub(super) queue_wait_ms: u64,
@@ -173,6 +185,9 @@ impl ChunkSpan {
                 chapter,
                 chunk,
                 model: None,
+                prompt_kind: None,
+                source_est_tokens: None,
+                source_class_chars: None,
                 attempts: 0,
                 queue_wait_ms: 0,
                 ttft_ms: None,
@@ -214,6 +229,14 @@ impl ChunkSpan {
         }
     }
 
+    /// Record the source-chunk estimate + script-class counts for offline
+    /// calibration (A1-6.4). Text is counted, never stored.
+    pub(super) fn set_source_estimate(&mut self, text: &str, kind: &str) {
+        self.rec.prompt_kind = Some(kind.to_string());
+        self.rec.source_est_tokens = Some(crate::agents::tokenize::estimate_tokens(text) as u32);
+        self.rec.source_class_chars = Some(crate::agents::tokenize::class_char_counts(text));
+    }
+
     /// One translator call finished (success or failure — usage only folds on
     /// success paths via `add_usage`).
     pub(super) fn add_attempt(&mut self, gen_ms: u64, ttft_ms: Option<u64>) {
@@ -225,18 +248,12 @@ impl ChunkSpan {
     }
 
     pub(super) fn add_usage(&mut self, usage: &Usage) {
-        self.rec.prompt_tokens = self
-            .rec
-            .prompt_tokens
-            .saturating_add(usage.prompt_tokens);
+        self.rec.prompt_tokens = self.rec.prompt_tokens.saturating_add(usage.prompt_tokens);
         self.rec.completion_tokens = self
             .rec
             .completion_tokens
             .saturating_add(usage.completion_tokens);
-        self.rec.total_tokens = self
-            .rec
-            .total_tokens
-            .saturating_add(usage.total_tokens);
+        self.rec.total_tokens = self.rec.total_tokens.saturating_add(usage.total_tokens);
     }
 
     /// Replace the aggregated totals (for paths that already fold usage into a
@@ -316,7 +333,11 @@ mod tests {
             .unwrap_or(0);
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join(format!("telemetry-test-{tag}-{}_{}", std::process::id(), stamp))
+            .join(format!(
+                "telemetry-test-{tag}-{}_{}",
+                std::process::id(),
+                stamp
+            ))
     }
 
     #[tokio::test]
@@ -356,7 +377,10 @@ mod tests {
         assert_eq!(rec.queue_wait_ms, 12);
         assert_eq!(rec.ttft_ms, Some(320));
         assert_eq!(rec.gen_duration_ms, 1500);
-        assert_eq!((rec.prompt_tokens, rec.completion_tokens, rec.total_tokens), (100, 50, 150));
+        assert_eq!(
+            (rec.prompt_tokens, rec.completion_tokens, rec.total_tokens),
+            (100, 50, 150)
+        );
         assert!((rec.toks_per_sec - 50.0 / 1.5).abs() < 0.01);
         assert_eq!(rec.guard_ms, 1);
         assert_eq!(rec.repair_ms, 400);
@@ -410,6 +434,9 @@ mod tests {
                 outcome: "committed".to_string(),
                 dropped: 0,
                 model: None,
+                prompt_kind: None,
+                source_est_tokens: None,
+                source_class_chars: None,
             };
             handle.emit(&rec);
         }
