@@ -207,6 +207,7 @@ pub(super) async fn translate_chunk_parallel_worker(
     // the same record, so the means include repair overhead — conservative).
     span.set_model(ctx.models.translator.model.as_str());
     span.set_source_estimate(&chunk.text, "translate_chunk");
+    span.set_scene_start(chunk.start);
     // Admission-slot sample (semaphore permits mirror the AIMD limiter: the
     // commit wrapper forgets/adds permits in lockstep with on_pressure/on_clean).
     span.set_aimd_slots(semaphore.available_permits());
@@ -299,7 +300,11 @@ async fn translate_chunk_parallel_worker_inner(
     )
     .await;
     result.usage.add(&scope_usage);
-    let window = continuity::source_window(prev_text.as_deref(), next_text.as_deref());
+    let window = continuity::source_window_at(
+        prev_text.as_deref(),
+        next_text.as_deref(),
+        chunk.start.is_break(),
+    );
     // P2 continuity chaining: a finished predecessor's tail (computed by the
     // dispatcher at spawn) wins over the frozen chapter-start snapshot;
     // `None` keeps today's snapshot fallback.

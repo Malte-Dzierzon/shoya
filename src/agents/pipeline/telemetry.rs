@@ -84,6 +84,11 @@ pub(super) struct ChunkTelemetry {
     /// translator input, paired with `prompt_prefix_hash`.
     #[serde(default)]
     pub(super) prompt_version: Option<String>,
+    /// Narrative start kind of the chunk (5.7, C2): `structural_break` /
+    /// `pov_change` / `speaker_change` / `location_change`; `None` for a
+    /// plain continuation (and on pre-C2 lines). Additive within schema v4.
+    #[serde(default)]
+    pub(super) scene_start: Option<String>,
     pub(super) toks_per_sec: f64,
     pub(super) guard_ms: u64,
     pub(super) repair_ms: u64,
@@ -229,6 +234,7 @@ impl ChunkSpan {
                 count_5xx: 0,
                 count_stall: 0,
                 outcome: "unknown".to_string(),
+                scene_start: None,
                 dropped: 0,
             },
             handle,
@@ -256,6 +262,13 @@ impl ChunkSpan {
         self.rec.prompt_kind = Some(kind.to_string());
         self.rec.source_est_tokens = Some(crate::agents::tokenize::estimate_tokens(text) as u32);
         self.rec.source_class_chars = Some(crate::agents::tokenize::class_char_counts(text));
+    }
+
+    /// Record the chunk's narrative start kind (5.7, C2) from its
+    /// `ChunkStart` metadata. Observational only — the label never alters
+    /// the request, mirroring `set_cache_tags`.
+    pub(super) fn set_scene_start(&mut self, start: crate::agents::chunk::ChunkStart) {
+        self.rec.scene_start = start.label().map(str::to_string);
     }
 
     /// Tag this chunk with its translator prefix fingerprint + prompt
@@ -468,6 +481,7 @@ mod tests {
                 cache_hit_rate: 0.0,
                 prompt_prefix_hash: None,
                 prompt_version: None,
+                scene_start: None,
                 toks_per_sec: 0.0,
                 guard_ms: 0,
                 repair_ms: 0,
@@ -541,6 +555,22 @@ mod tests {
         let rec: ChunkTelemetry = serde_json::from_str(line).expect("v2 line parses");
         assert_eq!(rec.model, None);
         assert_eq!((rec.prompt_tokens, rec.completion_tokens), (4000, 2500));
+    }
+
+    #[test]
+    fn scene_start_label_round_trips_and_defaults() {
+        // Pre-C2 lines carry no `scene_start`: they parse as a plain
+        // continuation, and a narrative break records its stable label.
+        let line = r#"{"schema_version":4,"ts_unix_ms":1,"run_id":7,"chapter":1,"chunk":0,"attempts":1,"queue_wait_ms":0,"ttft_ms":null,"gen_duration_ms":10,"prompt_tokens":4000,"completion_tokens":2500,"total_tokens":6500,"toks_per_sec":250.0,"guard_ms":0,"repair_ms":0,"review_verdict":null,"retry_count":0,"retry_causes":[],"aimd_slots":null,"count_429":0,"count_5xx":0,"count_stall":0,"outcome":"committed","dropped":0}"#;
+        let rec: ChunkTelemetry = serde_json::from_str(line).expect("pre-C2 line parses");
+        assert_eq!(rec.scene_start, None);
+        let mut span = ChunkSpan::new(1, 2, None);
+        span.set_scene_start(crate::agents::chunk::ChunkStart::NarrativeBreak(
+            crate::agents::chunk::NarrativeSignal::PovChange,
+        ));
+        assert_eq!(span.rec.scene_start.as_deref(), Some("pov_change"));
+        span.set_scene_start(crate::agents::chunk::ChunkStart::Continuation);
+        assert_eq!(span.rec.scene_start, None);
     }
     #[tokio::test]
     async fn metered_run_records_cache_fields() {

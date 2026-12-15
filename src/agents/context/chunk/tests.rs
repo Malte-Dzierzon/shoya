@@ -64,6 +64,153 @@ fn scene_divider_starts_a_new_chunk() {
     );
 }
 
+/// REPRO (5.7/C2): a POV switch with no explicit divider currently packs into
+/// the previous narrator's chunk, so the new perspective inherits the old
+/// POV's continuity anchors. Sizes are aligned so the first B paragraph fits
+/// the packing target next to the last A paragraph when no signal fires.
+#[test]
+fn pov_change_without_divider_splits() {
+    let a = "俺は校庭を歩いた。".repeat(32);
+    let b = "私は図書館で本を読んだ。".repeat(32);
+    let md = format!(
+        "{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+        a = a,
+        b = b
+    );
+    let chunks = chunk_chapter(&md, 1000, 1000);
+    assert!(chunks.len() > 1, "chapter must pack into several chunks");
+    assert!(
+        !chunks
+            .iter()
+            .any(|c| c.text.contains("校庭") && c.text.contains("図書館")),
+        "POV change must not share a chunk: {chunks:?}"
+    );
+}
+
+/// The POV-signal chunk carries its start kind; packing and indices are
+/// otherwise the plain size-driven ones (no re-indexing, C2).
+#[test]
+fn pov_change_chunk_start_is_narrative_break() {
+    let a = "俺は校庭を歩いた。".repeat(32);
+    let b = "私は図書館で本を読んだ。".repeat(32);
+    let md = format!(
+        "{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+        a = a,
+        b = b
+    );
+    let chunks = chunk_chapter(&md, 1000, 1000);
+    assert_eq!(chunks[0].start, ChunkStart::Continuation);
+    assert!(
+        chunks.iter().any(
+            |c| c.start == ChunkStart::NarrativeBreak(NarrativeSignal::PovChange)
+                && c.text.starts_with("私")
+        ),
+        "a pov_change chunk must head with the new narrator: {chunks:?}"
+    );
+    assert!(
+        chunks.iter().all(|c| c.est_tokens <= 1000),
+        "hard cap stays binding under narrative signals: {chunks:?}"
+    );
+    let indices: Vec<usize> = chunks.iter().map(|c| c.index).collect();
+    assert_eq!(indices, (0..chunks.len()).collect::<Vec<_>>());
+}
+
+/// First-person pronouns inside quotes belong to the quoted speaker: a
+/// dialogue paragraph must not read as a narrator change.
+#[test]
+fn quoted_first_person_is_not_a_pov_change() {
+    let a = "俺は校庭を歩いた。".repeat(32);
+    let b = "「私は行く」と彼女は笑った。俺は頷いた。".repeat(24);
+    let md = format!(
+        "{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+        a = a,
+        b = b
+    );
+    let chunks = chunk_chapter(&md, 1000, 1000);
+    assert!(
+        !chunks
+            .iter()
+            .any(|c| c.start == ChunkStart::NarrativeBreak(NarrativeSignal::PovChange)),
+        "quoted 私 must not split as POV change: {chunks:?}"
+    );
+}
+
+/// Anti-fragmentation wins over narrative signals in a short chapter, just
+/// like scene dividers (existing shape rule unchanged).
+#[test]
+fn short_chapter_pov_change_stays_one_chunk() {
+    let md = "俺は校庭を歩いた。\n\n私は図書館で本を読んだ。";
+    let chunks = chunk_chapter(md, 1000, 1000);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].start, ChunkStart::Continuation);
+}
+
+/// Explicit attribution to a new speaker after narration opens a fresh chunk.
+#[test]
+fn speaker_change_starts_a_new_chunk() {
+    let a = "ユズキは言った。「行こう。」庭の花が咲いていた。".repeat(12);
+    let b = "「待って。」ヒカリは答えた。風が雲を運んでいた。".repeat(12);
+    let md = format!(
+        "{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+        a = a,
+        b = b
+    );
+    let chunks = chunk_chapter(&md, 1000, 1000);
+    assert!(
+        chunks.iter().any(|c| c.start
+            == ChunkStart::NarrativeBreak(NarrativeSignal::SpeakerChange)
+            && c.text.starts_with("「待って。」ヒカリ")),
+        "speaker change must head a new chunk: {chunks:?}"
+    );
+    assert!(
+        !chunks
+            .iter()
+            .any(|c| c.text.contains("ユズキ") && c.text.contains("ヒカリ")),
+        "attribution change must not share a chunk: {chunks:?}"
+    );
+}
+
+/// A paragraph-initial time/place transition opener opens a fresh chunk.
+#[test]
+fn location_transition_starts_a_new_chunk() {
+    let a = "校庭の花が咲いていた。".repeat(40);
+    let b = "翌日、図書館で新しい本を開いた。".repeat(40);
+    let md = format!(
+        "{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+        a = a,
+        b = b
+    );
+    let chunks = chunk_chapter(&md, 1000, 1000);
+    assert!(
+        chunks.iter().any(|c| {
+            c.start == ChunkStart::NarrativeBreak(NarrativeSignal::LocationChange)
+                && c.text.starts_with("翌日")
+        }),
+        "transition opener must head a new chunk: {chunks:?}"
+    );
+}
+
+/// Structural breaks keep their existing semantics and now also report
+/// themselves in `start`.
+#[test]
+fn structural_break_chunk_start_is_reported() {
+    let a = "前の場面。".repeat(160);
+    let b = "次の場面。".repeat(160);
+    let md = format!(
+        "{a}\n\n{a}\n\n{a}\n\n{a}\n\n---\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+        a = a,
+        b = b
+    );
+    let chunks = chunk_chapter(&md, 10, 100_000);
+    assert_eq!(chunks[0].start, ChunkStart::Continuation);
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c.start == ChunkStart::StructuralBreak && c.text.starts_with("---")),
+        "divider chunk must report StructuralBreak: {chunks:?}"
+    );
+}
+
 #[test]
 fn divider_glyph_detection() {
     assert!(is_scene_divider("---"));
@@ -220,7 +367,11 @@ fn short_chapter_never_splits() {
         .sum();
     assert!(total > 2200, "fixture sanity: {total}");
     let chunks = chunk_chapter(&md, 10, 100_000);
-    assert_eq!(chunks.len(), 1, "≤6 paragraphs under the cap stay one chunk");
+    assert_eq!(
+        chunks.len(),
+        1,
+        "≤6 paragraphs under the cap stay one chunk"
+    );
 }
 
 /// The wall-of-text case the shape rule used to wave through: 5 paragraphs

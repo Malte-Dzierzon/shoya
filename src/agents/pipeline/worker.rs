@@ -62,6 +62,7 @@ pub(super) async fn process_chunk_with_lookahead(
     // M8: attribute M1 usage to the translator model (see pool.rs note).
     span.set_model(ctx.models.translator.model.as_str());
     span.set_source_estimate(&chunk.text, "translate_chunk");
+    span.set_scene_start(chunk.start);
     let out = process_chunk_with_lookahead_inner(
         ctx,
         snapshot,
@@ -182,9 +183,10 @@ async fn process_chunk_with_lookahead_inner(
             attempt,
         });
 
-        let window = crate::agents::continuity::source_window(
+        let window = crate::agents::continuity::source_window_at(
             prev_chunk_text,
             next_chunk.map(|next| next.text.as_str()),
+            chunk.start.is_break(),
         );
         let canonical = translator_input(
             ctx,

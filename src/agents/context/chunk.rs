@@ -11,12 +11,63 @@ use regex::Regex;
 
 use crate::agents::tokenize::{estimate_tokens, is_cjk};
 
+/// How a chunk starts relative to its predecessor: plain continuation, at a
+/// structural break (scene divider / standalone illustration heads the
+/// chunk), or at a deterministic narrative signal (see `chunk::signals`).
+/// Pure metadata — never part of the chunk text or the resume hash, so
+/// existing committed chunks keep matching on resume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChunkStart {
+    #[default]
+    Continuation,
+    StructuralBreak,
+    NarrativeBreak(NarrativeSignal),
+}
+
+impl ChunkStart {
+    /// True when this chunk opens a new scene/POV: the previous chunk's
+    /// continuity tail must not anchor it (C12).
+    pub fn is_break(self) -> bool {
+        !matches!(self, Self::Continuation)
+    }
+
+    /// Stable telemetry label; `None` for a plain continuation.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Continuation => None,
+            Self::StructuralBreak => Some("structural_break"),
+            Self::NarrativeBreak(signal) => Some(signal.label()),
+        }
+    }
+}
+
+/// A deterministic narrative boundary detected between two prose paragraphs
+/// (roadmap 5.7; heuristics in `chunk::signals`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarrativeSignal {
+    PovChange,
+    SpeakerChange,
+    LocationChange,
+}
+
+impl NarrativeSignal {
+    /// Stable telemetry label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PovChange => "pov_change",
+            Self::SpeakerChange => "speaker_change",
+            Self::LocationChange => "location_change",
+        }
+    }
+}
+
 /// One unit of work handed to the Translator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     pub index: usize,
     pub text: String,
     pub est_tokens: usize,
+    pub start: ChunkStart,
 }
 
 /// An atom is either free-flowing plain text (splittable) or a protected span
@@ -75,15 +126,21 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     // stays whole. Only above that does the pack/break logic below apply.
     // Every shape arm is capped by `hard_cap`: ≤6 giant paragraphs must not
     // ride out as one chunk far past the cap the caller asked to enforce.
+    // Deterministic narrative signals (5.7) between consecutive prose units:
+    // computed once over the packed units, consulted by the shape rule and
+    // the packing loop below. Pure text functions — see `chunk::signals`.
+    let signals = signals::signals_before_units(&units);
     let counts: Vec<usize> = units.iter().map(|u| estimate_tokens(u)).collect();
     let total: usize = counts.iter().sum();
     if total <= 2200.min(hard_cap)
         || (paragraph_count <= 6 && total <= hard_cap)
         || total <= target
-        || (total <= hard_cap && !units.iter().any(|u| is_structural_break(u)))
+        || (total <= hard_cap
+            && !units.iter().any(|u| is_structural_break(u))
+            && !signals.iter().any(Option::is_some))
     {
         let mut chunks: Vec<Chunk> = Vec::new();
-        push_chunk(&mut chunks, units.join("\n\n"));
+        push_chunk(&mut chunks, units.join("\n\n"), ChunkStart::Continuation);
         return chunks;
     }
 
@@ -91,6 +148,9 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut current = String::new();
     let mut current_tokens = 0usize;
+    // Start kind of `current`: set when a structural marker or a narrative
+    // signal opens it, reset on every size-driven flush.
+    let mut current_start = ChunkStart::Continuation;
     // Whether `current` holds any real prose yet, or only structural-break markers.
     // A break boundary only splits once prose has accumulated, so a run of breaks
     // (e.g. `---` / `＊` / `---`) collapses into one boundary at the head of the
@@ -107,16 +167,19 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
         *current_tokens += t;
     };
 
-    for (unit, &unit_tokens) in units.into_iter().zip(&counts) {
+    for (i, (unit, &unit_tokens)) in units.into_iter().zip(&counts).enumerate() {
         // Scene dividers (`---`, `＊`, symbol lines) and standalone illustrations mark
         // a section/POV boundary: break here so a new perspective never shares a chunk
         // with the previous one. The marker(s) ride at the head of the next chunk.
         if is_structural_break(&unit) {
             if has_prose {
-                push_chunk(&mut chunks, std::mem::take(&mut current));
+                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
                 current_tokens = 0;
                 has_prose = false;
             }
+            // The marker heads the next chunk (also when the previous unit
+            // was just size-flushed): that chunk opens at a structural break.
+            current_start = ChunkStart::StructuralBreak;
             append(&mut current, &mut current_tokens, &unit, unit_tokens);
             continue;
         }
@@ -127,20 +190,38 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
             append(&mut current, &mut current_tokens, &unit, unit_tokens);
             has_prose = true;
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current));
+                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
                 current_tokens = 0;
                 has_prose = false;
+                current_start = ChunkStart::Continuation;
+            }
+            continue;
+        }
+
+        // Narrative signal before this paragraph (POV/speaker/location change
+        // without an explicit divider): it opens a fresh chunk exactly like a
+        // structural break, but the paragraph itself heads the new chunk.
+        if let Some(signal) = signals[i] {
+            push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+            current = unit;
+            current_tokens = unit_tokens;
+            current_start = ChunkStart::NarrativeBreak(signal);
+            if current_tokens >= target {
+                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                current_tokens = 0;
+                has_prose = false;
+                current_start = ChunkStart::Continuation;
             }
             continue;
         }
 
         if current_tokens + unit_tokens > target {
-            push_chunk(&mut chunks, std::mem::take(&mut current));
+            push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
             current = unit;
             current_tokens = unit_tokens;
-            has_prose = true;
+            current_start = ChunkStart::Continuation;
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current));
+                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
                 current_tokens = 0;
                 has_prose = false;
             }
@@ -150,7 +231,7 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     }
 
     if has_prose {
-        push_chunk(&mut chunks, std::mem::take(&mut current));
+        push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
     } else if !current.trim().is_empty() {
         // Trailing break-only markers (a chapter ending on `---`): attach to the last
         // chunk to keep their position instead of emitting a prose-less chunk.
@@ -160,7 +241,7 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
                 last.text.push_str(current.trim());
                 last.est_tokens = estimate_tokens(&last.text);
             }
-            None => push_chunk(&mut chunks, current),
+            None => push_chunk(&mut chunks, current, current_start),
         }
     }
 
@@ -206,7 +287,7 @@ fn is_scene_divider(unit: &str) -> bool {
     has_symbol || glyphs.chars().count() >= 3
 }
 
-fn push_chunk(chunks: &mut Vec<Chunk>, text: String) {
+fn push_chunk(chunks: &mut Vec<Chunk>, text: String, start: ChunkStart) {
     let text = text.trim().to_string();
     if text.is_empty() {
         return;
@@ -218,6 +299,7 @@ fn push_chunk(chunks: &mut Vec<Chunk>, text: String) {
         index,
         text,
         est_tokens,
+        start,
     });
 }
 
@@ -742,6 +824,8 @@ fn split_into_sentences(para: &str) -> Vec<String> {
     }
     sentences
 }
+
+mod signals;
 
 #[cfg(test)]
 mod tests;

@@ -90,14 +90,33 @@ impl SourceWindow {
 
 /// Build the [`SourceWindow`] from the neighbouring chunk texts: up to four
 /// trailing sentences of `prev_text`, one leading sentence of `next_text`.
+/// Plain continuation — identical to [`source_window_at`] with `false`.
 pub fn source_window(prev_text: Option<&str>, next_text: Option<&str>) -> SourceWindow {
-    let prev_tail = prev_text
-        .map(|t| {
-            let sentences = split_sentences(t);
-            let start = sentences.len().saturating_sub(4);
-            sentences[start..].join("\n")
-        })
-        .unwrap_or_default();
+    source_window_at(prev_text, next_text, false)
+}
+
+/// [`source_window`] for a chunk whose [`crate::agents::chunk::ChunkStart`] is
+/// known: when the chunk opens at a structural or narrative break (C12), the
+/// previous chunk belongs to the previous scene/POV, so its tail must not
+/// anchor pronouns/register — `prev_tail` stays empty and only the
+/// `next_head` direction cue survives. The caller passes
+/// `chunk.start.is_break()`; text-only callers keep the legacy window.
+pub fn source_window_at(
+    prev_text: Option<&str>,
+    next_text: Option<&str>,
+    starts_at_break: bool,
+) -> SourceWindow {
+    let prev_tail = if starts_at_break {
+        String::new()
+    } else {
+        prev_text
+            .map(|t| {
+                let sentences = split_sentences(t);
+                let start = sentences.len().saturating_sub(4);
+                sentences[start..].join("\n")
+            })
+            .unwrap_or_default()
+    };
     let next_head = next_text
         .map(|t| split_sentences(t).into_iter().next().unwrap_or_default())
         .unwrap_or_default();
@@ -507,5 +526,20 @@ mod tests {
         assert!(msg.contains("<<SOURCE_WINDOW"), "window block missing");
         assert!(msg.contains("PREV_TAIL") && msg.contains("NEXT_HEAD"));
         assert!(msg.contains("<<SOURCE_JP>>\n三文。"));
+    }
+
+    /// C12: a chunk opening at a scene/POV break gets no `prev_tail` anchor
+    /// from the previous scene; `next_head` and the continuation window are
+    /// unchanged.
+    #[test]
+    fn source_window_at_break_clears_prev_tail() {
+        let prev = Some("一文。二文。三文。四文。五文。");
+        let next = Some("次の一文。後文。二文目。");
+        let w = source_window_at(prev, next, true);
+        assert!(w.prev_tail.is_empty(), "break must clear prev_tail");
+        assert_eq!(&*w.next_head, "次の一文。");
+        let cont = source_window_at(prev, next, false);
+        assert!(cont.prev_tail.contains("二文"));
+        assert_eq!(cont, source_window(prev, next), "legacy window unchanged");
     }
 }
