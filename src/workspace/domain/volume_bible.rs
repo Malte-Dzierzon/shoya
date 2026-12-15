@@ -6,8 +6,10 @@
 //! atomically). The envelope also stores a fingerprint over all chapter
 //! source hashes + the digest version, so a changed/added/removed chapter
 //! (or a legacy file without fingerprint) re-runs the reduce instead of
-//! accepting a stale bible. Reduce: a single refine-model call over
-//! all digests → `Vol_NN/VOLUME_BIBLE.md` (max 40 lines, atomic write).
+//! accepting a stale bible. The envelope is persisted only after the
+//! bible write succeeded, so a failed reduce cannot mark a stale bible
+//! fresh. Reduce: a single refine-model call over all digests →
+//! `Vol_NN/VOLUME_BIBLE.md` (max 40 lines, atomic write).
 //!
 //! The bible is consumed as a STATIC system-prompt prefix (directly after
 //! STYLE.md, see `agents::prompts::with_style_bible_block`) so the KV-cache
@@ -298,19 +300,6 @@ pub async fn ensure_volume_bible(
     if digests.is_empty() {
         return Ok(false);
     }
-    let stored_hashes: BTreeMap<u32, String> = digests
-        .iter()
-        .map(|(ch, d)| (*ch, d.source_hash.clone()))
-        .collect();
-    data_block::atomic_write_json(
-        &digests_file,
-        &DigestsFile {
-            version: DIGEST_VERSION,
-            fingerprint: digests_fingerprint(&stored_hashes),
-            chapters: digests.clone(),
-        },
-    )?;
-
     // Reduce pass: single call through the refine model (falls back to the
     // orchestrator model when the refine slot is empty) over all digests.
     let reduce_model = if models.refine.model.trim().is_empty() {
@@ -354,12 +343,30 @@ pub async fn ensure_volume_bible(
         out
     };
     data_block::atomic_write(&bible, &body)?;
+    // Persist the envelope (new fingerprint) only after the bible write
+    // succeeded: a failed reduce or a crash before this point leaves the
+    // old fingerprint in place, so the stale bible is never mistaken for a
+    // fresh one and the next run reduces again.
+    let stored_hashes: BTreeMap<u32, String> = digests
+        .iter()
+        .map(|(ch, d)| (*ch, d.source_hash.clone()))
+        .collect();
+    data_block::atomic_write_json(
+        &digests_file,
+        &DigestsFile {
+            version: DIGEST_VERSION,
+            fingerprint: digests_fingerprint(&stored_hashes),
+            chapters: digests.clone(),
+        },
+    )?;
+
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -683,6 +690,78 @@ mod tests {
             client.map_calls.load(Ordering::SeqCst),
             3,
             "no chapter changed"
+        );
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fails the first `REDUCE_BIBLE` call with a client error, delegates
+    /// everything else (including later reduces) to the counting mock.
+    struct FailOnceReduceClient {
+        inner: Arc<CountingClient>,
+        armed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl LlmClient for FailOnceReduceClient {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            let body = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if body.contains("REDUCE_BIBLE") && self.armed.swap(false, Ordering::SeqCst) {
+                return Err(crate::llm::client::LlmError::Canceled);
+            }
+            self.inner.chat(req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reduce_keeps_bible_stale_and_rereduces_next_run() {
+        let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
+        let client = counting_client();
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
+                .await
+                .unwrap()
+        );
+        let bible_before =
+            std::fs::read_to_string(root.join("Vol_01").join("VOLUME_BIBLE.md")).unwrap();
+        // Source edit makes the bible stale; the re-reduce then fails once.
+        std::fs::write(
+            root.join("Vol_01").join("raw").join("ch_001.md"),
+            "raw one EDITED",
+        )
+        .unwrap();
+        let flaky: Arc<dyn LlmClient> = Arc::new(FailOnceReduceClient {
+            inner: Arc::clone(&client),
+            armed: AtomicBool::new(true),
+        });
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Vol_01").join("VOLUME_BIBLE.md")).unwrap(),
+            bible_before,
+            "failed reduce leaves the stale bible untouched"
+        );
+        // Next run must NOT treat the stale bible as fresh: it re-reduces.
+        assert!(
+            ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky.clone())
+                .await
+                .unwrap(),
+            "stale bible is re-reduced after a failed reduce"
+        );
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
+        // Only now is the bible fresh again.
+        assert!(
+            !ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky)
+                .await
+                .unwrap()
         );
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&root);
