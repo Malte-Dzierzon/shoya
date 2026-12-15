@@ -7554,3 +7554,216 @@ fn shared_chapter_pool_shares_one_aimd_budget() {
         "both chapters hold the same admission semaphore"
     );
 }
+
+/// Nur echte Clean-Results zaehlen fuer AIMD-Regrowth: Guard-Failures,
+/// Repetition/Stall-Guard-Trips, leere Needs-Review-Shells, Aborts und
+/// Repair-429 (typed pressure) sind nie clean.
+#[test]
+fn parallel_result_is_clean_only_for_approved_clean_chunks() {
+    fn result(
+        out: Option<TranslatorOut>,
+        guard_errors: Vec<String>,
+        aborted: Option<String>,
+        pressure: Option<PressureKind>,
+    ) -> ParallelChunkResult {
+        ParallelChunkResult {
+            chunk: std::sync::Arc::new(Chunk {
+                index: 0,
+                text: "夜鷹が舞っていた。".to_string(),
+                est_tokens: 12,
+            }),
+            out,
+            usage: Usage::default(),
+            translator_model: ModelSet::default().translator,
+            guard_errors,
+            aborted,
+            pressure,
+        }
+    }
+    fn approved() -> TranslatorOut {
+        TranslatorOut {
+            thought_process: ThoughtProcess::default(),
+            translated_text: "Die Nachtschwinge tanzte.".to_string(),
+            pov: String::new(),
+            new_characters: Vec::new(),
+            new_terms: Vec::new(),
+            continuity_notes: Vec::new(),
+        }
+    }
+    assert!(
+        result(Some(approved()), Vec::new(), None, None).is_clean(),
+        "approved + no guard findings + no pressure/abort ist clean"
+    );
+    assert!(
+        !result(
+            Some(approved()),
+            vec!["missing protected term".to_string()],
+            None,
+            None
+        )
+        .is_clean(),
+        "guard failure ist nicht clean"
+    );
+    assert!(
+        !result(
+            Some(approved()),
+            vec!["repetition guard tripped".to_string()],
+            None,
+            None
+        )
+        .is_clean(),
+        "repetition guard trip ist nicht clean"
+    );
+    assert!(
+        !result(
+            Some(approved()),
+            vec!["stall watchdog tripped".to_string()],
+            None,
+            Some(PressureKind::Stall)
+        )
+        .is_clean(),
+        "stall ist nicht clean"
+    );
+    assert!(
+        !result(None, Vec::new(), None, None).is_clean(),
+        "leere needs-review shell ist nicht clean"
+    );
+    assert!(
+        !result(
+            Some(approved()),
+            vec!["guard repair failed".to_string()],
+            Some("translator rate-limited".to_string()),
+            Some(PressureKind::RateLimited429)
+        )
+        .is_clean(),
+        "repair-429 ist nicht clean"
+    );
+}
+
+/// Mock: erster Translator-Call liefert den Guard-failenden Draft, der
+/// Repair-Call scheitert mit 429.
+struct RepairRateLimitedClient {
+    translator_calls: AtomicU32,
+    bad: String,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for RepairRateLimitedClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let n = self.translator_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let body = serde_json::json!({
+                        "translated_text": self.bad,
+                        "thought_process": { "scene_analysis": "repair-429-mock" },
+                        "pov": "",
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    });
+                    Ok(RepairMockClient::response(&body.to_string()))
+                } else {
+                    Err(crate::llm::client::LlmError::RateLimited {
+                        retry_after: 0,
+                        message: "repair rate limited".to_string(),
+                        limit_source: None,
+                        reset_after_secs: None,
+                    })
+                }
+            }
+            _ => Ok(RepairMockClient::response("metadata complete")),
+        }
+    }
+}
+
+/// Repair-429 setzt typed pressure am Result (statt als clean zu
+/// zaehlen) und waechst den AIMD-Limiter nie.
+#[tokio::test]
+async fn repair_429_sets_pressure_and_never_grows_aimd() {
+    use crate::agents::aimd::AimdLimiter;
+    let (base, ws) = temp_ws("worker_repair_429");
+    let mut locked = term("夜鷹", "Nachtschwinge");
+    locked.protected = Some(true);
+    glossary::upsert(&ws, locked).unwrap();
+    let client = Arc::new(RepairRateLimitedClient {
+        translator_calls: AtomicU32::new(0),
+        bad: "Ein Vogel flog hoch durch die dunkle Nacht.\n\nSie stand allein auf dem Hügel."
+            .to_string(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        review_mode: ReviewMode::GuardFallback,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunk = Chunk {
+        index: 0,
+        text: "夜鷹が暗い夜空を高く舞い、冷たい夜風が薄い雲を静かに運んでいった。\n\n彼女は丘の上に一人で立ち止まり、瞬く星々の海を静かに見上げていた。\n\n遠くの街から低い鐘の音が静かに響き渡り、窓の灯りが一つずつ瞬き始めた。".to_string(),
+        est_tokens: 60,
+    };
+    let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot::default()));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let context = std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language));
+    let res = translate_chunk_parallel_worker(
+        ctx,
+        1,
+        std::sync::Arc::new(chunk),
+        None,
+        None,
+        None,
+        snapshot,
+        0,
+        semaphore,
+        context,
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    )
+    .await;
+    assert_eq!(
+        res.pressure,
+        Some(PressureKind::RateLimited429),
+        "repair-429 muss typed pressure setzen (guard={:?}, aborted={:?})",
+        res.guard_errors,
+        res.aborted
+    );
+    assert!(!res.is_clean(), "repair-429 darf nie als clean zaehlen");
+    assert!(
+        client.translator_calls.load(Ordering::SeqCst) >= 2,
+        "repair call muss stattgefunden haben"
+    );
+    // Wrapper-Semantik: nur is_clean() darf on_clean_chunk_sync fuettern.
+    let limiter = AimdLimiter::new(4);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    assert_eq!(limiter.on_pressure_sync(&sem), Some((4, 2)));
+    for _ in 0..8 {
+        if res.is_clean() {
+            let _ = limiter.on_clean_chunk_sync(&sem);
+        }
+    }
+    assert_eq!(
+        limiter.slots(),
+        2,
+        "repair-429 darf slots nie wachsen lassen"
+    );
+    assert_eq!(sem.available_permits(), 2);
+    let _ = std::fs::remove_dir_all(&base);
+}
