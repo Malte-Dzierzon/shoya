@@ -101,7 +101,7 @@ pub fn normalize_source(source: &str) -> String {
         .to_string()
 }
 
-fn hash_fields(fields: &[&str]) -> String {
+pub(crate) fn hash_fields(fields: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for field in fields {
         hasher.update((field.len() as u64).to_le_bytes());
