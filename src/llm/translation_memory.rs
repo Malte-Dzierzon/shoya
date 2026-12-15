@@ -489,24 +489,24 @@ impl TranslationMemory {
             return Vec::new();
         }
         let query_trigrams = char_trigrams(&query_chars);
-        // Snapshot matching-context candidates under the lock, then
-        // score lock-free: payloads are cloned only for same-context
-        // entries, never held across scoring.
-        let candidates: Vec<(String, String, String)> = {
+        // Snapshot only (key, source) pairs for the matching context
+        // under the sources lock — no payloads are cloned here. Scoring
+        // runs lock-free over the snapshot, and payloads are fetched
+        // afterwards for the surviving winners only (≤
+        // [`FUZZY_MAX_CANDIDATES`] clones instead of one per entry).
+        // This keeps the async translator path from cloning the whole
+        // same-context corpus and scoring under any lock.
+        let candidates: Vec<(String, String)> = {
             let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             sources
                 .iter()
                 .filter(|(_, meta)| meta.context_version == context_version)
-                .filter_map(|(key, meta)| {
-                    entries
-                        .get(key)
-                        .map(|payload| (key.clone(), meta.source.clone(), payload.clone()))
-                })
+                .map(|(key, meta)| (key.clone(), meta.source.clone()))
                 .collect()
         };
-        let mut scored: Vec<(u32, String, TmSuggestion)> = Vec::new();
-        for (key, cand_source, payload) in candidates {
+        // (score, key, trigram, edit, source) — payload deliberately absent.
+        let mut scored: Vec<(u32, String, u32, u32, String)> = Vec::new();
+        for (key, cand_source) in candidates {
             let cand_chars: Vec<char> = cand_source.chars().collect();
             if cand_chars.len() < FUZZY_MIN_SOURCE_CHARS {
                 continue;
@@ -526,30 +526,49 @@ impl TranslationMemory {
             if edit < FUZZY_MIN_EDIT_PERMILLE {
                 continue;
             }
-            let score = trigram.min(edit);
-            scored.push((
-                score,
-                key,
-                TmSuggestion {
-                    score_permille: score,
-                    trigram_permille: trigram,
-                    edit_permille: edit,
-                    source: cand_source,
-                    payload,
-                },
-            ));
+            scored.push((trigram.min(edit), key, trigram, edit, cand_source));
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut winners: Vec<(u32, u32, u32, String, String)> = Vec::new();
         let mut seen_sources: BTreeSet<String> = BTreeSet::new();
-        let mut suggestions: Vec<TmSuggestion> = Vec::new();
-        for (_, _, suggestion) in scored {
-            if seen_sources.insert(suggestion.source.clone()) {
-                suggestions.push(suggestion);
+        for (score, key, trigram, edit, cand_source) in scored {
+            if !seen_sources.insert(cand_source.clone()) {
+                continue;
             }
-            if suggestions.len() >= FUZZY_MAX_CANDIDATES {
+            // Winner's payload, fetched last: re-validate that the
+            // snapshot's source/context pairing is still the stored
+            // one, so a concurrent replace can never pair a stale
+            // source score with a newer payload (or vice versa).
+            let payload = {
+                let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+                match sources.get(&key) {
+                    Some(meta)
+                        if meta.source == cand_source
+                            && meta.context_version == context_version =>
+                    {
+                        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                        entries.get(&key).cloned()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(payload) = payload {
+                winners.push((score, trigram, edit, cand_source, payload));
+            }
+            if winners.len() >= FUZZY_MAX_CANDIDATES {
                 break;
             }
         }
+        let suggestions: Vec<TmSuggestion> = winners
+            .into_iter()
+            .map(|(score, trigram, edit, source, payload)| TmSuggestion {
+                score_permille: score,
+                trigram_permille: trigram,
+                edit_permille: edit,
+                source,
+                payload,
+            })
+            .collect();
         if !suggestions.is_empty() {
             self.fuzzy_candidates
                 .fetch_add(suggestions.len() as u64, Ordering::Relaxed);

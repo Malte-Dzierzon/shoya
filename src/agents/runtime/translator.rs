@@ -228,7 +228,10 @@ fn tm_versions_for_input(input: &TranslatorInput) -> (String, String) {
 /// that these are references, not instructions and not the text to
 /// translate. Fields are char-capped so a long stored chunk cannot
 /// bloat the prompt unboundedly.
-fn fuzzy_reference_block(suggestions: &[crate::llm::translation_memory::TmSuggestion]) -> String {
+fn fuzzy_reference_block(
+    suggestions: &[crate::llm::translation_memory::TmSuggestion],
+    target_language: TargetLanguage,
+) -> String {
     fn cap(text: &str, max_chars: usize) -> String {
         if text.chars().count() <= max_chars {
             text.to_string()
@@ -237,18 +240,31 @@ fn fuzzy_reference_block(suggestions: &[crate::llm::translation_memory::TmSugges
             format!("{cut}…")
         }
     }
-    let mut out = String::from(
-        "<<TM_FUZZY_SUGGESTIONS>>\n\
-         Frühere Übersetzungen ähnlicher Quelltexte (nur Referenz — \
-         übersetze den aktuellen Quelltext eigenständig und übernimm \
-         nichts, was zu ihm nicht passt):",
-    );
+    // Framing follows the target language; non-German targets get the
+    // neutral English framing instead of hardcoded German.
+    let (header, source_label, previous_label) = match target_language {
+        TargetLanguage::German => (
+            "Frühere Übersetzungen ähnlicher Quelltexte (nur Referenz — \
+             übersetze den aktuellen Quelltext eigenständig und übernimm \
+             nichts, was zu ihm nicht passt):",
+            "Quelltext",
+            "Frühere Übersetzung",
+        ),
+        _ => (
+            "Previous translations of similar source texts (reference only — \
+             translate the current source text independently and do not \
+             adopt anything that does not fit it):",
+            "Source text",
+            "Previous translation",
+        ),
+    };
+    let mut out = format!("<<TM_FUZZY_SUGGESTIONS>>\n{header}");
     for (i, s) in suggestions.iter().enumerate() {
         let previous = serde_json::from_str::<TranslatorOut>(&s.payload)
             .map(|o| o.translated_text)
             .unwrap_or_else(|_| s.payload.clone());
         out.push_str(&format!(
-            "\n[{}] score={} permille\nQuelltext: {}\nFrühere Übersetzung: {}",
+            "\n[{}] score={} permille\n{source_label}: {}\n{previous_label}: {}",
             i + 1,
             s.score_permille,
             cap(&s.source, 600),
@@ -344,7 +360,7 @@ where
             reference_ctx: format!(
                 "{}\n\n{}",
                 input.reference_ctx,
-                fuzzy_reference_block(&suggestions)
+                fuzzy_reference_block(&suggestions, input.target_language)
             )
             .into(),
             ..input.clone()
@@ -1080,6 +1096,10 @@ mod tests {
             );
             assert!(requests[0].contains("ALT-REFERENZ"));
             assert!(requests[0].contains("verlassenen Hauses"));
+            // canonical_input targets Thai: framing must be the neutral
+            // English one, not hardcoded German.
+            assert!(requests[0].contains("Previous translations of similar source texts"));
+            assert!(!requests[0].contains("Frühere Übersetzungen"));
         }
 
         // Feedback retries bypass the cache entirely — including fuzzy
