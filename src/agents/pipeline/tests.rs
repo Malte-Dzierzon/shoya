@@ -4173,6 +4173,117 @@ fn reference_ctx_injects_style_examples() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// KV-cache contract (AGENT.md §2.4): chunk-invariant reference blocks
+/// (style exemplars, volume synopsis, project body) must form the longest
+/// common prefix over differently-scoped chunks, with the per-chunk glossary
+/// and character sections after them. Content is unchanged — only order.
+#[test]
+fn reference_ctx_static_blocks_form_common_prefix() {
+    use crate::model::StyleExample;
+    let (base, ws) = temp_ws("ref_prefix");
+    std::fs::create_dir_all(&ws.vol_dir).unwrap();
+    for (jp, th) in [
+        ("聖剣", "ดาบศักดิ์สิทธิ์"),
+        ("王都", "ราชธานี"),
+        ("魔導書", "คัมภีร์เวทมนตร์"),
+        ("竜", "มังกร"),
+        ("鍵", "กุญแจทองคำ"),
+    ] {
+        glossary::upsert(&ws, term(jp, th)).unwrap();
+    }
+    for (id, jp, th) in [
+        ("subaru", "スバル", "สบารุผู้กล้าหาญ"),
+        ("emilia", "エミリア", "เอมิเลียผู้น่ารัก"),
+        ("rem", "レム", "เรมผู้ซื่อสัตย์"),
+        ("ram", "ラム", "แรมผู้รอบคอบ"),
+        ("beatrice", "ベアトリス", "เบียทริซผู้ฉลาด"),
+    ] {
+        characters::upsert(&ws, character(id, jp, th)).unwrap();
+    }
+    volume::add_style_examples(
+        &ws,
+        vec![
+            StyleExample {
+                jp: "彼は剣を抜き、朝日の中で静かに微笑んだ。風が彼の髪を揺らした。".into(),
+                translated_text: "เขาชักดาบออกมาและยิ้มอย่างเงียบสงบท่ามกลางแสงยามเช้า ลมพัดผมของเขาปลิวไสว"
+                    .into(),
+                note: Some("น้ำเสียงสงบและมั่นคง".into()),
+            },
+            StyleExample {
+                jp: "城下町は夕暮れに染まり、鐘の音が遠くまで響いて人々は家路を急いだ。".into(),
+                translated_text: "เมืองใต้ปราสาทถูกย้อมด้วยแสงยามเย็น เสียงระฆังดังไกลผู้คนรีบกลับบ้าน".into(),
+                note: None,
+            },
+        ],
+    )
+    .unwrap();
+    let synopsis =
+        "剣を巡る少年と少女の旅を描く物語。失われた王国の謎を解きながら、二人は成長していく。"
+            .repeat(3);
+    volume::set_synopsis(&ws, "あらすじ", &synopsis).unwrap();
+    let project = format!("# Project\n{}", "A long-running story about a cursed sword, a fallen kingdom, and the knight who swore to restore it. ".repeat(5));
+    std::fs::write(ws.project_md(), &project).unwrap();
+
+    let chunks = [
+        ("スバルは聖剣を抜いた。", "聖剣", "スバル"),
+        ("エミリアは王都へ行った。", "王都", "エミリア"),
+        ("レムは魔導書を読んだ。", "魔導書", "レム"),
+        ("ラムは竜と戦った。", "竜", "ラム"),
+        ("ベアトリスは鍵を開けた。", "鍵", "ベアトリス"),
+    ];
+    let ctxs: Vec<String> = chunks
+        .iter()
+        .map(|(text, _, _)| build_reference_ctx(&ws, text, None))
+        .collect();
+    let mut common_prefix = ctxs[0].len();
+    for ctx in &ctxs[1..] {
+        let n = ctxs[0]
+            .as_bytes()
+            .iter()
+            .zip(ctx.as_bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        common_prefix = common_prefix.min(n);
+    }
+    eprintln!(
+        "PREFIX_CACHE common_prefix_bytes={common_prefix} over {} chunks (lens {:?})",
+        ctxs.len(),
+        ctxs.iter().map(String::len).collect::<Vec<_>>()
+    );
+    for (ctx, (_, jp_term, jp_name)) in ctxs.iter().zip(&chunks) {
+        let pos = |marker: &str| {
+            ctx.find(marker)
+                .unwrap_or_else(|| panic!("{marker} missing:\n{ctx}"))
+        };
+        assert!(
+            pos("<<STYLE_EXAMPLES") < pos("<<VOLUME_SYNOPSIS")
+                && pos("<<VOLUME_SYNOPSIS") < pos("<<PROJECT:")
+                && pos("<<PROJECT:") < pos("<<GLOSSARY")
+                && pos("<<GLOSSARY") < pos("<<CHARACTERS"),
+            "static blocks must precede per-chunk blocks:\n{ctx}"
+        );
+        assert!(
+            ctx.contains(jp_term) && ctx.contains(jp_name),
+            "scoped entries present:\n{ctx}"
+        );
+        assert!(
+            ctx.contains("เขาชักดาบออกมา"),
+            "style exemplar present:\n{ctx}"
+        );
+    }
+    assert!(
+        common_prefix >= 1000,
+        "chunk-invariant prefix must cover the static blocks, got {common_prefix} bytes"
+    );
+    assert!(
+        ctxs[0].starts_with("<<STYLE_EXAMPLES"),
+        "static first:\n{}",
+        ctxs[0]
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn english_target_neutralizes_stale_thai_reference_values() {
     let mut locked = term("聖剣", "ดาบศักดิ์สิทธิ์");

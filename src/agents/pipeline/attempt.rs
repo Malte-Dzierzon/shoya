@@ -98,11 +98,13 @@ pub(super) async fn build_scoped_reference_ctx(
     (rendered, scope_usage)
 }
 
-/// Assemble the reference context bundled into every Translator/Reviewer call:
-/// the scoped terminology policies, the character roster (pronouns/register), the
-/// few-shot style exemplars, and the PROJECT/STYLE prose — each in its own clearly-
-/// delimited section. Filtered per chunk from the chapter snapshot, so
-/// mid-chapter glossary/character additions only take effect from the next
+/// Assemble the reference context bundled into every Translator/Reviewer call,
+/// each in its own clearly-delimited section, ordered for provider prefix
+/// caching: the chunk-invariant few-shot style exemplars, volume synopsis and
+/// PROJECT prose first, then the per-chunk scoped terminology policies and
+/// character roster (pronouns/register). The dynamic sections are filtered
+/// per chunk from the chapter snapshot, so mid-chapter glossary/character
+/// additions only take effect from the next
 /// chapter on (snapshot built after the pre-sync). `prev_chunk_text` (the
 /// previous chunk's source) keeps a character in scope across a chunk boundary
 /// even when this chunk refers to them only by pronoun — the case the
@@ -181,19 +183,10 @@ fn render_reference_ctx(
             "<<GLOSSARY: target terminology policies (hard lock / preferred / forbidden / context)>>"
         }
     };
-    section(&mut s, glossary_label, &topk_blurb, "<<END_GLOSSARY>>");
-    let chars = target_characters(chars, target_language);
-    section(
-        &mut s,
-        match target_language {
-            TargetLanguage::Thai => "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
-            TargetLanguage::English | TargetLanguage::German => {
-                "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>"
-            }
-        },
-        &characters::render_context_blurb_for_language(&chars, target_language),
-        "<<END_CHARACTERS>>",
-    );
+    // KV-cache order (AGENT.md §2.4): chunk-invariant sections first so the
+    // user message shares the longest possible prefix across chunks of a run;
+    // the per-chunk glossary/characters follow, right before the continuity
+    // and SOURCE_JP blocks appended by the Translator user builder.
     section(
         &mut s,
         match target_language {
@@ -231,6 +224,19 @@ fn render_reference_ctx(
         },
         &excerpt(snapshot.project_body(), 1400),
         "<<END_PROJECT>>",
+    );
+    section(&mut s, glossary_label, &topk_blurb, "<<END_GLOSSARY>>");
+    let chars = target_characters(chars, target_language);
+    section(
+        &mut s,
+        match target_language {
+            TargetLanguage::Thai => "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
+            TargetLanguage::English | TargetLanguage::German => {
+                "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>"
+            }
+        },
+        &characters::render_context_blurb_for_language(&chars, target_language),
+        "<<END_CHARACTERS>>",
     );
     // NOTE: the complete STYLE.md travels in the SYSTEM prompt (see
     // `with_style_bible_block`), never duplicated here.
