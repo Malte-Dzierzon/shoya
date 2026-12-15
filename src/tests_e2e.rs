@@ -2275,13 +2275,46 @@ async fn end_to_end_import_and_mock_translate() {
         use crate::export::{EpubOptions, ExportFormat, export_volume, gather};
         let ws = Workspace::new(project_root.clone(), 1);
         let vol = &project.volumes[0];
-        let exbook = gather(
+        // W4-3: the mock pipeline leaves the chapter NeedsReview, so EPUB
+        // export must refuse loudly (gate pinned in epub unit tests); a
+        // human clearing the flag via consistency scan / repair is simulated
+        // below to keep exercising the happy-path export + reimport.
+        let flagged = gather(
             &ws,
             &project.title,
             &project.id,
             1,
             vol.label.clone(),
             &vol.chapters,
+        )
+        .await;
+        let (tx_g, _rxg) = tokio::sync::mpsc::unbounded_channel();
+        let gate_err = export_volume(
+            &ws,
+            flagged,
+            &[ExportFormat::Epub],
+            &EventTx(tx_g),
+            EpubOptions::default(),
+        )
+        .await
+        .expect_err("EPUB export must refuse NeedsReview prose");
+        assert!(
+            gate_err.to_string().contains("NeedsReview"),
+            "gate names the reason: {gate_err:#}"
+        );
+        let mut cleared = vol.chapters.clone();
+        for c in &mut cleared {
+            if c.status == crate::model::ChapterStatus::NeedsReview {
+                c.status = crate::model::ChapterStatus::Done;
+            }
+        }
+        let exbook = gather(
+            &ws,
+            &project.title,
+            &project.id,
+            1,
+            vol.label.clone(),
+            &cleared,
         )
         .await;
         let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();

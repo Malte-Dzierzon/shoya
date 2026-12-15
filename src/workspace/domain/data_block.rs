@@ -1,8 +1,10 @@
 //! The `<!-- honya:data ... honya:data -->` block: each metadata file carries a
 //! machine-owned JSON payload in a trailing HTML comment that is the source of
 //! truth; the Markdown body above it is a derived view re-rendered on each write.
-//! Reads are intentionally tolerant — missing file/block or bad JSON yield
-//! `T::default()` so a partial or hand-edited file never crashes the pipeline.
+//! Reads are intentionally tolerant — missing file/block yield `T::default()`
+//! so a partial file never crashes the pipeline. A present-but-corrupt block
+//! also yields the default (callers keep their signatures), but leaves a
+//! debug-log trace naming the file, so corrupt != missing in diagnosis.
 
 use std::io::Write;
 use std::path::Path;
@@ -19,12 +21,28 @@ pub fn read_data_block<T: DeserializeOwned + Default>(path: &Path) -> T {
         Ok(t) => t,
         Err(_) => return T::default(),
     };
-    data_from_text::<T>(&text)
+    data_from_text::<T>(&text, path)
 }
 
-fn data_from_text<T: DeserializeOwned + Default>(text: &str) -> T {
+/// Choke-point trace for a present-but-corrupt payload: the tolerant default
+/// is returned either way, but a corrupt `GLOSSARY.md` must not be
+/// indistinguishable from a missing one in the debug log.
+fn warn_corrupt(path: &Path, err: &serde_json::Error) {
+    crate::llm::debug_log::append(&format!(
+        "data_block: corrupt JSON in {} ({err}); returning default",
+        path.display()
+    ));
+}
+
+fn data_from_text<T: DeserializeOwned + Default>(text: &str, path: &Path) -> T {
     match extract_json(text) {
-        Some(json) => serde_json::from_str::<T>(json).unwrap_or_default(),
+        Some(json) => match serde_json::from_str::<T>(json) {
+            Ok(v) => v,
+            Err(e) => {
+                warn_corrupt(path, &e);
+                T::default()
+            }
+        },
         None => T::default(),
     }
 }
@@ -53,15 +71,20 @@ pub fn read_parts<T: DeserializeOwned + Default>(path: &Path) -> (String, T) {
         Ok(t) => t,
         Err(_) => return (String::new(), T::default()),
     };
-    (body_from_text(&text), data_from_text::<T>(&text))
+    (body_from_text(&text), data_from_text::<T>(&text, path))
 }
 
 /// Read a sidecar JSON file, or `T::default()` on missing/bad content.
+/// Present-but-corrupt content leaves a debug-log trace (see [`warn_corrupt`]).
 pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
     match std::fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => {
-            serde_json::from_str::<T>(&text).unwrap_or_default()
-        }
+        Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<T>(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                warn_corrupt(path, &e);
+                T::default()
+            }
+        },
         _ => T::default(),
     }
 }
@@ -329,5 +352,36 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert!(!tmp.exists(), "no temp litter after a completed write");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// W4-2: a present-but-corrupt block must not be indistinguishable from a
+    /// missing one in the debug log — the tolerant default stays, but the choke
+    /// point leaves a trace naming the file.
+    #[test]
+    fn corrupt_block_and_json_leave_a_debug_log_trace() {
+        let stamp = format!("w4warn{}_", std::process::id());
+        let bad = temp_file(&format!("{stamp}badjson"));
+        let name = bad.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(&bad, "body\n\n<!-- honya:data\n{not json\nhonya:data -->\n").unwrap();
+        assert_eq!(read_data_block::<Block>(&bad), Block::default());
+
+        let bad_json = temp_file(&format!("{stamp}badsidecar"));
+        let json_name = bad_json.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(&bad_json, "{not json").unwrap();
+        assert_eq!(read_json_or_default::<Block>(&bad_json), Block::default());
+
+        let log = std::fs::read_to_string(crate::llm::debug_log::log_path()).unwrap_or_default();
+        assert!(
+            log.contains(&name),
+            "corrupt data block must be logged by name; log tail: {:?}",
+            &log[log.len().saturating_sub(2000)..]
+        );
+        assert!(
+            log.contains(&json_name),
+            "corrupt sidecar JSON must be logged by name; log tail: {:?}",
+            &log[log.len().saturating_sub(2000)..]
+        );
+        let _ = std::fs::remove_file(&bad);
+        let _ = std::fs::remove_file(&bad_json);
     }
 }

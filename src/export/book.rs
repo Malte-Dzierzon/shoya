@@ -115,7 +115,9 @@ pub async fn gather_for_language(
         }
 
         match ch.status {
-            ChapterStatus::NeedsReview => warnings.push(format!("{label} — still NeedsReview")),
+            ChapterStatus::NeedsReview => warnings.push(format!(
+                "{label} — still NeedsReview; run consistency scan / repair before EPUB export"
+            )),
             ChapterStatus::Failed => warnings.push(format!("{label} — failed run (partial)")),
             ChapterStatus::Pending => warnings.push(format!("{label} — still Pending (partial)")),
             ChapterStatus::Partial => {
@@ -214,6 +216,13 @@ mod tests {
         assert!(!ch1.markdown.contains("honya:chunk"));
         assert!(ch1.markdown.contains("เนื้อหาไทยที่ดี"));
         assert!(book.warnings.iter().any(|w| w.contains("NeedsReview")));
+        assert!(
+            book.warnings
+                .iter()
+                .any(|w| w.contains("consistency") && w.contains("repair")),
+            "NeedsReview warning must point at consistency scan / repair: {:?}",
+            book.warnings
+        );
         assert!(book.warnings.iter().any(|w| w.contains("no translation")));
 
         let _ = std::fs::remove_dir_all(&root);
