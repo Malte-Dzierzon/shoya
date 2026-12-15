@@ -307,13 +307,6 @@ pub(super) fn span_repair_plan(
     span_window(source, draft, p_idx, finding, false)
 }
 
-/// Failing-paragraph index for [`span_repair_plan`]: the pool's marked-span
-/// prompt keeps working on the same localization, while the narrowed
-/// window itself is available via `span_repair_plan`.
-pub(super) fn span_repair_target(source: &str, draft: &str, errors: &[String]) -> Option<usize> {
-    span_repair_plan(source, draft, errors).map(|plan| plan.p_idx)
-}
-
 /// Build the narrowed window for one implicated draft paragraph:
 /// [context predecessor?, source failing, draft failing]. With
 /// `prev_from_source` the predecessor is the previous SOURCE paragraph
