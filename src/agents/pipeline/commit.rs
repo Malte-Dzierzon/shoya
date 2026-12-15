@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::attempt::fresh_translator_input;
-use super::flow::gate;
 use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, discard_prepared_lookahead, spawn_lookahead,
 };
@@ -27,35 +26,13 @@ use crate::agents::{aimd::AimdLimiter, continuity};
 use crate::model::{AppEvent, ChapterStatus, ChunkState, LogLevel, TranslatorOut};
 use crate::workspace::translation;
 
-/// Translator identity bound into resume hashes: provider + model id, so a
-/// model switch invalidates previously committed chunks instead of
-/// silently skipping them on resume.
-pub(super) fn translator_model_id(model: &crate::model::AgentModel) -> String {
-    format!("{}:{}", model.provider.label(), model.model)
-}
+mod flush;
+mod hash;
 
-/// STYLE stand bound into resume hashes: fingerprint of the current
-/// STYLE.md contents at the project root (empty project = empty stand).
-pub(super) fn resume_style_fingerprint(ws: &crate::workspace::Workspace) -> String {
-    let text = std::fs::read_to_string(ws.root.join("STYLE.md")).unwrap_or_default();
-    translation::style_fingerprint(&text)
-}
-
-/// Resume hash for one approved chunk slice under the run's current
-/// translator model and style stand (see `ChunkResumeKey`).
-pub(super) fn chunk_resume_hash(ctx: &PipelineCtx, chunk: &Chunk) -> String {
-    let model = translator_model_id(&ctx.models.translator);
-    let style_fp = resume_style_fingerprint(&ctx.ws);
-    translation::source_chunk_hash(
-        &chunk.text,
-        &translation::ChunkResumeKey {
-            chunk_index: chunk.index as u32,
-            translator_model: &model,
-            style_fingerprint: &style_fp,
-            target_language: ctx.target_language,
-        },
-    )
-}
+pub(super) use flush::PoolOutcome;
+use flush::{FlushOutcome, flush_abort_remainder, flush_ready};
+use hash::chunk_resume_hash;
+pub(super) use hash::{resume_style_fingerprint, translator_model_id};
 
 // PARALLEL-5
 /// Commit one pool result in index order: approved translations flow through
@@ -251,145 +228,6 @@ pub(super) fn predecessor_continuity(
 ) -> Option<Vec<String>> {
     let prev_index = chunks.get(pos.checked_sub(1)?)?.index;
     finished_tails.get(&prev_index).cloned()
-}
-
-/// Streaming-flush outcome: still open, gate closed (caller marks the
-/// chapter Partial and stops), or a worker/commit abort was folded into
-/// the batch (finished siblings still committed in order; the caller
-/// turns this into a controlled chapter abort).
-enum FlushOutcome {
-    Open,
-    GateClosed,
-    Aborted { reason: String },
-}
-
-/// How a pool pass over one chapter ended.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum PoolOutcome {
-    /// Every pending chunk committed; the serial loop skips all.
-    Drained,
-    /// Gate/stop/stall stopped the pass short; committed chunks stay on
-    /// disk and the serial loop re-runs only the pending remainder.
-    Partial,
-    /// A worker or commit aborted (rate limit): finished siblings are
-    /// preserved on disk (shells for the gaps), the chapter aborts in a
-    /// controlled way and the run halts.
-    Aborted { reason: String },
-}
-
-/// Streaming flush: commit every ready pending position in order.
-/// An aborted chunk never discards its finished siblings: the popped
-/// batch always commits in full (aborted items land as needs-review
-/// shells), and the first abort reason is reported afterwards.
-/// `GateClosed` puts every unprocessed remainder back into `done`.
-#[allow(clippy::too_many_arguments)]
-async fn flush_ready(
-    ctx: &PipelineCtx,
-    acc: &mut Acc,
-    chapter: u32,
-    done: &mut BTreeMap<usize, ParallelChunkResult>,
-    expected: &[usize],
-    next: &mut usize,
-    committed: &mut usize,
-    commit_wd: &Watchdog,
-) -> anyhow::Result<FlushOutcome> {
-    let mut abort_reason: Option<String> = None;
-    let mut batch = pop_contiguous_ready(done, expected, next).into_iter();
-    while let Some(res) = batch.next() {
-        if !gate(ctx, chapter).await {
-            done.insert(res.chunk.index, res);
-            done.extend(batch.map(|r| (r.chunk.index, r)));
-            return Ok(FlushOutcome::GateClosed);
-        }
-        acc.fold(&res.usage);
-        note_served_tier(ctx, acc, &res.translator_model, &res.usage);
-        emit_usage(ctx, acc);
-        if let Some(reason) = &res.aborted {
-            // Worker-aborted chunk: land a visible needs-review shell in
-            // index order (salvaged partial text when present) so the
-            // finished siblings behind it can still commit after it.
-            abort_reason.get_or_insert_with(|| reason.clone());
-            let text = res
-                .out
-                .as_ref()
-                .map(|out| out.translated_text.as_str())
-                .unwrap_or("");
-            commit_chunk_needs_review(ctx, chapter, &res.chunk, text, 1, reason.clone()).await?;
-        } else {
-            match commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await? {
-                ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
-                ChunkOutcome::Aborted { reason } => {
-                    ctx.tx.send(AppEvent::ChapterStateChanged {
-                        chapter,
-                        state: ChapterStatus::Partial,
-                    });
-                    abort_reason.get_or_insert(reason);
-                }
-            }
-        }
-        *committed += 1;
-    }
-    Ok(match abort_reason {
-        Some(reason) => FlushOutcome::Aborted { reason },
-        None => FlushOutcome::Open,
-    })
-}
-
-/// Abort drain: after a worker/commit abort, commit every remaining
-/// expected position in index order — finished siblings as-is, aborted
-/// or never-finished chunks as needs-review shells — so no finished
-/// work is discarded and every gap stays visible and re-runnable.
-#[allow(clippy::too_many_arguments)]
-async fn flush_abort_remainder(
-    ctx: &PipelineCtx,
-    acc: &mut Acc,
-    chapter: u32,
-    done: &mut BTreeMap<usize, ParallelChunkResult>,
-    expected: &[usize],
-    next: &mut usize,
-    committed: &mut usize,
-    commit_wd: &Watchdog,
-    chunks_by_index: &BTreeMap<usize, &Chunk>,
-    reason: &str,
-) -> anyhow::Result<()> {
-    while let Some(&idx) = expected.get(*next) {
-        if !gate(ctx, chapter).await {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!(
-                    "chapter {chapter}: abort drain stopped at chunk {idx}; remainder stays uncommitted for resume"
-                ),
-            });
-            return Ok(());
-        }
-        match done.remove(&idx) {
-            Some(res) => {
-                acc.fold(&res.usage);
-                note_served_tier(ctx, acc, &res.translator_model, &res.usage);
-                emit_usage(ctx, acc);
-                if let Some(aborted) = &res.aborted {
-                    let text = res
-                        .out
-                        .as_ref()
-                        .map(|out| out.translated_text.as_str())
-                        .unwrap_or("");
-                    commit_chunk_needs_review(ctx, chapter, &res.chunk, text, 1, aborted.clone())
-                        .await?;
-                } else {
-                    commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await?;
-                }
-            }
-            None => {
-                if let Some(chunk) = chunks_by_index.get(&idx) {
-                    commit_chunk_needs_review(ctx, chapter, chunk, "", 1, reason.to_string())
-                        .await?;
-                }
-            }
-        }
-        *committed += 1;
-        *next += 1;
-    }
-    Ok(())
 }
 
 // M2 bounded dispatcher: never hold N pending JoinSet tasks. In-flight
