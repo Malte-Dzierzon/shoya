@@ -8599,3 +8599,532 @@ async fn repair_429_sets_pressure_and_never_grows_aimd() {
     assert_eq!(sem.available_permits(), 2);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A4-6.1 audit/regression tests for the ordered-commit + hash-resume fix
+/// (basis `9231982`, B6/B7/B10): abort-and-resume ordering, hash-verified
+/// skip sets, and idempotent replay/repair.
+///
+/// KNOWN GAP — resume-hash Bible blindness: `ChunkResumeKey` binds only
+/// chunk index, exact source slice, translator model, STYLE fingerprint
+/// and target language (`workspace/io/translation/markers.rs`). It does
+/// NOT bind the volume bible or the glossary/characters reference context.
+/// The translation-memory key is stricter: `tm_key` folds in
+/// `context_version(style, bible, reference_ctx, …)`, so a bible or
+/// glossary edit busts TM hits and forces a fresh rendering — but only
+/// for chunks that are actually re-dispatched. A hash-verified clean
+/// chunk is skipped before any TM lookup, so after a bible/glossary edit
+/// resume silently keeps chunks rendered under the old bible/glossary.
+/// `audit_resume_hash_blind_to_bible_glossary_known_gap` pins this
+/// behavior so it stays a documented decision, not a silent surprise;
+/// binding bible/glossary fingerprints into `ChunkResumeKey` (call sites:
+/// `commit/hash.rs`, `flow.rs` resume) is the fix when it is scheduled.
+mod resume_audit {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn markers_in_order(text: &str) -> Vec<u32> {
+        text.lines()
+            .filter_map(translation::parse_chunk_marker)
+            .collect()
+    }
+
+    /// Counting abort mock modelled on `AbortSiblingMock`: per-source
+    /// translator call counts prove exactly which chunks a resume
+    /// re-dispatches (and which it must never re-spend on).
+    struct ResumeCountingMock {
+        sources: Vec<String>,
+        abort_idx: Option<usize>,
+        delays_ms: Vec<u64>,
+        calls: Vec<AtomicUsize>,
+    }
+
+    impl ResumeCountingMock {
+        fn new(sources: Vec<String>, abort_idx: Option<usize>, delays_ms: Vec<u64>) -> Self {
+            let calls = sources.iter().map(|_| AtomicUsize::new(0)).collect();
+            Self {
+                sources,
+                abort_idx,
+                delays_ms,
+                calls,
+            }
+        }
+
+        fn source_idx(&self, req: &crate::llm::ChatRequest) -> Option<usize> {
+            let body = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let raw = body
+                .split("<<SOURCE_JP>>\n")
+                .nth(1)
+                .and_then(|tail| tail.split("\n<<END_SOURCE_JP>>").next())
+                .unwrap_or("")
+                .trim();
+            self.sources.iter().position(|s| s == raw)
+        }
+
+        fn calls(&self) -> Vec<usize> {
+            self.calls
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::client::LlmClient for ResumeCountingMock {
+        async fn chat(
+            &self,
+            req: &crate::llm::ChatRequest,
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            let schema = match &req.response_format {
+                Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                    Some(json_schema.name.as_str())
+                }
+                _ => None,
+            };
+            if schema != Some("translation_result") {
+                return Ok(PoolMockClient::response("metadata complete"));
+            }
+            let idx = self.source_idx(req).unwrap_or(usize::MAX);
+            if let Some(counter) = self.calls.get(idx) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.abort_idx == Some(idx) {
+                return Err(crate::llm::client::LlmError::RateLimited {
+                    retry_after: 0,
+                    message: "mock limit".to_string(),
+                    limit_source: None,
+                    reset_after_secs: None,
+                });
+            }
+            let delay = self.delays_ms.get(idx).copied().unwrap_or(0);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            let payload = serde_json::json!({
+                "translated_text": format!("Deutsche Uebersetzung Nummer {idx} mit sauberem Satzbau."),
+                "thought_process": "resume-audit",
+                "pov": "",
+                "new_characters": [],
+                "new_terms": [],
+                "continuity_notes": []
+            });
+            Ok(PoolMockClient::response(&payload.to_string()))
+        }
+
+        async fn chat_stream(
+            &self,
+            req: &crate::llm::ChatRequest,
+            _on_delta: &mut (dyn for<'a> FnMut(crate::llm::StreamDelta<'a>) + Send),
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            self.chat(req).await
+        }
+    }
+
+    fn audit_ctx(ws: &Workspace, client: Arc<dyn LlmClient>) -> PipelineCtx {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        PipelineCtx {
+            clients: ClientSet::single(client),
+            ws: ws.clone(),
+            models: ModelSet::default(),
+            cfg: AppConfig {
+                max_attempts: 1,
+                review_mode: ReviewMode::GuardFallback,
+                parallel_workers: 2,
+                worker_stagger_ms: 0,
+                prepass_extract: false,
+                coherence_check: false,
+                ..AppConfig::default()
+            },
+            target_language: TargetLanguage::German,
+            source_language: SourceLanguage::Auto,
+            tx: EventTx(tx),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::default(),
+        }
+    }
+
+    fn audit_chunks(sources: &[String]) -> Vec<Chunk> {
+        sources
+            .iter()
+            .enumerate()
+            .map(|(index, text)| Chunk {
+                index,
+                text: text.clone(),
+                est_tokens: 8,
+            })
+            .collect()
+    }
+
+    async fn run_pool(
+        ctx: &PipelineCtx,
+        chunks: &[Chunk],
+        existing: &str,
+        clean: &BTreeSet<u32>,
+    ) -> super::super::commit::PoolOutcome {
+        let mut acc = Acc::default();
+        let wd = Watchdog::new(&ctx.cfg);
+        process_chapter_parallel(
+            ctx,
+            1,
+            chunks,
+            &mut acc,
+            &wd,
+            existing,
+            clean,
+            chunks.len(),
+            std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn hash_verified(ws: &Workspace, on_disk: &str, sources: &[String]) -> BTreeSet<u32> {
+        let tuples: Vec<(u32, &str)> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i as u32, s.as_str()))
+            .collect();
+        translation::hash_verified_clean_indices(
+            on_disk,
+            &tuples,
+            &super::super::commit::translator_model_id(
+                &crate::model::ModelSet::default().translator,
+            ),
+            &super::super::commit::resume_style_fingerprint(ws),
+            TargetLanguage::German,
+        )
+    }
+
+    /// Abort on chunk 0 with slower siblings and one chunk beyond the
+    /// dispatch bound that is never spawned: the drain must land every
+    /// position exactly once, in index order — finished siblings kept,
+    /// the aborted and the never-started chunks as review shells.
+    #[tokio::test]
+    async fn audit_abort_remainder_shells_stay_in_index_order() {
+        let (base, ws) = temp_ws("audit_abort_remainder");
+        let sources: Vec<String> = (0..5)
+            .map(|i| format!("Clean source chunk {i} for ordering."))
+            .collect();
+        let client = Arc::new(ResumeCountingMock::new(
+            sources.clone(),
+            Some(0),
+            vec![0, 150, 150, 150, 150],
+        ));
+        let ctx = audit_ctx(&ws, client.clone() as Arc<dyn LlmClient>);
+        let chunks = audit_chunks(&sources);
+        let outcome = run_pool(&ctx, &chunks, "", &BTreeSet::new()).await;
+        assert!(
+            matches!(&outcome, super::super::commit::PoolOutcome::Aborted { reason } if reason.contains("rate-limited")),
+            "abort must surface as controlled chapter abort: {outcome:?}"
+        );
+        let text = translation::read_translated(&ws, 1).await;
+        assert_eq!(
+            markers_in_order(&text),
+            vec![0, 1, 2, 3, 4],
+            "every remainder position lands exactly once, in index order:\n{text}"
+        );
+        for i in 1..=3usize {
+            let needle = format!("Deutsche Uebersetzung Nummer {i} ");
+            assert_eq!(
+                text.matches(&needle).count(),
+                1,
+                "finished sibling {i} must not be lost or duplicated:\n{text}"
+            );
+        }
+        let pos = |i: usize| {
+            text.find(&format!("Deutsche Uebersetzung Nummer {i} "))
+                .unwrap()
+        };
+        assert!(
+            pos(1) < pos(2) && pos(2) < pos(3),
+            "siblings in order:\n{text}"
+        );
+        assert!(
+            !text.contains("Deutsche Uebersetzung Nummer 4"),
+            "never-spawned chunk 4 must be an empty shell, not phantom text:\n{text}"
+        );
+        assert_eq!(
+            translation::review_needed_chunk_indices_in(&text),
+            BTreeSet::from([0, 4]),
+            "aborted chunk 0 and never-started chunk 4 stay visible shells:\n{text}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Full abort → resume → repeat sequence: phase 1 aborts chunk 1
+    /// (siblings 0/2 commit), phase 2 must re-dispatch only chunk 1 and
+    /// replace its shell in place, phase 3 repeats the resume and must
+    /// spend zero translator calls with a byte-identical file.
+    #[tokio::test]
+    async fn audit_abort_then_resume_recovers_without_loss_or_duplicates() {
+        let (base, ws) = temp_ws("audit_abort_resume");
+        let sources: Vec<String> = (0..3)
+            .map(|i| format!("Clean source chunk {i} for ordering."))
+            .collect();
+        let chunks = audit_chunks(&sources);
+
+        // Phase 1: worker abort on chunk 1, siblings finish cleanly.
+        let aborting = Arc::new(ResumeCountingMock::new(
+            sources.clone(),
+            Some(1),
+            vec![80, 0, 80],
+        ));
+        let ctx1 = audit_ctx(&ws, aborting as Arc<dyn LlmClient>);
+        let outcome1 = run_pool(&ctx1, &chunks, "", &BTreeSet::new()).await;
+        assert!(
+            matches!(&outcome1, super::super::commit::PoolOutcome::Aborted { .. }),
+            "phase 1 must abort in a controlled way: {outcome1:?}"
+        );
+        let on_disk = translation::read_translated(&ws, 1).await;
+        assert_eq!(
+            markers_in_order(&on_disk),
+            vec![0, 1, 2],
+            "phase 1:\n{on_disk}"
+        );
+        assert_eq!(
+            translation::review_needed_chunk_indices_in(&on_disk),
+            BTreeSet::from([1]),
+            "phase 1 shell sits at the aborted chunk:\n{on_disk}"
+        );
+        let clean = hash_verified(&ws, &on_disk, &sources);
+        assert_eq!(
+            clean,
+            BTreeSet::from([0, 2]),
+            "resume adopts only the hash-verified siblings"
+        );
+
+        // Phase 2: clean resume re-dispatches exactly the shell chunk.
+        let clean_run = Arc::new(ResumeCountingMock::new(
+            sources.clone(),
+            None,
+            vec![0, 0, 0],
+        ));
+        let ctx2 = audit_ctx(&ws, clean_run.clone() as Arc<dyn LlmClient>);
+        let outcome2 = run_pool(&ctx2, &chunks, &on_disk, &clean).await;
+        assert_eq!(outcome2, super::super::commit::PoolOutcome::Drained);
+        assert_eq!(
+            clean_run.calls(),
+            vec![0, 1, 0],
+            "resume must re-spend only on the shell chunk (no double-spend)"
+        );
+        let resumed = translation::read_translated(&ws, 1).await;
+        assert_eq!(
+            markers_in_order(&resumed),
+            vec![0, 1, 2],
+            "phase 2:\n{resumed}"
+        );
+        assert!(
+            !resumed.contains(translation::REVIEW_NEEDED_MARKER),
+            "repaired shell must not leave a stale review flag:\n{resumed}"
+        );
+        for i in 0..3usize {
+            assert_eq!(
+                resumed
+                    .matches(&format!("Deutsche Uebersetzung Nummer {i} "))
+                    .count(),
+                1,
+                "chunk {i} exactly once after resume:\n{resumed}"
+            );
+        }
+        let pos = |i: usize| {
+            resumed
+                .find(&format!("Deutsche Uebersetzung Nummer {i} "))
+                .unwrap()
+        };
+        assert!(
+            pos(0) < pos(1) && pos(1) < pos(2),
+            "resume preserves order:\n{resumed}"
+        );
+
+        // Phase 3: repeating the resume is a no-op (idempotent repair).
+        let clean3 = hash_verified(&ws, &resumed, &sources);
+        assert_eq!(clean3, BTreeSet::from([0, 1, 2]));
+        let repeat = Arc::new(ResumeCountingMock::new(
+            sources.clone(),
+            None,
+            vec![0, 0, 0],
+        ));
+        let ctx3 = audit_ctx(&ws, repeat.clone() as Arc<dyn LlmClient>);
+        let outcome3 = run_pool(&ctx3, &chunks, &resumed, &clean3).await;
+        assert_eq!(outcome3, super::super::commit::PoolOutcome::Drained);
+        assert_eq!(
+            repeat.calls(),
+            vec![0, 0, 0],
+            "repeated resume must not re-spend on any chunk"
+        );
+        let repeated = translation::read_translated(&ws, 1).await;
+        assert_eq!(repeated, resumed, "repeated resume is byte-identical");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `hash_verified_clean_indices` skips only chunks that are committed,
+    /// review-clean AND hash-equal under the current key. Each broken
+    /// dimension (edited source, review flag, shifted index, legacy
+    /// hash-absent, missing source, model/style/language switch) drops
+    /// exactly its chunk.
+    #[test]
+    fn audit_hash_verified_skips_only_hash_equal_clean_chunks() {
+        let lang = TargetLanguage::German;
+        let key = |idx: u32| translation::ChunkResumeKey {
+            chunk_index: idx,
+            translator_model: "model-a",
+            style_fingerprint: "style-a",
+            target_language: lang,
+        };
+        let hash = |idx: u32, src: &str| translation::source_chunk_hash(src, &key(idx));
+        let shifted = translation::source_chunk_hash(
+            "s3",
+            &translation::ChunkResumeKey {
+                chunk_index: 9,
+                ..key(3)
+            },
+        );
+        let on_disk = format!(
+            concat!(
+                "<!-- honya:chunks-total 7 -->\n",
+                "<!-- honya:chunk 0 -->\n{}\nt0\n",
+                "<!-- honya:chunk 1 -->\n{}\nt1\n",
+                "<!-- honya:chunk 2 -->\n{}\n{}\nt2\n",
+                "<!-- honya:chunk 3 -->\n{}\nt3\n",
+                "<!-- honya:chunk 4 -->\nt4\n",
+                "<!-- honya:chunk 5 -->\n{}\nt5",
+            ),
+            translation::source_hash_marker(0, &hash(0, "s0")),
+            translation::source_hash_marker(1, &hash(1, "s1 alt")),
+            translation::source_hash_marker(2, &hash(2, "s2")),
+            translation::REVIEW_NEEDED_MARKER,
+            translation::source_hash_marker(3, &shifted),
+            translation::source_hash_marker(5, &hash(5, "s5")),
+        );
+        let sources: Vec<(u32, &str)> = vec![(0, "s0"), (1, "s1"), (2, "s2"), (3, "s3"), (4, "s4")];
+        let clean = |model: &str, style: &str, lang: TargetLanguage| {
+            translation::hash_verified_clean_indices(&on_disk, &sources, model, style, lang)
+        };
+        assert_eq!(
+            clean("model-a", "style-a", lang),
+            BTreeSet::from([0]),
+            "only chunk 0 is committed, clean and hash-equal"
+        );
+        assert_eq!(
+            clean("model-a", "style-a", lang),
+            BTreeSet::from([0]),
+            "pure derivation is repeatable (idempotent)"
+        );
+        assert!(
+            clean("model-b", "style-a", lang).is_empty(),
+            "model switch invalidates even chunk 0"
+        );
+        assert!(
+            clean("model-a", "style-b", lang).is_empty(),
+            "style switch invalidates even chunk 0"
+        );
+        assert!(
+            clean("model-a", "style-a", TargetLanguage::Thai).is_empty(),
+            "target-language switch invalidates even chunk 0"
+        );
+    }
+
+    /// Characterization of the KNOWN GAP in the module comment: the TM
+    /// context version moves with bible/glossary edits, the resume hash
+    /// does not — a bible edit therefore keeps hash-verified chunks
+    /// skipped even though their TM entries would miss.
+    #[test]
+    fn audit_resume_hash_blind_to_bible_glossary_known_gap() {
+        use crate::llm::translation_memory::context_version;
+        let lang = TargetLanguage::German;
+        let key = translation::ChunkResumeKey {
+            chunk_index: 0,
+            translator_model: "model-a",
+            style_fingerprint: "style-a",
+            target_language: lang,
+        };
+        let h0 = translation::source_chunk_hash("s0", &key);
+        let on_disk = format!(
+            "<!-- honya:chunk 0 -->\n{}\nt0",
+            translation::source_hash_marker(0, &h0)
+        );
+        let v1 = context_version("style", "bible v1", "glossary: A", &[], "", "", None);
+        let v2 = context_version("style", "bible v2", "glossary: B", &[], "", "", None);
+        assert_ne!(v1, v2, "TM context version binds bible + glossary");
+        assert_eq!(
+            translation::hash_verified_clean_indices(
+                &on_disk,
+                &[(0, "s0")],
+                "model-a",
+                "style-a",
+                lang,
+            ),
+            BTreeSet::from([0]),
+            "KNOWN GAP: resume hash has no bible/glossary input, so the \
+             chunk stays skipped under a changed bible/glossary"
+        );
+    }
+
+    /// Replay/repair idempotence at the write substrate: a verbatim
+    /// replay and a same-hash rewrite are no-ops (first write wins), a
+    /// stale-hash rewrite replaces the block in place exactly once, and
+    /// repeating that repair changes nothing.
+    #[tokio::test]
+    async fn audit_append_with_hash_replay_is_idempotent_and_replaces_stale_once() {
+        let (base, ws) = temp_ws("audit_append_idempotent");
+        let lang = TargetLanguage::German;
+        let key = translation::ChunkResumeKey {
+            chunk_index: 0,
+            translator_model: "model-a",
+            style_fingerprint: "style-a",
+            target_language: lang,
+        };
+        let h1 = translation::source_chunk_hash("s0", &key);
+        let h2 = translation::source_chunk_hash("s0 edited", &key);
+
+        let written = translation::append_chunk_with_hash(&ws, 1, 0, "Text v1", &h1)
+            .await
+            .unwrap();
+        assert!(written > 0);
+        let after_v1 = translation::read_translated(&ws, 1).await;
+
+        assert_eq!(
+            translation::append_chunk_with_hash(&ws, 1, 0, "Text v1", &h1)
+                .await
+                .unwrap(),
+            0,
+            "verbatim replay is a no-op"
+        );
+        assert_eq!(
+            translation::append_chunk_with_hash(&ws, 1, 0, "Text changed", &h1)
+                .await
+                .unwrap(),
+            0,
+            "same-hash rewrite keeps the first write"
+        );
+        assert_eq!(translation::read_translated(&ws, 1).await, after_v1);
+
+        let replaced = translation::append_chunk_with_hash(&ws, 1, 0, "Text v2", &h2)
+            .await
+            .unwrap();
+        assert!(replaced > 0, "stale hash must upgrade the block in place");
+        let after_v2 = translation::read_translated(&ws, 1).await;
+        assert!(after_v2.contains("Text v2") && !after_v2.contains("Text v1"));
+        assert_eq!(
+            after_v2.matches("<!-- honya:chunk 0 -->").count(),
+            1,
+            "repair replaces, never duplicates the marker"
+        );
+
+        assert_eq!(
+            translation::append_chunk_with_hash(&ws, 1, 0, "Text v2", &h2)
+                .await
+                .unwrap(),
+            0,
+            "repeated repair is a no-op"
+        );
+        assert_eq!(translation::read_translated(&ws, 1).await, after_v2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
