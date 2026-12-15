@@ -656,7 +656,10 @@ fn curator_apply_update_merges_additively_without_clobber() {
     assert!(notes.contains("veteran of the north road"), "{notes}");
     assert!(notes.contains("wears a blue coat"), "{notes}");
     assert!(notes.contains("Register: Sie"), "{notes}");
-    assert!(!notes.contains("Register: Du"), "register must not flip: {notes}");
+    assert!(
+        !notes.contains("Register: Du"),
+        "register must not flip: {notes}"
+    );
     assert!(
         c.relationships
             .iter()
@@ -668,4 +671,41 @@ fn curator_apply_update_merges_additively_without_clobber() {
         Ok(false) => {}
         other => panic!("missing id must be a no-op: {other:?}"),
     }
+}
+
+/// Repro (B4 lost update): parallel chapter tasks upsert distinct characters
+/// into the same CHARACTERS.md. Without serialized load→modify→save,
+/// last-writer-wins silently drops the neighbour chapter's entries.
+#[test]
+fn concurrent_upserts_of_distinct_characters_all_survive() {
+    let (base, ws) = temp_ws("concurrent_upserts");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            let barrier = barrier.clone();
+            let ws = &ws;
+            scope.spawn(move || {
+                barrier.wait();
+                for i in 0..15 {
+                    upsert(
+                        ws,
+                        ch(
+                            &format!("char-{t}-{i}"),
+                            &format!("人名{t}-{i}"),
+                            &format!("Name{t}-{i}"),
+                            None,
+                        ),
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+    let chars = load(&ws);
+    assert_eq!(
+        chars.len(),
+        120,
+        "every concurrent upsert must survive: {chars:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
