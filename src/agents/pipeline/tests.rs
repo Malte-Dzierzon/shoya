@@ -5314,6 +5314,122 @@ async fn parallel_pool_commits_two_chunks_in_order() {
     let _ = rx.try_recv();
 }
 
+/// Slow translator mock for watchdog-Starvation repros: every translation
+/// call sleeps `delay_ms` before answering, so a pool chapter runs far
+/// longer than a sub-second chapter stall window while actively streaming.
+struct SlowPoolMockClient {
+    translator_calls: AtomicU32,
+    delay_ms: u64,
+    first: String,
+    second: String,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for SlowPoolMockClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let n = self.translator_calls.fetch_add(1, Ordering::SeqCst);
+                let pick = if n == 0 { &self.first } else { &self.second };
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+                let body = serde_json::json!({
+                    "translated_text": pick,
+                    "thought_process": "slow-pool",
+                    "pov": "",
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                });
+                Ok(PoolMockClient::response(&body.to_string()))
+            }
+            _ => Ok(PoolMockClient::response("metadata complete")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn pool_activity_does_not_trip_chapter_watchdog() {
+    let (base, ws) = temp_ws("pool_chapter_wd");
+    let client = Arc::new(SlowPoolMockClient {
+        translator_calls: AtomicU32::new(0),
+        delay_ms: 250,
+        first: "เขายิ้มอย่างเงียบๆ".to_string(),
+        second: "เธอพยักหน้าเบาๆ".to_string(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        review_mode: ReviewMode::GuardFallback,
+        parallel_workers: 1,
+        worker_stagger_ms: 0,
+        prepass_extract: false,
+        coherence_check: false,
+        loop_stall_secs: 1,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunks = vec![
+        Chunk {
+            index: 0,
+            text: "彼は静かに微笑んだ。".to_string(),
+            est_tokens: 8,
+        },
+        Chunk {
+            index: 1,
+            text: "彼女は小さくうなずいた。".to_string(),
+            est_tokens: 8,
+        },
+    ];
+    let mut acc = Acc::default();
+    // Chapter stall window far below the pool's total runtime (~500ms):
+    // only pool-progress wiring (not luck) can keep this from tripping.
+    let wd = Watchdog::with_stall(Some(Duration::from_millis(120)));
+    let empty: BTreeSet<u32> = BTreeSet::new();
+    let pool = process_chapter_parallel(
+        &ctx,
+        1,
+        &chunks,
+        &mut acc,
+        &wd,
+        "",
+        &empty,
+        2,
+        std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+        None,
+    );
+    tokio::pin!(pool);
+    let watch = wd.watch(&ctx.ctl);
+    tokio::pin!(watch);
+    let done = tokio::select! {
+        biased;
+        reason = &mut watch => {
+            panic!("chapter watchdog tripped while the pool was actively translating: {reason:?}")
+        }
+        res = &mut pool => res.expect("pool run"),
+    };
+    assert!(done, "slow pool drains both chunks");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Style section labels follow the target language: German runs get a
 /// German label, English keeps its own, Thai stays for legacy volumes.
 #[test]
@@ -5909,6 +6025,7 @@ async fn parallel_worker_passes_clean_without_reviewer_call() {
         0,
         semaphore,
         context,
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     )
     .await;
     assert!(res.aborted.is_none(), "worker aborted: {:?}", res.aborted);
@@ -5979,6 +6096,7 @@ async fn parallel_worker_repairs_once_on_guard_fail() {
         0,
         semaphore,
         context,
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     )
     .await;
     assert!(res.aborted.is_none(), "worker aborted: {:?}", res.aborted);
@@ -6749,6 +6867,7 @@ async fn bench_parallel_chapter_pipeline() {
             0,
             sem.clone(),
             std::sync::Arc::new(chapter_snapshot(&ctx2.ws, ctx2.target_language)),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         )
         .await;
         assert!(res.aborted.is_none(), "sequential worker must not abort");
@@ -6903,6 +7022,65 @@ fn parallel_m2_dispatch_bound_never_holds_n_tasks() {
     assert_eq!(dispatch_bound(8), 10);
     // N=20 chunks with workers=3 stays at 5 in-flight, never 20.
     assert!(dispatch_bound(3) < 20, "bound must stay far below N");
+}
+
+#[test]
+fn dispatcher_stall_guard_couples_to_stream_activity_and_off_switch() {
+    let guard = Some(Duration::from_secs(5));
+    // Disabled (loop_stall_secs = 0): never trips, however idle.
+    assert!(!dispatcher_stall_tripped(
+        None,
+        Duration::from_secs(3600),
+        0
+    ));
+    // Active translator attempt: a long but alive stream never trips the
+    // dispatcher (the per-attempt watchdog owns quiet-stream stalls).
+    assert!(!dispatcher_stall_tripped(
+        guard,
+        Duration::from_secs(3600),
+        1
+    ));
+    assert!(!dispatcher_stall_tripped(
+        guard,
+        Duration::from_secs(3600),
+        4
+    ));
+    // Idle with no attempt in flight trips exactly at the window.
+    assert!(!dispatcher_stall_tripped(guard, Duration::from_secs(4), 0));
+    assert!(dispatcher_stall_tripped(guard, Duration::from_secs(5), 0));
+    assert!(dispatcher_stall_tripped(guard, Duration::from_secs(60), 0));
+}
+
+#[test]
+fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
+    let lang = TargetLanguage::German;
+    let cfg = AppConfig::default();
+    let h0 = translation::source_chunk_hash(
+        "s0",
+        cfg.chunk_target_tokens,
+        cfg.chunk_hard_cap_tokens,
+        lang,
+    );
+    let h1 = translation::source_chunk_hash(
+        "s1 edited",
+        cfg.chunk_target_tokens,
+        cfg.chunk_hard_cap_tokens,
+        lang,
+    );
+    // Chunk 0 on disk matches its source; chunk 1 was flushed against an
+    // older source text; chunk 2 carries no hash (never trusted).
+    let on_disk = format!(
+        "<!-- honya:chunks-total 3 -->\n<!-- honya:chunk 0 -->\n{}\nt0\n<!-- honya:chunk 1 -->\n{}\nt1\n<!-- honya:chunk 2 -->\nt2",
+        translation::source_hash_marker(0, &h0),
+        translation::source_hash_marker(1, &h1),
+    );
+    let clean =
+        clean_committed_after_pool_abort(&on_disk, &[(0, "s0"), (1, "s1"), (2, "s2")], &cfg, lang);
+    assert_eq!(
+        clean,
+        BTreeSet::from([0]),
+        "only the hash-matching pool-flushed chunk is adopted as clean (no double-spend, no stale trust)"
+    );
 }
 
 #[test]

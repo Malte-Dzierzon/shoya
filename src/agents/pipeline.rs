@@ -587,9 +587,12 @@ use self::attempt::{
 };
 #[cfg(test)]
 use self::commit::{
-    approved_predecessor_tail, commit_parallel_chunk, dispatch_bound, dynamic_dispatch_stagger_ms,
-    parse_retry_after_secs, pop_contiguous_ready, predecessor_continuity, process_chapter_parallel,
+    approved_predecessor_tail, commit_parallel_chunk, dispatch_bound, dispatcher_stall_tripped,
+    dynamic_dispatch_stagger_ms, parse_retry_after_secs, pop_contiguous_ready,
+    predecessor_continuity, process_chapter_parallel,
 };
+#[cfg(test)]
+use self::flow::clean_committed_after_pool_abort;
 use self::lookahead::LookaheadState;
 #[cfg(test)]
 use self::lookahead::{LookaheadOwner, abort_owned_lookahead, discard_prepared_lookahead};

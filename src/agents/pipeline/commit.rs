@@ -273,6 +273,25 @@ pub(super) fn dispatch_bound(workers: usize) -> usize {
     workers.saturating_add(DISPATCH_LOOKAHEAD)
 }
 
+/// Dispatcher stall decision. `None` guard (`loop_stall_secs == 0`, the
+/// global watchdog off-switch) never trips. While any translator attempt
+/// is active the guard defers: streamed deltas ping the per-attempt
+/// watchdog, whose active-call stall arm owns quiet-stream detection, so a
+/// long but alive stream must not read as a dispatcher stall. The guard
+/// only trips when workers made no progress for the whole window with no
+/// attempt in flight (stuck outside a call: admission, prep, dead task).
+/// Pure helper so the coupling is unit-testable.
+pub(super) fn dispatcher_stall_tripped(
+    guard: Option<Duration>,
+    idle: Duration,
+    active_attempts: usize,
+) -> bool {
+    match guard {
+        None => false,
+        Some(window) => active_attempts == 0 && idle >= window,
+    }
+}
+
 /// Parse a `retry after {n}s` hint from an aborted worker message
 /// (`LlmError::RateLimited` displays as `rate limited (retry after Ns)`).
 /// Pure helper so the stagger mapping is unit-testable.
@@ -372,6 +391,15 @@ pub(super) async fn process_chapter_parallel(
     if pending.is_empty() {
         return Ok(true);
     }
+    // Chapter-watchdog wiring: pool workers stream into their own
+    // per-attempt watchdogs, so nothing pings the chapter watchdog while
+    // the pool runs. Holding an external-wait token for the whole pool
+    // pass marks chapter time as tracked chunk work (the chapter arm only
+    // trips outside tracked work); the per-attempt stall arms and the
+    // dispatcher guard below own stall detection inside the pool. The
+    // dispatcher additionally pings `wd` on every completion/activity
+    // tick so a later serial phase starts from fresh progress.
+    let _pool_chapter_wait = wd.external_wait();
     let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot {
         previous_translation: continuity::last_translated_sentences_from_text(
             existing_translation,
@@ -408,7 +436,10 @@ pub(super) async fn process_chapter_parallel(
     // M2 dynamic stagger: last Retry-After share (ms, capped at ceiling).
     // Updated by finishing tasks, read when spawning the next ones.
     let pressure_delay_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let stall_guard = std::time::Duration::from_secs(ctx.cfg.loop_stall_secs.max(30));
+    let stall_guard: Option<Duration> =
+        (ctx.cfg.loop_stall_secs > 0).then(|| Duration::from_secs(ctx.cfg.loop_stall_secs));
+    let active_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut last_progress = std::time::Instant::now();
     let texts: Vec<std::sync::Arc<str>> = chunks
         .iter()
         .map(|c| std::sync::Arc::from(c.text.as_str()))
@@ -448,6 +479,7 @@ pub(super) async fn process_chapter_parallel(
                 stagger,
                 semaphore.clone(),
                 context.clone(),
+                active_attempts.clone(),
             );
             let aimd_w = aimd.clone();
             let sem_w = semaphore.clone();
@@ -512,18 +544,37 @@ pub(super) async fn process_chapter_parallel(
             set.abort_all();
             break;
         }
-        let joined = tokio::time::timeout(stall_guard, set.join_next()).await;
+        // Tick-poll the JoinSet instead of one long timeout: a worker
+        // inside a streaming attempt keeps the guard deferred (its own
+        // watchdog owns quiet-stream stalls), and every tick/completion
+        // pings the chapter watchdog with pool progress.
+        let joined = tokio::time::timeout(Duration::from_millis(100), set.join_next()).await;
         let res = match joined {
             Err(_) => {
-                ctx.tx.send(AppEvent::Log {
-                    level: LogLevel::Warn,
-                    msg: format!("chapter {chapter}: pool stall guard tripped, aborting leftovers"),
-                });
-                set.abort_all();
-                break;
+                let active = active_attempts.load(std::sync::atomic::Ordering::Relaxed);
+                if active > 0 {
+                    last_progress = std::time::Instant::now();
+                    wd.ping();
+                    continue;
+                }
+                if dispatcher_stall_tripped(stall_guard, last_progress.elapsed(), active) {
+                    ctx.tx.send(AppEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: format!(
+                            "chapter {chapter}: pool stall guard tripped, aborting leftovers"
+                        ),
+                    });
+                    set.abort_all();
+                    break;
+                }
+                continue;
             }
             Ok(None) => break,
-            Ok(Some(r)) => r,
+            Ok(Some(r)) => {
+                last_progress = std::time::Instant::now();
+                wd.ping();
+                r
+            }
         };
         match res {
             Ok(r) => {
