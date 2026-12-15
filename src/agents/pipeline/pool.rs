@@ -10,8 +10,8 @@ use super::attempt::{
 use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
 use super::presync::{MAX_CHARACTERS_IN_CTX, MAX_GLOSSARY_IN_CTX};
 use super::repair::{
-    DialogueSpanPlan, dialogue_span_plan, guard_parallel_translation, paragraph_blocks,
-    span_repair_target, splice_span_repair,
+    DialogueSpanPlan, dialogue_span_plan, guard_parallel_translation, span_repair_plan,
+    splice_span_repair,
 };
 use super::snapshot::ChapterContextSnapshot;
 use super::telemetry::{ChunkSpan, TelemetryHandle};
@@ -463,12 +463,15 @@ async fn translate_chunk_parallel_worker_inner(
                         feedback: findings.clone(),
                     });
                     let draft: &str = &out.translated_text;
-                    // shortcut: a single-paragraph defect repairs via a marked span
-                    // (failing para flagged, rest read-only context) instead of
-                    // resending the full draft for open repair. Dialogue-register
-                    // violations ship ONLY the source neighbours + the failing draft
-                    // paragraph (source p_idx-1 when present, source p_idx, draft
-                    // p_idx); anything else keeps the existing full-draft fallback.
+                    // shortcut: a single-paragraph defect repairs via a narrowed
+                    // span window (failing para flagged, minimal context only:
+                    // draft predecessor + failing source para + failing draft
+                    // para) instead of resending the full draft for open
+                    // repair. Dialogue-register violations ship ONLY the source
+                    // neighbours + the failing draft paragraph (source p_idx-1
+                    // when present, source p_idx, draft p_idx); generic guard
+                    // errors ship the `span_repair_plan` window. No unique span
+                    // keeps the existing full-draft fallback.
                     let (repair_user_msg, span_splice) = match dialogue_span {
                         Some(plan) => {
                             let refs: Vec<&str> = plan.paras.iter().map(String::as_str).collect();
@@ -479,15 +482,16 @@ async fn translate_chunk_parallel_worker_inner(
                             );
                             (msg, Some((plan.p_idx, plan.paras.len())))
                         }
-                        None => match span_repair_target(&chunk.text, draft, &errors) {
-                            Some(failing) => {
-                                let paras = paragraph_blocks(draft);
-                                (
-                                    crate::agents::prompts::build_span_repair_user_for_draft(
-                                        &paras, failing, &findings,
-                                    ),
-                                    None,
-                                )
+                        None => match span_repair_plan(&chunk.text, draft, &errors) {
+                            Some(plan) => {
+                                let refs: Vec<&str> =
+                                    plan.paras.iter().map(String::as_str).collect();
+                                let msg = crate::agents::prompts::build_span_repair_user_for_draft(
+                                    &refs,
+                                    plan.failing,
+                                    &plan.finding,
+                                );
+                                (msg, Some((plan.p_idx, plan.paras.len())))
                             }
                             None => (
                                 crate::agents::prompts::build_repair_user_for_draft(
@@ -548,10 +552,11 @@ async fn translate_chunk_parallel_worker_inner(
                         TranslatorAttemptRun::Finished(repair_boxed) => match *repair_boxed {
                             Ok((repaired, repair_usage, _)) => {
                                 result.usage.add(&repair_usage);
-                                // TEIL 3: a dialogue span repair splices ONLY paragraph
-                                // p_idx back — neighbours stay byte-identical — then
-                                // re-audits the spliced draft. Anything unparseable keeps
-                                // the original draft with its errors (never chapter text).
+                                // A span repair (dialogue or generic window) splices ONLY
+                                // paragraph p_idx back — neighbours stay byte-identical —
+                                // then re-audits the spliced draft. Anything
+                                // unparseable keeps the original draft with its errors
+                                // (never chapter text).
                                 if let Some((p_idx, expected)) = span_splice {
                                     match splice_span_repair(
                                         draft,
