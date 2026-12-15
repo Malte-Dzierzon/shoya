@@ -50,6 +50,10 @@ pub struct QaReport {
     pub review: u32,
     /// Chapters that failed this session.
     pub failed: u32,
+    /// Offline 5.3 calibration summary (telemetry + review-reason
+    /// correlation); `None` when the volume has no usable records.
+    /// Aggregate counts only — it never adds or removes issues above.
+    pub eval: Option<crate::agents::guard::eval::EvalSummary>,
 }
 
 impl QaReport {
@@ -209,6 +213,15 @@ pub fn collect(active: &ActiveProject) -> QaReport {
     // Group by chapter for the overlay's per-chapter rendering. A stable sort keeps
     // each chapter's failed→review→continuity insertion order; unanchored notes last.
     report.issues.sort_by_key(|i| i.chapter.unwrap_or(u32::MAX));
+
+    // Offline 5.3 eval: correlate persisted verdicts for this volume and
+    // attach the calibration aggregate. Purely additive — issues above are
+    // untouched, and a missing/corrupt sidecar yields `None`.
+    let eval = crate::agents::guard::eval::collect(&active.workspace.vol_dir);
+    if !eval.is_empty() {
+        eval.record_debug();
+        report.eval = Some(eval);
+    }
     report
 }
 
@@ -232,6 +245,7 @@ mod tests {
             done: 6,
             review: 1,
             failed: 1,
+            eval: None,
         };
         assert_eq!(report.count_for(Some(3)), 2);
         assert_eq!(report.count_for(Some(7)), 1);
@@ -243,5 +257,48 @@ mod tests {
     #[test]
     fn clean_pct_is_none_when_nothing_attempted() {
         assert_eq!(QaReport::default().clean_pct(), None);
+    }
+
+    #[test]
+    fn eval_harness_feeds_report_from_telemetry_and_sidecars() {
+        // Repro (C1 5.3): before the offline eval harness existed this did
+        // not compile — `guard::eval` and `QaReport.eval` were absent, so
+        // telemetry/sidecar verdicts never reached the QA report.
+        let dir = std::env::temp_dir().join(format!(
+            "shoya-eval-repro-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("telemetry.jsonl"),
+            concat!(
+                "{\"chapter\":1,\"chunk\":0,\"review_verdict\":\"approve\",\"outcome\":\"committed\",\"risk_score\":0,\"risk_factors\":[],\"retry_causes\":[]}\n",
+                "{\"chapter\":1,\"chunk\":1,\"review_verdict\":\"reject\",\"outcome\":\"needs_review\",\"risk_score\":40,\"risk_factors\":[\"audit blocking (1 finding(s))\"],\"retry_causes\":[]}\n",
+                "not json\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("review-reasons-01.json"),
+            "{\"1\":\"glossary drift\"}",
+        )
+        .unwrap();
+        let summary = crate::agents::guard::eval::collect(&dir);
+        let report = QaReport {
+            eval: Some(summary),
+            ..QaReport::default()
+        };
+        let eval = report.eval.expect("eval summary fed into QaReport");
+        assert_eq!(eval.chunks, 2);
+        assert_eq!(eval.skipped_lines, 1);
+        assert_eq!(eval.correlated, 1);
+        assert_eq!(eval.paired, 2);
+        assert_eq!(eval.agreement, Some(1.0));
+        assert_eq!(eval.kappa, Some(1.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
