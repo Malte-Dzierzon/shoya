@@ -28,6 +28,8 @@ enum Atom {
 }
 
 // Sentence terminator: JP 。！？．… or western full stop, plus trailing closing brackets/quotes.
+// ASCII '.' matches are filtered by `is_sentence_boundary` (decimals and
+// abbreviations do not end a sentence).
 static SENTENCE_END: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"[。！？．\.…]+[」』）】\)\]”’]*").expect("sentence-end regex is valid")
 });
@@ -640,6 +642,78 @@ fn break_plain_capped(s: &str, cap: usize) -> Vec<String> {
     out
 }
 
+/// Whether a `SENTENCE_END` match really ends a sentence. JP terminators
+/// and ellipses always do; a single ASCII '.' does not when it is glued
+/// to the next char (decimals `3.5`, `example.com`, inner dots of
+/// `e.g.`) or closes a known abbreviation / initial (`Mr. Smith`,
+/// `J. Smith`). Pure function of the surrounding text — chunking stays
+/// deterministic. A glued abbreviation at a true sentence end simply
+/// stays packed with the next sentence; the hard cap still bounds it.
+fn is_sentence_boundary(s: &str, m: regex::Match<'_>) -> bool {
+    let text = m.as_str();
+    if !text.starts_with('.') || text == "..." {
+        return true;
+    }
+    if text
+        .trim_end_matches(['」', '』', '）', '】', ')', ']', '”', '’'])
+        .len()
+        != 1
+    {
+        return true;
+    }
+    if let Some(next) = s[m.end()..].chars().next()
+        && !next.is_whitespace()
+    {
+        return false;
+    }
+    let token: String = s[..m.start()]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphabetic())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if token.chars().count() == 1 {
+        return false;
+    }
+    !matches!(
+        token.to_ascii_lowercase().as_str(),
+        "mr" | "mrs"
+            | "ms"
+            | "dr"
+            | "prof"
+            | "sr"
+            | "jr"
+            | "st"
+            | "vs"
+            | "etc"
+            | "approx"
+            | "fig"
+            | "figs"
+            | "no"
+            | "nos"
+            | "inc"
+            | "ltd"
+            | "corp"
+            | "dept"
+            | "est"
+            | "al"
+            | "jan"
+            | "feb"
+            | "mar"
+            | "apr"
+            | "jun"
+            | "jul"
+            | "aug"
+            | "sep"
+            | "sept"
+            | "oct"
+            | "nov"
+            | "dec"
+    )
+}
+
 /// Split on terminal punctuation without cutting inside protected atoms.
 fn split_into_sentences(para: &str) -> Vec<String> {
     let atoms = atomize(para);
@@ -652,6 +726,9 @@ fn split_into_sentences(para: &str) -> Vec<String> {
             Atom::Plain(s) => {
                 let mut last = 0usize;
                 for m in SENTENCE_END.find_iter(s) {
+                    if !is_sentence_boundary(s, m) {
+                        continue;
+                    }
                     current.push_str(&s[last..m.end()]);
                     sentences.push(std::mem::take(&mut current));
                     last = m.end();
