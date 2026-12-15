@@ -3,7 +3,7 @@
 //! High-frequency stream/usage deltas are deliberately excluded — live call
 //! progress arrives via the snapshot, completions via the finish records.
 
-use crate::debug_bus::{DebugRecord, Recorder, now_ms, preview};
+use crate::debug_bus::{DebugRecord, DebugScope, Recorder, now_ms, preview};
 use crate::model::{AppEvent, LogLevel};
 
 impl Recorder {
@@ -36,6 +36,26 @@ impl Recorder {
             ts_ms: now_ms(),
             level: level.to_string(),
             msg: msg.to_string(),
+        });
+    }
+
+    /// Record one chunk's TM fuzzy suggestion outcome, attributed via
+    /// the call's [`DebugScope`]. Scores/counts only: source and payload
+    /// text never enter the debug feed.
+    pub fn record_tm_suggestions(
+        &self,
+        scope: Option<&DebugScope>,
+        candidates: usize,
+        best_permille: u32,
+    ) {
+        self.emit(&DebugRecord::TmSuggestions {
+            ts_ms: now_ms(),
+            agent: scope.map(|s| s.agent.clone()).unwrap_or_default(),
+            chapter: scope.and_then(|s| s.chapter),
+            chunk: scope.and_then(|s| s.chunk),
+            attempt: scope.and_then(|s| s.attempt),
+            candidates,
+            best_permille,
         });
     }
     /// Curated projection of [`AppEvent`]s onto the feed. High-frequency
@@ -321,5 +341,25 @@ mod tests {
             1,
             "stream deltas stay out of the feed: {lines:?}"
         );
+    }
+
+    #[test]
+    fn tm_suggestions_record_carries_scope_and_scores_only() {
+        let recorder = test_recorder("tm-suggest");
+        let scope = DebugScope::new("translator")
+            .with_chapter(7)
+            .with_chunk(2, 1);
+        recorder.record_tm_suggestions(Some(&scope), 2, 987);
+        let lines = recorder.feed_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("\"tm_suggestions\""), "{}", lines[0]);
+        assert!(
+            lines[0].contains("\"agent\":\"translator\""),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("\"chapter\":7"), "{}", lines[0]);
+        assert!(lines[0].contains("\"candidates\":2"), "{}", lines[0]);
+        assert!(lines[0].contains("\"best_permille\":987"), "{}", lines[0]);
     }
 }

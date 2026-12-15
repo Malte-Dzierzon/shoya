@@ -258,6 +258,29 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
             call_id: None,
             detail: vec![("level".to_string(), level)],
         },
+        DebugRecord::TmSuggestions {
+            ts_ms,
+            agent,
+            chapter,
+            chunk,
+            attempt,
+            candidates,
+            best_permille,
+        } => MonitorRow {
+            ts_ms,
+            kind: RowKind::Log,
+            level: "info".to_string(),
+            text: format!(
+                "TM-Vorschläge {agent} · {candidates} Kandidat(en) · best {best_permille}‰ {}",
+                call_ctx(chapter, chunk, attempt)
+            ),
+            call_id: None,
+            detail: vec![
+                ("agent".to_string(), agent),
+                ("candidates".to_string(), candidates.to_string()),
+                ("best_permille".to_string(), best_permille.to_string()),
+            ],
+        },
     }
 }
 

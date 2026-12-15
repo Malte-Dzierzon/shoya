@@ -154,6 +154,18 @@ pub enum DebugRecord {
         level: String,
         msg: String,
     },
+    /// Lexical TM fuzzy suggestions surfaced for one translator chunk.
+    /// Counts/scores only — no source or payload text crosses into the
+    /// debug feed (no side channel around the 0600 TM file).
+    TmSuggestions {
+        ts_ms: u64,
+        agent: String,
+        chapter: Option<u32>,
+        chunk: Option<usize>,
+        attempt: Option<u32>,
+        candidates: usize,
+        best_permille: u32,
+    },
 }
 
 /// Live counters for one in-flight LLM call (atomics: deltas update lock-free).
