@@ -156,7 +156,11 @@ async fn live_opencodego_wire_diagnosis() {
     let cfg = AppConfig::default();
     let cc = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, key);
     let client = OpenRouterClient::new(cc).unwrap();
-    for model in ["iceman-contributor-free", "muse-spark-1.2-contributor"] {
+    for model in [
+        "iceman-contributor-free",
+        "muse-spark-1.2-contributor",
+        "opencode-go/muse-ember-1.1-free",
+    ] {
         let req = ChatRequest::new(model, vec![crate::llm::Message::user("Reply with: ok")]);
         match client.chat(&req).await {
             Ok(resp) => eprintln!("DIAG chat {model}: ok, choices={}", resp.choices.len()),
@@ -476,6 +480,47 @@ fn opencodego_requests_send_the_session_header_others_do_not() {
         built.headers().get(OPENCODE_SESSION_HEADER).unwrap(),
         &session,
         "OpenCodeGo must send {OPENCODE_SESSION_HEADER}"
+    );
+}
+
+/// Regression (C5): a picker-spelled `opencode-go/<id>` model must reach
+/// Zen Go bare — the gateway exact-matches ids and answers the prefixed
+/// spelling with 400 "isn't included in OpenCode Go" (also after the
+/// minimal-payload retry, which keeps `model`). Other providers keep
+/// their prefixed ids byte-identical.
+#[test]
+fn opencodego_requests_strip_provider_prefix_from_model_id() {
+    let cfg = AppConfig::default();
+    let cc = ClientConfig::for_endpoint(&cfg, OPENCODEGO_BASE_URL, "k".into());
+    let client = OpenRouterClient::new(cc).unwrap();
+    for prefixed in [
+        "opencode-go/muse-ember-1.1-free",
+        "opencode-go/muse-spark-1.2-contributor",
+    ] {
+        let bare = prefixed.strip_prefix("opencode-go/").unwrap();
+        let req = ChatRequest::new(prefixed, vec![]);
+        assert_eq!(body_json(&client, &req)["model"], serde_json::json!(bare));
+        let built = client
+            .request_builder_with(&client.http, &req, true, false)
+            .unwrap()
+            .build()
+            .unwrap();
+        let minimal: serde_json::Value =
+            serde_json::from_slice(built.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(minimal["model"], serde_json::json!(bare));
+    }
+    let req = ChatRequest::new("beam-contributor", vec![]);
+    assert_eq!(
+        body_json(&client, &req)["model"],
+        serde_json::json!("beam-contributor")
+    );
+
+    let cc = ClientConfig::for_endpoint(&cfg, OPENROUTER_BASE_URL, "k".into());
+    let client = OpenRouterClient::new(cc).unwrap();
+    let req = ChatRequest::new("opencode-go/muse-ember-1.1-free", vec![]);
+    assert_eq!(
+        body_json(&client, &req)["model"],
+        serde_json::json!("opencode-go/muse-ember-1.1-free")
     );
 }
 
