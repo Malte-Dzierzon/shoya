@@ -95,12 +95,6 @@ fn log_conflict(ws: &Workspace, record: &GlossaryConflict) {
     let _ = data_block::atomic_write_json(&conflicts_path(ws), &logged);
 }
 
-/// Compound identity of a term: normalized source plus normalized persona or
-/// category. Separate entries for e.g. Klein Moretti / Der Narr / Sherlock
-/// Moriarty / Gehrman Sparrow never overwrite each other's register or German
-/// name, even when they share one source form. Normalization reuses the same
-/// [`normalize`] the file already uses for source matching.
-
 /// Canonical category for keying: trimmed/lowercased, known free-form
 /// aliases mapped to the closed schema enum (`skill|place|org|item|title|
 /// concept|sfx|other`), everything else normalized like a source form so
@@ -113,7 +107,7 @@ fn normalize_category(category: Option<&str>) -> String {
         return String::new();
     }
     let collapsed = raw
-        .split(|c: char| matches!(c, ' ' | '-' | '_' | '\t'))
+        .split([' ', '-', '_', '\t'])
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
@@ -136,6 +130,11 @@ fn normalize_category(category: Option<&str>) -> String {
     canonical.map_or_else(|| normalize(&collapsed), str::to_string)
 }
 
+/// Compound identity of a term: normalized source plus normalized persona or
+/// category. Separate entries for e.g. Klein Moretti / Der Narr / Sherlock
+/// Moriarty / Gehrman Sparrow never overwrite each other's register or German
+/// name, even when they share one source form. Normalization reuses the same
+/// [`normalize`] the file already uses for source matching.
 fn compound_key(t: &GlossaryTerm) -> (String, String) {
     (
         normalize(&t.jp_term),
@@ -257,7 +256,7 @@ fn upsert_inner(
                 save_all(ws, terms)?;
                 return Ok(GlossaryUpsertOutcome::Updated);
             }
-            if let Some(idx) = terms.iter().position(|e| same_identity(e)) {
+            if let Some(idx) = terms.iter().position(same_identity) {
                 if terms[idx].translated_term.trim().is_empty() {
                     merge_into(&mut terms[idx], t);
                     save_all(ws, terms)?;
