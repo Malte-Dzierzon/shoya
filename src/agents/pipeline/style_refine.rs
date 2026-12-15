@@ -17,12 +17,19 @@ pub fn target_style_context(ws: &Workspace, target_language: TargetLanguage) -> 
     if target_language == TargetLanguage::Thai {
         return body;
     }
+    let label = target_language.label();
+    let literal_line = match target_language {
+        TargetLanguage::German => {
+            "2. Vermeide wörtliche Übersetzung und schreibe natürliches, publikationsreifes Deutsch."
+        }
+        _ => "2. Avoid literal translation and write natural, publication-ready English.",
+    };
     let body = body.replace(
         "2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ",
-        "2. Avoid literal translation and write natural, publication-ready English.",
+        literal_line,
     );
     format!(
-        "Target language: English. Treat any remaining Thai labels as legacy template text, not as an instruction to translate into Thai.\n\n{body}"
+        "Target language: {label}. Treat any remaining Thai labels as legacy template text, not as an instruction to translate into Thai.\n\n{body}"
     )
 }
 
@@ -155,16 +162,19 @@ mod tranche_one_tests {
             Some("1. Regel\n2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ\n3. Regel"),
         );
         let ctx = target_style_context(&ws, TargetLanguage::German);
-        assert!(ctx.starts_with("Target language: English."), "{ctx}");
-        assert!(ctx.contains("2. Avoid literal translation"), "{ctx}");
+        assert!(ctx.starts_with("Target language: German."), "{ctx}");
+        assert!(ctx.contains("2. Vermeide wörtliche Übersetzung"), "{ctx}");
         assert!(!ctx.contains("หลีกเลี่ยง"), "{ctx}");
+        assert!(!ctx.contains("Target language: English"), "{ctx}");
     }
 
     #[test]
     fn missing_style_file_yields_prefix_or_empty() {
         let ws = ws_with_style("missing", None);
         let de = target_style_context(&ws, TargetLanguage::German);
-        assert!(de.starts_with("Target language: English."), "{de}");
+        assert!(de.starts_with("Target language: German."), "{de}");
+        let en = target_style_context(&ws, TargetLanguage::English);
+        assert!(en.starts_with("Target language: English."), "{en}");
         assert_eq!(target_style_context(&ws, TargetLanguage::Thai), "");
         let _ = std::fs::remove_dir_all(&ws.root);
     }

@@ -318,8 +318,13 @@ fn sample_volume_raw(ws: &Workspace) -> String {
         return String::new();
     }
 
-    let per_chapter =
-        (SAMPLE_BUDGET_CHARS / chapters.len()).clamp(PER_CHAPTER_MIN, PER_CHAPTER_MAX);
+    // Fair share under the global budget, capped per chapter. The
+    // PER_CHAPTER_MIN floor only applies while the budget affords it
+    // (n * MIN <= budget); past that it degrades to the fair share so
+    // later chapters still get a sample instead of 0.
+    let fair_share = (SAMPLE_BUDGET_CHARS / chapters.len()).max(1);
+    let floor = PER_CHAPTER_MIN.min(fair_share);
+    let per_chapter = fair_share.clamp(floor, PER_CHAPTER_MAX);
     let mut out = String::new();
     let mut used = 0usize;
     for ch in chapters {
@@ -538,5 +543,27 @@ mod tests {
         assert_eq!(out.characters[0].translated_name, "ริน");
         assert_eq!(out.terms[0].translated_term, "เวทมนตร์");
         assert_eq!(out.style_examples[0].translated_text, "เขาหัวเราะ");
+    }
+
+    #[test]
+    fn sample_volume_raw_reaches_chapters_past_budget_over_min() {
+        // 40 chapters > SAMPLE_BUDGET_CHARS / PER_CHAPTER_MIN (32): the
+        // per-chapter floor must degrade proportionally instead of
+        // exhausting the budget on the first 32 chapters.
+        let base = std::env::temp_dir().join(format!("honya_prepass_many_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = Workspace::new(base.clone(), 1);
+        let raw = "あ".repeat(3_000);
+        for ch in 1..=40u32 {
+            crate::workspace::translation::write_raw(&ws, ch, &raw).unwrap();
+        }
+        let sample = sample_volume_raw(&ws);
+        for ch in [1u32, 32, 33, 40] {
+            assert!(
+                sample.contains(&format!("\n## บท {ch}\n")),
+                "chapter {ch} must be sampled"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

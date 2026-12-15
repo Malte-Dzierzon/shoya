@@ -239,3 +239,14 @@ fn giant_paragraphs_over_cap_pack_under_cap() {
         chunks.iter().map(|c| c.est_tokens).collect::<Vec<_>>()
     );
 }
+
+/// ASCII '.' inside decimals and abbreviations must not end a sentence;
+/// a real sentence-final '.' still does.
+#[test]
+fn decimal_and_abbreviation_dots_do_not_split_sentences() {
+    let got: Vec<String> = split_into_sentences("Mr. Smith paid 3.5 dollars. He left.")
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_eq!(got, ["Mr. Smith paid 3.5 dollars.", "He left."]);
+}
