@@ -428,11 +428,14 @@ mod tests {
             assert!(bar.height(w) <= MAX_ROWS, "must not grow without bound");
             let (lines, _) = paint(w, &bar);
             let text = lines.join("\n");
-            // Either repertoire's trim marker: the glyph repertoire is
-            // process-global and another test mutates it on another thread,
-            // so a parallel paint can land as ASCII ".".
+            // Any repertoire's trim marker: the glyph set is process-global
+            // and another test switches it on a parallel thread mid-paint.
+            // Unicode "…", ASCII ".", and the Nerd form U+F141
+            // (glyphs_nerd maps ELLIPSIS there) — without the last, the test
+            // flakes whenever a parallel glyph test has Nerd active, at any
+            // width, most visibly at 12 columns where nothing else is drawn.
             assert!(
-                text.contains("…") || text.contains('.'),
+                text.contains("…") || text.contains('.') || text.contains('\u{f141}'),
                 "at {w} the trim marker is missing: {text:?}"
             );
         }
