@@ -9,8 +9,9 @@ use reqwest::StatusCode;
 
 use super::{
     ClientConfig, GONE_410_HINT, LlmClient, LlmError, NETWORK_HOLD_MAX, OPENCODE_SESSION_HEADER,
-    RateRoute, Result, StreamDelta, StreamResponse, delta_sink, handle_sse_line, parse_429,
-    parse_error_envelope, parse_retry_after_headers, tracking,
+    RateRoute, Result, StreamDelta, StreamResponse, delta_sink, handle_sse_line,
+    normalize_opencode_go_model, parse_429, parse_error_envelope, parse_retry_after_headers,
+    tracking,
 };
 use crate::llm::egress::health::EndpointHealth;
 use crate::llm::{ChatRequest, ChatResponse, Role};
@@ -560,11 +561,19 @@ impl OpenRouterClient {
             (Some(tier), None) => Some(tier),
             _ => None,
         };
-        let payload = if minimal {
+        let mut payload = if minimal {
             minimal_payload(req, stream)?
         } else {
             wire_payload(req, tier, stream)?
         };
+        // Zen Go exact-matches bare ids; drop an `opencode-go/` picker
+        // prefix before it can draw the "isn't included" 400 (also on the
+        // minimal retry, which re-derives the payload from `req`).
+        if let serde_json::Value::Object(map) = &mut payload
+            && let Some(serde_json::Value::String(model)) = map.get_mut("model")
+        {
+            *model = normalize_opencode_go_model(&self.cfg.base_url, model).to_string();
+        }
         let mut builder = post.json(&payload);
 
         if let Some(referer) = &self.cfg.referer {

@@ -58,6 +58,24 @@ pub fn normalize_endpoint(base_url: &str) -> String {
     base_url.trim_end_matches('/').to_string()
 }
 
+/// Bare Zen Go model id for the wire. OpenCode names Go models
+/// `opencode-go/<id>` (its `/models` picker spelling); copied into a
+/// free-text model field that spelling reaches us verbatim, and the
+/// gateway exact-matches ids — `opencode-go/muse-ember-1.1-free` gets
+/// HTTP 400 `Model opencode-go/muse-ember-1.1-free isn't included in
+/// OpenCode Go` even though `/models` lists the bare id. Strip the
+/// prefix for opencode.ai endpoints only; every other provider keeps
+/// its ids untouched (OpenRouter ids legitimately contain `/`).
+pub(crate) fn normalize_opencode_go_model<'a>(base_url: &str, model: &'a str) -> &'a str {
+    if !base_url.contains("opencode.ai") {
+        return model;
+    }
+    model
+        .strip_prefix("opencode-go/")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(model)
+}
+
 /// Log label for an extra lane (`lane-2 (host)`), stable per index.
 pub fn lane_label(base_url: &str, index: usize) -> String {
     let after_scheme = base_url
@@ -129,5 +147,29 @@ mod tests {
         );
         let some = opencode_session_for_url("https://opencode.ai/zen/go/v1");
         assert!(some.as_deref().is_some_and(is_ses_id), "{some:?}");
+    }
+
+    #[test]
+    fn opencode_go_model_prefix_stripped_only_on_opencode_endpoints() {
+        let zen = "https://opencode.ai/zen/go/v1";
+        assert_eq!(
+            normalize_opencode_go_model(zen, "opencode-go/muse-ember-1.1-free"),
+            "muse-ember-1.1-free"
+        );
+        assert_eq!(
+            normalize_opencode_go_model(zen, "muse-spark-1.2-contributor"),
+            "muse-spark-1.2-contributor"
+        );
+        assert_eq!(
+            normalize_opencode_go_model(zen, "opencode-go/"),
+            "opencode-go/"
+        );
+        assert_eq!(
+            normalize_opencode_go_model(
+                "https://openrouter.ai/api/v1",
+                "opencode-go/muse-ember-1.1-free"
+            ),
+            "opencode-go/muse-ember-1.1-free"
+        );
     }
 }

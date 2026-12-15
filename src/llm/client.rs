@@ -45,7 +45,7 @@ pub(super) use self::sse::{
     StreamResponse, delta_sink, handle_sse_line, parse_error_envelope, parse_retry_after,
     parse_retry_after_headers, tracking,
 };
-pub(crate) use self::wire_flags::opencode_session_for_url;
+pub(crate) use self::wire_flags::{normalize_opencode_go_model, opencode_session_for_url};
 
 use super::{ChatRequest, ChatResponse};
 
