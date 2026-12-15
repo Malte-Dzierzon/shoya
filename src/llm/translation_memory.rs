@@ -27,10 +27,17 @@
 //! Persistence reuses the project layout and the crash-safe write path:
 //! one `translation-memory.json` at the project root (next to
 //! `GLOSSARY.md`, shared by every volume), written via
-//! `crate::fs::atomic_write` (temp → flush → rename, 0600). Writes are
-//! batched (every [`FLUSH_EVERY_NEW`] new entries, plus an explicit flush
-//! at the end of a pipeline run); a crash loses at most the unflushed
-//! tail, which only costs a re-translation, never correctness.
+//! `crate::fs::atomic_write` (temp → flush → rename, 0600). Between
+//! full snapshots, periodic flushes append only the new deltas to a
+//! sibling `translation-memory.json.journal.jsonl` (one JSON line per
+//! entry, later lines win on replay) instead of rewriting the whole
+//! map — rewriting everything every [`FLUSH_EVERY_NEW`] entries made a
+//! run's persistence cost O(n²) in cache size. The single full flush
+//! (atomic snapshot + journal truncation) happens at the end of a
+//! pipeline run; a crash loses at most the unjournaled tail (under
+//! [`FLUSH_EVERY_NEW`] entries), which only costs a re-translation,
+//! never correctness. A torn final journal line (crash mid-append)
+//! fails to parse and is skipped on replay.
 //!
 //! Default: ON — exact hits make resume/retry after a stall or crash
 //! nearly free in background runs, and the feedback bypass keeps repairs
@@ -38,8 +45,9 @@
 //! `SHOYA_NO_TRANSLATION_MEMORY=1`.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -218,12 +226,40 @@ impl Default for TmFile {
     }
 }
 
+/// Append-only delta journal next to the snapshot file:
+/// `translation-memory.json.journal.jsonl`, one JSON line per entry.
+fn journal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".journal.jsonl");
+    PathBuf::from(name)
+}
+
+#[derive(serde::Serialize)]
+struct JournalLineWrite<'a> {
+    k: &'a str,
+    v: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+struct JournalLine {
+    k: String,
+    v: String,
+}
+
 /// Thread-safe exact-match cache backed by one JSON file. Locks are held
 /// only for short in-memory edits (plus the synchronous flush write) —
 /// never across an `.await`.
 pub struct TranslationMemory {
     path: PathBuf,
     entries: Mutex<BTreeMap<String, String>>,
+    /// Deltas not yet written to the journal, in store order.
+    pending: Mutex<Vec<(String, String)>>,
+    /// Serializes journal appends and snapshot compaction so their
+    /// on-disk order always matches store order.
+    flush_lock: Mutex<()>,
+    /// True while the journal holds deltas not yet folded into the
+    /// snapshot file.
+    journal_dirty: AtomicBool,
     dirty_new: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -231,18 +267,41 @@ pub struct TranslationMemory {
 }
 
 impl TranslationMemory {
-    /// Open the cache at `path`, loading existing entries; a missing or
-    /// corrupt file starts empty.
+    /// Open the cache at `path`, loading the snapshot and replaying the
+    /// journal (later lines win); a missing or corrupt snapshot starts
+    /// empty.
     pub fn open(path: PathBuf) -> Self {
-        let entries = std::fs::read_to_string(&path)
+        let mut entries = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<TmFile>(&raw).ok())
             .filter(|f| f.version == FILE_VERSION)
             .map(|f| f.entries)
             .unwrap_or_default();
+        let journal = journal_path(&path);
+        let mut journal_dirty = false;
+        if let Ok(raw) = std::fs::read_to_string(&journal) {
+            // A malformed line is a torn tail from a crash mid-append:
+            // skip it and keep replaying — `open` terminates it with a
+            // newline below so later appends stay line-aligned.
+            for line in raw.lines() {
+                if let Ok(entry) = serde_json::from_str::<JournalLine>(line) {
+                    entries.insert(entry.k, entry.v);
+                    journal_dirty = true;
+                }
+            }
+            if !raw.is_empty() && !raw.ends_with('\n') {
+                let _ = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&journal)
+                    .and_then(|mut f| f.write_all(b"\n"));
+            }
+        }
         Self {
             path,
             entries: Mutex::new(entries),
+            pending: Mutex::new(Vec::new()),
+            flush_lock: Mutex::new(()),
+            journal_dirty: AtomicBool::new(journal_dirty),
             dirty_new: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -278,23 +337,79 @@ impl TranslationMemory {
         }
     }
 
-    /// Insert or replace one entry; flushes in batches (see module docs).
+    /// Insert or replace one entry; periodic flushes journal only the
+    /// pending deltas (see module docs).
     pub fn store(&self, key: String, payload: String) {
         if payload.is_empty() {
             return;
         }
+        let entry = (key, payload);
         let is_new = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(key, payload).is_none()
+            guard.insert(entry.0.clone(), entry.1.clone()).is_none()
         };
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry);
         if is_new && self.dirty_new.fetch_add(1, Ordering::Relaxed) + 1 >= FLUSH_EVERY_NEW {
-            self.flush();
+            self.append_pending();
         }
     }
 
-    /// Atomically persist every entry (0600). Best-effort: a failed write
-    /// leaves the in-memory cache intact and is only logged.
+    /// Append the pending deltas to the journal (one JSON line each,
+    /// 0600, synced). Best-effort: on failure the deltas stay pending
+    /// and the next periodic flush or run-end [`Self::flush`] retries.
+    fn append_pending(&self) {
+        let _guard = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if batch.is_empty() {
+            return;
+        }
+        if let Err(e) = self.append_journal(&batch) {
+            super::debug_log::append(&format!("tm journal append failed: {e}"));
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.splice(0..0, batch);
+            return;
+        }
+        self.journal_dirty.store(true, Ordering::Relaxed);
+        self.dirty_new.store(0, Ordering::Relaxed);
+    }
+
+    fn append_journal(&self, batch: &[(String, String)]) -> std::io::Result<()> {
+        let journal = journal_path(&self.path);
+        crate::fs::ensure_parent_dir(&journal)?;
+        let mut buf = String::new();
+        for (k, v) in batch {
+            buf.push_str(&serde_json::to_string(&JournalLineWrite { k, v })?);
+            buf.push('\n');
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&journal)?;
+        file.write_all(buf.as_bytes())?;
+        file.sync_all()
+    }
+
+    /// The one full flush: atomically snapshot every entry (0600) and
+    /// truncate the journal. A crash between the snapshot rename and
+    /// the journal removal is harmless — replaying entries the
+    /// snapshot already holds is idempotent. No-op when nothing is
+    /// pending and the journal is already folded in. Best-effort: a
+    /// failed snapshot falls back to journaling the pending deltas so
+    /// durability is never worse than the periodic path.
     pub fn flush(&self) {
+        let _guard = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if batch.is_empty() && !self.journal_dirty.load(Ordering::Relaxed) {
+            self.dirty_new.store(0, Ordering::Relaxed);
+            return;
+        }
         let file = TmFile {
             version: FILE_VERSION,
             entries: self
@@ -303,14 +418,33 @@ impl TranslationMemory {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
         };
-        let Ok(json) = serde_json::to_string(&file) else {
-            return;
-        };
-        if let Err(e) = crate::fs::atomic_write(&self.path, json.as_bytes(), 0o600) {
-            super::debug_log::append(&format!("tm flush failed: {e}"));
-            return;
+        let snapshot = serde_json::to_string(&file)
+            .ok()
+            .and_then(|json| crate::fs::atomic_write(&self.path, json.as_bytes(), 0o600).ok());
+        match snapshot {
+            Some(()) => {
+                let _ = std::fs::remove_file(journal_path(&self.path));
+                self.journal_dirty.store(false, Ordering::Relaxed);
+                self.dirty_new.store(0, Ordering::Relaxed);
+            }
+            None => {
+                super::debug_log::append("tm flush failed: snapshot write failed");
+                if batch.is_empty() {
+                    return;
+                }
+                match self.append_journal(&batch) {
+                    Ok(()) => {
+                        self.journal_dirty.store(true, Ordering::Relaxed);
+                        self.dirty_new.store(0, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        super::debug_log::append(&format!("tm journal append failed: {e}"));
+                        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        pending.splice(0..0, batch);
+                    }
+                }
+            }
         }
-        self.dirty_new.store(0, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> TmStats {
@@ -478,6 +612,165 @@ mod tests {
         let s = reopened.stats();
         assert_eq!(s.hits, 1);
         assert!(s.saved_tokens_est > 0, "hit estimates saved tokens");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_replay_hits_after_restart_without_run_end_flush() {
+        let (dir, path) = temp_tm_path("journal-replay");
+        let keys: Vec<String> = (0..FLUSH_EVERY_NEW + 2)
+            .map(|i| key_with(&format!("source {i}"), "v1"))
+            .collect();
+        {
+            let tm = TranslationMemory::open(path.clone());
+            for (i, key) in keys.iter().enumerate() {
+                tm.store(key.clone(), format!("{{\"translated_text\":\"v{i}\"}}"));
+            }
+            // No flush(): a crash here must still replay every entry the
+            // periodic journal append already wrote (the first
+            // FLUSH_EVERY_NEW stores); the unjournaled tail may be lost,
+            // exactly as with the old batched full flushes.
+            assert!(journal_path(&path).exists(), "periodic flush must journal");
+        }
+        let reopened = TranslationMemory::open(path);
+        for (i, key) in keys[..FLUSH_EVERY_NEW].iter().enumerate() {
+            assert_eq!(
+                reopened
+                    .get(key, &format!("source {i}"))
+                    .unwrap_or_default(),
+                format!("{{\"translated_text\":\"v{i}\"}}"),
+                "journaled entry {i} must hit after restart"
+            );
+        }
+        assert_eq!(reopened.stats().entries, FLUSH_EVERY_NEW);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_replay_applies_replacements_and_skips_torn_tail() {
+        let (dir, path) = temp_tm_path("journal-torn");
+        let key = key_with("replace me", "v1");
+        {
+            let tm = TranslationMemory::open(path.clone());
+            tm.store(key.clone(), "v1-payload".into());
+            for i in 0..FLUSH_EVERY_NEW - 1 {
+                tm.store(format!("filler-{i}"), "x".into());
+            }
+            // Replacement + enough new entries to journal it too.
+            tm.store(key.clone(), "v2-payload".into());
+            for i in 0..FLUSH_EVERY_NEW {
+                tm.store(format!("more-{i}"), "y".into());
+            }
+        }
+        // Simulate a crash mid-append: torn final line, no newline.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(journal_path(&path))
+                .expect("journal exists");
+            f.write_all(b"{\"k\":\"torn\",\"v\":\"unterminated")
+                .expect("append torn tail");
+        }
+        let reopened = TranslationMemory::open(path.clone());
+        assert_eq!(
+            reopened.get(&key, "replace me").as_deref(),
+            Some("v2-payload"),
+            "later journal line must win over the snapshot-era value"
+        );
+        assert_eq!(
+            reopened.stats().entries,
+            1 + (FLUSH_EVERY_NEW - 1) + FLUSH_EVERY_NEW
+        );
+        // Appends after the terminated torn line must stay replayable.
+        for i in 0..FLUSH_EVERY_NEW {
+            reopened.store(format!("after-{i}"), "z".into());
+        }
+        drop(reopened);
+        let again = TranslationMemory::open(path);
+        assert_eq!(again.get(&key, "replace me").as_deref(), Some("v2-payload"));
+        assert_eq!(
+            again.get("after-0", "after-0").as_deref(),
+            Some("z"),
+            "entries journaled after a torn tail must not be swallowed by it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_compacts_journal_into_snapshot_and_is_noop_when_clean() {
+        let (dir, path) = temp_tm_path("journal-compact");
+        let tm = TranslationMemory::open(path.clone());
+        for i in 0..FLUSH_EVERY_NEW + 3 {
+            tm.store(format!("key-{i}"), format!("value-{i}"));
+        }
+        assert!(journal_path(&path).exists());
+        tm.flush();
+        assert!(
+            !journal_path(&path).exists(),
+            "run-end flush must fold the journal into the snapshot"
+        );
+        let snapshot = std::fs::read_to_string(&path).expect("snapshot written");
+        let parsed: TmFile = serde_json::from_str(&snapshot).expect("snapshot parses");
+        assert_eq!(parsed.version, FILE_VERSION);
+        assert_eq!(parsed.entries.len(), FLUSH_EVERY_NEW + 3, "no entry lost");
+        tm.flush();
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("snapshot still there"),
+            snapshot,
+            "clean flush must not rewrite the snapshot"
+        );
+        drop(tm);
+        let reopened = TranslationMemory::open(path);
+        assert_eq!(reopened.stats().entries, FLUSH_EVERY_NEW + 3);
+        assert_eq!(reopened.get("key-0", "key-0").as_deref(), Some("value-0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_tm_path(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "shoya-tm-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        (dir.clone(), dir.join(TM_FILE))
+    }
+
+    /// Perf proof (not a correctness gate, hence ignored): a realistic
+    /// run over a 500-entry cache stores 500 new entries (periodic
+    /// flushes fire throughout) and ends with one explicit flush.
+    /// Prints total store+flush wall time for before/after comparison:
+    ///   cargo test --locked tm_flush_bench -- --ignored --nocapture
+    #[test]
+    #[ignore = "timing bench: run explicitly with --ignored --nocapture"]
+    fn tm_flush_bench() {
+        const SEED: usize = 500;
+        const RUN: usize = 500;
+        let payload = "x".repeat(800);
+        let (dir, path) = temp_tm_path("bench");
+        {
+            let seeded = TranslationMemory::open(path.clone());
+            for i in 0..SEED {
+                seeded.store(format!("seed-{i:04}"), payload.clone());
+            }
+            seeded.flush();
+        }
+        let tm = TranslationMemory::open(path);
+        assert_eq!(tm.stats().entries, SEED);
+        let start = std::time::Instant::now();
+        for i in 0..RUN {
+            tm.store(format!("run-{i:04}"), payload.clone());
+        }
+        tm.flush();
+        let elapsed = start.elapsed();
+        assert_eq!(tm.stats().entries, SEED + RUN);
+        eprintln!(
+            "TM_FLUSH_BENCH seed={SEED} run={RUN} payload_bytes={} total_store_flush={elapsed:?}",
+            payload.len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
