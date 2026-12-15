@@ -177,7 +177,7 @@ mod tranche_one_tests {
         let (named, _rest) = snap.character_matches("irgendein Text", None);
         assert!(named.is_empty());
         assert!(snap.character_lookup(None, None).is_empty());
-        assert!(snap.style_block().starts_with("Target language: English."));
+        assert!(snap.style_block().starts_with("Target language: German."));
         assert!(snap.project_body().is_empty());
         assert!(snap.style_examples().is_empty());
         let _ = std::fs::remove_dir_all(&root);
