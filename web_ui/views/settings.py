@@ -53,7 +53,7 @@ MODEL_PLACEHOLDERS = {"opencode-go": "deepseek-v3.2",
                       "cloudflare": "@cf/meta/llama-3.1-8b-instruct"}
 EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh"]
 ROLES = ("orchestrator", "translator", "reviewer", "refine", "repair")
-REVIEW_MODES = ("guard-fallback", "always")
+REVIEW_MODES = ("guard-fallback", "always", "selective")
 ORCH_MODES = ("chapter-pre-sync", "per-chunk")
 SERVICE_TIERS = ("off", "flex", "priority")
 REVIEW_GATES = ("off", "gate", "standalone")
@@ -73,6 +73,17 @@ def _idx(options, value: str) -> int:
         return list(options).index(value)
     except ValueError:
         return 0
+
+
+def _options_with_current(options, value: str) -> list:
+    """`options` with an unknown stored `value` preserved first.
+
+    Provider pattern (agents tab): without this, `_idx` maps an
+    unknown/legacy value to index 0 and the next save silently
+    rewrites it to the default instead of keeping it selectable.
+    """
+    opts = list(options)
+    return opts if value in opts else [value, *opts]
 
 
 def _rotator() -> Path:
@@ -351,9 +362,10 @@ def _pipeline_tab(cfg: dict) -> None:
         with st.container(border=True):
             st.markdown("**Quality & orchestration**")
             c1, c2 = st.columns(2)
-            review = c1.selectbox("review_mode", REVIEW_MODES,
-                                      index=_idx(REVIEW_MODES, str(cfg.get("review_mode",
-                                                                          "guard-fallback"))))
+            cur_review = str(cfg.get("review_mode") or "guard-fallback")
+            review_opts = _options_with_current(REVIEW_MODES, cur_review)
+            review = c1.selectbox("review_mode", review_opts,
+                                      index=_idx(review_opts, cur_review))
             orch = c2.selectbox("orchestrator_mode", ORCH_MODES,
                                 index=_idx(ORCH_MODES, str(cfg.get("orchestrator_mode",
                                                                   "chapter-pre-sync"))))
