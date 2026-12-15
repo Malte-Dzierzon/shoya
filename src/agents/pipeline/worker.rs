@@ -61,6 +61,7 @@ pub(super) async fn process_chunk_with_lookahead(
     let mut span = ChunkSpan::new(chapter, chunk.index, wd.telemetry());
     // M8: attribute M1 usage to the translator model (see pool.rs note).
     span.set_model(ctx.models.translator.model.as_str());
+    span.set_source_estimate(&chunk.text, "translate_chunk");
     let out = process_chunk_with_lookahead_inner(
         ctx,
         snapshot,

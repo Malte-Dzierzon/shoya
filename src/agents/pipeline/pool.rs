@@ -206,6 +206,7 @@ pub(super) async fn translate_chunk_parallel_worker(
     // M8: attribute M1 usage to the translator model (guard repairs fold into
     // the same record, so the means include repair overhead — conservative).
     span.set_model(ctx.models.translator.model.as_str());
+    span.set_source_estimate(&chunk.text, "translate_chunk");
     // Admission-slot sample (semaphore permits mirror the AIMD limiter: the
     // commit wrapper forgets/adds permits in lockstep with on_pressure/on_clean).
     span.set_aimd_slots(semaphore.available_permits());
