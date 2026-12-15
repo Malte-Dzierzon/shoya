@@ -33,8 +33,9 @@ impl EpubPath {
 
 /// Minimal EPUB export telemetry for the Activity Log: which path ran plus
 /// embedded chapter and copied asset counts. `fallback_reason` names why
-/// Path A was abandoned for Path B; `missing_hrefs` lists spine files that
-/// stayed unpatched (kept original bytes) because no archive entry matched.
+/// Path A was abandoned for Path B. (`missing_hrefs` is retained for
+/// telemetry consumers; since W4 a missing href is a hard Err before any
+/// output is written, so a successful Path A always reports it empty.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpubTelemetry {
     pub path: EpubPath,
@@ -89,18 +90,42 @@ pub struct EpubOptions {
     pub bilingual: bool,
 }
 
+/// Prefix of the hard missing-href error from [`write_path_a`]. Internal
+/// contract between the two: this failure must propagate as Err and never be
+/// laundered into a Path-B rebuild returning Ok (a different, wrong book).
+const UNPATCHED_HREF_ERROR: &str = "unpatched spine href(s)";
+
 /// Write the EPUB with explicit options and report path telemetry.
 pub fn write_with_options(
     book: &ExportBook,
     out_path: &Path,
     options: EpubOptions,
 ) -> io::Result<EpubTelemetry> {
+    // NeedsReview prose must not enter the EPUB silently: gather strips the
+    // review banner via export_prose, so without this gate flagged text ships
+    // as if finished. Refuse loudly, naming the chapters and the way out.
+    let needs_review: Vec<&str> = book
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.contains("NeedsReview"))
+        .collect();
+    if !needs_review.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "EPUB export refused: NeedsReview chapter(s) must not enter the EPUB silently ({}); run consistency scan / repair first",
+                needs_review.join("; ")
+            ),
+        ));
+    }
     crate::fs::ensure_parent_dir(out_path)?;
     if let Some(original) = original_epub_for(book)
         && original.is_file()
     {
         match write_path_a(book, &original, out_path, options.bilingual) {
             Ok(telemetry) => return Ok(telemetry),
+            Err(e) if e.to_string().starts_with(UNPATCHED_HREF_ERROR) => return Err(e),
             Err(e) => {
                 // Never swallow the reason: Path B is a different book.
                 let mut telemetry = write_path_b(book, out_path)?;
@@ -311,8 +336,8 @@ fn write_path_a(
     };
 
     // Patched replacements: actual archive name -> new bytes. Hrefs match
-    // entries on their normalized form; unmatched hrefs stay original and
-    // are reported, never silently dropped.
+    // entries on their normalized form; unmatched hrefs are a hard error
+    // below (never shipped as originals, never silently dropped).
     let normalized_names: Vec<String> = entries
         .iter()
         .map(|(n, _, _)| normalize_archive_path(n))
@@ -343,6 +368,25 @@ fn write_path_a(
             }
             None => missing_hrefs.push(href.clone()),
         }
+    }
+    // Hard error: an unpatched spine href would ship the ORIGINAL chapter
+    // inside the translated book. Fail before any byte is written, naming
+    // chapter and href; never fall through to a silent Path-B rebuild.
+    if !missing_hrefs.is_empty() {
+        let details: Vec<String> = missing_hrefs
+            .iter()
+            .map(|href| match bodies.get(href) {
+                Some((number, title, _)) => format!("ch_{number:03} “{title}” ({href})"),
+                None => href.clone(),
+            })
+            .collect();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{UNPATCHED_HREF_ERROR}: chapter(s) would ship in the original language: {}",
+                details.join(", ")
+            ),
+        ));
     }
     // OPF: language only; manifest untouched so cover-image survives.
     if let Some(i) = opf_idx {

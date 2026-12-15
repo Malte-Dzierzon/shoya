@@ -353,26 +353,46 @@ mod tests {
     }
 
     #[test]
-    fn path_a_missing_href_is_reported_and_keeps_original() {
-        let dir = e1_dir("e1_missing");
+    fn path_a_missing_href_is_a_hard_error_and_writes_no_book() {
+        // W4-3: an unfindable spine href must never ship the ORIGINAL chapter
+        // inside a German EPUB, and the failure must not be laundered into a
+        // silent Path-B rebuild with Ok. Err names chapter + href; no file.
+        let dir = e1_dir("e1_missing_hard");
         e1_original(&dir.join("Vol_01"), "OEBPS/Text/ch1.xhtml");
         let book = e1_book(&dir, &["OEBPS/Text/gone.xhtml"]);
         let out = dir.join("Vol_01/out.epub");
-        let tele = write_with_options(&book, &out, EpubOptions::default()).unwrap();
-        assert_eq!(tele.path, EpubPath::OriginalClone);
-        assert_eq!(
-            tele.missing_hrefs,
-            vec!["OEBPS/Text/gone.xhtml".to_string()]
-        );
-        assert_eq!(tele.chapters, 0);
-        assert!(tele.warnings().iter().any(|w| w.contains("gone.xhtml")));
+        let err = write_with_options(&book, &out, EpubOptions::default())
+            .expect_err("missing href must fail loudly, not ship originals");
+        let msg = err.to_string();
+        assert!(msg.contains("gone.xhtml"), "href named: {msg}");
         assert!(
-            tele.log_line().contains("gone.xhtml"),
-            "{}",
-            tele.log_line()
+            msg.contains("Kapitel Eins") || msg.contains("ch_001") || msg.contains('1'),
+            "chapter named: {msg}"
         );
-        let xhtml = read_zip(&out, "OEBPS/Text/ch1.xhtml");
-        assert!(xhtml.contains("原文です。"), "{xhtml}");
+        assert!(!out.exists(), "no false book on disk after hard error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needs_review_chapter_is_a_hard_error_for_epub() {
+        // W4-3: NeedsReview prose must not enter the EPUB silently (the review
+        // banner is stripped on gather). Err names the chapter and points at
+        // consistency scan / repair instead of a silent exclusion.
+        let dir = e1_dir("e1_needsreview");
+        e1_original(&dir.join("Vol_01"), "OEBPS/Text/ch1.xhtml");
+        let mut book = e1_book(&dir, &["OEBPS/Text/ch1.xhtml"]);
+        book.warnings
+            .push("ch_001 “Kapitel Eins” — still NeedsReview".to_string());
+        let out = dir.join("Vol_01/out.epub");
+        let err = write_with_options(&book, &out, EpubOptions::default())
+            .expect_err("NeedsReview prose must not enter the EPUB silently");
+        let msg = err.to_string();
+        assert!(msg.contains("NeedsReview"), "reason named: {msg}");
+        assert!(
+            msg.contains("consistency") && msg.contains("repair"),
+            "consistency-scan/repair hint present: {msg}"
+        );
+        assert!(!out.exists(), "no book with flagged prose on disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
