@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::attempt::fresh_translator_input;
-use super::flow::gate;
 use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, discard_prepared_lookahead, spawn_lookahead,
 };
@@ -26,6 +25,14 @@ use crate::agents::chunk::Chunk;
 use crate::agents::{aimd::AimdLimiter, continuity};
 use crate::model::{AppEvent, ChapterStatus, ChunkState, LogLevel, TranslatorOut};
 use crate::workspace::translation;
+
+mod flush;
+mod hash;
+
+pub(super) use flush::PoolOutcome;
+use flush::{FlushOutcome, flush_abort_remainder, flush_ready};
+use hash::chunk_resume_hash;
+pub(super) use hash::{resume_style_fingerprint, translator_model_id};
 
 // PARALLEL-5
 /// Commit one pool result in index order: approved translations flow through
@@ -83,12 +90,7 @@ pub(super) async fn commit_parallel_chunk(
         chunk: chunk.index,
         state: ChunkState::Approved,
     });
-    let source_hash = translation::source_chunk_hash(
-        &chunk.text,
-        ctx.cfg.chunk_target_tokens,
-        ctx.cfg.chunk_hard_cap_tokens,
-        ctx.target_language,
-    );
+    let source_hash = chunk_resume_hash(ctx, chunk);
     let bytes = translation::append_chunk_with_hash(
         &ctx.ws,
         chapter,
@@ -228,41 +230,6 @@ pub(super) fn predecessor_continuity(
     finished_tails.get(&prev_index).cloned()
 }
 
-/// Streaming flush: commit every ready pending position. `false` = gate
-/// closed (caller marks the chapter Partial and stops).
-#[allow(clippy::too_many_arguments)]
-async fn flush_ready(
-    ctx: &PipelineCtx,
-    acc: &mut Acc,
-    chapter: u32,
-    done: &mut BTreeMap<usize, ParallelChunkResult>,
-    expected: &[usize],
-    next: &mut usize,
-    committed: &mut usize,
-    commit_wd: &Watchdog,
-) -> anyhow::Result<bool> {
-    for res in pop_contiguous_ready(done, expected, next) {
-        if !gate(ctx, chapter).await {
-            return Ok(false);
-        }
-        acc.fold(&res.usage);
-        note_served_tier(ctx, acc, &res.translator_model, &res.usage);
-        emit_usage(ctx, acc);
-        match commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await? {
-            ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
-            ChunkOutcome::Aborted { reason } => {
-                ctx.tx.send(AppEvent::ChapterStateChanged {
-                    chapter,
-                    state: ChapterStatus::Partial,
-                });
-                anyhow::bail!("{reason}");
-            }
-        }
-        *committed += 1;
-    }
-    Ok(true)
-}
-
 // M2 bounded dispatcher: never hold N pending JoinSet tasks. In-flight
 // tasks stay <= `dispatch_bound(workers)` (workers + small lookahead);
 // the semaphore still caps running workers via AIMD.
@@ -349,8 +316,10 @@ pub(super) fn dynamic_dispatch_stagger_ms(
 }
 
 // PARALLEL-6b (M2 bounded dispatcher)
-// Run one chapter through the pool and commit in index order. Returns true
-// when every pending chunk was committed (the serial loop then skips all).
+// Run one chapter through the pool and commit in index order. `Drained`
+// when every pending chunk was committed (the serial loop then skips
+// all); a worker/commit abort preserves finished siblings (shells for
+// the gaps) and reports `Aborted` for a controlled chapter abort.
 // Bound: at most `dispatch_bound(workers)` JoinSet tasks exist at once;
 // the rest wait in `pending[next_spawn..]`. Commit order stays
 // index-ordered via `BTreeMap` + `pop_contiguous_ready`.
@@ -366,7 +335,7 @@ pub(super) async fn process_chapter_parallel(
     total: usize,
     context: std::sync::Arc<ChapterContextSnapshot>,
     shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<PoolOutcome> {
     // One volume-wide AIMD budget (`shared_pool`, built by both the
     // serial and the concurrent chapter driver) caps translator streams
     // across the whole volume; the `None` fallback (direct callers only)
@@ -390,7 +359,7 @@ pub(super) async fn process_chapter_parallel(
         .filter(|(_, c)| !clean_committed.contains(&(c.index as u32)))
         .collect();
     if pending.is_empty() {
-        return Ok(true);
+        return Ok(PoolOutcome::Drained);
     }
     // Chapter-watchdog wiring: pool workers stream into their own
     // per-attempt watchdogs, so nothing pings the chapter watchdog while
@@ -449,9 +418,11 @@ pub(super) async fn process_chapter_parallel(
         .iter()
         .map(|c| std::sync::Arc::new(c.clone()))
         .collect();
+    let chunks_by_index: BTreeMap<usize, &Chunk> = chunks.iter().map(|c| (c.index, c)).collect();
+    let mut abort_reason: Option<String> = None;
     loop {
         // Admit up to the bound; the rest stay queued in `pending`.
-        while next_spawn < pending.len() && set.len() < bound {
+        while next_spawn < pending.len() && set.len() < bound && abort_reason.is_none() {
             let (pos, _chunk) = pending[next_spawn];
             let prev = if pos > 0 {
                 Some(texts[pos - 1].clone())
@@ -578,10 +549,20 @@ pub(super) async fn process_chapter_parallel(
         };
         match res {
             Ok(r) => {
-                if let Some(reason) = r.aborted {
-                    return Err(anyhow::anyhow!("{reason}"));
+                // Worker abort (rate limit / fatal transport): never drop
+                // the done buffer. Record the first reason, keep the
+                // result for the ordered flush (it lands as a shell),
+                // stop spawning, and let the abort drain preserve every
+                // finished sibling before the controlled chapter abort.
+                let aborted = r.aborted.is_some();
+                if let Some(reason) = &r.aborted {
+                    abort_reason.get_or_insert_with(|| reason.clone());
                 }
-                let tail = approved_predecessor_tail(&r, ctx.cfg.continuity_sentences);
+                let tail = if aborted {
+                    None
+                } else {
+                    approved_predecessor_tail(&r, ctx.cfg.continuity_sentences)
+                };
                 let idx = r.chunk.index;
                 done.insert(idx, r);
                 if let Some(tail) = tail {
@@ -601,7 +582,7 @@ pub(super) async fn process_chapter_parallel(
         });
         // Streaming flush: commit every ready pending position starting at
         // `next_commit_pos` so early chunks reach disk while the tail runs.
-        if !flush_ready(
+        match flush_ready(
             ctx,
             acc,
             chapter,
@@ -613,16 +594,25 @@ pub(super) async fn process_chapter_parallel(
         )
         .await?
         {
-            ctx.tx.send(AppEvent::ChapterStateChanged {
-                chapter,
-                state: ChapterStatus::Partial,
-            });
-            return Ok(false);
+            FlushOutcome::Open => {}
+            FlushOutcome::GateClosed => {
+                ctx.tx.send(AppEvent::ChapterStateChanged {
+                    chapter,
+                    state: ChapterStatus::Partial,
+                });
+                return Ok(PoolOutcome::Partial);
+            }
+            FlushOutcome::Aborted { reason } => {
+                abort_reason.get_or_insert(reason);
+            }
         }
+        // On abort: no new spawns (guard above), but keep harvesting
+        // in-flight siblings so finished work is preserved; the stall
+        // guard still bounds a wedged remainder.
     }
     // Flush any remaining ready tail after the pool drained (normally
     // empty — the loop above already committed in order).
-    if !flush_ready(
+    let final_abort = match flush_ready(
         ctx,
         acc,
         chapter,
@@ -634,17 +624,50 @@ pub(super) async fn process_chapter_parallel(
     )
     .await?
     {
+        FlushOutcome::Open => None,
+        FlushOutcome::GateClosed => {
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: ChapterStatus::Partial,
+            });
+            return Ok(PoolOutcome::Partial);
+        }
+        FlushOutcome::Aborted { reason } => Some(reason),
+    };
+    if let Some(reason) = abort_reason.or(final_abort) {
+        // Controlled chapter abort: stop in-flight workers, harvest any
+        // already-finished siblings, then commit the whole remainder in
+        // order (shells for aborted/never-finished chunks).
+        set.abort_all();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(r) = joined {
+                done.insert(r.chunk.index, r);
+            }
+        }
         ctx.tx.send(AppEvent::ChapterStateChanged {
             chapter,
             state: ChapterStatus::Partial,
         });
-        return Ok(false);
+        flush_abort_remainder(
+            ctx,
+            acc,
+            chapter,
+            &mut done,
+            &pending_indices,
+            &mut next_commit_pos,
+            &mut committed,
+            &commit_wd,
+            &chunks_by_index,
+            &reason,
+        )
+        .await?;
+        return Ok(PoolOutcome::Aborted { reason });
     }
     if committed < total_pending || ctx.ctl.is_stopped() {
-        return Ok(false);
+        return Ok(PoolOutcome::Partial);
     }
     let _ = total;
-    Ok(true)
+    Ok(PoolOutcome::Drained)
 }
 /// How the approved-commit path exits.
 pub(super) enum ApprovedCommitOutcome {
@@ -679,12 +702,7 @@ pub(super) async fn commit_approved_chunk(
         chunk: chunk.index,
         state: ChunkState::Approved,
     });
-    let source_hash = translation::source_chunk_hash(
-        &chunk.text,
-        ctx.cfg.chunk_target_tokens,
-        ctx.cfg.chunk_hard_cap_tokens,
-        ctx.target_language,
-    );
+    let source_hash = chunk_resume_hash(ctx, chunk);
     let bytes = translation::append_chunk_with_hash(
         &ctx.ws,
         chapter,

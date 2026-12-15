@@ -12,10 +12,11 @@
 
 use shoya::model::TargetLanguage;
 use shoya::workspace::translation::{
-    REVIEW_NEEDED_MARKER, chunk_marker_line_in, chunk_prose_in, chunk_review_reason_in,
-    committed_chunk_indices_in, export_prose, parse_chunk_marker, parse_source_hash_marker,
-    parse_total_marker, prose_only, review_needed_chunk_indices_in, review_needed_details_in,
-    skipped_chunk_count_in, skipped_chunk_indices_in, source_chunk_hash, total_chunks_in,
+    ChunkResumeKey, REVIEW_NEEDED_MARKER, chunk_marker_line_in, chunk_prose_in,
+    chunk_review_reason_in, committed_chunk_indices_in, export_prose, parse_chunk_marker,
+    parse_source_hash_marker, parse_total_marker, prose_only, review_needed_chunk_indices_in,
+    review_needed_details_in, skipped_chunk_count_in, skipped_chunk_indices_in, source_chunk_hash,
+    total_chunks_in,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -153,7 +154,9 @@ fn exercise_parsers(text: &str) {
         skipped_chunk_indices_in(text).len()
     );
     if let Some(total) = total_chunks_in(text) {
-        let _ = committed_chunk_indices_in(text).iter().all(|i| *i < total + 1);
+        let _ = committed_chunk_indices_in(text)
+            .iter()
+            .all(|i| *i < total + 1);
     }
     for idx in committed.iter().take(4) {
         let _ = chunk_prose_in(text, *idx);
@@ -183,7 +186,15 @@ fn exercise_parsers(text: &str) {
     // Sidecar shape over the same bytes: JSON or error, never panic.
     let _: Result<BTreeMap<String, String>, _> = serde_json::from_str(text);
     // Hash binding over mutated sources: deterministic, 64 hex chars.
-    let _ = source_chunk_hash(text, 1000, 1200, TargetLanguage::German);
+    let _ = source_chunk_hash(
+        text,
+        &ChunkResumeKey {
+            chunk_index: 0,
+            translator_model: "fuzz-model",
+            style_fingerprint: "",
+            target_language: TargetLanguage::German,
+        },
+    );
 }
 
 #[test]
@@ -201,12 +212,12 @@ fn fuzz_markers_and_sidecars_never_panic() {
 fn corpus_seeds_parse_to_expected_shapes() {
     let ch1 = String::from_utf8_lossy(&corpus("ch_01.md")).into_owned();
     assert_eq!(total_chunks_in(&ch1), Some(2));
-    assert_eq!(
-        committed_chunk_indices_in(&ch1),
-        BTreeSet::from([0, 1])
-    );
+    assert_eq!(committed_chunk_indices_in(&ch1), BTreeSet::from([0, 1]));
     assert!(review_needed_chunk_indices_in(&ch1).is_empty());
-    assert!(!prose_only(&ch1).contains("honya:"), "well-formed seed strips clean");
+    assert!(
+        !prose_only(&ch1).contains("honya:"),
+        "well-formed seed strips clean"
+    );
     assert!(prose_only(&ch1).contains("Königsstadt"));
 
     let ch2 = String::from_utf8_lossy(&corpus("ch_02.md")).into_owned();
@@ -221,7 +232,10 @@ fn corpus_seeds_parse_to_expected_shapes() {
     let sidecar = String::from_utf8_lossy(&corpus("review-reasons-02.json")).into_owned();
     let map: BTreeMap<String, String> =
         serde_json::from_str(&sidecar).expect("corpus sidecar is JSON");
-    assert_eq!(map.get("1").map(String::as_str), Some("meaning drift on さくら"));
+    assert_eq!(
+        map.get("1").map(String::as_str),
+        Some("meaning drift on さくら")
+    );
 
     // Mutated variants of the seeds still obey the harness (spot check).
     let mut rng = Rng(12345);

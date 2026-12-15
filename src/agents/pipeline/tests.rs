@@ -3428,9 +3428,14 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
     translation::write_raw(&ws, 1, &raw).unwrap();
     let h0 = translation::source_chunk_hash(
         &chunks[0].text,
-        cfg.chunk_target_tokens,
-        cfg.chunk_hard_cap_tokens,
-        TargetLanguage::Thai,
+        &translation::ChunkResumeKey {
+            chunk_index: 0,
+            translator_model: &super::commit::translator_model_id(
+                &crate::model::ModelSet::default().translator,
+            ),
+            style_fingerprint: &super::commit::resume_style_fingerprint(&ws),
+            target_language: TargetLanguage::Thai,
+        },
     );
     translation::append_chunk_with_hash(&ws, 1, 0, "ข้อความเดิม", &h0)
         .await
@@ -5415,7 +5420,11 @@ async fn parallel_pool_commits_two_chunks_in_order() {
     )
     .await
     .unwrap();
-    assert!(done, "pool commits all pending chunks");
+    assert_eq!(
+        done,
+        super::commit::PoolOutcome::Drained,
+        "pool commits all pending chunks"
+    );
     let text = translation::read_translated(&ws, 1).await;
     let pos_first = text.find(&first).expect("first chunk text committed");
     let pos_second = text.find(&second).expect("second chunk text committed");
@@ -5423,6 +5432,162 @@ async fn parallel_pool_commits_two_chunks_in_order() {
     assert_eq!(client.translator_calls.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(&base);
     let _ = rx.try_recv();
+}
+
+/// B6 repro mock: one chunk's translator is rate-limited (worker abort),
+/// the sibling chunks answer slowly but cleanly.
+struct AbortSiblingMock {
+    sources: Vec<String>,
+    abort_idx: usize,
+    delays_ms: Vec<u64>,
+}
+
+impl AbortSiblingMock {
+    fn response(text: &str) -> crate::llm::ChatResponse {
+        PoolMockClient::response(text)
+    }
+    fn source_idx(&self, req: &crate::llm::ChatRequest) -> Option<usize> {
+        let body = req
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw = body
+            .split("<<SOURCE_JP>>\n")
+            .nth(1)
+            .and_then(|tail| tail.split("\n<<END_SOURCE_JP>>").next())
+            .unwrap_or("")
+            .trim();
+        self.sources.iter().position(|s| s == raw)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for AbortSiblingMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        if schema != Some("translation_result") {
+            return Ok(Self::response("metadata complete"));
+        }
+        let idx = self.source_idx(req).unwrap_or(usize::MAX);
+        if idx == self.abort_idx {
+            return Err(crate::llm::client::LlmError::RateLimited {
+                retry_after: 0,
+                message: "mock limit".to_string(),
+                limit_source: None,
+                reset_after_secs: None,
+            });
+        }
+        let delay = self.delays_ms.get(idx).copied().unwrap_or(0);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let payload = serde_json::json!({
+            "translated_text": format!("Deutsche Uebersetzung Nummer {idx} mit sauberem Satzbau."),
+            "thought_process": "abort-sibling",
+            "pov": "",
+            "new_characters": [],
+            "new_terms": [],
+            "continuity_notes": []
+        });
+        Ok(Self::response(&payload.to_string()))
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &crate::llm::ChatRequest,
+        _on_delta: &mut (dyn for<'a> FnMut(crate::llm::StreamDelta<'a>) + Send),
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        self.chat(req).await
+    }
+}
+
+#[tokio::test]
+async fn b6_worker_abort_preserves_finished_siblings() {
+    // Chunk 1's worker aborts (rate limit) while chunks 0 and 2 finish
+    // cleanly after it. The abort must become a controlled chapter abort:
+    // finished siblings stay committed in order, the aborted chunk lands
+    // as a visible needs-review shell — never a discarded done buffer.
+    let (base, ws) = temp_ws("b6_abort_siblings");
+    let sources: Vec<String> = (0..3)
+        .map(|i| format!("Clean source chunk {i} for ordering."))
+        .collect();
+    let client = Arc::new(AbortSiblingMock {
+        sources: sources.clone(),
+        abort_idx: 1,
+        delays_ms: vec![80, 0, 80],
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        review_mode: ReviewMode::GuardFallback,
+        parallel_workers: 2,
+        worker_stagger_ms: 0,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let chunks: Vec<Chunk> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, text)| Chunk {
+            index,
+            text: text.clone(),
+            est_tokens: 8,
+        })
+        .collect();
+    let mut acc = Acc::default();
+    let wd = Watchdog::new(&cfg);
+    let res = process_chapter_parallel(
+        &ctx,
+        1,
+        &chunks,
+        &mut acc,
+        &wd,
+        "",
+        &BTreeSet::new(),
+        chunks.len(),
+        std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language)),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(&res, Ok(super::commit::PoolOutcome::Aborted { reason }) if reason.contains("rate-limited")),
+        "worker abort must surface as controlled chapter abort: {res:?}"
+    );
+    let text = translation::read_translated(&ws, 1).await;
+    let pos0 = text
+        .find("Deutsche Uebersetzung Nummer 0")
+        .unwrap_or_else(|| panic!("finished sibling 0 discarded:\n{text}"));
+    let pos2 = text
+        .find("Deutsche Uebersetzung Nummer 2")
+        .unwrap_or_else(|| panic!("finished sibling 2 discarded:\n{text}"));
+    assert!(pos0 < pos2, "siblings committed in index order:\n{text}");
+    assert!(
+        text.contains(translation::REVIEW_NEEDED_MARKER),
+        "aborted chunk must land as a visible needs-review shell:\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Slow translator mock for watchdog-Starvation repros: every translation
@@ -5537,7 +5702,11 @@ async fn pool_activity_does_not_trip_chapter_watchdog() {
         }
         res = &mut pool => res.expect("pool run"),
     };
-    assert!(done, "slow pool drains both chunks");
+    assert_eq!(
+        done,
+        super::commit::PoolOutcome::Drained,
+        "slow pool drains both chunks"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -7433,7 +7602,11 @@ async fn bench_parallel_chapter_pipeline() {
     .await
     .unwrap();
     let wall_parallel = start_parallel.elapsed();
-    assert!(ok, "parallel chapter run completes");
+    assert_eq!(
+        ok,
+        super::commit::PoolOutcome::Drained,
+        "parallel chapter run completes"
+    );
 
     let mut parallel_retries = 0;
     let mut parallel_stem_repairs = 0;
@@ -7709,19 +7882,14 @@ fn dispatcher_stall_guard_couples_to_stream_activity_and_off_switch() {
 #[test]
 fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
     let lang = TargetLanguage::German;
-    let cfg = AppConfig::default();
-    let h0 = translation::source_chunk_hash(
-        "s0",
-        cfg.chunk_target_tokens,
-        cfg.chunk_hard_cap_tokens,
-        lang,
-    );
-    let h1 = translation::source_chunk_hash(
-        "s1 edited",
-        cfg.chunk_target_tokens,
-        cfg.chunk_hard_cap_tokens,
-        lang,
-    );
+    let key = |idx: u32| translation::ChunkResumeKey {
+        chunk_index: idx,
+        translator_model: "model-a",
+        style_fingerprint: "style-a",
+        target_language: lang,
+    };
+    let h0 = translation::source_chunk_hash("s0", &key(0));
+    let h1 = translation::source_chunk_hash("s1 edited", &key(1));
     // Chunk 0 on disk matches its source; chunk 1 was flushed against an
     // older source text; chunk 2 carries no hash (never trusted).
     let on_disk = format!(
@@ -7729,8 +7897,13 @@ fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
         translation::source_hash_marker(0, &h0),
         translation::source_hash_marker(1, &h1),
     );
-    let clean =
-        clean_committed_after_pool_abort(&on_disk, &[(0, "s0"), (1, "s1"), (2, "s2")], &cfg, lang);
+    let clean = clean_committed_after_pool_abort(
+        &on_disk,
+        &[(0, "s0"), (1, "s1"), (2, "s2")],
+        "model-a",
+        "style-a",
+        lang,
+    );
     assert_eq!(
         clean,
         BTreeSet::from([0]),
@@ -7928,7 +8101,11 @@ async fn parallel_m2_ordered_commit_byte_identical_on_clean_runs() {
             )
             .await
             .unwrap();
-            assert!(ok, "clean run commits all chunks");
+            assert_eq!(
+                ok,
+                super::commit::PoolOutcome::Drained,
+                "clean run commits all chunks"
+            );
             // Bounded: 6 chunks with workers=2 never runs 6 at once.
             assert!(
                 client.max.load(Ordering::SeqCst) <= 2,
