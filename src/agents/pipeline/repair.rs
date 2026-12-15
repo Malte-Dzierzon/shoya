@@ -173,14 +173,78 @@ fn backtick_literals(s: &str) -> Vec<&str> {
     lits
 }
 
+/// Delimiter literals behind the backtick-less "remove prompt delimiter
+/// text" audit error (see `audit_translation_mechanical`).
+const PROMPT_DELIMITERS: &[&str] = &[
+    "<<SOURCE_JP>>",
+    "<<END_SOURCE_JP>>",
+    "<<TRANSLATION_TARGET>>",
+    "<<TRANSLATION_TH>>",
+    "<<TRANSLATION_EN>>",
+    "<<TRANSLATION_DE>>",
+    "<<REFERENCE",
+    "<<CONTINUITY",
+    "<<REVIEWER_FEEDBACK",
+];
+
+/// Errors that name a SOURCE surface whose required rendering is absent
+/// from the draft: hard-locked glossary terms and canonical character
+/// surfaces. Their first backtick literal is source-side; the rendering
+/// literal is missing from the draft by construction.
+fn is_source_surface_error(e: &str) -> bool {
+    e.starts_with("hard-locked glossary term") || e.contains("appears in SOURCE_JP")
+}
+
+/// The single source paragraph holding every needle (each in exactly one
+/// source paragraph, all in the same one), mapped same-index into the
+/// draft. Block counts must match, else `None`.
+fn source_span_for_needles(src: &[&str], dst_len: usize, needles: &[&str]) -> Option<usize> {
+    if src.len() != dst_len || needles.is_empty() {
+        return None;
+    }
+    let mut idx: Option<usize> = None;
+    for needle in needles {
+        let mut hits = src
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.contains(needle))
+            .map(|(i, _)| i);
+        match (hits.next(), hits.next()) {
+            (Some(i), None) => {
+                idx = Some(match idx {
+                    Some(p) if p == i => p,
+                    Some(_) => return None,
+                    None => i,
+                });
+            }
+            _ => return None,
+        }
+    }
+    idx
+}
+
+/// The single draft paragraph containing any needle, else `None`.
+fn draft_span_for_needles(dst: &[&str], needles: &[&str]) -> Option<usize> {
+    let mut idx: Option<usize> = None;
+    for (i, b) in dst.iter().enumerate() {
+        if needles.iter().any(|n| b.contains(n)) {
+            idx = Some(match idx {
+                Some(_) => return None,
+                None => i,
+            });
+        }
+    }
+    idx
+}
+
 /// Localize guard errors to a single draft paragraph for span repair.
 /// Leftover-marker/tag errors name literal text: the single draft paragraph
-/// containing it wins. Missing-stem errors name source terms instead: all
-/// named JP terms must sit in one source paragraph whose same-index draft
-/// paragraph is the span (block counts must match). Anything chunk-wide
-/// (ratio, address mix, counts) or spanning paragraphs yields `None` and the
-/// caller keeps the full-draft repair.
-pub(super) fn span_repair_target(source: &str, draft: &str, errors: &[String]) -> Option<usize> {
+/// containing it wins. Missing-stem and source-surface errors name source
+/// terms instead: all named JP terms must sit in one source paragraph whose
+/// same-index draft paragraph is the span (block counts must match).
+/// Anything chunk-wide (ratio, address mix, counts) or spanning paragraphs
+/// yields `None` and the caller keeps the full-draft repair.
+fn localize_span_target(source: &str, draft: &str, errors: &[String]) -> Option<usize> {
     let dst = paragraph_blocks(draft);
     if dst.len() < 2 || errors.is_empty() {
         return None;
@@ -189,57 +253,105 @@ pub(super) fn span_repair_target(source: &str, draft: &str, errors: &[String]) -
     let mut target: Option<usize> = None;
     for e in errors {
         let idx = if e.starts_with("missing glossary stem(s)") {
-            if src.len() != dst.len() {
-                return None;
-            }
             let lits = backtick_literals(e);
             if lits.is_empty() {
                 return None;
             }
-            let mut idx: Option<usize> = None;
             // Missing entries render as "`jp` → `expected`": even positions
             // are the source-side terms.
-            for lit in lits.iter().step_by(2) {
-                let mut hits = src
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| b.contains(lit))
-                    .map(|(i, _)| i);
-                match (hits.next(), hits.next()) {
-                    (Some(i), None) if i < dst.len() => {
-                        idx = Some(match idx {
-                            Some(p) if p == i => p,
-                            Some(_) => return None,
-                            None => i,
-                        });
-                    }
-                    _ => return None,
-                }
-            }
-            idx
-        } else {
+            let needles: Vec<&str> = lits.iter().step_by(2).copied().collect();
+            source_span_for_needles(&src, dst.len(), &needles)?
+        } else if is_source_surface_error(e) {
             let lits = backtick_literals(e);
-            if lits.is_empty() {
+            let needle = lits.first()?;
+            source_span_for_needles(&src, dst.len(), &[needle])?
+        } else {
+            let needles: Vec<&str> = match e.as_str() {
+                "remove prompt delimiter text from translated_text" => PROMPT_DELIMITERS.to_vec(),
+                "remove leftover review banner from translated_text" => vec!["⚠"],
+                _ => backtick_literals(e),
+            };
+            if needles.is_empty() {
                 return None;
             }
-            let mut idx: Option<usize> = None;
-            for (i, b) in dst.iter().enumerate() {
-                if lits.iter().any(|lit| b.contains(lit)) {
-                    idx = Some(match idx {
-                        Some(_) => return None,
-                        None => i,
-                    });
-                }
-            }
-            idx
+            draft_span_for_needles(&dst, &needles)?
         };
         match target {
-            Some(p) if p == idx? => {}
+            Some(p) if p == idx => {}
             Some(_) => return None,
-            None => target = Some(idx?),
+            None => target = Some(idx),
         }
     }
     target
+}
+
+/// Narrowed span-repair window (fixed block is the last one, see
+/// [`splice_span_repair`]): ONLY the failing draft paragraph plus minimal
+/// context ships to the repair prompt instead of the full draft, so a
+/// single-paragraph defect costs one window instead of a second full
+/// chunk. The dialogue-register repair takes the source predecessor as
+/// context (register is established there); the generic guard repair
+/// takes the draft predecessor (target-language continuity) plus the
+/// failing source paragraph. `finding` carries the localized errors.
+/// When no single paragraph localizes (`None`), the caller keeps the
+/// full-draft repair.
+pub(super) type SpanRepairPlan = DialogueSpanPlan;
+
+pub(super) fn span_repair_plan(
+    source: &str,
+    draft: &str,
+    errors: &[String],
+) -> Option<SpanRepairPlan> {
+    let p_idx = localize_span_target(source, draft, errors)?;
+    let finding = errors.join("\n");
+    span_window(source, draft, p_idx, finding, false)
+}
+
+/// Failing-paragraph index for [`span_repair_plan`]: the pool's marked-span
+/// prompt keeps working on the same localization, while the narrowed
+/// window itself is available via `span_repair_plan`.
+pub(super) fn span_repair_target(source: &str, draft: &str, errors: &[String]) -> Option<usize> {
+    span_repair_plan(source, draft, errors).map(|plan| plan.p_idx)
+}
+
+/// Build the narrowed window for one implicated draft paragraph:
+/// [context predecessor?, source failing, draft failing]. With
+/// `prev_from_source` the predecessor is the previous SOURCE paragraph
+/// (dialogue register), otherwise the previous DRAFT paragraph (generic
+/// guard repair). `failing` indexes the draft paragraph inside the window
+/// (always the last block); `None` when the paragraph is out of range.
+fn span_window(
+    source: &str,
+    draft: &str,
+    p_idx: usize,
+    finding: String,
+    prev_from_source: bool,
+) -> Option<DialogueSpanPlan> {
+    let dst = paragraph_blocks(draft);
+    let draft_para = dst.get(p_idx)?.to_string();
+    let src = paragraph_blocks(source);
+    let mut paras = Vec::with_capacity(3);
+    if p_idx > 0 {
+        let prev = if prev_from_source {
+            src.get(p_idx - 1)
+        } else {
+            dst.get(p_idx - 1)
+        };
+        if let Some(prev) = prev {
+            paras.push(prev.to_string());
+        }
+    }
+    if let Some(cur) = src.get(p_idx) {
+        paras.push(cur.to_string());
+    }
+    let failing = paras.len();
+    paras.push(draft_para);
+    Some(DialogueSpanPlan {
+        paras,
+        failing,
+        p_idx,
+        finding,
+    })
 }
 
 /// TEIL 3: narrowed span-repair plan for dialogue-register violations.
@@ -266,31 +378,12 @@ pub(super) fn dialogue_span_plan(
     if violations.iter().any(|v| v.p_idx != first) {
         return None;
     }
-    let dst = paragraph_blocks(draft);
-    let draft_para = dst.get(first)?.to_string();
-    let src = paragraph_blocks(source);
-    let mut paras = Vec::with_capacity(3);
-    if first > 0
-        && let Some(prev) = src.get(first - 1)
-    {
-        paras.push(prev.to_string());
-    }
-    if let Some(cur) = src.get(first) {
-        paras.push(cur.to_string());
-    }
-    let failing = paras.len();
-    paras.push(draft_para);
     let finding = violations
         .iter()
         .map(|v| v.message.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    Some(DialogueSpanPlan {
-        paras,
-        failing,
-        p_idx: first,
-        finding,
-    })
+    span_window(source, draft, first, finding, true)
 }
 
 /// Splice a narrowed window repair back into the draft: the model returns the
