@@ -11,11 +11,14 @@
 //! review as a fresh one.
 //!
 //! Key = SHA-256 over length-prefixed fields: normalized source text,
-//! source + target language, provider/model id (+ effort), and a context
-//! version. The context version hashes the style block, the volume bible,
-//! the chunk-filtered reference context (which embeds the glossary terms
-//! and characters this chunk uses), the previous-translation continuity,
-//! the source window and the POV. Renaming a glossary term the chunk uses
+//! source + target language, provider/model id (+ effort), a context
+//! version, and a prompt version. The context version hashes the style
+//! block, the volume bible, the chunk-filtered reference context (which
+//! embeds the glossary terms and characters this chunk uses), the
+//! previous-translation continuity, the source window and the POV. The
+//! prompt version hashes the core system prompt (language pack) and the
+//! output schema, so a prompt-pack edit invalidates every entry rendered
+//! under the old prompt. Renaming a glossary term the chunk uses
 //! therefore changes the reference context, changes the version, and
 //! misses — no stale rendering survives a rename. Terms the chunk does
 //! not use cannot affect its rendering, so they correctly do not
@@ -128,6 +131,16 @@ pub fn context_version(
     hash_fields(&fields)
 }
 
+/// Hash of the code-owned prompt surface that shapes a rendering but is
+/// not input data: the core system prompt (language pack + source note)
+/// and the strict output schema. Any prompt-pack edit (e.g. the DE pack)
+/// or schema change changes this version and therefore the TM key, so
+/// entries rendered under an older prompt never hit. Style and bible are
+/// already covered by [`context_version`].
+pub fn prompt_version(system_prompt: &str, schema: &str) -> String {
+    hash_fields(&["shoya-tm-prompt-v1", system_prompt, schema])
+}
+
 fn source_code(source: SourceLanguage) -> &'static str {
     match source.effective() {
         SourceLanguage::English => "en",
@@ -140,14 +153,16 @@ fn source_code(source: SourceLanguage) -> &'static str {
 }
 
 /// Exact-match TM key: SHA-256 hex over normalized source, source and
-/// target language, provider + model id (+ effort), and the context
-/// version ([`context_version`]).
+/// target language, provider + model id (+ effort), the context
+/// version ([`context_version`]), and the prompt version
+/// ([`prompt_version`]) — a prompt or schema change alone misses.
 pub fn tm_key(
     source: &str,
     source_language: SourceLanguage,
     target_language: TargetLanguage,
     model: &AgentModel,
     context_version: &str,
+    prompt_version: &str,
 ) -> String {
     let normalized = normalize_source(source);
     let provider = format!("{:?}", model.provider);
@@ -161,6 +176,7 @@ pub fn tm_key(
         &model.model,
         effort,
         context_version,
+        prompt_version,
     ])
 }
 
@@ -344,12 +360,17 @@ mod tests {
     }
 
     fn key_with(source: &str, version: &str) -> String {
+        key_with_prompt(source, version, &prompt_version("pack", "schema"))
+    }
+
+    fn key_with_prompt(source: &str, version: &str, prompt: &str) -> String {
         tm_key(
             source,
             SourceLanguage::Japanese,
             TargetLanguage::German,
             &model("test/model"),
             version,
+            prompt,
         )
     }
 
@@ -380,7 +401,8 @@ mod tests {
                 SourceLanguage::Japanese,
                 TargetLanguage::German,
                 &model("other/model"),
-                &v1
+                &v1,
+                &prompt_version("pack", "schema")
             )
         );
         assert_ne!(
@@ -390,7 +412,8 @@ mod tests {
                 SourceLanguage::English,
                 TargetLanguage::German,
                 &model("test/model"),
-                &v1
+                &v1,
+                &prompt_version("pack", "schema")
             )
         );
         assert_ne!(
@@ -400,8 +423,27 @@ mod tests {
                 SourceLanguage::Japanese,
                 TargetLanguage::Thai,
                 &model("test/model"),
-                &v1
+                &v1,
+                &prompt_version("pack", "schema")
             )
+        );
+        // Prompt-pack or schema edits must invalidate: same source and
+        // context, new prompt version → miss.
+        let de_pack_v2 = prompt_version("pack v2 (DE pack edit)", "schema");
+        assert_ne!(
+            base,
+            key_with_prompt("source", &v1, &de_pack_v2),
+            "prompt-pack change must change the key"
+        );
+        let schema_v2 = prompt_version("pack", "schema v2");
+        assert_ne!(
+            base,
+            key_with_prompt("source", &v1, &schema_v2),
+            "schema change must change the key"
+        );
+        assert_eq!(
+            base,
+            key_with_prompt("source", &v1, &prompt_version("pack", "schema"))
         );
     }
 
