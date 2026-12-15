@@ -187,6 +187,16 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
         // Prose. While `current` is empty or only break markers, glue this prose on
         // (the markers belong with the scene they introduce) and mark it prose.
         if !has_prose {
+            // Fresh chunk after an exact size flush: a narrative signal
+            // before this paragraph still opens it (only when no structural
+            // marker already claimed the head), instead of degrading to a
+            // plain continuation that would leak the previous POV's tail.
+            if current.is_empty()
+                && matches!(current_start, ChunkStart::Continuation)
+                && let Some(signal) = signals[i]
+            {
+                current_start = ChunkStart::NarrativeBreak(signal);
+            }
             append(&mut current, &mut current_tokens, &unit, unit_tokens);
             has_prose = true;
             if current_tokens >= target {

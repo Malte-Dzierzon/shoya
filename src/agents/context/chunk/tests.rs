@@ -87,6 +87,42 @@ fn pov_change_without_divider_splits() {
     );
 }
 
+/// Regression (review C2): a paragraph that exactly size-flushes the chunk
+/// before it leaves `current` empty with `Continuation`; a POV-change
+/// paragraph landing in that state must still open as a narrative break,
+/// or the previous POV's `prev_tail` leaks across the break (C12).
+#[test]
+fn pov_change_after_exact_size_flush_keeps_narrative_start() {
+    // Each paragraph exceeds `target` on its own, so every paragraph is
+    // flushed by the !has_prose size path — the first B paragraph arrives
+    // with an empty current chunk.
+    let a = "俺は校庭を歩いた。".repeat(75);
+    let b = "私は図書館で本を読んだ。".repeat(56);
+    let md = format!(
+        "{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}",
+        a = a,
+        b = b
+    );
+    let chunks = chunk_chapter(&md, 600, 1000);
+    assert_eq!(
+        chunks.len(),
+        10,
+        "one oversized paragraph per chunk: {chunks:?}"
+    );
+    assert_eq!(
+        chunks[6].start,
+        ChunkStart::NarrativeBreak(NarrativeSignal::PovChange),
+        "POV change after an exact size flush must not degrade to Continuation"
+    );
+    assert!(chunks[6].text.starts_with("私"));
+    assert!(
+        chunks[..6]
+            .iter()
+            .all(|c| c.start == ChunkStart::Continuation),
+        "same-POV paragraphs stay continuations: {chunks:?}"
+    );
+}
+
 /// The POV-signal chunk carries its start kind; packing and indices are
 /// otherwise the plain size-driven ones (no re-indexing, C2).
 #[test]
