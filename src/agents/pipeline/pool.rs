@@ -344,6 +344,7 @@ async fn translate_chunk_parallel_worker_inner(
             feedback.as_deref(),
             attempt_no,
         );
+        span.set_cache_tags(&input);
         let t0 = Instant::now();
         // M3: pick the healthy egress slot per attempt (direct fallback when
         // the pool is off); a dead endpoint is skipped inside the retry loop.

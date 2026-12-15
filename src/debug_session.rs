@@ -322,6 +322,7 @@ mod tests {
             duration_ms: 27_900,
             ttft_ms: Some(4500),
             prompt_tokens: 2008,
+            cached_tokens: 0,
             completion_tokens: 412,
             total_tokens: 2420,
             tokens_per_sec: 11.1,
