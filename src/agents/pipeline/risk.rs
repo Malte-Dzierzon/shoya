@@ -9,7 +9,7 @@
 
 use crate::model::{GlossaryTerm, TargetLanguage};
 
-use super::repair::{german_address_mix, missing_glossary_stems, paragraph_block_count};
+use super::repair::{german_address_mix, missing_glossary_stems_for_source, paragraph_block_count};
 use crate::workspace::translation::contains_review_banner;
 
 /// Length-ratio bounds shared with the parallel guard (`repair.rs`): a chunk
@@ -101,7 +101,7 @@ pub(super) fn assess_review_risk(
     }
 
     if target == TargetLanguage::German {
-        let missing = missing_glossary_stems(translated, terms);
+        let missing = missing_glossary_stems_for_source(source, translated, terms);
         if !missing.is_empty() {
             score += 20;
             factors.push(format!("missing glossary stem(s): {}", missing.join(", ")));

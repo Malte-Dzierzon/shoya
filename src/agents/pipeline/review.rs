@@ -7,6 +7,7 @@ use super::attempt::{
     reviewer_rejected_without_actionable_feedback, target_glossary_terms,
 };
 use super::presync::MAX_GLOSSARY_IN_CTX;
+use super::repair::german_missing_stem_errors;
 use super::snapshot::ChapterContextSnapshot;
 use super::telemetry::ChunkSpan;
 use super::watchdog::Watchdog;
@@ -16,7 +17,9 @@ use crate::agents::chunk::Chunk;
 use crate::agents::reviewer::review_chunk;
 use crate::agents::{audit, audit_judge, coherence};
 use crate::llm::Usage;
-use crate::model::{AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut};
+use crate::model::{
+    AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut, TargetLanguage,
+};
 use crate::workspace::{Workspace, characters, glossary, translation, volume};
 
 /// What the audit makes of one draft, before anyone acts on it.
@@ -78,6 +81,25 @@ pub(super) async fn assess_draft(
         translated,
         audit_characters,
     ));
+    // DE stem parity with the parallel guard: the pool path has no
+    // Reviewer, yet a missing DE stem already hard-fails there — the
+    // same deterministic fact (morphology-aware stem absence) must not
+    // pass serially on advisory judgement alone. The stem verdict also
+    // supersedes the audit's exact-substring HardLocked/CD-branch
+    // complaints, so correctly inflected renderings never false-block.
+    // Non-DE Preferred/CD terms stay advisory (below): variation there
+    // has no morphology-certain absence signal to reject on.
+    if ctx.target_language == TargetLanguage::German {
+        blocking.retain(|e| {
+            !e.starts_with("hard-locked glossary term")
+                && !e.starts_with("context-dependent glossary term")
+        });
+        blocking.extend(german_missing_stem_errors(
+            &chunk.text,
+            translated,
+            &audit_terms,
+        ));
+    }
 
     // The judgement-shaped checks are decided separately: System One when it
     // is on, otherwise the same hand-tuned predicates as before.
@@ -109,10 +131,13 @@ pub(super) async fn assess_draft(
     );
 
     // Non-gating signals for the Reviewer to verify. Preferred/
-    // ContextDependent term misses join here (never `blocking`): both
-    // policies allow context-sensitive variation, so the deterministic
-    // absence is flagged for the Reviewer's judgement instead of forcing a
-    // retry — if it rejects, that verdict enters the same feedback history.
+    // ContextDependent term misses join here (never `blocking` outside
+    // the DE stem parity above): both policies allow context-sensitive
+    // variation, so the deterministic absence is flagged for the
+    // Reviewer's judgement instead of forcing a retry — if it rejects,
+    // that verdict enters the same feedback history. For German the
+    // stem guard above is the hard superset, so the advisory copy would
+    // only duplicate it (same suppression as the parallel guard).
     let advisory = audit::advisory_findings_with_references_mechanical(
         ctx.target_language,
         &chunk.text,
@@ -121,12 +146,14 @@ pub(super) async fn assess_draft(
         {
             let mut base =
                 audit::advisory_findings_mechanical(ctx.target_language, &chunk.text, translated);
-            base.extend(audit::preferred_term_findings(
-                ctx.target_language,
-                &chunk.text,
-                translated,
-                &audit_terms,
-            ));
+            if ctx.target_language != TargetLanguage::German {
+                base.extend(audit::preferred_term_findings(
+                    ctx.target_language,
+                    &chunk.text,
+                    translated,
+                    &audit_terms,
+                ));
+            }
             base.extend(
                 semantic
                     .iter()

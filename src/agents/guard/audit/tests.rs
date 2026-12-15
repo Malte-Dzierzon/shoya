@@ -1021,6 +1021,146 @@ fn preferred_german_inflection_satisfies_stem() {
 }
 
 #[test]
+fn preferred_german_umlaut_flexion_multiword_and_compound_satisfy() {
+    // (a) Umlaut plural/singular, transliteration, multi-word inflection and
+    // Fugen-s compounds must satisfy the DE presence check (currently only
+    // ß-normalized stem substring, so every case below flags today).
+    let cases: &[(&str, &str, &str)] = &[
+        ("家", "Haus", "Die Häuser standen am Hang."),
+        ("木", "Baum", "Die Bäume brannten lichterloh."),
+        ("町", "Stadt", "Die Städte lagen fern."),
+        ("家々", "Häuser", "Das Haus am Hang war leer."),
+        ("霊気", "Äther", "Der Aether wirkte."),
+        (
+            "聖剣",
+            "Heiliges Schwert",
+            "Mit dem Heiligen Schwertes Glanz.",
+        ),
+        ("助け", "Hilfe", "Er war hilfsbereit."),
+    ];
+    for (jp, rendering, translated) in cases {
+        let terms = vec![term(jp, rendering, TermPolicy::Preferred)];
+        let flagged = preferred_term_findings(
+            TargetLanguage::German,
+            &format!("{jp}を見た。"),
+            translated,
+            &terms,
+        );
+        assert!(
+            flagged.is_empty(),
+            "inflected/umlaut rendering {rendering:?} in {translated:?} must not flag: {flagged:?}"
+        );
+    }
+    // False friends stay flagged: a mere lookalike token is not the stem.
+    for (jp, rendering, translated) in [
+        ("夜鷹", "Nachtfalke", "Der Nachtfalter flog vorbei."),
+        ("状況", "Lage", "Die Lagune war still."),
+        ("家", "Haus", "Die Hütte stand am Hang."),
+    ] {
+        let terms = vec![term(jp, rendering, TermPolicy::Preferred)];
+        let flagged = preferred_term_findings(
+            TargetLanguage::German,
+            &format!("{jp}を見た。"),
+            translated,
+            &terms,
+        );
+        assert_eq!(
+            flagged.len(),
+            1,
+            "lookalike must flag {rendering:?}: {flagged:?}"
+        );
+    }
+}
+
+#[test]
+fn context_dependent_branch_is_machine_checked() {
+    // (c)+(b): an explicit `marker => rendering` branch whose marker occurs
+    // in the source is a deterministic requirement. Triggered + branch
+    // rendering present (even inflected) passes both tiers; triggered +
+    // absent is a hard finding (not advisory); untriggered/unparseable
+    // rules keep the advisory fallback.
+    let mut cd = term("呪文", "Spruch", TermPolicy::ContextDependent);
+    cd.context_rule = Some("戦闘 => Angriffsfluch; 日常 => Segenswort".to_string());
+    let terms = vec![cd];
+    let combat = "戦闘で呪文を使った。";
+
+    let present = preferred_term_findings(
+        TargetLanguage::German,
+        combat,
+        "Der Angriffsfluch traf ihn.",
+        &terms,
+    );
+    assert!(
+        present.is_empty(),
+        "triggered branch present must not flag: {present:?}"
+    );
+    let hard_ok = audit_translation_with_terms_for_language(
+        TargetLanguage::German,
+        combat,
+        "Der Angriffsfluch traf ihn.",
+        &[],
+        &terms,
+    );
+    assert!(
+        !hard_ok
+            .iter()
+            .any(|f| f.contains("context-dependent glossary term")),
+        "triggered branch present must not hard-fail: {hard_ok:?}"
+    );
+
+    let hard_miss = audit_translation_with_terms_for_language(
+        TargetLanguage::German,
+        combat,
+        "Er sprach einen Spruch.",
+        &[],
+        &terms,
+    );
+    assert!(
+        hard_miss
+            .iter()
+            .any(|f| f.contains("context-dependent glossary term") && f.contains("Angriffsfluch")),
+        "triggered branch absent must hard-fail naming the branch rendering: {hard_miss:?}"
+    );
+    let advisory_miss = preferred_term_findings(
+        TargetLanguage::German,
+        combat,
+        "Er sprach einen Spruch.",
+        &terms,
+    );
+    assert!(
+        advisory_miss.is_empty(),
+        "hard tier owns the triggered branch; advisory must not duplicate: {advisory_miss:?}"
+    );
+
+    // No branch marker in source: advisory fallback on the default rendering.
+    let untriggered = preferred_term_findings(
+        TargetLanguage::German,
+        "呪文を使った。",
+        "Er lächelte nur.",
+        &terms,
+    );
+    assert_eq!(
+        untriggered.len(),
+        1,
+        "untriggered keeps advisory fallback: {untriggered:?}"
+    );
+    assert!(untriggered[0].contains("context_rule"), "{untriggered:?}");
+    let hard_untriggered = audit_translation_with_terms_for_language(
+        TargetLanguage::German,
+        "呪文を使った。",
+        "Er lächelte nur.",
+        &[],
+        &terms,
+    );
+    assert!(
+        !hard_untriggered
+            .iter()
+            .any(|f| f.contains("context-dependent glossary term")),
+        "untriggered must never hard-fail: {hard_untriggered:?}"
+    );
+}
+
+#[test]
 fn canonical_character_name_is_hard_and_present_rendering_passes() {
     let character = Character {
         id: "amano".to_string(),

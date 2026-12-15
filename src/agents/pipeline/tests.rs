@@ -5813,6 +5813,12 @@ fn parallel_guard_catches_dropped_paragraph() {
     );
 }
 
+/// Source-free stem check for the direct guard tests below (no
+/// ContextDependent branch is triggered without a source).
+fn missing_glossary_stems(translated: &str, terms: &[GlossaryTerm]) -> Vec<String> {
+    missing_glossary_stems_for_source("", translated, terms)
+}
+
 #[test]
 fn compound_stems_accept_german_compounds_but_not_false_friends() {
     // Direct stem-guard checks (default policy is Preferred, so stems bind).
@@ -5866,6 +5872,104 @@ fn compound_stems_accept_german_compounds_but_not_false_friends() {
         !missing_glossary_stems("die Lagune war still", &[situation]).is_empty(),
         "Lagune is not Lage: e-drop needs Fugen-s"
     );
+}
+
+#[test]
+fn german_stem_guard_accepts_umlaut_plural_and_singular() {
+    // (a) in the hard stem guard: umlaut plurals/singulars and multi-word
+    // inflection satisfy the stem (today: substring only, "Häuser" misses
+    // a "Haus" stem), while lookalikes still miss.
+    let house = term("家", "Haus");
+    assert!(
+        missing_glossary_stems("Die Häuser standen am Hang.", std::slice::from_ref(&house))
+            .is_empty(),
+        "umlaut plural satisfies singular stem"
+    );
+    let houses = term("家々", "Häuser");
+    assert!(
+        missing_glossary_stems("Das Haus am Hang war leer.", std::slice::from_ref(&houses))
+            .is_empty(),
+        "singular satisfies umlaut-plural stem"
+    );
+    let sword = term("聖剣", "Heiliges Schwert");
+    assert!(
+        missing_glossary_stems(
+            "Mit dem Heiligen Schwertes Glanz.",
+            std::slice::from_ref(&sword)
+        )
+        .is_empty(),
+        "inflected multi-word rendering satisfies stem"
+    );
+    assert!(
+        !missing_glossary_stems("Die Hütte stand am Hang.", std::slice::from_ref(&house))
+            .is_empty(),
+        "unrelated word still misses"
+    );
+}
+
+#[tokio::test]
+async fn assess_draft_german_stem_miss_blocks_like_parallel_guard() {
+    // (b) Serial/parallel parity: a DE Preferred stem miss is a hard error
+    // in the parallel guard today; the serial path must block identically
+    // instead of only advising, while an umlaut-inflected rendering passes.
+    let (dir, ws) = temp_ws("assess_de_stem");
+    let mut preferred = term("家", "Haus");
+    preferred.policy = Some(crate::model::TermPolicy::Preferred);
+    glossary::upsert(&ws, preferred).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::default(),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig::default(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let wd = Watchdog::new(&ctx.cfg);
+    let snap = chapter_snapshot(&ws, TargetLanguage::German);
+    let source = chunk_of("家を見た。");
+
+    let miss = assess_draft(
+        &ctx,
+        &snap,
+        &source,
+        "Die Hütte stand am Hang.",
+        &[],
+        &[],
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        miss.blocking
+            .iter()
+            .any(|f| f.contains("missing glossary stem")),
+        "DE Preferred stem miss must block serially (parallel parity): {:?}",
+        miss.blocking
+    );
+
+    let ok = assess_draft(
+        &ctx,
+        &snap,
+        &source,
+        "Die Häuser standen am Hang.",
+        &[],
+        &[],
+        None,
+        &wd,
+    )
+    .await;
+    assert!(
+        !ok.blocking
+            .iter()
+            .any(|f| f.contains("missing glossary stem") || f.contains("hard-locked glossary")),
+        "umlaut plural must pass the serial DE stem guard: {:?}",
+        ok.blocking
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

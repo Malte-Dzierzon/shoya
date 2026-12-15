@@ -613,8 +613,9 @@ use self::presync::{
 };
 #[cfg(test)]
 use self::repair::{
-    dialogue_span_plan, guard_parallel_translation, missing_glossary_stems, paragraph_block_ranges,
-    paragraph_blocks, span_repair_plan, splice_paragraph, splice_span_repair,
+    dialogue_span_plan, guard_parallel_translation, missing_glossary_stems_for_source,
+    paragraph_block_ranges, paragraph_blocks, span_repair_plan, splice_paragraph,
+    splice_span_repair,
 };
 #[cfg(test)]
 use self::review::{

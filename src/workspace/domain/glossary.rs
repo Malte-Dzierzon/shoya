@@ -15,8 +15,13 @@ use crate::workspace::data_block;
 /// addition: protected/controlled rows still refuse automatic writes.
 #[path = "glossary/curator_guard.rs"]
 pub mod curator_guard;
+#[path = "glossary/morphology.rs"]
+pub mod morphology;
 #[path = "glossary/render.rs"]
 pub mod render;
+pub use morphology::{
+    german_rendering_present, parse_context_rule_branches, triggered_context_renderings,
+};
 pub use render::render_context_blurb_for_language;
 
 /// On-disk JSON payload wrapper for GLOSSARY.md.

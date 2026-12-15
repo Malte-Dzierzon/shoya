@@ -1,6 +1,5 @@
 //! Parallel-chunk guard, span repair and German stem checks (from `pipeline.rs`; unchanged).
 
-use super::presync::term_in_chunk;
 use crate::agents::audit;
 use crate::model::{Character, GlossaryTerm, TargetLanguage};
 use crate::workspace::glossary;
@@ -40,14 +39,13 @@ pub(super) fn guard_parallel_translation(
         // The stem verdict supersedes the audit's exact-substring complaints
         // for the same terms: an inflected form must not read as a violation,
         // while a genuinely absent stem fails with the term list for repair.
-        errors.retain(|e| !e.starts_with("hard-locked glossary term"));
-        let missing = missing_glossary_stems(translated, terms);
-        if !missing.is_empty() {
-            errors.push(format!(
-                "missing glossary stem(s) in translated_text (inflected forms are fine): {}; use the listed rendering(s)",
-                missing.join(", ")
-            ));
-        }
+        // The CD branch complaint is superseded the same way (the stem
+        // check judges triggered branches on their branch rendering).
+        errors.retain(|e| {
+            !e.starts_with("hard-locked glossary term")
+                && !e.starts_with("context-dependent glossary term")
+        });
+        errors.extend(german_missing_stem_errors(source, translated, terms));
     }
     // Canonical character names are hard here exactly as in `assess_draft`:
     // the roster pins `jp_name` to `translated_name` like a HardLocked term,
@@ -444,13 +442,21 @@ fn push_trimmed_range(text: &str, ranges: &mut Vec<(usize, usize)>, s: usize, e:
 }
 
 /// Stem guard for the translator pass: every in-scope glossary term with a
-/// target rendering must surface its stem in the translation. Matching reuses
-/// `term_in_chunk` (case/genitive/plural tolerant) plus German case/plural
-/// endings, so an inflected form passes. A miss fails with the term list so
-/// the repair turn knows exactly what to fix.
-pub fn missing_glossary_stems(translated: &str, terms: &[GlossaryTerm]) -> Vec<String> {
-    let hay = translated.to_lowercase();
-    let hay_ss = hay.replace('ß', "ss");
+/// target rendering must surface its stem in the translation. Matching is
+/// the shared morphology matcher (`glossary::german_rendering_present`):
+/// case/`ß` folding, German endings, umlaut singular↔plural, `ä`↔`ae`
+/// transliteration, Fugen-s and compound forms (also multi-word) pass, so
+/// an inflected form satisfies its stem. A miss fails with the term list
+/// so the repair turn knows exactly what to fix.
+///
+/// ContextDependent terms with a machine-checkable branch triggered by
+/// `source` are judged on the branch rendering instead of the default;
+/// untriggered/prose rules fall back to the default stem.
+pub fn missing_glossary_stems_for_source(
+    source: &str,
+    translated: &str,
+    terms: &[GlossaryTerm],
+) -> Vec<String> {
     let mut missing = Vec::new();
     for term in terms {
         if matches!(
@@ -470,73 +476,46 @@ pub fn missing_glossary_stems(translated: &str, terms: &[GlossaryTerm]) -> Vec<S
         } else {
             expected
         };
-        if !german_stem_hit(&hay, &hay_ss, expected) {
+        if matches!(
+            glossary::effective_policy(term),
+            crate::model::TermPolicy::ContextDependent
+        ) {
+            let triggered =
+                glossary::triggered_context_renderings(source, term.context_rule.as_deref());
+            if !triggered.is_empty() {
+                if !triggered
+                    .iter()
+                    .any(|r| glossary::german_rendering_present(translated, r))
+                {
+                    missing.push(format!("`{jp}` → `{}`", triggered.join(" or ")));
+                }
+                continue;
+            }
+        }
+        if !glossary::german_rendering_present(translated, expected) {
             missing.push(format!("`{jp}` → `{expected}`"));
         }
     }
     missing
 }
 
-const GERMAN_ENDINGS: &[&str] = &["e", "en", "em", "er", "es", "n", "s"];
-
-/// `term_in_chunk` plus German noun/adjective endings (`-e/-en/-em/-er/-es/-n`)
-/// and the ß/ss spelling swap, so "Nachtschwingen" or "Strasse" still satisfy
-/// a "Nachtschwinge"/"Straße" stem. Multi-word stems stay exact-substring.
-/// `hay_ss` is `hay_lower` with ß→ss, normalized once per chunk by the caller.
-fn german_stem_hit(hay_lower: &str, hay_ss: &str, needle: &str) -> bool {
-    if term_in_chunk(hay_lower, needle) {
-        return true;
+/// The one-line hard stem error both DE guards emit (parallel pool guard
+/// and serial `assess_draft`), so a stem miss rejects identically on
+/// either path. Empty when every stem surfaces.
+pub(super) fn german_missing_stem_errors(
+    source: &str,
+    translated: &str,
+    terms: &[GlossaryTerm],
+) -> Vec<String> {
+    let missing = missing_glossary_stems_for_source(source, translated, terms);
+    if missing.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "missing glossary stem(s) in translated_text (inflected forms are fine): {}; use the listed rendering(s)",
+            missing.join(", ")
+        )]
     }
-    let stem = needle.trim().to_lowercase();
-    if stem.is_empty()
-        || stem.chars().any(|c| c.is_whitespace())
-        || !stem.chars().all(|c| c.is_alphabetic())
-    {
-        return false;
-    }
-    let stem_ss = stem.replace('ß', "ss");
-    if hay_ss.contains(&stem_ss) {
-        return true;
-    }
-    for ending in GERMAN_ENDINGS {
-        let cand_ss = format!("{stem_ss}{ending}");
-        if hay_ss.contains(&cand_ss) {
-            return true;
-        }
-    }
-    // Valid compounds extend the full stem — "Nachtfalkenmitglied",
-    // "hilfsbereit". A bare head ("Falke" for "Nachtfalke") or a mere prefix
-    // word ("Nachthemd", "Lager" for "Lage") still fails.
-    german_compound_hit(hay_ss, &stem_ss)
-}
-
-/// Compound/hyphenated acceptance for one single-word stem (both sides
-/// ß-normalized): a token must hold the FULL stem — optionally inflected or
-/// e-dropped before a Fugen-s ("hilfsbereit", "Liebesbrief" for "Hilfe",
-/// "Liebe") — followed by more word material. Hyphenation falls out of the
-/// token split ("Nachtfalken-Hauptmann"). Short stems (<4 chars) are skipped:
-/// they collide with common words ("auch" for "Au"). Umlaut plurals
-/// ("Häuser") are out of scope.
-fn german_compound_hit(hay: &str, stem: &str) -> bool {
-    if stem.chars().count() < 4 {
-        return false;
-    }
-    // Fugen-s forms never stand alone, so an exact token hit implies a
-    // hyphenated compound fragment ("Hilfs-bereitschaft").
-    let dropped = stem.strip_suffix('e').filter(|d| !d.is_empty());
-    // True when `w` starts with `base`+`ending` and keeps word material after it.
-    let extends = |w: &str, base: &str, ending: &str| {
-        w.len() > base.len() + ending.len()
-            && w.starts_with(base)
-            && w[base.len()..].starts_with(ending)
-    };
-    hay.split(|c: char| !c.is_alphabetic()).any(|w| {
-        !w.is_empty()
-            && (dropped.is_some_and(|d| w.strip_prefix(d).is_some_and(|r| r == "s" || r == "es"))
-                || extends(w, stem, "")
-                || GERMAN_ENDINGS.iter().any(|e| extends(w, stem, e))
-                || dropped.is_some_and(|d| extends(w, d, "s") || extends(w, d, "es")))
-    })
 }
 
 /// True when German text mixes formal Sie-forms with informal du-forms.

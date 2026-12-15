@@ -199,7 +199,7 @@ pub fn audit_translation_mechanical(
         }
     }
 
-    audit_terminology(&mut findings, source, translated, terms);
+    audit_terminology(target_language, &mut findings, source, translated, terms);
 
     findings
 }
