@@ -514,3 +514,80 @@ fn top_k_blurb_shrinks_prompt_bytes_keeping_matched_rows() {
         topk.len()
     );
 }
+
+/// Repro: length-only Top-K drops a short HardLocked term behind 20+ long
+/// Preferred matches, although the audit requires the locked rendering
+/// whenever the source term appears. Policy must outrank length.
+#[test]
+fn top_k_prioritizes_policy_over_length() {
+    let mut roster: Vec<GlossaryTerm> = (0..25)
+        .map(|i| GlossaryTerm {
+            jp_term: format!("対象用語その{i:02}番目"),
+            translated_term: format!("preferred{i:02}"),
+            policy: Some(TermPolicy::Preferred),
+            ..GlossaryTerm::default()
+        })
+        .collect();
+    roster.push(GlossaryTerm {
+        jp_term: "剣".into(),
+        translated_term: "Schwert".into(),
+        policy: Some(TermPolicy::HardLocked),
+        ..GlossaryTerm::default()
+    });
+    let mut chunk = String::from("剣 ");
+    for t in &roster[..25] {
+        chunk.push_str(&t.jp_term);
+        chunk.push(' ');
+    }
+    let top = top_k_terms_for_chunk(&roster, &chunk, TOP_K_GLOSSARY_BLURB);
+    assert_eq!(top.len(), TOP_K_GLOSSARY_BLURB);
+    assert_eq!(
+        top[0].jp_term,
+        "剣",
+        "short HardLocked term must lead the blurb: {:?}",
+        top.iter().map(|t| &t.jp_term).collect::<Vec<_>>()
+    );
+    assert_eq!(effective_policy(&top[0]), TermPolicy::HardLocked);
+}
+
+/// Policy order inside the blurb: HardLocked, then Forbidden, then
+/// ContextDependent, then Preferred — length only breaks ties within a rank.
+#[test]
+fn top_k_orders_forbidden_and_context_before_preferred() {
+    let mk = |jp: &str, policy: TermPolicy| GlossaryTerm {
+        jp_term: jp.into(),
+        translated_term: "x".into(),
+        policy: Some(policy),
+        ..GlossaryTerm::default()
+    };
+    let roster = vec![
+        mk("好まれる長い用語", TermPolicy::Preferred),
+        mk("文脈", TermPolicy::ContextDependent),
+        mk("禁", TermPolicy::Forbidden),
+    ];
+    let top = top_k_terms_for_chunk(&roster, "好まれる長い用語と文脈と禁", 10);
+    let order: Vec<TermPolicy> = top.iter().map(effective_policy).collect();
+    assert_eq!(
+        order,
+        vec![
+            TermPolicy::Forbidden,
+            TermPolicy::ContextDependent,
+            TermPolicy::Preferred
+        ]
+    );
+}
+
+/// Repro: the blurb re-filter must share the presync `term_in_chunk`
+/// inflection tolerance — a term matched upstream via silent-e inflection
+/// (`make` in `making`) must not be dropped by a plain-contains re-test.
+#[test]
+fn top_k_matching_tolerates_inflection_like_presync() {
+    let roster = vec![GlossaryTerm {
+        jp_term: "make".into(),
+        translated_term: "machen".into(),
+        ..GlossaryTerm::default()
+    }];
+    let top = top_k_terms_for_chunk(&roster, "she is making tea", 10);
+    assert_eq!(top.len(), 1, "inflected match must survive Top-K");
+    assert_eq!(top[0].jp_term, "make");
+}

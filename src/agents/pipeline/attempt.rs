@@ -78,6 +78,10 @@ pub(super) async fn build_scoped_reference_ctx(
         }
     }
 
+    // Policy first (stable, so judgement order survives within a rank):
+    // the 80-cap must never cut a short HardLocked/Forbidden term that the
+    // audit requires behind long Preferred matches in load order.
+    glossary::sort_terms_by_policy_priority(&mut terms);
     terms.truncate(MAX_GLOSSARY_IN_CTX);
     named.truncate(MAX_CHARACTERS_IN_CTX);
     let (rendered, blurb) =

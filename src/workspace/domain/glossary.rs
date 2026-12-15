@@ -456,11 +456,80 @@ pub fn render_table(terms: &[GlossaryTerm]) -> String {
 /// `glossary-blurb …B→…B` log line as the speed-vs-accuracy gauge.
 pub const TOP_K_GLOSSARY_BLURB: usize = 20;
 
+/// Case-insensitive term test with English inflection tolerance: the chunk
+/// matches when it contains the term or the term with an `s`/`es`/`ed`/`ing`
+/// ending (plus the silent-`e` drop for `ing`/`ed`). `to_lowercase` is the
+/// casefold available in Rust std. Japanese terms are unaffected — kana and
+/// kanji have no case and never take these endings.
+///
+/// Single home for chunk matching: the pipeline snapshot filter and the
+/// Top-K blurb re-filter both go through here (the pipeline's
+/// `presync::term_in_chunk` delegates), so a term matched upstream can
+/// never be dropped by a divergent plain-contains re-test downstream.
+pub fn term_in_chunk(chunk_text_lower: &str, term: &str) -> bool {
+    let needle = term.to_lowercase();
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if chunk_text_lower.contains(needle) {
+        return true;
+    }
+    // ASCII-only fast path: inflection suffixes only exist on Latin terms.
+    if !needle.is_ascii() || needle.len() < 3 {
+        return false;
+    }
+    // Plain `s` keeps the silent `e` (`makes`); `ed`/`ing` drop it (`making`).
+    for ending in ["s", "es"] {
+        let mut cand = String::with_capacity(needle.len() + 2);
+        cand.push_str(needle);
+        cand.push_str(ending);
+        if chunk_text_lower.contains(&cand) {
+            return true;
+        }
+    }
+    if let Some(stem) = needle.strip_suffix('e') {
+        for ending in ["ed", "ing"] {
+            let mut cand = String::with_capacity(needle.len() + 3);
+            cand.push_str(stem);
+            cand.push_str(ending);
+            if chunk_text_lower.contains(&cand) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Blurb priority of a term's effective policy: a hard lock must reach the
+/// prompt whenever its source appears (the audit enforces the locked
+/// rendering), a forbidden rendering must be visible to be avoided, a
+/// context rule carries explicit instructions — all before a mere
+/// preferred default. Length only breaks ties within a rank.
+fn policy_priority(t: &GlossaryTerm) -> u8 {
+    match effective_policy(t) {
+        TermPolicy::HardLocked => 0,
+        TermPolicy::Forbidden => 1,
+        TermPolicy::ContextDependent => 2,
+        TermPolicy::Preferred => 3,
+    }
+}
+
+/// Stable policy-first ordering (HardLocked/Forbidden/ContextDependent
+/// before Preferred, input order kept within a rank). Callers truncating a
+/// matched term list to a prompt cap must sort through here first so a cap
+/// can never cut a short controlled term behind long preferred ones.
+pub fn sort_terms_by_policy_priority(terms: &mut [GlossaryTerm]) {
+    terms.sort_by_key(policy_priority);
+}
+
 /// Glossary rows for the prompt blurb, scoped to the Top-K surface-form
-/// matches in `chunk_text`: keeps rows whose `jp_term` occurs in the chunk
-/// (case-insensitive), longest source form first for specificity (stable for
-/// ties), truncated to `k`. Pure filter — stored terms are never edited,
-/// Protected or otherwise.
+/// matches in `chunk_text`: keeps rows whose `jp_term` matches via
+/// [`term_in_chunk`] (the same inflection-tolerant test the snapshot
+/// matched with), policy first ([`sort_terms_by_policy_priority`] order),
+/// then longest source form for specificity (stable for ties), truncated
+/// to `k`. Pure filter — stored terms are never edited, Protected or
+/// otherwise.
 pub fn top_k_terms_for_chunk(
     terms: &[GlossaryTerm],
     chunk_text: &str,
@@ -469,12 +538,13 @@ pub fn top_k_terms_for_chunk(
     let chunk_lower = chunk_text.to_lowercase();
     let mut matched: Vec<&GlossaryTerm> = terms
         .iter()
-        .filter(|t| {
-            let needle = t.jp_term.trim().to_lowercase();
-            !needle.is_empty() && chunk_lower.contains(&needle)
-        })
+        .filter(|t| term_in_chunk(&chunk_lower, t.jp_term.trim()))
         .collect();
-    matched.sort_by_key(|a| std::cmp::Reverse(a.jp_term.chars().count()));
+    matched.sort_by(|a, b| {
+        policy_priority(a)
+            .cmp(&policy_priority(b))
+            .then_with(|| b.jp_term.chars().count().cmp(&a.jp_term.chars().count()))
+    });
     matched.into_iter().take(k).cloned().collect()
 }
 
