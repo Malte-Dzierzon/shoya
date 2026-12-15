@@ -223,6 +223,7 @@ fn chunk_of(text: &str) -> Chunk {
         index: 0,
         text: text.to_string(),
         est_tokens: 8,
+        start: Default::default(),
     }
 }
 
@@ -979,11 +980,13 @@ async fn run_two_chunks(
             // Orchestrator can index it (see the prefilter).
             text: "彼はナイトホークを抜いた。".to_string(),
             est_tokens: 8,
+            start: Default::default(),
         },
         Chunk {
             index: 1,
             text: "彼は魔剣を抜いた。".to_string(),
             est_tokens: 9,
+            start: Default::default(),
         },
     ];
     let wd = Watchdog::new(&cfg);
@@ -1170,6 +1173,7 @@ async fn canonical_input_tracks_prompt_relevant_workspace_metadata_only() {
         index: 1,
         text: "アリスは魔剣を抜いた。".to_string(),
         est_tokens: 10,
+        start: Default::default(),
     };
 
     let baseline = fresh_translator_input(
@@ -1417,6 +1421,7 @@ async fn run_speculative_mode(
             index,
             text: format!("これは第{}の文です。", index + 1),
             est_tokens: 8,
+            start: Default::default(),
         })
         .collect();
     let wd = Watchdog::new(&cfg);
@@ -1550,6 +1555,7 @@ async fn network_hold_stops_promptly_without_saving_chunk() {
         index: 0,
         text: "これはテストです。".to_string(),
         est_tokens: 8,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&cfg);
     let owner = LookaheadOwner::default();
@@ -1648,6 +1654,7 @@ async fn m10_storm_503_degrades_to_needs_review_after_bounded_hold() {
         index: 0,
         text: "これはテストです。".to_string(),
         est_tokens: 8,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&cfg);
     let owner = LookaheadOwner::default();
@@ -1738,6 +1745,7 @@ async fn m10_storm_429_degrades_to_needs_review_after_bounded_hold() {
         index: 0,
         text: "これはテストです。".to_string(),
         est_tokens: 8,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&cfg);
     let owner = LookaheadOwner::default();
@@ -1818,6 +1826,7 @@ async fn m10_partial_stream_is_salvaged_and_flagged_never_dropped() {
         index: 0,
         text: "これはテストです。".to_string(),
         est_tokens: 8,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&cfg);
     let owner = LookaheadOwner::default();
@@ -1910,6 +1919,7 @@ async fn m10_cancel_keeps_prior_commits() {
         index: 1,
         text: "これはテストです。".to_string(),
         est_tokens: 8,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&cfg);
     let owner = LookaheadOwner::default();
@@ -2170,11 +2180,13 @@ async fn assert_lookahead_cancellation(kind: CancellationKind) {
         index: 0,
         text: "最初の文。".to_string(),
         est_tokens: 5,
+        start: Default::default(),
     };
     let second = Chunk {
         index: 1,
         text: "次の文。".to_string(),
         est_tokens: 5,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&cfg);
     let owner = LookaheadOwner::default();
@@ -2392,11 +2404,13 @@ async fn partial_speculative_stream_is_hidden_and_rerun_sequentially() {
             index: 0,
             text: "最初の文。".to_string(),
             est_tokens: 5,
+            start: Default::default(),
         },
         Chunk {
             index: 1,
             text: "次の文。".to_string(),
             est_tokens: 5,
+            start: Default::default(),
         },
     ];
     let wd = Watchdog::new(&cfg);
@@ -2564,6 +2578,7 @@ async fn benchmark_run(tag: &str, parallel_lookahead: bool) -> BenchmarkRun {
             index,
             text: format!("ベンチマーク用の第{}文。", index + 1),
             est_tokens: 8,
+            start: Default::default(),
         })
         .collect();
     let wd = Watchdog::new(&cfg);
@@ -2664,6 +2679,7 @@ async fn local_audit_forces_retry_even_if_reviewer_approves() {
         index: 0,
         text: raw.to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
 
     let wd = Watchdog::new(&ctx.cfg);
@@ -2746,6 +2762,7 @@ async fn punctuation_residue_is_normalized_before_audit_retry() {
         index: 0,
         text: raw.to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
 
     let wd = Watchdog::new(&ctx.cfg);
@@ -2814,6 +2831,7 @@ async fn repeated_stream_retries_only_the_active_chunk() {
         index: 0,
         text: "これは短い文です。".to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -2907,6 +2925,7 @@ async fn translator_retry_keeps_review_feedback_after_generic_retry() {
         index: 0,
         text: "亜玖璃さんは笑った。".to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -3048,6 +3067,7 @@ async fn review_gate_approval_skips_the_reviewer_call() {
         index: 0,
         text: "亜玖璃さんは笑った。".to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -3112,6 +3132,7 @@ async fn review_gate_deferral_falls_through_to_the_reviewer() {
         index: 0,
         text: "亜玖璃さんは笑った。".to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -3170,6 +3191,7 @@ async fn selective_clean_draft_bypasses_reviewer() {
         index: 0,
         text: "亜玖璃さんは笑った。".to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -3237,12 +3259,8 @@ async fn selective_risky_draft_routes_to_reviewer() {
         ctl: RunControl::new(),
         queue: ChapterQueue::new(vec![]),
     };
-    let chunk = Chunk {
-        index: 0,
-        text: "猫が窓辺で眠っている。今日はとても静かな午後だった。\n\n鳥が鳴いている。明日も晴れるだろうと思う。"
-            .to_string(),
-        est_tokens: 8,
-    };
+    let chunk = Chunk { index: 0, text: "猫が窓辺で眠っている。今日はとても静かな午後だった。\n\n鳥が鳴いている。明日も晴れるだろうと思う。"
+        .to_string(), est_tokens: 8, start: Default::default() };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
 
@@ -3300,6 +3318,7 @@ async fn selective_empty_draft_never_bypasses() {
         index: 0,
         text: "亜玖璃さんは笑った。今日はとても静かな午後だった。".to_string(),
         est_tokens: 4,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -3356,6 +3375,7 @@ async fn empty_reviewer_reject_retries_reviewer_not_translator() {
         index: 0,
         text: "亜玖璃さんは笑った。".to_string(),
         est_tokens: 1,
+        start: Default::default(),
     };
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -3780,6 +3800,7 @@ fn predecessor_result(translated: Option<&str>, guard_errors: Vec<String>) -> Pa
             index: 0,
             text: "source".to_string(),
             est_tokens: 1,
+            start: Default::default(),
         }),
         out: translated.map(|t| TranslatorOut {
             thought_process: ThoughtProcess::default(),
@@ -3832,6 +3853,7 @@ fn predecessor_continuity_chains_direct_predecessor_only() {
             index,
             text: "source".to_string(),
             est_tokens: 1,
+            start: Default::default(),
         })
         .collect();
     let tail0 = vec!["Tail von Chunk null.".to_string()];
@@ -5396,11 +5418,13 @@ async fn parallel_pool_commits_two_chunks_in_order() {
             index: 0,
             text: "彼は静かに微笑んだ。".to_string(),
             est_tokens: 8,
+            start: Default::default(),
         },
         Chunk {
             index: 1,
             text: "彼女は小さくうなずいた。".to_string(),
             est_tokens: 8,
+            start: Default::default(),
         },
     ];
     let mut acc = Acc::default();
@@ -5554,6 +5578,7 @@ async fn b6_worker_abort_preserves_finished_siblings() {
             index,
             text: text.clone(),
             est_tokens: 8,
+            start: Default::default(),
         })
         .collect();
     let mut acc = Acc::default();
@@ -5668,11 +5693,13 @@ async fn pool_activity_does_not_trip_chapter_watchdog() {
             index: 0,
             text: "彼は静かに微笑んだ。".to_string(),
             est_tokens: 8,
+            start: Default::default(),
         },
         Chunk {
             index: 1,
             text: "彼女は小さくうなずいた。".to_string(),
             est_tokens: 8,
+            start: Default::default(),
         },
     ];
     let mut acc = Acc::default();
@@ -6290,6 +6317,7 @@ async fn parallel_worker_passes_clean_without_reviewer_call() {
         index: 0,
         text: "夜鷹が暗い夜空を高く舞っていた。".to_string(),
         est_tokens: 20,
+        start: Default::default(),
     };
     let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot::default()));
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -6357,11 +6385,7 @@ async fn parallel_worker_repairs_once_on_guard_fail() {
         ctl: RunControl::new(),
         queue: ChapterQueue::default(),
     };
-    let chunk = Chunk {
-        index: 0,
-        text: "夜鷹が暗い夜空を高く舞い、冷たい夜風が薄い雲を静かに運んでいった。\n\n彼女は丘の上に一人で立ち止まり、瞬く星々の海を静かに見上げていた。\n\n遠くの街から低い鐘の音が静かに響き渡り、窓の灯りが一つずつ瞬き始めた。".to_string(),
-        est_tokens: 60,
-    };
+    let chunk = Chunk { index: 0, text: "夜鷹が暗い夜空を高く舞い、冷たい夜風が薄い雲を静かに運んでいった。\n\n彼女は丘の上に一人で立ち止まり、瞬く星々の海を静かに見上げていた。\n\n遠くの街から低い鐘の音が静かに響き渡り、窓の灯りが一つずつ瞬き始めた。".to_string(), est_tokens: 60, start: Default::default() };
     let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot::default()));
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let context = std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language));
@@ -6494,6 +6518,7 @@ async fn run_pool_span_worker(
         index: 0,
         text: chunk_text.to_string(),
         est_tokens: 60,
+        start: Default::default(),
     };
     let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot::default()));
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -7255,6 +7280,7 @@ async fn parallel_commit_skips_metadata_turn_without_discoveries() {
             index: 0,
             text: "ヒカリは静かに微笑んだ。".to_string(),
             est_tokens: 12,
+            start: Default::default(),
         }),
         out: Some(TranslatorOut {
             thought_process: ThoughtProcess::default(),
@@ -7326,6 +7352,7 @@ async fn parallel_commit_runs_metadata_turn_on_explicit_need() {
             index: 0,
             text: "夜鷹が暗い夜空を高く舞っていた。".to_string(),
             est_tokens: 20,
+            start: Default::default(),
         }),
         out: Some(TranslatorOut {
             thought_process: ThoughtProcess::default(),
@@ -7573,6 +7600,7 @@ async fn bench_parallel_chapter_pipeline() {
             index,
             text: text.to_string(),
             est_tokens: text.len() / 4,
+            start: Default::default(),
         })
         .collect();
     let raw = texts.join("\n\n");
@@ -8083,6 +8111,7 @@ async fn parallel_m2_ordered_commit_byte_identical_on_clean_runs() {
                     index,
                     text: text.clone(),
                     est_tokens: 8,
+                    start: Default::default(),
                 })
                 .collect();
             let mut acc = Acc::default();
@@ -8403,6 +8432,7 @@ fn parallel_result_is_clean_only_for_approved_clean_chunks() {
                 index: 0,
                 text: "夜鷹が舞っていた。".to_string(),
                 est_tokens: 12,
+                start: Default::default(),
             }),
             out,
             usage: Usage::default(),
@@ -8548,11 +8578,7 @@ async fn repair_429_sets_pressure_and_never_grows_aimd() {
         ctl: RunControl::new(),
         queue: ChapterQueue::default(),
     };
-    let chunk = Chunk {
-        index: 0,
-        text: "夜鷹が暗い夜空を高く舞い、冷たい夜風が薄い雲を静かに運んでいった。\n\n彼女は丘の上に一人で立ち止まり、瞬く星々の海を静かに見上げていた。\n\n遠くの街から低い鐘の音が静かに響き渡り、窓の灯りが一つずつ瞬き始めた。".to_string(),
-        est_tokens: 60,
-    };
+    let chunk = Chunk { index: 0, text: "夜鷹が暗い夜空を高く舞い、冷たい夜風が薄い雲を静かに運んでいった。\n\n彼女は丘の上に一人で立ち止まり、瞬く星々の海を静かに見上げていた。\n\n遠くの街から低い鐘の音が静かに響き渡り、窓の灯りが一つずつ瞬き始めた。".to_string(), est_tokens: 60, start: Default::default() };
     let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot::default()));
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let context = std::sync::Arc::new(chapter_snapshot(&ctx.ws, ctx.target_language));
@@ -8756,6 +8782,7 @@ mod resume_audit {
                 index,
                 text: text.clone(),
                 est_tokens: 8,
+                start: Default::default(),
             })
             .collect()
     }

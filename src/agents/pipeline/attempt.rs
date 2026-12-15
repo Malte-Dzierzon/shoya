@@ -576,7 +576,11 @@ pub(super) async fn fresh_translator_input(
     .await;
     let previous_translation =
         continuity::last_translated_sentences(&ctx.ws, chapter, ctx.cfg.continuity_sentences).await;
-    let window = crate::agents::continuity::source_window(previous_source, next_source);
+    let window = crate::agents::continuity::source_window_at(
+        previous_source,
+        next_source,
+        chunk.start.is_break(),
+    );
     (
         translator_input(
             ctx,
