@@ -171,9 +171,10 @@ mod tranche_one_tests {
         let ws = Workspace::new(root.clone(), 1);
         let snap = ChapterContextSnapshot::load(&ws, TargetLanguage::German, 1);
         assert!(snap.glossary_matches("irgendein Text").is_empty());
-        assert!(snap
-            .glossary_terms_for_chunk("irgendein Text", 10)
-            .is_empty());
+        assert!(
+            snap.glossary_terms_for_chunk("irgendein Text", 10)
+                .is_empty()
+        );
         let (named, _rest) = snap.character_matches("irgendein Text", None);
         assert!(named.is_empty());
         assert!(snap.character_lookup(None, None).is_empty());

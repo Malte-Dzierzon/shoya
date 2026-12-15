@@ -365,16 +365,28 @@ fn audit_character_surface(
 /// Advisory terminology tier for `Preferred` / `ContextDependent` terms: the
 /// saved rendering is absent although the JP term occurs in the source.
 ///
-/// Deliberately NOT a hard fail. By policy definition a Preferred rendering
-/// is the default with natural context-sensitive variation allowed, and a
-/// ContextDependent rendering by construction depends on context this
-/// substring scan cannot see — a meaning-correct synonym or inflection would
-/// otherwise burn retry attempts and eventually commit worse text as
-/// NeedsReview. The string-level fact is certain (`confidence=high` that the
-/// rendering is absent); whether that is a violation is the LLM Reviewer's
-/// judgement, which receives this finding as advisory feedback and whose
-/// rejection then enters the retry-feedback history. HardLocked remains the
-/// hard tier (`audit_terminology`), Forbidden stays hard there too.
+/// Deliberately NOT a hard fail for the generic case. By policy definition a
+/// Preferred rendering is the default with natural context-sensitive
+/// variation allowed, and a ContextDependent rendering by construction
+/// depends on context this substring scan cannot see — a meaning-correct
+/// synonym or inflection would otherwise burn retry attempts and eventually
+/// commit worse text as NeedsReview. The string-level fact is certain
+/// (`confidence=high` that the rendering is absent); whether that is a
+/// violation is the LLM Reviewer's judgement, which receives this finding
+/// as advisory feedback and whose rejection then enters the retry-feedback
+/// history. HardLocked remains the hard tier (`audit_terminology`),
+/// Forbidden stays hard there too.
+///
+/// One deterministic exception promotes a ContextDependent term to the
+/// hard tier in `audit_terminology`: a machine-checkable `context_rule`
+/// branch (`marker => rendering`, see
+/// `glossary::parse_context_rule_branches`) whose marker occurs in the
+/// source. There the rule itself makes the requirement checkable — marker
+/// co-occurrence plus certain absence of the branch rendering — so this
+/// advisory skips the triggered case (branch rendering present passes;
+/// absent is owned by the hard tier), while untriggered and prose rules
+/// keep the advisory fallback below. No broader promotion: nothing in the
+/// eval evidence justifies rejecting Preferred variation wholesale.
 pub fn preferred_term_findings(
     target_language: TargetLanguage,
     source: &str,
@@ -393,8 +405,20 @@ pub fn preferred_term_findings(
             TermPolicy::HardLocked | TermPolicy::Forbidden => continue,
         };
         let expected = expected_hard_locked_rendering(term);
-        if expected.is_empty() || preferred_rendering_present(target_language, translated, expected)
-        {
+        if expected.is_empty() {
+            continue;
+        }
+        if context_dependent {
+            // Machine-checkable branch: a triggered branch decides alone.
+            // Present passes even when the default rendering is absent;
+            // absent is the hard tier's finding, not duplicated here.
+            let triggered =
+                glossary::triggered_context_renderings(source, term.context_rule.as_deref());
+            if !triggered.is_empty() {
+                continue;
+            }
+        }
+        if rendering_present(target_language, translated, expected) {
             continue;
         }
         let kind = if context_dependent {
@@ -419,33 +443,17 @@ pub fn preferred_term_findings(
     findings
 }
 
-fn preferred_rendering_present(
-    target_language: TargetLanguage,
-    translated: &str,
-    expected: &str,
-) -> bool {
-    if translated.contains(expected) {
-        return true;
+fn rendering_present(target_language: TargetLanguage, translated: &str, expected: &str) -> bool {
+    // German goes through the shared morphology matcher in
+    // `workspace::glossary` (the same one the pipeline stem guard uses),
+    // so an advisory never fires on a correctly inflected, umlauted or
+    // compounded rendering — and fires on token lookalikes only. Other
+    // targets keep the exact-substring test.
+    if target_language == TargetLanguage::German {
+        glossary::german_rendering_present(translated, expected)
+    } else {
+        translated.contains(expected)
     }
-    if target_language != TargetLanguage::German {
-        return false;
-    }
-    // Mirror the German stem acceptance of the parallel guard
-    // (`pipeline::repair::missing_glossary_stems`, not importable from the
-    // guard layer): a single-word alphabetic stem present in the
-    // ß-normalized lowercase text covers inflected and compound forms whose
-    // stem is a prefix ("Nachtschwingen" satisfies "Nachtschwinge"), so an
-    // advisory never fires on a correctly inflected rendering. Multi-word
-    // renderings stay exact-substring, as there.
-    let stem = expected.trim().to_lowercase();
-    if stem.is_empty()
-        || stem.chars().any(char::is_whitespace)
-        || !stem.chars().all(char::is_alphabetic)
-    {
-        return false;
-    }
-    let hay = translated.to_lowercase().replace('ß', "ss");
-    hay.contains(&stem.replace('ß', "ss"))
 }
 
 /// Distinct numeric tokens written with ASCII or fullwidth digits, normalized to
@@ -477,6 +485,7 @@ pub(super) fn digit_runs(text: &str) -> Vec<String> {
 }
 
 pub(super) fn audit_terminology(
+    target_language: TargetLanguage,
     findings: &mut Vec<String>,
     source: &str,
     translated: &str,
@@ -498,10 +507,27 @@ pub(super) fn audit_terminology(
                 }
             }
             TermPolicy::Forbidden => {}
-            // Preferred/ContextDependent are intentionally absent here: they
-            // are the advisory tier in `preferred_term_findings`, because
-            // both policies allow context-sensitive variation.
-            TermPolicy::Preferred | TermPolicy::ContextDependent => {}
+            TermPolicy::Preferred => {}
+            // ContextDependent is the advisory tier in
+            // `preferred_term_findings` — except a machine-checkable
+            // `context_rule` branch whose marker occurs in the source:
+            // the rule itself makes that one requirement deterministic
+            // (marker co-occurrence + certain absence), so it is hard.
+            // Untriggered/prose rules never reach this finding.
+            TermPolicy::ContextDependent => {
+                let triggered =
+                    glossary::triggered_context_renderings(source, term.context_rule.as_deref());
+                if !triggered.is_empty()
+                    && !triggered
+                        .iter()
+                        .any(|r| rendering_present(target_language, translated, r))
+                {
+                    findings.push(format!(
+                        "context-dependent glossary term `{jp}` branch requires rendering `{}` in translated_text (context_rule branch matched SOURCE_JP)",
+                        triggered.join("` or `")
+                    ));
+                }
+            }
         }
 
         for forbidden in glossary::forbidden_renderings(term) {
@@ -883,14 +909,26 @@ mod tranche_one_tests {
     fn terminology_flags_missing_hard_lock_and_forbidden_use() {
         let locked = term("魔法", "Magie", TermPolicy::HardLocked);
         let mut out = Vec::new();
-        audit_terminology(&mut out, "魔法を使った", "Er nutzte Zauber.", &[locked]);
+        audit_terminology(
+            TargetLanguage::German,
+            &mut out,
+            "魔法を使った",
+            "Er nutzte Zauber.",
+            &[locked],
+        );
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(out[0].contains("Magie"));
 
         let mut forbidden = term("竜", "Drache", TermPolicy::Forbidden);
         forbidden.forbidden_translations = vec!["Wurm".to_string()];
         let mut out = Vec::new();
-        audit_terminology(&mut out, "竜が来た", "Ein Wurm kam.", &[forbidden]);
+        audit_terminology(
+            TargetLanguage::German,
+            &mut out,
+            "竜が来た",
+            "Ein Wurm kam.",
+            &[forbidden],
+        );
         assert!(out.iter().any(|f| f.contains("Wurm")), "{out:?}");
     }
 

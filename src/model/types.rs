@@ -180,7 +180,12 @@ pub struct GlossaryTerm {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub forbidden_translations: Vec<String>,
-    /// Context rule for [`TermPolicy::ContextDependent`] entries.
+    /// Context rule for [`TermPolicy::ContextDependent`] entries. Free text,
+    /// optionally in the machine-checkable branch convention
+    /// `marker => rendering; marker => rendering` (see
+    /// `workspace::glossary::parse_context_rule_branches`): a branch whose
+    /// marker occurs in the source then deterministically requires its
+    /// rendering. Prose rules keep the advisory-only behaviour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_rule: Option<String>,
     /// Back-compat / manual protection flag: automatic Orchestrator upserts must
