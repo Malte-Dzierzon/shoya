@@ -154,6 +154,21 @@ pub(crate) fn render_session_line(rec: &DebugRecord) -> Option<String> {
             stamp(*ts_ms),
             level.to_uppercase()
         )),
+        DebugRecord::TmSuggestions {
+            ts_ms,
+            agent,
+            chapter,
+            chunk,
+            attempt,
+            candidates,
+            best_permille,
+        } => Some(format!(
+            "[{}] TM-Vorschläge {agent} · {candidates} Kandidat(en) · best {best_permille}‰ · ch={} chunk={} attempt={}",
+            stamp(*ts_ms),
+            chapter.map_or_else(|| "-".to_string(), |v| v.to_string()),
+            chunk.map_or_else(|| "-".to_string(), |v| v.to_string()),
+            attempt.map_or_else(|| "-".to_string(), |v| v.to_string()),
+        )),
     }
 }
 

@@ -200,12 +200,11 @@ where
     }
 }
 
-/// TM key for one translator input: normalized source + languages +
-/// model, versioned by the full non-source prompt context (style,
-/// bible, chunk-filtered glossary/characters, continuity, window, POV)
-/// and by the prompt version (core system prompt + output schema), so a
-/// prompt-pack edit invalidates entries rendered under the old prompt.
-fn tm_key_for_input(input: &TranslatorInput) -> String {
+/// Context + prompt versions for one translator input (see
+/// [`tm_key_for_input`]). Split out so the fuzzy-suggestion path can
+/// query candidates under the *same* context version the exact key
+/// uses — candidates from any other context are never surfaced.
+fn tm_versions_for_input(input: &TranslatorInput) -> (String, String) {
     let version = crate::llm::translation_memory::context_version(
         &input.style_md,
         &input.bible_md,
@@ -219,6 +218,70 @@ fn tm_key_for_input(input: &TranslatorInput) -> String {
         &translator_system_for_source(input.target_language, input.source_language),
         &translator_schema().to_string(),
     );
+    (version, prompt_version)
+}
+
+/// Reference block for fuzzy TM suggestions, appended to the user-side
+/// reference context (never the static system prefix, §2.4). Each
+/// candidate shows its stored source and previous translation so the
+/// model can judge the resemblance itself; the framing is explicit
+/// that these are references, not instructions and not the text to
+/// translate. Fields are char-capped so a long stored chunk cannot
+/// bloat the prompt unboundedly.
+fn fuzzy_reference_block(
+    suggestions: &[crate::llm::translation_memory::TmSuggestion],
+    target_language: TargetLanguage,
+) -> String {
+    fn cap(text: &str, max_chars: usize) -> String {
+        if text.chars().count() <= max_chars {
+            text.to_string()
+        } else {
+            let cut: String = text.chars().take(max_chars).collect();
+            format!("{cut}…")
+        }
+    }
+    // Framing follows the target language; non-German targets get the
+    // neutral English framing instead of hardcoded German.
+    let (header, source_label, previous_label) = match target_language {
+        TargetLanguage::German => (
+            "Frühere Übersetzungen ähnlicher Quelltexte (nur Referenz — \
+             übersetze den aktuellen Quelltext eigenständig und übernimm \
+             nichts, was zu ihm nicht passt):",
+            "Quelltext",
+            "Frühere Übersetzung",
+        ),
+        _ => (
+            "Previous translations of similar source texts (reference only — \
+             translate the current source text independently and do not \
+             adopt anything that does not fit it):",
+            "Source text",
+            "Previous translation",
+        ),
+    };
+    let mut out = format!("<<TM_FUZZY_SUGGESTIONS>>\n{header}");
+    for (i, s) in suggestions.iter().enumerate() {
+        let previous = serde_json::from_str::<TranslatorOut>(&s.payload)
+            .map(|o| o.translated_text)
+            .unwrap_or_else(|_| s.payload.clone());
+        out.push_str(&format!(
+            "\n[{}] score={} permille\n{source_label}: {}\n{previous_label}: {}",
+            i + 1,
+            s.score_permille,
+            cap(&s.source, 600),
+            cap(&previous, 600),
+        ));
+    }
+    out.push_str("\n<<END_TM_FUZZY_SUGGESTIONS>>");
+    out
+}
+
+/// TM key for one translator input: normalized source + languages +
+/// model, versioned by the full non-source prompt context (style,
+/// bible, chunk-filtered glossary/characters, continuity, window, POV)
+/// and by the prompt version (core system prompt + output schema), so a
+/// prompt-pack edit invalidates entries rendered under the old prompt.
+fn tm_key_for_input(input: &TranslatorInput) -> String {
+    let (version, prompt_version) = tm_versions_for_input(input);
     crate::llm::translation_memory::tm_key(
         &input.raw_chunk,
         input.source_language,
@@ -245,11 +308,15 @@ pub fn input_cache_tags(
     (fingerprint, version)
 }
 
-/// [`translate_chunk_streaming`] behind the exact-match translation
-/// memory: a hit replays the stored draft (one `on_delta` with the full
+/// [`translate_chunk_streaming`] behind the translation memory: an
+/// exact hit replays the stored draft (one `on_delta` with the full
 /// text) and skips the LLM call; a miss fills the cache after a
-/// successful call. Feedback-conditioned retries bypass the cache
-/// entirely, so review/guard repair always reaches the model.
+/// successful call. On a miss, lexical fuzzy suggestions (same
+/// context version only) are injected as reference material — never
+/// replayed. Feedback-conditioned retries bypass the cache entirely
+/// (exact and fuzzy alike), so review/guard repair always reaches
+/// the model unchanged.
+/// [`TranslationMemory::suggest`]: crate::llm::translation_memory::TranslationMemory::suggest
 #[allow(clippy::too_many_arguments)]
 pub async fn translate_chunk_streaming_cached<F>(
     client: &dyn LlmClient,
@@ -264,6 +331,7 @@ where
     F: for<'a> FnMut(&'a str) + Send,
 {
     let cacheable = tm.is_some() && input.feedback.is_none();
+    let versions = cacheable.then(|| tm_versions_for_input(input));
     let key = cacheable.then(|| tm_key_for_input(input));
     if let (Some(mem), Some(key)) = (tm, key.as_deref())
         && let Some(payload) = mem.get(key, &input.raw_chunk)
@@ -273,9 +341,35 @@ where
         on_delta(&out.translated_text);
         return Ok((out, Usage::default(), true));
     }
+    // Exact miss: lexical fuzzy suggestions (same context version only)
+    // ride along as reference material in the user-side context. They
+    // never replay a draft — the model call below always runs, and the
+    // fresh result is stored under the exact key. Feedback retries are
+    // not cacheable, so they never see suggestions either.
+    let suggestions = match (tm, versions.as_ref()) {
+        (Some(mem), Some((ctx, _))) => mem.suggest(&input.raw_chunk, ctx),
+        _ => Vec::new(),
+    };
+    let augmented;
+    let request_input = if suggestions.is_empty() {
+        input
+    } else {
+        let best = suggestions.first().map_or(0, |s| s.score_permille);
+        crate::debug_bus::global().record_tm_suggestions(scope.as_ref(), suggestions.len(), best);
+        augmented = TranslatorInput {
+            reference_ctx: format!(
+                "{}\n\n{}",
+                input.reference_ctx,
+                fuzzy_reference_block(&suggestions, input.target_language)
+            )
+            .into(),
+            ..input.clone()
+        };
+        &augmented
+    };
     let res = translate_chunk_streaming(
         client,
-        input,
+        request_input,
         on_delta,
         on_reasoning_delta,
         on_thought_delta,
@@ -284,14 +378,15 @@ where
     .await;
     // Only complete drafts reach this store: a length-truncated salvage
     // returns Err from `translate_chunk_streaming`, so it can never be
-    // cached here ahead of audit/review.
+    // cached here ahead of audit/review. The store carries source +
+    // context metadata (v2) so later chunks can fuzzy-suggest it.
     if cacheable
         && let Ok((out, _, _)) = &res
         && !out.translated_text.is_empty()
-        && let (Some(mem), Some(key)) = (tm, key.as_deref())
+        && let (Some(mem), Some(key), Some((ctx, _))) = (tm, key.as_deref(), versions.as_ref())
         && let Ok(payload) = serde_json::to_string(out)
     {
-        mem.store(key.to_string(), payload);
+        mem.store_with_source(key.to_string(), payload, &input.raw_chunk, ctx);
     }
     res
 }
@@ -879,6 +974,157 @@ mod tests {
         assert_eq!(client.chat_calls(), 3, "feedback must reach the client");
         assert_eq!(tm.stats().misses, misses_before);
         assert_eq!(tm.stats().hits, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Client that captures request text and returns a fresh draft —
+    /// used to prove fuzzy suggestions are reference-only (the call
+    /// still happens and its fresh result wins).
+    struct CapturingClient {
+        calls: std::sync::atomic::AtomicUsize,
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for CapturingClient {
+        async fn chat(
+            &self,
+            req: &ChatRequest,
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(
+                    req.messages
+                        .iter()
+                        .filter_map(|m| m.content.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            Ok(crate::llm::ChatResponse {
+                id: Some("capturing-mock".to_string()),
+                model: Some("honya/mock".to_string()),
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: Some(
+                            "{\"thought_process\": {\"scene_analysis\": \"x\", \"glossary_check\": \"y\"}, \"translated_text\": \"frische Übersetzung\"}"
+                                .to_string(),
+                        ),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: Some(Usage::default()),
+                service_tier: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fuzzy_suggestion_is_reference_only_and_feedback_bypasses_it() {
+        use crate::llm::translation_memory::TranslationMemory;
+
+        const BASE: &str =
+            "Der alte Mann öffnete langsam die Tür des verlassenen Hauses und trat ein.";
+        const TYPO: &str =
+            "Der alte Mann öffnete langsam die Tür des verlassenen Hauses und trat ein!";
+
+        let dir = std::env::temp_dir().join(format!(
+            "shoya-tm-fuzzy-translator-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let tm = TranslationMemory::open(dir.join("translation-memory.json"));
+        let client = CapturingClient {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let input = TranslatorInput {
+            raw_chunk: TYPO.into(),
+            ..canonical_input()
+        };
+        let (ctx, prompt) = tm_versions_for_input(&input);
+        let stored_key = crate::llm::translation_memory::tm_key(
+            BASE,
+            input.source_language,
+            input.target_language,
+            &input.model,
+            &ctx,
+            &prompt,
+        );
+        let old_payload = serde_json::to_string(&TranslatorOut {
+            translated_text: "ALT-REFERENZ".into(),
+            ..Default::default()
+        })
+        .expect("old payload serializes");
+        tm.store_with_source(stored_key, old_payload, BASE, &ctx);
+
+        let (out, _, _) = translate_chunk_streaming_cached(
+            &client,
+            &input,
+            Some(&tm),
+            |_| {},
+            |_| {},
+            |_, _| {},
+            None,
+        )
+        .await
+        .expect("fuzzy-suggested call must still succeed via the client");
+        assert_eq!(
+            out.translated_text, "frische Übersetzung",
+            "the fresh draft wins — a suggestion must never replay the stored one"
+        );
+        assert_eq!(
+            client.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "suggestion must not skip the LLM call"
+        );
+        assert_eq!(tm.stats().hits, 0, "exact path must stay cold");
+        assert!(tm.stats().fuzzy_candidates >= 1);
+        {
+            let requests = client.requests.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                requests[0].contains("<<TM_FUZZY_SUGGESTIONS>>"),
+                "candidate must ride in the user-side reference context"
+            );
+            assert!(requests[0].contains("ALT-REFERENZ"));
+            assert!(requests[0].contains("verlassenen Hauses"));
+            // canonical_input targets Thai: framing must be the neutral
+            // English one, not hardcoded German.
+            assert!(requests[0].contains("Previous translations of similar source texts"));
+            assert!(!requests[0].contains("Frühere Übersetzungen"));
+        }
+
+        // Feedback retries bypass the cache entirely — including fuzzy
+        // injection — even though the typo is now stored exactly.
+        let feedback = TranslatorInput {
+            feedback: Some("reviewer objection".into()),
+            ..input.clone()
+        };
+        translate_chunk_streaming_cached(
+            &client,
+            &feedback,
+            Some(&tm),
+            |_| {},
+            |_| {},
+            |_, _| {},
+            None,
+        )
+        .await
+        .expect("feedback call must succeed");
+        assert_eq!(client.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let requests = client.requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !requests[1].contains("TM_FUZZY_SUGGESTIONS"),
+            "feedback retries must not receive fuzzy references"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
