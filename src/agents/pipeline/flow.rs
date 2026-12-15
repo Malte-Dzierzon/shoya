@@ -174,6 +174,11 @@ pub(super) async fn run_volume_chapters(
     // Lore curator for the chapter that just finished: spawned at its end,
     // runs beside the next chapter, joined before that chapter returns.
     let mut next_curator: Option<CuratorHandle> = None;
+    // One volume-wide AIMD budget for the whole serial run (same sharing
+    // as the concurrent driver): pressure in one chapter keeps admission
+    // shrunk for the next instead of resetting to max per chapter.
+    let shared_pool =
+        std::sync::Arc::new(SharedChapterPool::new(ctx.cfg.parallel_workers_clamped()));
     loop {
         if ctx.ctl.is_stopped() {
             ctx.tx.send(AppEvent::Log {
@@ -272,7 +277,7 @@ pub(super) async fn run_volume_chapters(
             lookahead,
             &mut next_presync,
             &mut next_curator,
-            None,
+            Some(shared_pool.clone()),
             true,
         )
         .await;

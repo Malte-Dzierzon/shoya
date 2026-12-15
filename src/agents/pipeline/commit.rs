@@ -367,9 +367,10 @@ pub(super) async fn process_chapter_parallel(
     context: std::sync::Arc<ChapterContextSnapshot>,
     shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
 ) -> anyhow::Result<bool> {
-    // Concurrent-chapter driver: one volume-wide AIMD budget (`shared_pool`)
-    // caps translator streams across the whole chapter window; the serial
-    // driver keeps the historical per-chapter limiter.
+    // One volume-wide AIMD budget (`shared_pool`, built by both the
+    // serial and the concurrent chapter driver) caps translator streams
+    // across the whole volume; the `None` fallback (direct callers only)
+    // keeps a per-chapter limiter.
     let (workers, semaphore, aimd) = match &shared_pool {
         Some(shared) => (
             shared.workers(),
@@ -489,16 +490,7 @@ pub(super) async fn process_chapter_parallel(
             set.spawn(async move {
                 let r = fut.await;
                 if let Some(kind) = r.pressure {
-                    if let Some((old, new)) = aimd_w.on_pressure() {
-                        // Best-effort shrink: forget free permits down to the new
-                        // slot count. Permits held by running workers release
-                        // naturally, so any overshoot is transient and bounded.
-                        for _ in new..old {
-                            match sem_w.clone().try_acquire_owned() {
-                                Ok(permit) => permit.forget(),
-                                Err(_) => break,
-                            }
-                        }
+                    if let Some((old, new)) = aimd_w.on_pressure_sync(&sem_w) {
                         tx.send(AppEvent::Log {
                             level: LogLevel::Warn,
                             msg: format!(
@@ -524,14 +516,22 @@ pub(super) async fn process_chapter_parallel(
                     } else if kind == PressureKind::Stall {
                         delay_w.fetch_max(ceiling / 2, std::sync::atomic::Ordering::Relaxed);
                     }
-                } else if let Some((old, new)) = aimd_w.on_clean_chunk() {
-                    sem_w.add_permits(1);
-                    tx.send(AppEvent::Log {
-                        level: LogLevel::Info,
-                        msg: format!("chapter {chapter}: aimd slots {old}->{new}"),
-                    });
-                    // Recovery: clear the extra stagger once slots grow again.
-                    delay_w.store(0, std::sync::atomic::Ordering::Relaxed);
+                } else if r.is_clean() {
+                    if let Some((old, new)) = aimd_w.on_clean_chunk_sync(&sem_w) {
+                        tx.send(AppEvent::Log {
+                            level: LogLevel::Info,
+                            msg: format!("chapter {chapter}: aimd slots {old}->{new}"),
+                        });
+                        // Recovery: clear the extra stagger once slots grow again.
+                        delay_w.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    // Repetition / stall-guard / guard-failure (incl. failed
+                    // repair) without typed pressure: never counts as clean
+                    // and never grows slots. Still reconcile so a pending
+                    // shrink can forget surplus permits now that this
+                    // worker's own permit is free again.
+                    aimd_w.sync_semaphore(&sem_w);
                 }
                 r
             });

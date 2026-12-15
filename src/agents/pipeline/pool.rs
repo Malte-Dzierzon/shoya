@@ -31,8 +31,9 @@ use crate::model::{
 /// so inter-chapter concurrency never multiplies translator streams (no
 /// 429 storm) — a pressure event in any chapter halves admission for all,
 /// and every clean chunk regrows the shared streak. Constructed once per
-/// volume run by the chapter driver; `None` (serial driver) keeps the
-/// historical per-chapter limiter in `commit.rs`.
+/// volume run by the chapter driver (serial and concurrent alike), so a
+/// volume never resets its AIMD budget per chapter. The `None` fallback
+/// in `commit.rs` keeps a per-chapter limiter for direct callers.
 pub(super) struct SharedChapterPool {
     workers: usize,
     aimd: std::sync::Arc<crate::agents::aimd::AimdLimiter>,
@@ -144,6 +145,20 @@ pub(super) struct ParallelChunkResult {
     pub(super) aborted: Option<String>,
     /// Typed AIMD pressure, set where `aborted` is produced from a 429/infra fault.
     pub(super) pressure: Option<PressureKind>,
+}
+
+impl ParallelChunkResult {
+    /// A genuinely clean chunk: approved output, no guard findings, no
+    /// typed provider pressure and no fatal abort. Repetition/stall
+    /// guard trips, guard failures (incl. failed repairs) and empty
+    /// needs-review shells all carry `guard_errors` or no `out`, so they
+    /// never count toward AIMD regrowth.
+    pub(super) fn is_clean(&self) -> bool {
+        self.pressure.is_none()
+            && self.aborted.is_none()
+            && self.guard_errors.is_empty()
+            && self.out.is_some()
+    }
 }
 
 /// RAII count of translator attempts currently inside
@@ -601,6 +616,9 @@ async fn translate_chunk_parallel_worker_inner(
                             }
                             Err(e) => {
                                 note_translator_error(span, &e, false);
+                                if e.is_provider_pressure() {
+                                    result.pressure = Some(pressure_of(&e));
+                                }
                                 result.guard_errors = errors;
                                 // M10 partial-stream policy (repair path): same
                                 // salvage-or-flagged rule as the serial worker —
@@ -633,6 +651,7 @@ async fn translate_chunk_parallel_worker_inner(
                         }
                         TranslatorAttemptRun::Stalled(reason) => {
                             span.add_stall();
+                            result.pressure = Some(PressureKind::Stall);
                             result.guard_errors =
                                 vec![format!("repair stalled: {}", reason.describe())];
                             result.out = Some(out);
@@ -713,6 +732,7 @@ async fn translate_chunk_parallel_worker_inner(
             TranslatorAttemptRun::Stalled(reason) => {
                 span.add_stall();
                 span.add_retry_cause("stall");
+                result.pressure = Some(PressureKind::Stall);
                 result.guard_errors =
                     vec![format!("stall watchdog tripped: {}", reason.describe())];
                 return result;
