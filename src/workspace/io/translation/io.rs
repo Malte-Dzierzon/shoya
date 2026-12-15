@@ -1,25 +1,67 @@
 //! translation/io — split from translation.rs.
-use super::body::{REVIEW_NEEDED_MARKER, replace_marker_block, replace_review_needed_block};
+use super::body::{
+    REVIEW_NEEDED_MARKER, chunk_block_ranges, replace_marker_block, replace_review_needed_block,
+};
 use super::markers::{
-    chunk_marker, parse_total_marker, source_hash_marker, total_chunks_in, total_marker,
+    chunk_marker, chunk_source_hashes_in, parse_total_marker, source_hash_marker, total_chunks_in,
+    total_marker,
 };
 use crate::model::TargetLanguage;
 use crate::workspace::Workspace;
 use crate::workspace::data_block::atomic_write;
 
+/// Drop chunk blocks that a shrinking `total` orphaned: index >= `total` can
+/// no longer belong to the current chunking. Only hash-bound blocks are
+/// removed — a stored source-hash line proves the block is machine-committed
+/// output of the old chunking (stale by construction at an out-of-range
+/// index). Hash-absent legacy blocks stay: without that proof, deleting them
+/// here could destroy the only copy of hand-kept text.
+fn strip_hash_bound_orphans(text: &str, total: u32) -> String {
+    let ranges = chunk_block_ranges(text);
+    if !ranges.iter().any(|(idx, _, _)| *idx >= total) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut removed = false;
+    for (idx, start, end) in ranges {
+        let stale = idx >= total && chunk_source_hashes_in(&text[start..end]).contains_key(&idx);
+        if stale {
+            out.push_str(&text[cursor..start]);
+            cursor = end;
+            removed = true;
+        }
+    }
+    if !removed {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 /// Record the chapter's expected chunk count in its translated file so that,
 /// after a stop or crash, the resting status can be derived as partial rather
 /// than done. Idempotent; if a previous run recorded a different total (chunk
-/// config changed), the old marker is replaced.
+/// config changed), the old marker is replaced and hash-bound orphan blocks
+/// at idx >= the new total are stripped (see [`strip_hash_bound_orphans`]) so
+/// dead text from the old chunking cannot migrate into export.
 pub async fn record_total_chunks(ws: &Workspace, chapter: u32, total: u32) -> std::io::Result<()> {
     let path = ws.translated(chapter);
     let existing = tokio::fs::read_to_string(&path).await.unwrap_or_default();
-    match total_chunks_in(&existing) {
-        Some(n) if n == total => Ok(()),
+    let cleaned = strip_hash_bound_orphans(&existing, total);
+    match total_chunks_in(&cleaned) {
+        Some(n) if n == total => {
+            if cleaned != existing {
+                // Crash-safe write; this file is the resume substrate.
+                crate::workspace::data_block::atomic_write(&path, &cleaned)
+            } else {
+                Ok(())
+            }
+        }
         Some(_) => {
             let marker = total_marker(total);
-            let mut out = String::with_capacity(existing.len());
-            for (i, line) in existing.lines().enumerate() {
+            let mut out = String::with_capacity(cleaned.len());
+            for (i, line) in cleaned.lines().enumerate() {
                 if i > 0 {
                     out.push('\n');
                 }
@@ -29,7 +71,7 @@ pub async fn record_total_chunks(ws: &Workspace, chapter: u32, total: u32) -> st
                     out.push_str(line);
                 }
             }
-            if existing.ends_with('\n') {
+            if cleaned.ends_with('\n') {
                 out.push('\n');
             }
             // Crash-safe write; this file is the resume substrate.
@@ -40,7 +82,7 @@ pub async fn record_total_chunks(ws: &Workspace, chapter: u32, total: u32) -> st
             // an O_APPEND handle, so a kill mid-write leaves old-or-new, never
             // a torn tail. Single-writer per chapter (serial loop / ordered
             // commit), so the read-modify-write is race-free.
-            let mut out = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+            let mut out = cleaned;
             let mut block = total_marker(total);
             block.push_str("\n\n");
             out.push_str(&block);
@@ -322,8 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn hashed_append_stores_hash_and_stays_idempotent() {
-        let base =
-            std::env::temp_dir().join(format!("honya_hash_io_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("honya_hash_io_{}", std::process::id()));
         let ws = Workspace::new(base.clone(), 1);
         let hex = "c".repeat(64);
         let n = append_chunk_with_hash(&ws, 1, 0, "text", &hex)
@@ -401,6 +442,49 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temp siblings left: {leftovers:?}");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// W4-1: when the recorded total shrinks (edited source, coarser chunking),
+    /// hash-bound blocks at idx >= new total are orphans of the old chunking and
+    /// must not migrate into export. Hash-absent/legacy blocks are kept (no data
+    /// loss without hash proof).
+    #[tokio::test]
+    async fn shrinking_total_removes_hash_bound_orphan_blocks_only() {
+        let base = std::env::temp_dir().join(format!("honya_orphan_io_{}", std::process::id()));
+        let ws = Workspace::new(base.clone(), 1);
+        let hex = "a".repeat(64);
+        record_total_chunks(&ws, 1, 3).await.unwrap();
+        append_chunk_with_hash(&ws, 1, 0, "block null", &hex)
+            .await
+            .unwrap();
+        append_chunk_with_hash(&ws, 1, 1, "block eins", &hex)
+            .await
+            .unwrap();
+        append_chunk_with_hash(&ws, 1, 2, "block zwei orphan", &hex)
+            .await
+            .unwrap();
+        append_chunk(&ws, 1, 3, "legacy orphan ohne hash")
+            .await
+            .unwrap();
+
+        record_total_chunks(&ws, 1, 2).await.unwrap();
+        let body = read_translated(&ws, 1).await;
+        assert_eq!(super::super::markers::total_chunks_in(&body), Some(2));
+        assert!(body.contains("block null"), "in-range block kept: {body:?}");
+        assert!(body.contains("block eins"), "in-range block kept: {body:?}");
+        assert!(
+            !body.contains("block zwei orphan"),
+            "hash-bound orphan removed: {body:?}"
+        );
+        assert!(
+            !body.contains("honya:chunk 2"),
+            "orphan marker removed: {body:?}"
+        );
+        assert!(
+            body.contains("legacy orphan ohne hash"),
+            "hash-absent block kept (no data loss): {body:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
