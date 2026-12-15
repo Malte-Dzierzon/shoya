@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::llm::{ChatRequest, Message, Role, Usage};
@@ -67,7 +68,7 @@ pub fn prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
 }
 
 /// Aggregated cache counters for one prefix fingerprint.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixStats {
     /// Successful responses carrying a usage record under this prefix.
     pub requests: u64,
@@ -160,6 +161,17 @@ pub fn record_response(req: &ChatRequest, usage: Option<&Usage>) {
         usage.prompt_tokens,
         usage.cached_tokens(),
     ));
+}
+
+/// Snapshot of the process-global meter: `(prefix hex, stats)` pairs in
+/// ascending hex order. This is the production read path for pipeline
+/// telemetry and the debug snapshot; empty until the first metered
+/// response lands.
+pub fn global_snapshot() -> Vec<(String, PrefixStats)> {
+    global_meter()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot()
 }
 
 #[cfg(test)]

@@ -143,6 +143,7 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
             duration_ms,
             ttft_ms,
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
             total_tokens,
             tokens_per_sec,
@@ -163,6 +164,7 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
                         .unwrap_or_else(|| "-".to_string()),
                 ),
                 ("prompt".to_string(), prompt_tokens.to_string()),
+                ("cached".to_string(), cached_tokens.to_string()),
                 ("completion".to_string(), completion_tokens.to_string()),
                 ("total".to_string(), total_tokens.to_string()),
                 (

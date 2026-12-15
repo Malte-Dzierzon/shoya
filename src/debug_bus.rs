@@ -125,6 +125,8 @@ pub enum DebugRecord {
         duration_ms: u64,
         ttft_ms: Option<u64>,
         prompt_tokens: u32,
+        #[serde(default)]
+        cached_tokens: u32,
         completion_tokens: u32,
         total_tokens: u32,
         tokens_per_sec: f64,
@@ -217,6 +219,58 @@ pub struct ActiveCallView {
     pub est_tokens_per_sec: f64,
 }
 
+/// Per-prefix cache counters for the snapshot (B3 5.9), mirrored from
+/// [`crate::llm::metering::PrefixStats`] plus its derived hit rate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachePrefixView {
+    pub prefix_hash: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_hit_rate: f64,
+}
+
+/// Aggregated cache stats for the snapshot: run totals over all prefixes
+/// plus the per-prefix breakdown. `None` until the first metered call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheStatsView {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub prefixes: Vec<CachePrefixView>,
+}
+
+fn cache_stats_view() -> Option<CacheStatsView> {
+    let snapshot = crate::llm::metering::global_snapshot();
+    if snapshot.is_empty() {
+        return None;
+    }
+    let mut prompt_tokens = 0u64;
+    let mut cached_tokens = 0u64;
+    let mut prefixes = Vec::with_capacity(snapshot.len());
+    for (prefix_hash, stats) in snapshot {
+        prompt_tokens = prompt_tokens.saturating_add(stats.prompt_tokens);
+        cached_tokens = cached_tokens.saturating_add(stats.cached_tokens);
+        prefixes.push(CachePrefixView {
+            prefix_hash,
+            requests: stats.requests,
+            prompt_tokens: stats.prompt_tokens,
+            cached_tokens: stats.cached_tokens,
+            cache_hit_rate: stats.cache_hit_rate(),
+        });
+    }
+    Some(CacheStatsView {
+        prompt_tokens,
+        cached_tokens,
+        cache_hit_rate: if prompt_tokens == 0 {
+            0.0
+        } else {
+            cached_tokens as f64 / prompt_tokens as f64
+        },
+        prefixes,
+    })
+}
+
 /// The snapshot the monitor polls: heartbeat + whatever is in flight now.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugSnapshot {
@@ -226,6 +280,8 @@ pub struct DebugSnapshot {
     pub run_active: bool,
     pub active_calls: Vec<ActiveCallView>,
     pub dropped_lines: u64,
+    #[serde(default)]
+    pub cache: Option<CacheStatsView>,
 }
 
 struct ActiveTool {
@@ -435,10 +491,11 @@ impl Recorder {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .map(|t| t.saturating_duration_since(call.live().started).as_millis() as u64);
-        let (prompt, completion, total, cost) = usage
+        let (prompt, cached, completion, total, cost) = usage
             .map(|u| {
                 (
                     u.prompt_tokens,
+                    u.cached_tokens(),
                     u.completion_tokens,
                     u.total_tokens,
                     u.cost_usd(),
@@ -466,6 +523,7 @@ impl Recorder {
             duration_ms,
             ttft_ms,
             prompt_tokens: prompt,
+            cached_tokens: cached,
             completion_tokens: completion,
             total_tokens: total,
             tokens_per_sec,
@@ -546,6 +604,7 @@ impl Recorder {
             run_active: self.inner.run_active.load(Ordering::Relaxed),
             active_calls: calls,
             dropped_lines: self.inner.dropped.load(Ordering::Relaxed) as u64,
+            cache: cache_stats_view(),
         }
     }
 
@@ -680,5 +739,41 @@ mod tests {
             }
             other => panic!("expected an llm_finished record, got {other:?}"),
         }
+    }
+    #[test]
+    fn snapshot_carries_cache_stats_after_metered_run() {
+        // Repro (B3 5.9): after a metered call the debug snapshot (what
+        // `shoya debug-monitor` polls) must carry cache stats, and a
+        // pre-cache snapshot line must still parse.
+        let recorder = test_recorder("cache");
+        let req = crate::llm::ChatRequest::new(
+            "m",
+            vec![
+                crate::llm::Message::system("style-b3-debug-repro"),
+                crate::llm::Message::user("chunk"),
+            ],
+        );
+        let usage = crate::llm::Usage {
+            prompt_tokens: 500,
+            prompt_tokens_details: Some(crate::llm::PromptTokensDetails { cached_tokens: 250 }),
+            ..crate::llm::Usage::default()
+        };
+        crate::llm::metering::record_response(&req, Some(&usage));
+        let fp = crate::llm::metering::prefix_fingerprint(&req.messages);
+        let snap = recorder.snapshot();
+        let cache = snap.cache.as_ref().expect("snapshot carries cache stats");
+        let entry = cache
+            .prefixes
+            .iter()
+            .find(|p| p.prefix_hash == fp.hex())
+            .expect("metered prefix present");
+        assert_eq!(entry.cached_tokens, 250);
+        assert!((entry.cache_hit_rate - 0.5).abs() < 1e-9);
+        assert!(cache.cached_tokens >= 250 && cache.prompt_tokens >= 500);
+        let text = serde_json::to_string(&snap).unwrap();
+        assert!(text.contains("\"cached_tokens\":250"), "{text}");
+        let old = r#"{"version":1,"pid":1,"generated_ms":0,"run_active":false,"active_calls":[],"dropped_lines":0}"#;
+        let parsed: DebugSnapshot = serde_json::from_str(old).expect("old snapshot parses");
+        assert!(parsed.cache.is_none());
     }
 }

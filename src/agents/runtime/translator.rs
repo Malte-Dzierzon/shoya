@@ -229,6 +229,22 @@ fn tm_key_for_input(input: &TranslatorInput) -> String {
     )
 }
 
+/// Cache-telemetry tags for one translator input: the fingerprint of the
+/// exact leading `system` message [`translator_request_for_language`]
+/// builds (style/bible block over the language pack) and the TM prompt
+/// version over the same pack + schema. Purely observational — computed
+/// from the input, never fed back into the request.
+pub fn input_cache_tags(
+    input: &TranslatorInput,
+) -> (crate::llm::metering::PrefixFingerprint, String) {
+    let base = translator_system_for_source(input.target_language, input.source_language);
+    let system = with_style_bible_block(&base, &input.style_md, &input.bible_md);
+    let fingerprint = crate::llm::metering::prefix_fingerprint(&[Message::system(system)]);
+    let version =
+        crate::llm::translation_memory::prompt_version(&base, &translator_schema().to_string());
+    (fingerprint, version)
+}
+
 /// [`translate_chunk_streaming`] behind the exact-match translation
 /// memory: a hit replays the stored draft (one `on_delta` with the full
 /// text) and skips the LLM call; a miss fills the cache after a

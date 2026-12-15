@@ -189,11 +189,26 @@ impl Monitor {
             return (format!("source stale ({}s ago)", age_ms / 1000), false);
         }
         let run = self.snapshot.as_ref().is_some_and(|s| s.run_active);
+        let cache = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.cache.as_ref())
+            .filter(|c| c.prompt_tokens > 0)
+            .map(|c| {
+                format!(
+                    " · cache {:.0}% ({}/{})",
+                    c.cache_hit_rate * 100.0,
+                    c.cached_tokens,
+                    c.prompt_tokens
+                )
+            })
+            .unwrap_or_default();
         (
             format!(
-                "live · pid {} · {} · hb {}s ago",
+                "live · pid {} · {}{} · hb {}s ago",
                 self.snapshot.as_ref().map(|s| s.pid).unwrap_or(0),
                 if run { "run active" } else { "idle" },
+                cache,
                 age_ms / 1000
             ),
             true,

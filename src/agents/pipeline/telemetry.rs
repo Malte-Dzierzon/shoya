@@ -67,6 +67,23 @@ pub(super) struct ChunkTelemetry {
     pub(super) prompt_tokens: u32,
     pub(super) completion_tokens: u32,
     pub(super) total_tokens: u32,
+    /// Prompt tokens served from the provider cache, folded from
+    /// [`Usage::cached_tokens`] on every `add_usage`/`set_usage` (B3 5.9).
+    /// Additive within schema v4 (serde default on older lines).
+    #[serde(default)]
+    pub(super) cached_tokens: u32,
+    /// `cached_tokens / prompt_tokens` for this chunk, derived on drop;
+    /// `0.0` when no prompt tokens were metered. Never stored pre-v4.
+    #[serde(default)]
+    pub(super) cache_hit_rate: f64,
+    /// Hex fingerprint of the translator request's static system prefix
+    /// (see `llm::metering`), when the span was tagged from its input.
+    #[serde(default)]
+    pub(super) prompt_prefix_hash: Option<String>,
+    /// TM prompt version (language pack + schema hash) for the chunk's
+    /// translator input, paired with `prompt_prefix_hash`.
+    #[serde(default)]
+    pub(super) prompt_version: Option<String>,
     pub(super) toks_per_sec: f64,
     pub(super) guard_ms: u64,
     pub(super) repair_ms: u64,
@@ -195,6 +212,10 @@ impl ChunkSpan {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 total_tokens: 0,
+                cached_tokens: 0,
+                cache_hit_rate: 0.0,
+                prompt_prefix_hash: None,
+                prompt_version: None,
                 toks_per_sec: 0.0,
                 guard_ms: 0,
                 repair_ms: 0,
@@ -237,6 +258,25 @@ impl ChunkSpan {
         self.rec.source_class_chars = Some(crate::agents::tokenize::class_char_counts(text));
     }
 
+    /// Tag this chunk with its translator prefix fingerprint + prompt
+    /// version (B3 5.9), computed from the exact input about to be sent.
+    /// Observational only: the fingerprint never alters the request.
+    pub(super) fn set_cache_tags(
+        &mut self,
+        input: &crate::agents::runtime::translator::TranslatorInput,
+    ) {
+        let (fingerprint, version) = crate::agents::runtime::translator::input_cache_tags(input);
+        self.set_prefix_fingerprint(&fingerprint);
+        self.rec.prompt_version = Some(version);
+    }
+
+    pub(super) fn set_prefix_fingerprint(
+        &mut self,
+        fingerprint: &crate::llm::metering::PrefixFingerprint,
+    ) {
+        self.rec.prompt_prefix_hash = Some(fingerprint.hex());
+    }
+
     /// One translator call finished (success or failure — usage only folds on
     /// success paths via `add_usage`).
     pub(super) fn add_attempt(&mut self, gen_ms: u64, ttft_ms: Option<u64>) {
@@ -254,6 +294,7 @@ impl ChunkSpan {
             .completion_tokens
             .saturating_add(usage.completion_tokens);
         self.rec.total_tokens = self.rec.total_tokens.saturating_add(usage.total_tokens);
+        self.rec.cached_tokens = self.rec.cached_tokens.saturating_add(usage.cached_tokens());
     }
 
     /// Replace the aggregated totals (for paths that already fold usage into a
@@ -262,6 +303,7 @@ impl ChunkSpan {
         self.rec.prompt_tokens = usage.prompt_tokens;
         self.rec.completion_tokens = usage.completion_tokens;
         self.rec.total_tokens = usage.total_tokens;
+        self.rec.cached_tokens = usage.cached_tokens();
     }
 
     pub(super) fn add_guard_ms(&mut self, ms: u64) {
@@ -316,6 +358,9 @@ impl Drop for ChunkSpan {
         let secs = self.rec.gen_duration_ms as f64 / 1000.0;
         if secs > 0.0 {
             self.rec.toks_per_sec = self.rec.completion_tokens as f64 / secs;
+        }
+        if self.rec.prompt_tokens > 0 {
+            self.rec.cache_hit_rate = self.rec.cached_tokens as f64 / self.rec.prompt_tokens as f64;
         }
         self.rec.dropped = handle.dropped();
         handle.emit(&self.rec);
@@ -419,6 +464,10 @@ mod tests {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 total_tokens: 0,
+                cached_tokens: 0,
+                cache_hit_rate: 0.0,
+                prompt_prefix_hash: None,
+                prompt_version: None,
                 toks_per_sec: 0.0,
                 guard_ms: 0,
                 repair_ms: 0,
@@ -492,5 +541,51 @@ mod tests {
         let rec: ChunkTelemetry = serde_json::from_str(line).expect("v2 line parses");
         assert_eq!(rec.model, None);
         assert_eq!((rec.prompt_tokens, rec.completion_tokens), (4000, 2500));
+    }
+    #[tokio::test]
+    async fn metered_run_records_cache_fields() {
+        // Repro (B3 5.9): a metered translator call must leave cache stats in
+        // the telemetry record — cached tokens, hit rate, prefix hash — and
+        // the same prefix must be visible in the global meter snapshot.
+        let dir = test_dir("cache");
+        let path = dir.join("telemetry.jsonl");
+        let req = crate::llm::ChatRequest::new(
+            "m",
+            vec![
+                crate::llm::Message::system("style-b3-cache-repro"),
+                crate::llm::Message::user("chunk"),
+            ],
+        );
+        let usage = Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 100,
+            total_tokens: 1100,
+            prompt_tokens_details: Some(crate::llm::PromptTokensDetails { cached_tokens: 800 }),
+            ..Usage::default()
+        };
+        crate::llm::metering::record_response(&req, Some(&usage));
+        let fp = crate::llm::metering::prefix_fingerprint(&req.messages);
+        let handle = TelemetryHandle::start(path.clone());
+        {
+            let mut span = ChunkSpan::new(1, 0, Some(handle.clone()));
+            span.set_prefix_fingerprint(&fp);
+            span.add_attempt(100, None);
+            span.add_usage(&usage);
+            span.set_outcome("committed");
+        }
+        drop(handle);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let text = std::fs::read_to_string(&path).expect("telemetry file written");
+        let rec: ChunkTelemetry =
+            serde_json::from_str(text.lines().next().expect("one line")).expect("valid JSON");
+        assert_eq!(rec.cached_tokens, 800);
+        assert!((rec.cache_hit_rate - 0.8).abs() < 1e-9);
+        assert_eq!(rec.prompt_prefix_hash.as_deref(), Some(fp.hex().as_str()));
+        assert!(
+            crate::llm::metering::global_snapshot()
+                .iter()
+                .any(|(hex, stats)| hex == &fp.hex() && stats.cached_tokens >= 800)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

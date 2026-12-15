@@ -197,6 +197,7 @@ async fn process_chunk_with_lookahead_inner(
             feedback.as_deref(),
             attempt,
         );
+        span.set_cache_tags(&canonical);
         let prepared_run = if attempt == 1 {
             match prepared.take() {
                 Some(draft) => {
