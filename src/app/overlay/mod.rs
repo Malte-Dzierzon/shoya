@@ -2526,6 +2526,7 @@ mod tests {
                 done: 3,
                 review: 1,
                 failed: 1,
+                eval: None,
             },
             sel: 0,
         });
@@ -2568,6 +2569,7 @@ mod tests {
                 done: 0,
                 review: 0,
                 failed: 1,
+                eval: None,
             },
             sel: 0,
         });
