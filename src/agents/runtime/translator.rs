@@ -44,6 +44,11 @@ pub struct TranslatorStreamError {
     #[source]
     source: LlmError,
     partial_translated_text: String,
+    /// True when salvage recovered only the prefix of a payload the model
+    /// never finished (length cutoff). Such drafts must enter the
+    /// pipeline's `length_truncation` retry path instead of being
+    /// committed — or TM-stored — as a complete translation.
+    length_truncated: bool,
 }
 
 impl TranslatorStreamError {
@@ -59,7 +64,7 @@ impl TranslatorStreamError {
 
     /// True for `finish_reason=length`, which needs a tighten-output retry.
     pub fn is_length_truncation(&self) -> bool {
-        self.source.is_length_truncation()
+        self.length_truncated || self.source.is_length_truncation()
     }
 
     /// True for an HTTP 429 / explicit rate-limit fault after transport retries.
@@ -164,14 +169,32 @@ where
             // The model sometimes returns a valid translation with a missing
             // or malformed analysis block (e.g. after a be-concise retry).
             // A missing `thought_process` must never void a good translation.
+            // A merely truncated payload is different: only a prefix
+            // arrived, so it must not commit as a complete draft.
             if let Some(raw) = source.parse_raw()
-                && let Some(out) = salvage_translator_out(raw)
+                && let Some((out, truncated)) = salvage_translator_out(raw)
             {
-                return Ok((out, Usage::default(), streamed_translated_text));
+                if !truncated {
+                    return Ok((out, Usage::default(), streamed_translated_text));
+                }
+                // Surface as length_truncation so the pipeline retries
+                // tightened; the salvaged prefix rides along as partial
+                // text for the final-attempt salvage-to-review path.
+                let partial = if partial_translated_text.is_empty() {
+                    out.translated_text
+                } else {
+                    partial_translated_text
+                };
+                return Err(TranslatorStreamError {
+                    source,
+                    partial_translated_text: partial,
+                    length_truncated: true,
+                });
             }
             Err(TranslatorStreamError {
                 source,
                 partial_translated_text,
+                length_truncated: false,
             })
         }
     }
@@ -179,7 +202,9 @@ where
 
 /// TM key for one translator input: normalized source + languages +
 /// model, versioned by the full non-source prompt context (style,
-/// bible, chunk-filtered glossary/characters, continuity, window, POV).
+/// bible, chunk-filtered glossary/characters, continuity, window, POV)
+/// and by the prompt version (core system prompt + output schema), so a
+/// prompt-pack edit invalidates entries rendered under the old prompt.
 fn tm_key_for_input(input: &TranslatorInput) -> String {
     let version = crate::llm::translation_memory::context_version(
         &input.style_md,
@@ -190,12 +215,17 @@ fn tm_key_for_input(input: &TranslatorInput) -> String {
         &input.next_source_head,
         input.current_pov.as_deref(),
     );
+    let prompt_version = crate::llm::translation_memory::prompt_version(
+        &translator_system_for_source(input.target_language, input.source_language),
+        &translator_schema().to_string(),
+    );
     crate::llm::translation_memory::tm_key(
         &input.raw_chunk,
         input.source_language,
         input.target_language,
         &input.model,
         &version,
+        &prompt_version,
     )
 }
 
@@ -236,6 +266,9 @@ where
         scope,
     )
     .await;
+    // Only complete drafts reach this store: a length-truncated salvage
+    // returns Err from `translate_chunk_streaming`, so it can never be
+    // cached here ahead of audit/review.
     if cacheable
         && let Ok((out, _, _)) = &res
         && !out.translated_text.is_empty()
@@ -249,35 +282,44 @@ where
 
 /// Lenient fallback for a `translation_result` payload that failed strict
 /// parsing: extract `translated_text` (plus `pov` when present) and fill the
-/// rest with defaults.
-fn salvage_translator_out(raw: &str) -> Option<TranslatorOut> {
+/// rest with defaults. The flag is `true` when only a length-cut prefix
+/// could be decoded — the payload never parsed as whole JSON, so the
+/// caller must treat the draft as truncated, not complete.
+fn salvage_translator_out(raw: &str) -> Option<(TranslatorOut, bool)> {
     let cleaned = strip_json_fences(raw);
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(cleaned)
         && let Some(text) = value.get("translated_text").and_then(|v| v.as_str())
         && !text.trim().is_empty()
     {
-        return Some(TranslatorOut {
-            thought_process: crate::model::ThoughtProcess::default(),
-            translated_text: text.to_string(),
-            pov: value
-                .get("pov")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            ..Default::default()
-        });
+        return Some((
+            TranslatorOut {
+                thought_process: crate::model::ThoughtProcess::default(),
+                translated_text: text.to_string(),
+                pov: value
+                    .get("pov")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                ..Default::default()
+            },
+            false,
+        ));
     }
     // Truncated mid-string (length cutoff): decode what arrived so the
-    // guard/repair flow can redo the chunk instead of failing outright.
+    // pipeline can retry the chunk tightened instead of losing it — the
+    // prefix is flagged truncated and never commits as-is.
     let text = extract_truncated_json_string(cleaned, "translated_text")?;
     if text.trim().is_empty() {
         return None;
     }
-    Some(TranslatorOut {
-        thought_process: crate::model::ThoughtProcess::default(),
-        translated_text: text,
-        ..Default::default()
-    })
+    Some((
+        TranslatorOut {
+            thought_process: crate::model::ThoughtProcess::default(),
+            translated_text: text,
+            ..Default::default()
+        },
+        true,
+    ))
 }
 
 fn strip_json_fences(raw: &str) -> &str {
@@ -484,8 +526,9 @@ mod tests {
         // Live shape (beam-contributor after a be-concise retry): valid
         // translation, analysis block omitted.
         let raw = "{\n  \"translated_text\": \"# Kapitel 243\\n\\nKlein saß auf einer Bank.\",\n  \"pov\": \"\"\n}";
-        let out = salvage_translator_out(raw).expect("salvage must accept it");
+        let (out, truncated) = salvage_translator_out(raw).expect("salvage must accept it");
         assert!(out.translated_text.starts_with("# Kapitel 243"));
+        assert!(!truncated, "complete JSON must not flag truncation");
     }
 
     #[test]
@@ -496,12 +539,14 @@ mod tests {
     }
 
     #[test]
-    fn salvage_accepts_truncated_translated_text() {
-        // Length cutoff mid-string: decoded prefix survives so the
-        // guard/repair flow can redo the chunk.
+    fn salvage_flags_truncated_translated_text() {
+        // Length cutoff mid-string: the decoded prefix survives, but the
+        // draft must be flagged so the caller retries it as
+        // length_truncation instead of committing the prefix.
         let raw = "{\"translated_text\": \"# Kapitel 243\\n\\nKlein saß auf einer Bank und aß Kuchen, der nach\"";
-        let out = salvage_translator_out(raw).expect("truncated text must salvage");
+        let (out, truncated) = salvage_translator_out(raw).expect("truncated text must salvage");
         assert!(out.translated_text.contains("Kuchen"));
+        assert!(truncated, "length-cut payload must flag truncation");
     }
 
     #[test]
@@ -710,6 +755,7 @@ mod tests {
                 reset_after_secs: None,
             },
             partial_translated_text: String::new(),
+            length_truncated: false,
         };
         assert!(rate_limited.is_provider_pressure());
 
@@ -719,6 +765,7 @@ mod tests {
                 message: "unavailable".into(),
             },
             partial_translated_text: String::new(),
+            length_truncated: false,
         };
         assert!(unavailable.is_provider_pressure());
 
@@ -728,6 +775,7 @@ mod tests {
                 message: "bad request".into(),
             },
             partial_translated_text: String::new(),
+            length_truncated: false,
         };
         assert!(!bad_request.is_provider_pressure());
     }
@@ -815,6 +863,94 @@ mod tests {
         assert_eq!(client.chat_calls(), 3, "feedback must reach the client");
         assert_eq!(tm.stats().misses, misses_before);
         assert_eq!(tm.stats().hits, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Stub client whose `translation_result` payload is cut mid-string
+    /// (length truncation): valid JSON prefix, unterminated string.
+    struct TruncatedClient {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for TruncatedClient {
+        async fn chat(
+            &self,
+            _req: &ChatRequest,
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(crate::llm::ChatResponse {
+                id: Some("truncated-mock".to_string()),
+                model: Some("honya/mock".to_string()),
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: Some(
+                            "{\"thought_process\": {\"scene_analysis\": \"x\", \"glossary_check\": \"y\"}, \"translated_text\": \"# Kapitel 243\\n\\nKlein saß auf einer Bank und aß Kuchen, der nach"
+                                .to_string(),
+                        ),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("length".to_string()),
+                }],
+                usage: Some(Usage::default()),
+                service_tier: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_json_goes_to_length_retry_and_never_stores_tm() {
+        use crate::llm::translation_memory::TranslationMemory;
+
+        let dir = std::env::temp_dir().join(format!(
+            "shoya-tm-truncated-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let tm = TranslationMemory::open(dir.join("translation-memory.json"));
+        let client = TruncatedClient {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let input = canonical_input();
+
+        for run in 1..=2 {
+            let res = translate_chunk_streaming_cached(
+                &client,
+                &input,
+                Some(&tm),
+                |_| {},
+                |_| {},
+                |_, _| {},
+                None,
+            )
+            .await;
+            let err = res.expect_err("truncated draft must not be committed as Ok");
+            assert!(
+                err.is_length_truncation(),
+                "run {run}: truncated draft must classify as length_truncation so the pipeline retries tightened"
+            );
+            assert!(
+                err.partial_translated_text().contains("Kuchen"),
+                "run {run}: salvaged prefix must ride along as partial text, got {:?}",
+                err.partial_translated_text()
+            );
+            assert_eq!(
+                tm.stats().entries,
+                0,
+                "run {run}: truncated draft must never enter the translation memory"
+            );
+            assert_eq!(
+                client.calls.load(std::sync::atomic::Ordering::Relaxed),
+                run,
+                "run {run}: no TM hit may replay a truncated draft"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
