@@ -14,9 +14,10 @@ still unverified is marked as a gap on its page.
 1. [Getting started](getting-started.md) — install, first launch, sample project
 2. [Usage](usage.md) — shelf, import, translate, export, screens, remote control
 3. [Architecture](architecture.md) — pipeline stages, agents, guards, timings
-4. [Configuration](configuration.md) — config file, providers, model slots, tuning
-5. [Troubleshooting](troubleshooting.md) — failures, review flags, recovery
-6. [Development](development.md) — build, tests, repo layout, agent guardrails
+4. [Pipeline](pipeline.md) — stage-by-stage map of the core pipeline
+5. [Configuration](configuration.md) — config file, providers, model slots, tuning
+6. [Troubleshooting](troubleshooting.md) — failures, review flags, recovery
+7. [Development](development.md) — build, tests, repo layout, agent guardrails
 
 ## Quick links
 
