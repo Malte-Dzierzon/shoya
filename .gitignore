@@ -23,6 +23,7 @@ __pycache__/
 *.pyo
 .venv/
 web_ui/.venv/
+/web-ui/
 PLAN_UPGRADE.md
 
 # Slob observed in checkouts: hyphenated duplicate of web_ui/ (only .venv
