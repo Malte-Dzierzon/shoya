@@ -59,7 +59,7 @@ fn env_raw(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
-/// String variant of [`env_raw`]; non-Unicode values count as absent.
+/// String variant of the raw env lookup; non-Unicode values count as absent.
 pub fn env_var(name: &str) -> Option<String> {
     env_raw(name).and_then(|v| v.into_string().ok())
 }

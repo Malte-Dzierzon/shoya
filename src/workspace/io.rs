@@ -1,3 +1,6 @@
+//! Workspace file I/O: project scanning and scaffolding, sessions and
+//! backlog, samples, refine sessions, and translated-chapter storage.
+
 use std::path::Path;
 
 pub mod backlog;

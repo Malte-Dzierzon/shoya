@@ -43,7 +43,7 @@ fn strip_hash_bound_orphans(text: &str, total: u32) -> String {
 /// after a stop or crash, the resting status can be derived as partial rather
 /// than done. Idempotent; if a previous run recorded a different total (chunk
 /// config changed), the old marker is replaced and hash-bound orphan blocks
-/// at idx >= the new total are stripped (see [`strip_hash_bound_orphans`]) so
+/// at idx >= the new total are stripped so
 /// dead text from the old chunking cannot migrate into export.
 pub async fn record_total_chunks(ws: &Workspace, chapter: u32, total: u32) -> std::io::Result<()> {
     let path = ws.translated(chapter);

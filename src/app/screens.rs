@@ -1,3 +1,6 @@
+//! Full-screen TUI views: shelf, project(s), reader, translate and
+//! batch translate, translation, lexicon, and refine blocks.
+
 pub mod lexicon;
 pub mod lexicon_defs;
 pub mod project;
