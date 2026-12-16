@@ -262,7 +262,7 @@ pub fn chunk_marker_line_in(text: &str, chunk: u32) -> Option<u32> {
         .map(|i| i as u32)
 }
 
-/// Readable translated prose for `chunk`, with honya markers and review banner stripped.
+/// Readable translated prose for `chunk`, with shoya markers and review banner stripped.
 /// Returns `None` when the chunk marker is absent.
 pub fn chunk_prose_in(text: &str, chunk: u32) -> Option<String> {
     chunk_block_ranges(text)

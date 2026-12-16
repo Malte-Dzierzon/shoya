@@ -659,25 +659,25 @@ mod tests {
 
     #[test]
     fn selection_parses_space_and_equals_forms() {
-        let sel = HeadlessSelection::from_args(&args("honya --headless --volume 2 --chapter 5"));
+        let sel = HeadlessSelection::from_args(&args("shoya --headless --volume 2 --chapter 5"));
         assert_eq!(sel.volume, Some(2));
         assert_eq!(sel.chapters, vec![5]);
 
-        let sel = HeadlessSelection::from_args(&args("honya --volume=2 --chapters=3,4,5"));
+        let sel = HeadlessSelection::from_args(&args("shoya --volume=2 --chapters=3,4,5"));
         assert_eq!(sel.volume, Some(2));
         assert_eq!(sel.chapters, vec![3, 4, 5]);
 
-        let sel = HeadlessSelection::from_args(&args("honya --chapters-csv 6,6,7"));
+        let sel = HeadlessSelection::from_args(&args("shoya --chapters-csv 6,6,7"));
         assert_eq!(sel.volume, None);
         assert_eq!(sel.chapters, vec![6, 7]);
 
-        let sel = HeadlessSelection::from_args(&args("honya --headless"));
+        let sel = HeadlessSelection::from_args(&args("shoya --headless"));
         assert!(!sel.is_selective());
     }
 
     #[test]
     fn explicit_chapters_move_translated_aside() {
-        let base = std::env::temp_dir().join(format!("honya-req-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya-req-{}", std::process::id()));
         let tdir = base.join("Vol_01").join("translated");
         std::fs::create_dir_all(&tdir).unwrap();
         std::fs::write(tdir.join("ch_005.md"), "<!-- honya:data x -->\n").unwrap();
@@ -712,7 +712,7 @@ mod tests {
         // Points at a directory that is never created, so every chapter
         // reads as complete-on-disk (missing raw counts as complete) and
         // the default plan follows the pure status rule.
-        let base = std::env::temp_dir().join(format!("honya-no-such-proj-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya-no-such-proj-{}", std::process::id()));
         Project {
             id: "p".to_string(),
             dir: base.clone(),

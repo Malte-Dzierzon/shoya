@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn rotation_kicks_in_above_five_mib() {
-        let dir = std::env::temp_dir().join(format!("honya-debuglog-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya-debuglog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("debug.log");

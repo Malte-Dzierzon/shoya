@@ -252,7 +252,7 @@ mod tests {
     use crate::model::{ChapterKind, ChapterStatus};
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
-        let base = std::env::temp_dir().join(format!("honya_sample_{tag}_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_sample_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         base

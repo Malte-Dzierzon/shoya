@@ -1,4 +1,4 @@
-//! Domain and event types shared across honya.
+//! Domain and event types shared across shoya.
 
 mod config;
 mod events;

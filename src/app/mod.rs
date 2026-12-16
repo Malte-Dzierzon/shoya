@@ -588,7 +588,7 @@ pub struct App {
     /// An interrupted run found at startup, awaiting the user's resume/discard
     /// choice in the recovery overlay (see `init_recovery_prompt`).
     pub pending_recovery: Option<crate::workspace::session::SessionCheckpoint>,
-    /// Runs still owned by other live honya processes (fresh heartbeat + alive
+    /// Runs still owned by other live shoya processes (fresh heartbeat + alive
     /// PID). Suppresses false resume prompts; shelf badges + open/start guards
     /// consult this (refreshed on tick). Multiple entries are allowed — one per
     /// project — so parallel PIDs on different projects do not block each other.

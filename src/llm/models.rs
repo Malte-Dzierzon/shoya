@@ -132,7 +132,7 @@ pub fn cache_dir() -> PathBuf {
         }
     }
     #[cfg(test)]
-    return std::env::temp_dir().join(format!("honya-test-cache-{}", std::process::id()));
+    return std::env::temp_dir().join(format!("shoya-test-cache-{}", std::process::id()));
     #[cfg(not(test))]
     real_cache_dir()
 }
@@ -758,7 +758,7 @@ mod tests {
 
     fn test_dir(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("honya-models-test-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya-models-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test cache dir");
         dir

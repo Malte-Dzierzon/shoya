@@ -233,7 +233,7 @@ mod tests {
     async fn translate_title_returns_single_line_thai() {
         let client = MockClient::new("เงาแห่ง\nราตรี");
         let (translated, usage) =
-            translate_title(&client, "honya/mock", TargetLanguage::Thai, "夜の影", 0.3)
+            translate_title(&client, "shoya/mock", TargetLanguage::Thai, "夜の影", 0.3)
                 .await
                 .unwrap();
         assert_eq!(translated, "เงาแห่ง ราตรี");
@@ -245,7 +245,7 @@ mod tests {
         let client = MockClient::new("เรื่องย่อภาษาไทย");
         let (translated, usage) = translate_synopsis(
             &client,
-            "honya/mock",
+            "shoya/mock",
             TargetLanguage::Thai,
             "原文のあらすじ",
             0.3,
@@ -316,7 +316,7 @@ mod tests {
         let legacy = RecordingClient::new();
         translate_synopsis(
             &legacy,
-            "honya/mock",
+            "shoya/mock",
             TargetLanguage::Thai,
             "原文のあらすじ",
             0.3,
@@ -326,7 +326,7 @@ mod tests {
         let scoped = RecordingClient::new();
         translate_synopsis_with_context(
             &scoped,
-            "honya/mock",
+            "shoya/mock",
             TargetLanguage::Thai,
             "原文のあらすじ",
             0.3,
@@ -355,7 +355,7 @@ mod tests {
             .with(HierarchyLevel::Volume, "volume synopsis");
         let (translated, _) = translate_synopsis_with_context(
             &client,
-            "honya/mock",
+            "shoya/mock",
             TargetLanguage::Thai,
             "原文のあらすじ",
             0.3,

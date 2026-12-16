@@ -85,7 +85,7 @@ impl EpubTelemetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EpubOptions {
     /// Path A only: mirror every translated `<p>` with its source paragraph
-    /// (`<p class="honya-src">`) for parallel reading. Cover, fonts and
+    /// (`<p class="shoya-src">`) for parallel reading. Cover, fonts and
     /// illustrations are unaffected — they already ride the clone path.
     pub bilingual: bool,
 }
@@ -152,7 +152,7 @@ pub(crate) fn original_epub_for(book: &ExportBook) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Bilingual Path A: mirror every translated `<p>` with its source paragraph
-/// from the pristine entry (`<p class="honya-src">`). Pairing is by document
+/// from the pristine entry (`<p class="shoya-src">`). Pairing is by document
 /// order; translated extras without a source partner get no mirror. The
 /// source markup splices verbatim — never re-localized — so both sides keep
 /// their own typography (German „…" included).
@@ -173,7 +173,7 @@ fn inject_bilingual_src(patched: &str, original: &str) -> String {
         };
         out.push_str(&patched[cursor..close_end]);
         out.push_str(
-            "<p class=\"honya-src\" style=\"opacity:0.65;font-size:0.88em;margin-top:0.2em;\">",
+            "<p class=\"shoya-src\" style=\"opacity:0.65;font-size:0.88em;margin-top:0.2em;\">",
         );
         out.push_str(src);
         out.push_str("</p>");

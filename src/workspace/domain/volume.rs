@@ -697,7 +697,7 @@ mod tests {
     use crate::model::{ReaderAnnotation, TokenUsage, UsageStats};
 
     fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
-        let base = std::env::temp_dir().join(format!("honya_volume_{tag}_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_volume_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = Workspace::new(base.clone(), 1);
         std::fs::create_dir_all(&ws.vol_dir).unwrap();
@@ -708,7 +708,7 @@ mod tests {
     fn synopsis_is_scoped_per_volume() {
         // Two volumes under one project root must keep independent synopses, so the
         // add-volume flow's per-volume synopsis never bleeds into another volume.
-        let root = std::env::temp_dir().join(format!("honya_vol_syn_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("shoya_vol_syn_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let v1 = Workspace::new(root.clone(), 1);
         let v2 = Workspace::new(root.clone(), 2);

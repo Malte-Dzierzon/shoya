@@ -15,7 +15,7 @@ use crate::model::AppConfig;
 /// overwriting a real `config.json` with fixture credentials and dropping the
 /// API key with it.
 /// The one config-dir recipe, mirrored by `web_ui/components/fs.py`
-/// (`honya_config_dir`) and `ops/model_rotator.py` (`honya_dir`) — keep all
+/// (`shoya_config_dir`) and `ops/model_rotator.py` (`shoya_dir`) — keep all
 /// three identical: 1. `$SHOYA_CONFIG_DIR` (non-empty, as given;
 /// `$HONYA_CONFIG_DIR` is the deprecated fallback);
 /// 2. `$XDG_CONFIG_HOME/honya` (absolute only, per the XDG spec);
@@ -23,12 +23,12 @@ use crate::model::AppConfig;
 /// 5. `./.config/honya`. The leaf directory stays `honya`: runtime data that
 /// is never migrated by a rename.
 fn config_dir_from(
-    honya_dir: Option<PathBuf>,
+    shoya_dir: Option<PathBuf>,
     xdg: Option<PathBuf>,
     appdata: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> PathBuf {
-    if let Some(dir) = honya_dir.filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(dir) = shoya_dir.filter(|p| !p.as_os_str().is_empty()) {
         return dir;
     }
     if let Some(xdg) = xdg.filter(|p| p.is_absolute()) {
@@ -84,7 +84,7 @@ pub fn config_dir() -> PathBuf {
         return xdg.join("honya");
     }
     #[cfg(test)]
-    return std::env::temp_dir().join(format!("honya-test-config-{}", std::process::id()));
+    return std::env::temp_dir().join(format!("shoya-test-config-{}", std::process::id()));
     #[cfg(not(test))]
     config_dir_from(
         env_path("HONYA_CONFIG_DIR"),
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn env_fallback_prefers_shoya_over_honya() {
+    fn env_fallback_prefers_primary_over_legacy() {
         // SAFETY: single-threaded test; unique names restored afterward.
         unsafe { std::env::set_var("HONYA_TEST_FALLBACK", "yes") };
         assert_eq!(
@@ -868,7 +868,7 @@ mod tests {
     /// The fallback file holds one line; blanks and missing files are absent.
     #[test]
     fn opencode_key_file_read_takes_first_line_and_rejects_blanks() {
-        let dir = std::env::temp_dir().join(format!("honya-keyfile-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya-keyfile-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("opencode.key");
@@ -889,7 +889,7 @@ mod tests {
 
         fn scratch(name: &str) -> PathBuf {
             let dir = std::env::temp_dir().join(format!(
-                "honya-load-test-{}-{}",
+                "shoya-load-test-{}-{}",
                 std::process::id(),
                 name
             ));
@@ -1134,14 +1134,14 @@ mod tests {
         /// HONYA_CONFIG_DIR fallback), absolute XDG next, relative XDG
         /// ignored, HOME fallback last.
         #[test]
-        fn config_dir_recipe_honya_then_absolute_xdg_then_home() {
+        fn config_dir_recipe_override_then_absolute_xdg_then_home() {
             let pb = PathBuf::from;
             // Absolute samples that are absolute on this platform: "/xdg" is
             // not absolute on Windows (drive-relative), so build the XDG and
             // HOME samples per platform. HOME itself needs no absoluteness
             // check in `config_dir_from`, but keep it absolute for realism.
             #[cfg(windows)]
-            let (h, xdg, xdg_honya, home, home_honya) = (
+            let (h, xdg, xdg_runtime, home, home_runtime) = (
                 pb("C:\\h"),
                 pb("C:\\xdg"),
                 pb("C:\\xdg\\honya"),
@@ -1149,7 +1149,7 @@ mod tests {
                 pb("C:\\home\\u\\.config\\honya"),
             );
             #[cfg(not(windows))]
-            let (h, xdg, xdg_honya, home, home_honya) = (
+            let (h, xdg, xdg_runtime, home, home_runtime) = (
                 pb("/h"),
                 pb("/xdg"),
                 pb("/xdg/honya"),
@@ -1162,15 +1162,15 @@ mod tests {
             );
             assert_eq!(
                 config_dir_from(None, Some(xdg.clone()), None, Some(home.clone())),
-                xdg_honya
+                xdg_runtime
             );
             assert_eq!(
                 config_dir_from(None, Some(pb("relative-xdg")), None, Some(home.clone())),
-                home_honya
+                home_runtime
             );
             assert_eq!(
                 config_dir_from(Some(pb("")), None, None, Some(home.clone())),
-                home_honya
+                home_runtime
             );
             assert_eq!(
                 config_dir_from(None, None, None, None),

@@ -36,7 +36,7 @@ fn markdown_image_basenames_ignores_non_project_images() {
 #[test]
 fn missing_source_file_opens_image_source_picker() {
     let base =
-        std::env::temp_dir().join(format!("honya_image_source_picker_{}", std::process::id()));
+        std::env::temp_dir().join(format!("shoya_image_source_picker_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("Vol_01")).unwrap();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

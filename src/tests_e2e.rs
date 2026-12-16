@@ -39,7 +39,7 @@ fn reader_note_overlay_saves_line_annotation() {
     use crate::model::{Chapter, ChapterKind, ChapterStatus, Project, UsageStats, Volume};
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join(format!("honya_reader_note_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_reader_note_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = Workspace::new(dir.clone(), 1);
     crate::workspace::translation::write_raw(&ws, 1, "# 第一章\n原文一\n原文二").unwrap();
@@ -164,7 +164,7 @@ fn project_l_key_is_not_shadowed_by_activity_log() {
     };
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join("honya_project_l_key");
+    let dir = std::env::temp_dir().join("shoya_project_l_key");
     let usage = UsageStats {
         tokens: TokenUsage::default(),
         cost_usd: 0.0,
@@ -258,7 +258,7 @@ fn theme_picker_preview_commit_and_revert() {
     crate::theme::pin_terminal_depth(crate::theme::quantize::ColorDepth::TrueColor);
 
     // Redirect config writes away from the real user config.
-    let tmp = std::env::temp_dir().join(format!("honya-test-cfg-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya-test-cfg-{}", std::process::id()));
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &tmp);
     }
@@ -672,7 +672,7 @@ fn settings_field_caret_inserts_mid_value() {
 fn onboarding_shows_welcome_on_first_run_only() {
     // Redirect config writes (mark_onboarded persists) and serialize env access.
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = std::env::temp_dir().join(format!("honya-onboard-cfg-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya-onboard-cfg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     unsafe {
         std::env::set_var("XDG_CONFIG_HOME", &tmp);
@@ -681,7 +681,7 @@ fn onboarding_shows_welcome_on_first_run_only() {
 
     let dummy_project = || crate::model::Project {
         id: "x".into(),
-        dir: PathBuf::from("/tmp/honya-x"),
+        dir: PathBuf::from("/tmp/shoya-x"),
         title: "X".into(),
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
@@ -744,7 +744,7 @@ fn onboarding_shows_welcome_on_first_run_only() {
 /// not a shoya project (no PROJECT.md), guarding the recursive delete.
 #[test]
 fn remove_project_dir_guards_non_projects() {
-    let base = std::env::temp_dir().join(format!("honya-rmguard-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya-rmguard-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
 
     let bystander = base.join("not-a-project");
@@ -765,7 +765,7 @@ fn remove_project_dir_guards_non_projects() {
 /// from disk and closes the overlay (the action used to be a no-op stub).
 #[test]
 fn shelf_delete_confirm_removes_project() {
-    let base = std::env::temp_dir().join(format!("honya-delflow-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya-delflow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let dir = base.join("re-zero");
     std::fs::create_dir_all(dir.join("Vol_01/translated")).unwrap();
@@ -830,7 +830,7 @@ fn recovery_prompt_appears_and_discards() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let sessions_dir = tmp.join("sessions");
@@ -898,7 +898,7 @@ fn pipeline_finished_clears_checkpoint() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_fin_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_fin_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let sessions_dir = tmp.join("sessions");
@@ -957,7 +957,7 @@ fn stale_checkpoint_is_cleared_without_prompting() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_stale_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_stale_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     unsafe {
@@ -1007,7 +1007,7 @@ fn all_done_checkpoint_is_cleared_without_prompting() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_done_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_done_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     unsafe {
@@ -1106,7 +1106,7 @@ fn resume_uses_the_projects_language_not_the_current_preference() {
     use crate::workspace::session::{self, SessionCheckpoint};
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = std::env::temp_dir().join(format!("honya_recover_language_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_language_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     unsafe {
@@ -1191,7 +1191,7 @@ fn resume_uses_the_projects_language_not_the_current_preference() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// A checkpoint whose owner PID is still alive (another honya window) must not
+/// A checkpoint whose owner PID is still alive (another shoya window) must not
 /// raise the resume modal — it is recorded in `foreign_runs` and opening that
 /// project is refused.
 #[test]
@@ -1200,7 +1200,7 @@ fn live_foreign_run_suppresses_resume_and_blocks_open() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_live_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_live_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     unsafe {
@@ -1291,7 +1291,7 @@ fn dead_foreign_pid_still_prompts_resume() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_dead_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_dead_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     unsafe {
@@ -1339,7 +1339,7 @@ fn live_foreign_run_allows_other_projects() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_parallel_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_parallel_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     unsafe {
@@ -1424,7 +1424,7 @@ fn resume_with_missing_project_clears_and_reports() {
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let tmp = std::env::temp_dir().join(format!("honya_recover_gone_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("shoya_recover_gone_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     unsafe {
@@ -1505,14 +1505,14 @@ fn hifi_epub_export_roundtrip() {
         .unwrap()
         .as_nanos();
     let root =
-        std::env::temp_dir().join(format!("honya_hifi_epub_{}_{}", std::process::id(), stamp));
+        std::env::temp_dir().join(format!("shoya_hifi_epub_{}_{}", std::process::id(), stamp));
     let _ = std::fs::remove_dir_all(&root);
     let images_dir = root.join("images");
     std::fs::create_dir_all(&images_dir).unwrap();
 
     let cover_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xC0, 0x01];
     let illus_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x11, 0x02];
-    let font_ttf = b"FAKE-TTF-DATA-honya-roundtrip".to_vec();
+    let font_ttf = b"FAKE-TTF-DATA-shoya-roundtrip".to_vec();
     let css = b".diary { font-style: italic; }\nbody { margin: 0; }\n".to_vec();
 
     let container_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1759,7 +1759,7 @@ async fn vol_backlog_surfaces_failed_chapters_with_reason() {
     use crate::model::{Project, Volume};
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join(format!("honya_backlog_e2e_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_backlog_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = Workspace::new(dir.clone(), 1);
     crate::workspace::backlog::append(&ws, 5, "mock blew up").unwrap();
@@ -1812,7 +1812,7 @@ async fn qa_overlay_gathers_and_navigates() {
     use crate::model::{Chapter, ChapterKind, ChapterStatus, Project, UsageStats, Volume};
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join(format!("honya_qa_nav_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_qa_nav_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = Workspace::new(dir.clone(), 1);
 
@@ -1929,7 +1929,7 @@ fn qa_collect_continuity_and_key_edges() {
     };
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join(format!("honya_qa_cont_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_qa_cont_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("Vol_01")).unwrap();
     let ws = Workspace::new(dir.clone(), 1);
@@ -2144,7 +2144,7 @@ async fn end_to_end_import_and_mock_translate() {
     use crate::workspace::Workspace;
 
     // Unique scratch dir keyed on pid (no Date/rand available).
-    let base = std::env::temp_dir().join(format!("honya_e2e_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let work = base.join("work");
     std::fs::create_dir_all(&work).unwrap();
@@ -2393,7 +2393,7 @@ async fn partial_translator_stream_is_salvaged_as_needs_review() {
             };
             Ok(ChatResponse {
                 id: Some("mock".to_string()),
-                model: Some("honya/mock".to_string()),
+                model: Some("shoya/mock".to_string()),
                 choices: vec![Choice {
                     index: 0,
                     message: ResponseMessage {
@@ -2418,7 +2418,7 @@ async fn partial_translator_stream_is_salvaged_as_needs_review() {
         }
     }
 
-    let base = std::env::temp_dir().join(format!("honya_partial_salvage_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_partial_salvage_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let project_root = base.join("novel");
     std::fs::create_dir_all(&project_root).unwrap();
@@ -2487,7 +2487,7 @@ fn pipeline_events_route_to_the_running_volume() {
     use crate::workspace::Workspace;
     use crate::workspace::session::SessionCheckpoint;
 
-    let dir = std::env::temp_dir().join(format!("honya_route_vol_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_route_vol_{}", std::process::id()));
     let mk_ch = |n: u32| Chapter {
         number: n,
         title: format!("ch{n}"),
@@ -2581,7 +2581,7 @@ fn whole_volume_translate_requeues_legacy_partial_chapter() {
     use crate::model::{Chapter, ChapterKind, ChapterStatus, Project, UsageStats, Volume};
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join(format!("honya_vol_partial_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_vol_partial_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = Workspace::new(dir.clone(), 1);
 
@@ -2869,7 +2869,7 @@ fn refine_app_with_project(tag: &str) -> App {
     use crate::model::{Chapter, ChapterKind, ChapterStatus, Project, UsageStats, Volume};
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join(format!("honya_{tag}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = Workspace::new(dir.clone(), 1);
     let chapter = Chapter {
@@ -2923,7 +2923,7 @@ fn refine_undo_restores_prior_chapter_text() {
     };
     use crate::workspace::Workspace;
 
-    let dir = std::env::temp_dir().join(format!("honya_refine_undo_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shoya_refine_undo_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = Workspace::new(dir.clone(), 1);
     std::fs::create_dir_all(ws.translated(1).parent().unwrap()).unwrap();

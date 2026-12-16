@@ -5,7 +5,7 @@
 //!
 //! Rows are built through a closure called **only for visible indices**, so a
 //! hundred-thousand-line activity log costs the same as a ten-item menu.
-//! honya's lists span both extremes.
+//! shoya's lists span both extremes.
 
 use std::ops::Range;
 

@@ -414,7 +414,7 @@ mod tests {
         use crate::export::book::{ExportBook, ExportChapter};
         use std::io::Read;
 
-        let dir = std::env::temp_dir().join(format!("honya_docx_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya_docx_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let images = dir.join("images");
         std::fs::create_dir_all(&images).unwrap();

@@ -42,7 +42,7 @@ mod tests {
     #[test]
     fn path_b_falls_back_without_original_epub() {
         let dir = std::env::temp_dir().join(format!(
-            "honya_epub_b_{}",
+            "shoya_epub_b_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn path_a_syncs_title_per_file_and_keeps_anchors_on_multi_spine() {
         let dir = std::env::temp_dir().join(format!(
-            "honya_epub_a_{}",
+            "shoya_epub_a_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn bilingual_path_a_mirrors_source_after_each_paragraph() {
         let dir = std::env::temp_dir().join(format!(
-            "honya_epub_bi_{}",
+            "shoya_epub_bi_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -254,11 +254,11 @@ mod tests {
         write_with_options(&book, &out, EpubOptions { bilingual: true }).unwrap();
         let xhtml = read_zip(&out, "OEBPS/Text/a1.xhtml");
         assert!(xhtml.contains("Sie sagte „Hallo…“."), "{xhtml}");
-        assert!(xhtml.contains("<p class=\"honya-src\""), "{xhtml}");
+        assert!(xhtml.contains("<p class=\"shoya-src\""), "{xhtml}");
         assert!(xhtml.contains("彼女は「こんにちは」と言った。"), "{xhtml}");
         assert!(xhtml.contains("風が吹いた。"), "{xhtml}");
         // One mirror per translated paragraph, in source order.
-        assert_eq!(xhtml.matches("honya-src").count(), 2);
+        assert_eq!(xhtml.matches("shoya-src").count(), 2);
         let first_de = xhtml.find("Sie sagte").unwrap();
         let first_src = xhtml.find("彼女は").unwrap();
         let second_de = xhtml.find("Der Wind").unwrap();
@@ -270,7 +270,7 @@ mod tests {
     fn bilingual_off_by_default_leaves_chapters_untouched() {
         assert!(!EpubOptions::default().bilingual);
         let dir = std::env::temp_dir().join(format!(
-            "honya_epub_bi_off_{}",
+            "shoya_epub_bi_off_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -285,7 +285,7 @@ mod tests {
         let out = vol.join("out.epub");
         write_with_options(&book, &out, EpubOptions::default()).unwrap();
         let xhtml = read_zip(&out, "OEBPS/Text/a1.xhtml");
-        assert!(!xhtml.contains("honya-src"), "{xhtml}");
+        assert!(!xhtml.contains("shoya-src"), "{xhtml}");
         assert!(xhtml.contains("Sie sagte „Hallo…“."), "{xhtml}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -326,7 +326,7 @@ mod tests {
 
     fn e1_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "honya_epub_{tag}_{}",
+            "shoya_epub_{tag}_{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

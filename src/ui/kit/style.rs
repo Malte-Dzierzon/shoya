@@ -129,7 +129,7 @@ pub fn row(state: State, theme: &Theme, base: Color) -> Style {
 
 /// The rail drawn down the left edge of a row or block, if any.
 ///
-/// The rail is the primary way honya sets a block apart — a box around
+/// The rail is the primary way shoya sets a block apart — a box around
 /// everything reads as clutter at this density, and it costs two rows and two
 /// columns of the very space a terminal has least of.
 pub fn rail(state: State, theme: &Theme, base: Color) -> Option<(Glyph, Style)> {

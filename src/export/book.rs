@@ -185,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn gather_strips_banner_and_warns_on_incomplete() {
-        let root = std::env::temp_dir().join(format!("honya_gather_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("shoya_gather_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ws = Workspace::new(root.clone(), 1);
         std::fs::create_dir_all(ws.vol_dir.join("translated")).unwrap();

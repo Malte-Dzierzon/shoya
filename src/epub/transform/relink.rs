@@ -85,7 +85,7 @@ fn match_candidate(candidate: &Path, expected: &[(u32, bool)]) -> Option<SpineGr
     // in parallel inside one process, so a pid-only name would race.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let work = std::env::temp_dir().join(format!("honya-relink-{}-{stem}-{n}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("shoya-relink-{}-{stem}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     let book = import_epub(candidate, &work).ok()?;
     let groups = segment_book(&book);

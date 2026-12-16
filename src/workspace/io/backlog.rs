@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn backlog_round_trips_and_latest_reason_wins() {
-        let base = std::env::temp_dir().join(format!("honya_backlog_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_backlog_{}", std::process::id()));
         let ws = Workspace::new(base.clone(), 1);
         assert!(read(&ws).is_empty());
         append(&ws, 7, "boom").unwrap();

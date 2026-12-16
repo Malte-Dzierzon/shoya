@@ -18,7 +18,7 @@ fn fake_png() -> Vec<u8> {
 /// Round-trip an exported EPUB through the production importer.
 #[tokio::test]
 async fn epub_export_round_trips_through_importer() {
-    let root = std::env::temp_dir().join(format!("honya_epub_rt_{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("shoya_epub_rt_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let images = root.join("images");
     std::fs::create_dir_all(&images).unwrap();
@@ -101,7 +101,7 @@ async fn epub_export_relinks_legacy_volume_before_render() {
     }
     // T2
     let root = std::env::temp_dir().join(format!(
-        "honya_export_relink_{}",
+        "shoya_export_relink_{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

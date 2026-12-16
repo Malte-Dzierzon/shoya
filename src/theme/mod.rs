@@ -206,7 +206,7 @@ impl Theme {
     }
 
     /// Terminal — adaptive: `Reset` fg/bg inherit the host scheme and accents use
-    /// the 16 ANSI slots, so honya matches the terminal's own colors on *both*
+    /// the 16 ANSI slots, so shoya matches the terminal's own colors on *both*
     /// light and dark backgrounds. Two rules make it readable everywhere, since a
     /// fixed palette can't know the host's background: (1) secondary text uses
     /// bright-black (8), the one gray that stays legible on white *and* black —

@@ -2,7 +2,7 @@
 //!
 //! What makes a click work is the inverse mapping — from a screen cell back to
 //! an offset in the text — and getting it right is entirely a width problem.
-//! honya's text is the hard case: a Japanese line is mostly two-column glyphs, a
+//! shoya's text is the hard case: a Japanese line is mostly two-column glyphs, a
 //! Thai line carries marks that occupy none. So the walk is by grapheme and by
 //! display column, never by byte or `char`, and a click past the end of a line
 //! lands at that line's end rather than wrapping onto the next.

@@ -11,7 +11,7 @@ use crate::workspace::Workspace;
 
 fn unique_dir(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "honya_relink_{tag}_{}",
+        "shoya_relink_{tag}_{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

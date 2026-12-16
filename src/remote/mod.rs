@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn base64_matches_known_vector() {
-        assert_eq!(base64_encode(b"honya"), "aG9ueWE=");
+        assert_eq!(base64_encode(b"shoya"), "c2hveWE=");
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");

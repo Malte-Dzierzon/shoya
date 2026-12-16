@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn prune_keeps_newest_sessions() {
-        let dir = std::env::temp_dir().join(format!("honya-sess-{}/x", now_ms()));
+        let dir = std::env::temp_dir().join(format!("shoya-sess-{}/x", now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..7 {
             let p = dir.join(format!("session-2026010{i}-120000-pid1.log"));
@@ -396,7 +396,7 @@ mod tests {
         use crate::debug::bus::Recorder;
         use crate::llm::{ChatRequest, Message};
 
-        let dir = std::env::temp_dir().join(format!("honya-sessrun-{}/run", now_ms()));
+        let dir = std::env::temp_dir().join(format!("shoya-sessrun-{}/run", now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let rec = Recorder::with_paths(dir.join("bus.jsonl"), dir.join("snap.json"));
         rec.start_writer();

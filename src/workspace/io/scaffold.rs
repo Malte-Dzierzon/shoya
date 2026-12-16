@@ -533,7 +533,7 @@ mod status_tests {
     }
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("honya_status_{}_{}", tag, std::process::id()))
+        std::env::temp_dir().join(format!("shoya_status_{}_{}", tag, std::process::id()))
     }
 
     #[test]

@@ -241,7 +241,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let base = std::env::temp_dir().join(format!(
-            "honya_session_{tag}_{}_{}",
+            "shoya_session_{tag}_{}_{}",
             std::process::id(),
             stamp
         ));

@@ -10,7 +10,7 @@ fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
         .unwrap()
         .as_nanos();
     let base = std::env::temp_dir().join(format!(
-        "honya_chars_{tag}_{}_{}",
+        "shoya_chars_{tag}_{}_{}",
         std::process::id(),
         stamp
     ));

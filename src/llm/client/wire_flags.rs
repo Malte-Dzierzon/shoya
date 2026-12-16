@@ -47,7 +47,7 @@ fn process_fallback_session_id() -> &'static String {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        opencode_session_id(&format!("honya-fallback-{}-{nanos}", std::process::id()))
+        opencode_session_id(&format!("shoya-fallback-{}-{nanos}", std::process::id()))
     })
 }
 

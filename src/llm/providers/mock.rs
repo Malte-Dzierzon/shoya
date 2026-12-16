@@ -48,7 +48,7 @@ impl MockClient {
     fn stop_with(content: String) -> ChatResponse {
         ChatResponse {
             id: Some("mock-completion".to_string()),
-            model: Some("honya/mock".to_string()),
+            model: Some("shoya/mock".to_string()),
             choices: vec![Choice {
                 index: 0,
                 message: ResponseMessage {

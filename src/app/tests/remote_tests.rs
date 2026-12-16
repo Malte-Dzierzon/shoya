@@ -53,7 +53,7 @@ fn ctrl_r_without_account_keeps_settings_sign_in_shortcut() {
 #[test]
 fn ctrl_r_folds_refine_instead_of_toggling_remote() {
     let base =
-        std::env::temp_dir().join(format!("honya_refine_ctrl_r_route_{}", std::process::id()));
+        std::env::temp_dir().join(format!("shoya_refine_ctrl_r_route_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("Vol_01")).unwrap();
     let mut app = app();

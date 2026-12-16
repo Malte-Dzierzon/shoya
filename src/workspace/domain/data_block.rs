@@ -232,7 +232,7 @@ pub(crate) fn temp_sibling(path: &Path) -> std::path::PathBuf {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "honya-tmp".to_string());
+        .unwrap_or_else(|| "shoya-tmp".to_string());
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq);
     match path.parent() {
@@ -256,7 +256,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("honya_db_{tag}_{}_{stamp}", std::process::id()))
+        std::env::temp_dir().join(format!("shoya_db_{tag}_{}_{stamp}", std::process::id()))
     }
 
     #[test]

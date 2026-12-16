@@ -191,7 +191,7 @@ fn repeated_bare_given_name_covered_only_by_alias() {
 }
 
 fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
-    let base = std::env::temp_dir().join(format!("honya_ctx_{tag}_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_ctx_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let ws = Workspace::new(base.clone(), 1);
@@ -514,7 +514,7 @@ impl crate::llm::client::LlmClient for AuditRetryClient {
 
         Ok(crate::llm::ChatResponse {
             id: Some("audit-retry-client".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -647,7 +647,7 @@ impl crate::llm::client::LlmClient for ReviewRetryContextClient {
 
         Ok(crate::llm::ChatResponse {
             id: Some("review-retry-context-client".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -754,7 +754,7 @@ impl crate::llm::client::LlmClient for CountingClient {
 
         Ok(crate::llm::ChatResponse {
             id: Some("counting-client".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -810,7 +810,7 @@ impl LookaheadTestClient {
     fn response(content: String, usage: Usage) -> crate::llm::ChatResponse {
         crate::llm::ChatResponse {
             id: Some("lookahead-test".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -4381,7 +4381,7 @@ impl crate::llm::client::LlmClient for ReviewerErrorClient {
         };
         Ok(crate::llm::ChatResponse {
             id: Some("reviewer-error-client".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -4534,7 +4534,7 @@ impl crate::llm::client::LlmClient for EnglishPipelineClient {
         };
         Ok(crate::llm::ChatResponse {
             id: Some("english-pipeline".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -4922,7 +4922,7 @@ async fn watchdog_retries_stuck_chunk_before_chapter_retranslate() {
 
 #[tokio::test]
 async fn project_pipeline_runs_every_volume() {
-    let base = std::env::temp_dir().join(format!("honya_proj_run_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_proj_run_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
@@ -5002,7 +5002,7 @@ async fn project_pipeline_runs_every_volume() {
 
 #[tokio::test]
 async fn live_enqueue_is_drained_in_the_same_run() {
-    let base = std::env::temp_dir().join(format!("honya_liveadd_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_liveadd_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let ws = Workspace::new(base.clone(), 1);
@@ -5113,7 +5113,7 @@ async fn live_enqueue_is_drained_in_the_same_run() {
 
 #[tokio::test]
 async fn cross_volume_enqueue_runs_in_its_own_volume() {
-    let base = std::env::temp_dir().join(format!("honya_xvol_add_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_xvol_add_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let ws1 = Workspace::new(base.clone(), 1);
@@ -5177,7 +5177,7 @@ async fn cross_volume_enqueue_runs_in_its_own_volume() {
 
 #[tokio::test]
 async fn enqueue_to_a_volume_absent_from_the_plan_is_swept() {
-    let base = std::env::temp_dir().join(format!("honya_sweep_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_sweep_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let ws1 = Workspace::new(base.clone(), 1);
@@ -5245,7 +5245,7 @@ async fn enqueue_to_a_volume_absent_from_the_plan_is_swept() {
 
 #[test]
 fn parallel_guard_passes_clean_and_catches_blocks() {
-    let base = std::env::temp_dir().join("honya_guard_test");
+    let base = std::env::temp_dir().join("shoya_guard_test");
     let _ = std::fs::remove_dir_all(&base);
     let ws = Workspace::new(base.clone(), 1);
     let thai = "เขายิ้มอย่างเงียบๆ";
@@ -5342,7 +5342,7 @@ impl PoolMockClient {
     fn response(text: &str) -> crate::llm::ChatResponse {
         crate::llm::ChatResponse {
             id: Some("pool-mock".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -6175,7 +6175,7 @@ impl NoToolOrchestrator {
     fn response() -> crate::llm::ChatResponse {
         crate::llm::ChatResponse {
             id: Some("no-tool-orchestrator".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -6344,7 +6344,7 @@ impl RepairMockClient {
     fn response(text: &str) -> crate::llm::ChatResponse {
         crate::llm::ChatResponse {
             id: Some("repair-mock".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {
@@ -7620,7 +7620,7 @@ async fn bench_parallel_chapter_pipeline() {
             };
             Ok(crate::llm::ChatResponse {
                 id: Some("bench-sleep-client".to_string()),
-                model: Some("honya/test".to_string()),
+                model: Some("shoya/test".to_string()),
                 choices: vec![crate::llm::Choice {
                     index: 0,
                     message: crate::llm::ResponseMessage {
@@ -8096,7 +8096,7 @@ impl M2BoundedMock {
     fn response(text: &str) -> crate::llm::ChatResponse {
         crate::llm::ChatResponse {
             id: Some("m2-mock".to_string()),
-            model: Some("honya/test".to_string()),
+            model: Some("shoya/test".to_string()),
             choices: vec![crate::llm::Choice {
                 index: 0,
                 message: crate::llm::ResponseMessage {

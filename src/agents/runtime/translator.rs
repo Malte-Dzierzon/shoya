@@ -1004,7 +1004,7 @@ mod tests {
                 );
             Ok(crate::llm::ChatResponse {
                 id: Some("capturing-mock".to_string()),
-                model: Some("honya/mock".to_string()),
+                model: Some("shoya/mock".to_string()),
                 choices: vec![crate::llm::Choice {
                     index: 0,
                     message: crate::llm::ResponseMessage {
@@ -1143,7 +1143,7 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(crate::llm::ChatResponse {
                 id: Some("truncated-mock".to_string()),
-                model: Some("honya/mock".to_string()),
+                model: Some("shoya/mock".to_string()),
                 choices: vec![crate::llm::Choice {
                     index: 0,
                     message: crate::llm::ResponseMessage {

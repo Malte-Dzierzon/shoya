@@ -40,7 +40,7 @@ impl PinnedHome {
         let prev = std::env::var_os("XDG_CONFIG_HOME");
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp =
-            std::env::temp_dir().join(format!("honya-live-settings-{}-{n}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya-live-settings-{}-{n}", std::process::id()));
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", &tmp);
         }

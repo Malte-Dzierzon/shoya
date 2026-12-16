@@ -1,4 +1,4 @@
-//! Parser for the closed honya Markdown subset: ATX headings, blank-line
+//! Parser for the closed shoya Markdown subset: ATX headings, blank-line
 //! paragraphs, `---`, image links, and `**` / `*` emphasis.
 //!
 //! Image URLs collapse to basenames because each renderer re-homes images.

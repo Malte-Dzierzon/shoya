@@ -44,7 +44,7 @@ fn is_block(tag: &str) -> bool {
     )
 }
 
-/// Convert an XHTML/HTML fragment into clean Markdown per the honya cleanse rules.
+/// Convert an XHTML/HTML fragment into clean Markdown per the shoya cleanse rules.
 pub fn xhtml_to_markdown(html: &str, image_map: &HashMap<String, String>) -> String {
     xhtml_to_markdown_for_source(html, image_map, crate::model::SourceLanguage::Japanese)
 }
@@ -136,7 +136,7 @@ fn collect_title_text(node: NodeRef<'_, Node>, out: &mut String) {
     }
 }
 
-/// Apply honya's quote, external-glyph, and whitespace cleanup to Markdown that
+/// Apply shoya's quote, external-glyph, and whitespace cleanup to Markdown that
 /// came from another converter such as MarkItDown.
 pub fn clean_markdown(markdown: &str) -> String {
     post_process(&sanitize_external_chars(markdown))

@@ -6,13 +6,13 @@
 //! 1. **Fonts vary.** A terminal without a Unicode-complete font renders a
 //!    missing glyph as a replacement box, which is both ugly and the wrong
 //!    width. Every glyph here carries an ASCII fallback.
-//! 2. **Width must be known, not discovered.** honya lays out in display
+//! 2. **Width must be known, not discovered.** shoya lays out in display
 //!    columns ([`crate::ui::text`]), so a glyph whose width surprises the layout
 //!    shifts everything after it. Each glyph declares its column count and a
 //!    test pins that declaration against `unicode-width`.
 //! 3. **Ambiguous width is a real hazard here.** Most of the geometric shapes
 //!    below are East Asian *Ambiguous*: one column in a Latin locale, two in a
-//!    CJK-configured terminal. honya translates Japanese, so its users are
+//!    CJK-configured terminal. shoya translates Japanese, so its users are
 //!    unusually likely to run exactly that configuration. [`GlyphSet::Ascii`]
 //!    exists as the escape hatch, since its glyphs are unambiguously one column.
 //!

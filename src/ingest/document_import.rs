@@ -1,8 +1,8 @@
 //! File import helpers for MarkItDown-style document conversion.
 //!
-//! EPUB keeps honya's spine/media pipeline. Other supported formats use the same
+//! EPUB keeps shoya's spine/media pipeline. Other supported formats use the same
 //! pure-Rust conversion approach as MarkItDown's Rust implementation, limited to
-//! the file families honya exposes in the shelf picker.
+//! the file families shoya exposes in the shelf picker.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -16,7 +16,7 @@ use zip::ZipArchive;
 
 use crate::cleanse;
 
-/// Import formats intentionally exposed in honya's shelf picker.
+/// Import formats intentionally exposed in shoya's shelf picker.
 pub const SUPPORTED_IMPORT_EXTS: &[&str] = &[
     "epub", "pdf", "docx", "html", "htm", "xhtml", "txt", "text", "md", "markdown", "json",
     "jsonl", "csv", "xml",
@@ -59,15 +59,15 @@ pub fn supported_import_summary() -> &'static str {
     "EPUB, PDF, Word (.docx), HTML, Markdown/Text, CSV, JSON, XML"
 }
 
-/// Convert a non-EPUB source through honya's MarkItDown-style converter, then
-/// apply honya's Markdown cleanup and split obvious `#`-headed sections.
+/// Convert a non-EPUB source through shoya's MarkItDown-style converter, then
+/// apply shoya's Markdown cleanup and split obvious `#`-headed sections.
 pub fn convert_markitdown_path(
     path: &Path,
     fallback_title: &str,
     on_progress: impl Fn(&str),
 ) -> anyhow::Result<ConvertedMarkdown> {
     if is_epub_path(path) {
-        bail!("EPUB uses honya's spine-aware importer");
+        bail!("EPUB uses shoya's spine-aware importer");
     }
     if !is_supported_import_path(path) {
         bail!("unsupported import format: {}", display_ext(path));
@@ -160,7 +160,7 @@ fn convert_html(path: &Path, on_progress: &impl Fn(&str)) -> anyhow::Result<RawC
     on_progress("converting HTML");
     let html = read_decoded_text(path)?;
     let title = extract_html_title(&html);
-    let markdown = if needs_honya_html_cleanse(&html) {
+    let markdown = if needs_shoya_html_cleanse(&html) {
         cleanse::xhtml_to_markdown(&html, &HashMap::new())
     } else {
         HtmlToMarkdown::builder()
@@ -507,7 +507,7 @@ fn extract_html_title(html: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.to_string())
 }
 
-fn needs_honya_html_cleanse(html: &str) -> bool {
+fn needs_shoya_html_cleanse(html: &str) -> bool {
     crate::cleanse::sanitize::contains_ascii_ci(html, "<ruby")
         || crate::cleanse::sanitize::contains_ascii_ci(html, "gaiji")
 }
@@ -702,9 +702,9 @@ mod tests {
     }
 
     #[test]
-    fn markitdown_text_conversion_gets_honya_cleanup() {
+    fn markitdown_text_conversion_gets_shoya_cleanup() {
         let dir =
-            std::env::temp_dir().join(format!("honya_markitdown_text_{}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya_markitdown_text_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.txt");
@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn csv_conversion_renders_markdown_table() {
-        let dir = std::env::temp_dir().join(format!("honya_markitdown_csv_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya_markitdown_csv_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("terms.csv");
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn corrupt_zip_missing_entry_errors_with_name() {
-        let dir = std::env::temp_dir().join(format!("honya_docx_missing_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya_docx_missing_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("empty.zip");

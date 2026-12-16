@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn merged_markdown_has_frontpage_separators_and_rewritten_links() {
-        let dir = std::env::temp_dir().join(format!("honya_md_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya_md_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("out.md");
         write(&book(), &out).unwrap();

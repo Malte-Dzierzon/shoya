@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn relocate_copies_and_dedups() {
-        let tmp = std::env::temp_dir().join(format!("honya_media_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("shoya_media_test_{}", std::process::id()));
         let work = tmp.join("work");
         let images = tmp.join("images");
         let _ = fs::remove_dir_all(&tmp);
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn relocate_prefixes_written_images() {
         let tmp =
-            std::env::temp_dir().join(format!("honya_media_prefix_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya_media_prefix_test_{}", std::process::id()));
         let work = tmp.join("work");
         let images = tmp.join("images");
         let _ = fs::remove_dir_all(&tmp);
@@ -249,7 +249,7 @@ mod tests {
     #[test]
     fn relocate_dedups_against_existing_images_dir() {
         let tmp =
-            std::env::temp_dir().join(format!("honya_media_existing_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya_media_existing_test_{}", std::process::id()));
         let work = tmp.join("work");
         let images = tmp.join("images");
         let _ = fs::remove_dir_all(&tmp);

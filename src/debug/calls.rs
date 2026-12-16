@@ -205,7 +205,7 @@ mod tests {
 
     fn test_recorder(tag: &str) -> Recorder {
         let dir =
-            std::env::temp_dir().join(format!("honya-debugcalls-{tag}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya-debugcalls-{tag}-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         Recorder::with_paths(dir.join(FEED_FILE), dir.join(SNAPSHOT_FILE))
     }

@@ -290,7 +290,7 @@ mod tests {
     use crate::debug::bus::{FEED_FILE, SNAPSHOT_FILE};
 
     fn test_paths(tag: &str) -> MonitorPaths {
-        let dir = std::env::temp_dir().join(format!("honya-debugmon-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya-debugmon-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         MonitorPaths {

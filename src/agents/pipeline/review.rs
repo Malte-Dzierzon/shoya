@@ -602,7 +602,7 @@ pub(super) fn character_matches_surface(c: &crate::model::Character, jp: &str) -
     c.jp_name.trim() == jp || c.aliases.iter().any(|a| a.trim() == jp)
 }
 
-/// Strip honya bookkeeping (chunk-index comments, the review-needed marker/banner)
+/// Strip shoya bookkeeping (chunk-index comments, the review-needed marker/banner)
 /// from an assembled translated file so the coherence auditor sees only prose.
 pub fn strip_translation_markers(text: &str) -> String {
     translation::export_prose(text)

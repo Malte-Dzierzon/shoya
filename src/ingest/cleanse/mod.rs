@@ -1,4 +1,4 @@
-//! XHTML/HTML -> clean Markdown for honya's raw chapter files. Self-contained.
+//! XHTML/HTML -> clean Markdown for shoya's raw chapter files. Self-contained.
 //!
 //! Load-bearing cleanse rules: `<br>`->`---` thematic break (an empty `<p><br></p>`
 //! scene-break spacer, or a stacked run of them, becomes a single divider — never a

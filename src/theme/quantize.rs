@@ -205,7 +205,7 @@ fn hue_distance(a: f32, b: f32) -> f32 {
 ///
 /// Euclidean RGB distance is the wrong metric at this depth, because it is
 /// dominated by lightness — the very thing 16 colors can least afford to spend
-/// its distinctions on. Two examples from honya's own palettes: Catppuccin's
+/// its distinctions on. Two examples from shoya's own palettes: Catppuccin's
 /// pastel green and pastel pink are both "near white" in RGB, and Washi's muted
 /// moss green and vermilion are both nearer ANSI brown than either is to pure
 /// green or red. In both cases success and failure would become the same slot.
@@ -315,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn shoya_override_wins_over_honya_fallback() {
+    fn shoya_override_wins_over_legacy_fallback() {
         let e = env_of(&[
             ("SHOYA_COLOR_DEPTH", "16"),
             ("HONYA_COLOR_DEPTH", "truecolor"),

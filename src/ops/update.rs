@@ -595,7 +595,7 @@ fn sha256_hex(file: &Path) -> Result<String> {
 /// Replace `current_exe` with `new_bin`, staging in the same dir to avoid cross-device renames.
 fn replace_executable(new_bin: &Path, current_exe: &Path) -> Result<()> {
     let dir = current_exe.parent().unwrap_or_else(|| Path::new("."));
-    let staged = dir.join(".honya-update.new");
+    let staged = dir.join(".shoya-update.new");
     std::fs::copy(new_bin, &staged).with_context(|| {
         format!(
             "could not write to {} — you may need write permission (or sudo) for the install dir",
@@ -684,7 +684,7 @@ fn private_staging_dir(tag: &str) -> Result<std::path::PathBuf> {
                 .unwrap_or(0);
             t ^ ((std::process::id() as u64) << 32) ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         };
-        let cand = base.join(format!("honya-update-{tag}-{nonce:016x}"));
+        let cand = base.join(format!("shoya-update-{tag}-{nonce:016x}"));
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -785,7 +785,7 @@ fn user_cache_dir() -> std::path::PathBuf {
     if let Some(home) = env_path("HOME") {
         return home.join(".cache").join("honya");
     }
-    std::env::temp_dir().join("honya-cache")
+    std::env::temp_dir().join("shoya-cache")
 }
 
 fn env_path(key: &str) -> Option<std::path::PathBuf> {

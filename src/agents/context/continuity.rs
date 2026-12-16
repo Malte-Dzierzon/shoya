@@ -10,9 +10,9 @@ use crate::model::{CanonTier, MemoryMeta, Provenance, SourceLanguage, TargetLang
 use crate::workspace::Workspace;
 use crate::workspace::translation::read_translated;
 
-/// Matches machine-only honya markers embedded in translated Markdown.
-static HONYA_MARKER: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"<!--\s*honya:[^>]*-->").expect("honya-marker regex is valid"));
+/// Matches machine-only shoya markers embedded in translated Markdown.
+static MARKER_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"<!--\s*honya:[^>]*-->").expect("marker regex is valid"));
 
 /// Sentence terminators for continuity. Thai `ฯ`/`ๆ` are word-level, so excluded.
 static TERMINATOR: Lazy<Regex> =
@@ -36,7 +36,7 @@ pub async fn last_translated_sentences(ws: &Workspace, chapter: u32, n: usize) -
             continue;
         }
 
-        let cleaned = HONYA_MARKER.replace_all(&raw, " ");
+        let cleaned = MARKER_RE.replace_all(&raw, " ");
         let sentences = split_sentences(&cleaned);
         let missing = n - tail.len();
         let start = sentences.len().saturating_sub(missing);
@@ -165,7 +165,7 @@ pub fn last_translated_sentences_from_text(raw: &str, n: usize) -> Vec<String> {
     if n == 0 {
         return Vec::new();
     }
-    let cleaned = HONYA_MARKER.replace_all(raw, " ");
+    let cleaned = MARKER_RE.replace_all(raw, " ");
     let sentences = split_sentences(&cleaned);
     let start = sentences.len().saturating_sub(n);
     let mut tail = sentences[start..].to_vec();
@@ -506,7 +506,7 @@ mod tests {
     #[tokio::test]
     async fn sparse_continuity_backfills_previous_chapters_and_ignores_dividers() {
         let base =
-            std::env::temp_dir().join(format!("honya_continuity_backfill_{}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya_continuity_backfill_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = Workspace::new(base.clone(), 1);
 

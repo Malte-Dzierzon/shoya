@@ -128,7 +128,7 @@ pub(crate) fn content_opf(book: &ExportBook, cover: Option<&PathBuf>) -> String 
             cover_meta = "    <meta name=\"cover\" content=\"cover-image\"/>\n".to_string();
         }
     }
-    let identifier = format!("urn:honya:{}:vol{:02}", book.project_id, book.volume_number);
+    let identifier = format!("urn:shoya:{}:vol{:02}", book.project_id, book.volume_number);
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
@@ -219,7 +219,7 @@ mod tranche_one_tests {
     #[test]
     fn content_opf_manifests_nav_front_chapters_images() {
         let opf = content_opf(&book(), None);
-        assert!(opf.contains("urn:honya:roman:vol02"), "{opf}");
+        assert!(opf.contains("urn:shoya:roman:vol02"), "{opf}");
         assert!(
             opf.contains("chap_001.xhtml") && opf.contains("chap_012.xhtml"),
             "{opf}"

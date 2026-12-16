@@ -12,11 +12,11 @@
 //! a run starts ([`save`]) and removed when the pipeline finishes
 //! ([`clear_for`]). The owner fields [`SessionCheckpoint::pid`] and
 //! [`SessionCheckpoint::heartbeat_at`] distinguish a **live** run in another
-//! honya window from a true interrupt: fresh heartbeat and an alive foreign PID
+//! shoya window from a true interrupt: fresh heartbeat and an alive foreign PID
 //! mean leave the file alone and block opening that project; dead or stale means
 //! the normal resume prompt.
 //!
-//! Storage is one file per project under [`dir`], so multiple honya PIDs can
+//! Storage is one file per project under [`dir`], so multiple shoya PIDs can
 //! translate **different** projects in parallel without clobbering each other.
 //! The same project is still single-owner (second window cannot open/start it).
 
@@ -40,7 +40,7 @@ pub struct SessionCheckpoint {
     /// On-disk schema version (see `SCHEMA_VERSION`).
     pub version: u32,
     /// Absolute path to the project directory — used to reopen it on resume even
-    /// when honya is relaunched from a different working directory.
+    /// when shoya is relaunched from a different working directory.
     pub project_dir: PathBuf,
     /// Project slug (directory name), for lookup + display.
     pub project_id: String,
@@ -56,7 +56,7 @@ pub struct SessionCheckpoint {
     /// checkpoints loadable; resume will synthesize one if absent.
     #[serde(default)]
     pub run_id: String,
-    /// honya version that wrote the checkpoint (forward-compat / debugging).
+    /// shoya version that wrote the checkpoint (forward-compat / debugging).
     pub honya_version: String,
     /// True when this run was the one-click auto project-translate (every volume).
     /// On resume the queue is recomputed from disk across all volumes rather than
@@ -64,7 +64,7 @@ pub struct SessionCheckpoint {
     /// checkpoint time. Default keeps older checkpoints loadable.
     #[serde(default)]
     pub whole_project: bool,
-    /// Process id of the honya instance that owns this run. `0` = legacy checkpoint
+    /// Process id of the shoya instance that owns this run. `0` = legacy checkpoint
     /// without an owner (treated as interrupted, not live elsewhere).
     #[serde(default)]
     pub pid: u32,
@@ -79,7 +79,7 @@ fn epoch() -> DateTime<Utc> {
 
 impl SessionCheckpoint {
     /// Build a checkpoint stamped with the current schema version, time, and
-    /// honya version.
+    /// shoya version.
     pub fn new(
         project_dir: PathBuf,
         project_id: String,
@@ -131,7 +131,7 @@ impl SessionCheckpoint {
         self.heartbeat_at = Utc::now();
     }
 
-    /// True when another honya process still owns this run (alive PID + fresh
+    /// True when another shoya process still owns this run (alive PID + fresh
     /// heartbeat). Used to suppress the false "interrupted" resume prompt and to
     /// lock the project in a second window.
     pub fn is_live_elsewhere(&self) -> bool {
@@ -212,7 +212,7 @@ pub fn same_project_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// Deterministic, filesystem-safe id for a run started at `started_at`. The
-/// process id suffix avoids collisions when multiple honya instances start in
+/// process id suffix avoids collisions when multiple shoya instances start in
 /// the same millisecond.
 pub fn make_run_id(started_at: DateTime<Utc>) -> String {
     format!(
@@ -440,7 +440,7 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("honya_session_{tag}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya_session_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

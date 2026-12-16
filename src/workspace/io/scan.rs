@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn scan_reads_the_language_stored_by_each_project() {
-        let base = std::env::temp_dir().join(format!("honya_scan_language_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_scan_language_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let project_dir = base.join("english-project");
         crate::workspace::scaffold::create_project_for_language(
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn scan_defaults_projects_without_a_language_to_thai() {
         let base =
-            std::env::temp_dir().join(format!("honya_scan_legacy_language_{}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya_scan_legacy_language_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let project_dir = base.join("legacy-project");
         let project_md = project_dir.join("PROJECT.md");
@@ -484,7 +484,7 @@ mod tests {
     /// across a project re-scan instead of reverting to `Done`.
     #[test]
     fn derive_status_flags_review_needed_marker() {
-        let base = std::env::temp_dir().join(format!("honya_scan_status_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_scan_status_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let tdir = base.join("translated");
         std::fs::create_dir_all(&tdir).unwrap();
@@ -520,7 +520,7 @@ mod tests {
     /// the recorded chunk total exposes the missing chunks as `Partial`.
     #[test]
     fn derive_status_detects_partial_translation() {
-        let base = std::env::temp_dir().join(format!("honya_scan_partial_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_scan_partial_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let tdir = base.join("translated");
         std::fs::create_dir_all(&tdir).unwrap();
@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn legacy_volume_without_spine_map_scans_to_empty_hrefs() {
-        let base = std::env::temp_dir().join(format!("honya_scan_spine_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_scan_spine_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let vol_dir = base.join("Vol_01");
         std::fs::create_dir_all(vol_dir.join("raw")).unwrap();
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn spine_map_from_volume_data_reaches_chapters() {
-        let base = std::env::temp_dir().join(format!("honya_scan_spine2_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_scan_spine2_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let vol_dir = base.join("Vol_01");
         std::fs::create_dir_all(vol_dir.join("raw")).unwrap();
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn chapter_memo_serves_repeats_and_invalidates_on_write() {
-        let base = std::env::temp_dir().join(format!("honya_scan_memo_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_scan_memo_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let vol_dir = base.join("Vol_01");
         std::fs::create_dir_all(vol_dir.join("raw")).unwrap();

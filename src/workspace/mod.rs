@@ -13,7 +13,7 @@ pub use io::{
     backlog, consistency_scan, refine_session, sample, scaffold, scan, session, translation,
 };
 
-/// Resolves every path honya touches for a single project + active volume.
+/// Resolves every path shoya touches for a single project + active volume.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     /// Absolute (or CWD-relative) path to the project directory.

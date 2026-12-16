@@ -459,7 +459,7 @@ pub struct RunHistoryEntry {
     /// Whole-run usage/cost total emitted by the pipeline at finish.
     #[serde(default)]
     pub usage: UsageStats,
-    /// honya version that created the run entry.
+    /// shoya version that created the run entry.
     #[serde(default)]
     pub honya_version: String,
 }

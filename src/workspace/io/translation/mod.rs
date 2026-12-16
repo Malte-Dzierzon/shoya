@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn review_reasons_round_trip_through_the_sidecar() {
-        let base = std::env::temp_dir().join(format!("honya_qa_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_qa_{}", std::process::id()));
         let ws = Workspace::new(base.clone(), 1);
         std::fs::create_dir_all(ws.vol_dir.clone()).unwrap();
         assert_eq!(read_review_reason(&ws, 3, 0), "");
@@ -108,7 +108,7 @@ mod tests {
     }
 
     fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
-        let base = std::env::temp_dir().join(format!("honya_tr_{tag}_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_tr_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let ws = Workspace::new(base.clone(), 1);

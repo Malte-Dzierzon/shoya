@@ -5,7 +5,7 @@ use crate::model::AppConfig;
 use crate::workspace::{Workspace, translation};
 
 fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
-    let base = std::env::temp_dir().join(format!("honya_complete_{tag}_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("shoya_complete_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let ws = Workspace::new(base.clone(), 1);

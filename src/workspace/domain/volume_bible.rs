@@ -428,7 +428,7 @@ mod tests {
         fn stop_with(content: String) -> ChatResponse {
             ChatResponse {
                 id: Some("mock".to_string()),
-                model: Some("honya/mock".to_string()),
+                model: Some("shoya/mock".to_string()),
                 choices: vec![Choice {
                     index: 0,
                     message: ResponseMessage {
@@ -481,7 +481,7 @@ mod tests {
     fn test_workspace(raws: &[(u32, &str)]) -> (Workspace, PathBuf) {
         let tag = TAG_COUNTER.fetch_add(1, Ordering::SeqCst);
         let root =
-            std::env::temp_dir().join(format!("honya-bible-test-{}-{}", std::process::id(), tag));
+            std::env::temp_dir().join(format!("shoya-bible-test-{}-{}", std::process::id(), tag));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Vol_01").join("raw")).unwrap();
         for (ch, text) in raws {

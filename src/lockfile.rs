@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn acquire_and_reacquire_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("honya-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         {
             let _guard = RunLock::acquire(&dir, "headless").expect("first acquire wins");
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn stale_lock_is_cleaned() {
-        let dir = std::env::temp_dir().join(format!("honya-stale-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya-stale-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // PID 2^31-1 cannot exist on any real machine.
         let stale = LockInfo {

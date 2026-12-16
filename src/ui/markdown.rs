@@ -1,15 +1,15 @@
 //! Markdown → ratatui rendering backed by [`termimad`].
 //!
-//! Honya stores chapters as Markdown but renders them inside ratatui panes.  The
+//! Shoya stores chapters as Markdown but renders them inside ratatui panes.  The
 //! parser/formatter here delegates block and inline Markdown recognition to
 //! termimad, then converts termimad's formatted lines into owned ratatui
 //! [`Line`]s/ [`Span`]s using the active [`Theme`].  A tiny pre/post layer keeps
-//! honya-specific behavior that termimad intentionally doesn't cover: EPUB image
+//! shoya-specific behavior that termimad intentionally doesn't cover: EPUB image
 //! chips, ordinary link labels, underscore emphasis from older cleanses,
 //! preserved leading prose indentation, and the legacy `&nbsp;` hard-break
 //! sentinel. Ordered lists are rendered from termimad's native
 //! [`CompositeKind::OrderedListItem`] (whole lines still get a small pre-pass so
-//! the number keeps honya's accent styling).
+//! the number keeps shoya's accent styling).
 //!
 //! The caller still owns wrapping through `Paragraph::wrap`; `width` is used only
 //! for full-width thematic rules.  Every emitted text run passes through
@@ -30,7 +30,7 @@ use crate::ui::text::thai_display_safe;
 const IMAGE_ALT_FALLBACK: &str = "Illustration";
 
 /// Private-use markers inserted before termimad parsing, then stripped while
-/// applying honya-only styles.  They must be single scalar values so they don't
+/// applying shoya-only styles.  They must be single scalar values so they don't
 /// disturb termimad's byte-slice based compounds.
 const LINK_START: char = '\u{E000}';
 const LINK_END: char = '\u{E001}';
@@ -612,7 +612,7 @@ fn rule_line(theme: &Theme, width: usize) -> Line<'static> {
 }
 
 // ============================================================================
-// honya compatibility preprocessing before termimad parsing
+// shoya compatibility preprocessing before termimad parsing
 // ============================================================================
 
 fn preprocess_markdown(md: &str) -> String {
@@ -1397,7 +1397,7 @@ mod tests {
 
     #[test]
     fn nbsp_sentinel_becomes_line_break() {
-        // honya's <br> → literal &nbsp;; render as two display lines.
+        // shoya's <br> → literal &nbsp;; render as two display lines.
         let lines = render_one("first&nbsp;second");
         let texts: Vec<String> = lines.iter().map(line_text).collect();
         assert_eq!(texts, vec!["first".to_string(), "second".to_string()]);

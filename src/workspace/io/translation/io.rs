@@ -352,7 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_round_trip_through_translated_file() {
-        let base = std::env::temp_dir().join(format!("honya_split_io_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_split_io_{}", std::process::id()));
         let ws = Workspace::new(base.clone(), 1);
         std::fs::create_dir_all(ws.vol_dir.clone()).unwrap();
         assert_eq!(max_chapter_number(&ws), 0);
@@ -364,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn hashed_append_stores_hash_and_stays_idempotent() {
-        let base = std::env::temp_dir().join(format!("honya_hash_io_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_hash_io_{}", std::process::id()));
         let ws = Workspace::new(base.clone(), 1);
         let hex = "c".repeat(64);
         let n = append_chunk_with_hash(&ws, 1, 0, "text", &hex)
@@ -410,7 +410,7 @@ mod tests {
     /// completes with exactly old+block and no temp litter.
     #[tokio::test]
     async fn append_leaves_old_or_new_never_torn() {
-        let base = std::env::temp_dir().join(format!("honya_append_torn_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_append_torn_{}", std::process::id()));
         let ws = Workspace::new(base.clone(), 1);
         write_image_only(&ws, 3, "old content").unwrap();
 
@@ -451,7 +451,7 @@ mod tests {
     /// loss without hash proof).
     #[tokio::test]
     async fn shrinking_total_removes_hash_bound_orphan_blocks_only() {
-        let base = std::env::temp_dir().join(format!("honya_orphan_io_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_orphan_io_{}", std::process::id()));
         let ws = Workspace::new(base.clone(), 1);
         let hex = "a".repeat(64);
         record_total_chunks(&ws, 1, 3).await.unwrap();

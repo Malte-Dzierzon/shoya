@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn scoring_handles_multibyte_text_without_slicing_mid_character() {
-        // honya's own content is Japanese and Thai; a byte-indexed matcher
+        // shoya's own content is Japanese and Thai; a byte-indexed matcher
         // would panic here.
         assert!(score("ほん", "ほんや 本屋").is_some());
         assert!(score("本", "ほんや 本屋").is_some());

@@ -1478,7 +1478,7 @@ mod tests {
     }
 
     fn active_project() -> ActiveProject {
-        let dir = std::env::temp_dir().join(format!("honya_project_screen_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya_project_screen_{}", std::process::id()));
         active_project_in(dir)
     }
 
@@ -1971,7 +1971,7 @@ mod tests {
     /// chapter progress (which already has the dashboard gauge).
     #[test]
     fn style_context_row_shows_real_line_count() {
-        let dir = std::env::temp_dir().join(format!("honya_style_lines_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shoya_style_lines_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("STYLE.md"),

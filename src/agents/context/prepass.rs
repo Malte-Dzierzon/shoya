@@ -456,7 +456,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepass_seeds_characters_terms_and_examples() {
-        let base = std::env::temp_dir().join(format!("honya_prepass_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_prepass_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = Workspace::new(base.clone(), 1);
         crate::workspace::translation::write_raw(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。")
@@ -490,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn prepass_receives_source_and_translated_synopsis() {
         let base =
-            std::env::temp_dir().join(format!("honya_prepass_synopsis_{}", std::process::id()));
+            std::env::temp_dir().join(format!("shoya_prepass_synopsis_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = Workspace::new(base.clone(), 1);
         crate::workspace::translation::write_raw(&ws, 1, "有月勇は聖剣を抜いた。").unwrap();
@@ -527,7 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepass_returns_none_without_raw() {
-        let base = std::env::temp_dir().join(format!("honya_prepass_empty_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_prepass_empty_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = Workspace::new(base.clone(), 1);
         let out = run_prepass(
@@ -562,7 +562,7 @@ mod tests {
         // 40 chapters > SAMPLE_BUDGET_CHARS / PER_CHAPTER_MIN (32): the
         // per-chapter floor must degrade proportionally instead of
         // exhausting the budget on the first 32 chapters.
-        let base = std::env::temp_dir().join(format!("honya_prepass_many_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("shoya_prepass_many_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws = Workspace::new(base.clone(), 1);
         let raw = "あ".repeat(3_000);

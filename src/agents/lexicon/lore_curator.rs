@@ -493,7 +493,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?;
         let base = std::env::temp_dir().join(format!(
-            "honya_lore_curator_{tag}_{}_{}",
+            "shoya_lore_curator_{tag}_{}_{}",
             std::process::id(),
             stamp.as_nanos()
         ));
