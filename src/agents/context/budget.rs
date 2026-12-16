@@ -18,7 +18,10 @@
 //! The output cap measures the real prompt (system + user + retry reminder,
 //! which already contains the M4 snapshot overhead — style/bible/reference ctx
 //! — plus the `continuity_sentences` tail), so snapshot overhead is accounted
-//! instead of guessed.
+//! instead of guessed. Roadmap 5.1 adds [`HierarchyBudget`]: per-level
+//! (Project/Volume/Chapter/Scene/Chunk) token caps derived from the same model
+//! window and learned output mean, plus char-safe clipping helpers used by the
+//! snapshot and synopsis context renderers.
 //!
 //! shortcut: cross-chunk in-memory learning *within* one chapter needs a
 //! shared handle across parallel workers; until then learning flows through
@@ -39,8 +42,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::agents::pipeline::snapshot::HierarchyLevel;
 use crate::agents::refine::model_max_context;
-use crate::agents::tokenize::{ScriptClass, dominant_class, dominant_class_from_counts};
+use crate::agents::tokenize::{
+    ScriptClass, dominant_class, dominant_class_from_counts, estimate_tokens,
+};
 use crate::llm::Usage;
 use crate::llm::client::translator_max_tokens;
 
@@ -69,6 +75,126 @@ const MIN_CALIBRATION_SAMPLES: usize = 4;
 /// Adopted factors outside this band are treated as pathological fits.
 const MIN_FACTOR: f64 = 0.05;
 const MAX_FACTOR: f64 = 20.0;
+/// Share of the available context tokens granted to each hierarchy level
+/// (Project, Volume, Chapter, Scene, Chunk; sums to 1.0). Roadmap 5.1: coarse
+/// project/volume material gets the bulk, while chunk-local terminology keeps
+/// a quarter of the block for the chunk under translation.
+const HIERARCHY_LEVEL_SHARES: [f64; 5] = [0.20, 0.30, 0.15, 0.10, 0.25];
+
+/// Per-level token caps for the roadmap 5.1 context hierarchy. The caps are
+/// advisory prompt-assembly bounds: they never add a store or an LLM call and
+/// always stay within the model's context window (85 % safety fraction minus
+/// reserved prompt/output tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HierarchyBudget {
+    caps: [usize; 5],
+}
+
+impl HierarchyBudget {
+    /// Split `available_tokens` across Project/Volume/Chapter/Scene/Chunk.
+    /// Flooring each share keeps the sum at or below `available_tokens`.
+    pub fn for_available(available_tokens: usize) -> Self {
+        let caps =
+            HIERARCHY_LEVEL_SHARES.map(|share| (available_tokens as f64 * share).floor() as usize);
+        Self { caps }
+    }
+
+    /// Derive the hierarchy budget from `model`'s context window, reserving
+    /// `reserved_tokens` for the source chunk and the fixed output reserve.
+    pub fn for_model(model: &str, reserved_tokens: usize) -> Self {
+        let usable = (model_max_context(model) as f64 * SAFETY_FRACTION).floor() as usize;
+        let available =
+            usable.saturating_sub(reserved_tokens.saturating_add(OUTPUT_RESERVE_TOKENS as usize));
+        Self::for_available(available)
+    }
+
+    /// Token cap for one hierarchy level.
+    pub fn cap(&self, level: HierarchyLevel) -> usize {
+        self.caps[level.index()]
+    }
+
+    /// Total tokens the hierarchy may spend across all five levels.
+    pub fn total(&self) -> usize {
+        self.caps.iter().sum()
+    }
+
+    /// True when `tokens` fits the cap of `level`.
+    pub fn fits(&self, level: HierarchyLevel, tokens: usize) -> bool {
+        tokens <= self.cap(level)
+    }
+}
+
+/// Longest char-boundary prefix of `text` whose estimated token cost fits
+/// `max_tokens`. Uses the shared script-class estimator so budgeting never
+/// disagrees with [`estimate_tokens`] / telemetry estimates.
+pub fn truncate_to_token_budget(text: &str, max_tokens: usize) -> &str {
+    if max_tokens == 0 || text.is_empty() {
+        return "";
+    }
+    if estimate_tokens(text) <= max_tokens {
+        return text;
+    }
+    let mut lo = 0usize;
+    let mut hi = text.len();
+    while lo < hi {
+        let mut mid = lo + (hi - lo).div_ceil(2);
+        while mid > lo && !text.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == lo {
+            // The candidate midpoint fell inside the char starting at `lo`.
+            let next = text[lo..]
+                .chars()
+                .next()
+                .map(|ch| lo + ch.len_utf8())
+                .unwrap_or(text.len());
+            if next > hi || estimate_tokens(&text[..next]) > max_tokens {
+                break;
+            }
+            lo = next;
+            continue;
+        }
+        if estimate_tokens(&text[..mid]) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    &text[..lo]
+}
+
+/// Render hierarchy-tagged text blocks in iteration order within `budget`'s
+/// per-level caps. Text is clipped at char boundaries; separators count
+/// against the owning level's cap, so the estimated output never exceeds
+/// `budget.total()`.
+pub fn render_budgeted<'a>(
+    blocks: impl IntoIterator<Item = (HierarchyLevel, &'a str)>,
+    budget: &HierarchyBudget,
+) -> String {
+    let mut out = String::new();
+    let mut used = [0usize; 5];
+    for (level, raw) in blocks {
+        let mut remaining = budget.cap(level).saturating_sub(used[level.index()]);
+        if remaining == 0 {
+            continue;
+        }
+        let gap = if out.is_empty() { "" } else { "\n\n" };
+        let gap_tokens = estimate_tokens(gap);
+        if gap_tokens >= remaining {
+            continue;
+        }
+        remaining -= gap_tokens;
+        let text = truncate_to_token_budget(raw.trim(), remaining);
+        if text.is_empty() {
+            continue;
+        }
+        out.push_str(gap);
+        out.push_str(text);
+        used[level.index()] =
+            used[level.index()].saturating_add(gap_tokens + estimate_tokens(text));
+    }
+    out
+}
 
 /// One calibration observation: real usage against the source estimate.
 #[derive(Debug, Clone, Copy)]
@@ -515,6 +641,27 @@ impl TokenBudgetManager {
         let shrunk = (base as f64 * budget / expected).floor() as usize;
         shrunk.clamp(MIN_CHUNK_TOKENS.min(base), base)
     }
+
+    /// Per-level hierarchy token caps for `model`, reserving
+    /// `reserved_prompt_tokens` for the source chunk and any fixed prompt
+    /// blocks not managed by the hierarchy. Uses the learned completion mean
+    /// (+ margin) once enough observations exist, otherwise the fixed output
+    /// reserve; the learned value only ever tightens the caps.
+    pub fn propose_hierarchy_budget(
+        &self,
+        model: &str,
+        reserved_prompt_tokens: usize,
+    ) -> HierarchyBudget {
+        let usable = (model_max_context(model) as f64 * SAFETY_FRACTION).floor() as usize;
+        let output_reserve = self
+            .advised(model)
+            .map(|s| (s.completion_mean * COMPLETION_MARGIN).ceil() as usize)
+            .unwrap_or(OUTPUT_RESERVE_TOKENS as usize)
+            .max(MIN_OUTPUT_TOKENS as usize);
+        let available =
+            usable.saturating_sub(reserved_prompt_tokens.saturating_add(output_reserve));
+        HierarchyBudget::for_available(available)
+    }
 }
 
 /// Adaptive output cap for `model`: the heuristic stays the ceiling, the
@@ -941,5 +1088,72 @@ mod tests {
             mgr.predicted_prompt("m/flip")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hierarchy_budget_splits_available_tokens_and_respects_model_window() {
+        let budget = HierarchyBudget::for_available(1000);
+        assert_eq!(budget.cap(HierarchyLevel::Project), 200);
+        assert_eq!(budget.cap(HierarchyLevel::Volume), 300);
+        assert_eq!(budget.cap(HierarchyLevel::Chapter), 150);
+        assert_eq!(budget.cap(HierarchyLevel::Scene), 100);
+        assert_eq!(budget.cap(HierarchyLevel::Chunk), 250);
+        assert!(budget.total() <= 1000);
+        assert!(budget.fits(HierarchyLevel::Project, 200));
+        assert!(!budget.fits(HierarchyLevel::Project, 201));
+
+        for available in [0usize, 1, 7, 333] {
+            let small = HierarchyBudget::for_available(available);
+            assert!(
+                small.total() <= available,
+                "available {available}: {}",
+                small.total()
+            );
+        }
+
+        let model_budget = HierarchyBudget::for_model("some/unknown-model", 1000);
+        let usable = (128_000f64 * SAFETY_FRACTION).floor() as usize;
+        assert!(
+            model_budget.total() <= usable.saturating_sub(1000 + OUTPUT_RESERVE_TOKENS as usize)
+        );
+    }
+
+    #[test]
+    fn propose_hierarchy_budget_tightens_with_learned_completion_mean() {
+        let mut mgr = TokenBudgetManager::new();
+        let empty = mgr.propose_hierarchy_budget("m/heavy", 2000);
+        observe_many(&mut mgr, "m/heavy", 9000, 60_000, 6);
+        let learned = mgr.propose_hierarchy_budget("m/heavy", 2000);
+        assert!(
+            learned.total() < empty.total(),
+            "learned completion mean tightens hierarchy caps ({} vs {})",
+            learned.total(),
+            empty.total()
+        );
+    }
+
+    #[test]
+    fn truncate_to_token_budget_stays_on_char_boundaries_and_within_estimate() {
+        let text = "世界のルール".repeat(20);
+        for max in [0usize, 1, 2, 3, 10, 50, 10_000] {
+            let cut = truncate_to_token_budget(&text, max);
+            assert!(text.starts_with(cut));
+            assert!(
+                estimate_tokens(cut) <= max,
+                "max {max}: {} tokens",
+                estimate_tokens(cut)
+            );
+            if cut.len() < text.len() {
+                let next_char = text[cut.len()..].chars().next().expect("next char");
+                let next_end = cut.len() + next_char.len_utf8();
+                assert!(
+                    estimate_tokens(&text[..next_end]) > max,
+                    "max {max} must be the longest fitting prefix"
+                );
+            }
+        }
+        let short = "hello world";
+        assert_eq!(truncate_to_token_budget(short, 100), short);
+        assert_eq!(truncate_to_token_budget(short, 0), "");
     }
 }

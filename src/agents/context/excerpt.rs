@@ -6,7 +6,10 @@
 //! proper-noun-candidate clusters (capitalized Latin words and katakana
 //! runs), filling any remaining budget with evenly spread middle chunks,
 //! in source order. Deterministic, no randomness. Inputs at or under the
-//! budget pass through byte-identical.
+//! budget pass through byte-identical. Each excerpt carries the roadmap 5.1
+//! [`HierarchyLevel`] it was sampled from (default: chapter).
+
+use crate::agents::pipeline::snapshot::HierarchyLevel;
 
 /// Separator inserted where the excerpt skips source text.
 const SEPARATOR: &str = "\n…\n";
@@ -23,6 +26,8 @@ pub struct StratifiedExcerpt {
     pub truncated: bool,
     /// Char count of the full source.
     pub total_chars: usize,
+    /// Hierarchy level the sampled text belongs to (roadmap 5.1).
+    pub level: HierarchyLevel,
 }
 
 impl StratifiedExcerpt {
@@ -85,6 +90,17 @@ fn is_katakana(c: char) -> bool {
 /// Sample `text` down to at most `budget_chars` chars, stratified across
 /// the whole chapter. At or under budget the input is returned unchanged.
 pub fn stratified_excerpt(text: &str, budget_chars: usize) -> StratifiedExcerpt {
+    stratified_excerpt_at(text, budget_chars, HierarchyLevel::Chapter)
+}
+
+/// Level-tagged variant of [`stratified_excerpt`]: sampling is identical, only
+/// the roadmap 5.1 hierarchy attribution changes (e.g. chapter samples inside
+/// the volume prepass vs. volume-digest clips).
+pub fn stratified_excerpt_at(
+    text: &str,
+    budget_chars: usize,
+    level: HierarchyLevel,
+) -> StratifiedExcerpt {
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
     if total <= budget_chars {
@@ -92,6 +108,7 @@ pub fn stratified_excerpt(text: &str, budget_chars: usize) -> StratifiedExcerpt 
             text: text.to_string(),
             truncated: false,
             total_chars: total,
+            level,
         };
     }
     if budget_chars == 0 {
@@ -99,6 +116,7 @@ pub fn stratified_excerpt(text: &str, budget_chars: usize) -> StratifiedExcerpt 
             text: String::new(),
             truncated: true,
             total_chars: total,
+            level,
         };
     }
     if budget_chars < 2 * MIN_WINDOW_CHARS {
@@ -107,6 +125,7 @@ pub fn stratified_excerpt(text: &str, budget_chars: usize) -> StratifiedExcerpt 
             text: chars[..budget_chars].iter().collect(),
             truncated: true,
             total_chars: total,
+            level,
         };
     }
     let head_len = (budget_chars / 4).min(total);
@@ -206,6 +225,7 @@ pub fn stratified_excerpt(text: &str, budget_chars: usize) -> StratifiedExcerpt 
         text: out,
         truncated: true,
         total_chars: total,
+        level,
     }
 }
 
@@ -294,5 +314,20 @@ mod tests {
             );
             assert!(!ex.text.is_empty());
         }
+    }
+
+    #[test]
+    fn hierarchy_level_is_preserved_and_defaults_to_chapter() {
+        let text = filler(100);
+        assert_eq!(
+            stratified_excerpt(&text, 800).level,
+            HierarchyLevel::Chapter
+        );
+        let volume = stratified_excerpt_at(&text, 800, HierarchyLevel::Volume);
+        assert_eq!(volume.level, HierarchyLevel::Volume);
+        assert!(volume.text.chars().count() <= 800);
+        let scene = stratified_excerpt_at(&text, 10_000, HierarchyLevel::Scene);
+        assert_eq!(scene.level, HierarchyLevel::Scene);
+        assert!(!scene.truncated);
     }
 }

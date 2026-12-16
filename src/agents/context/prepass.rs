@@ -10,6 +10,8 @@
 
 use serde::Deserialize;
 
+use crate::agents::context::excerpt::{StratifiedExcerpt, stratified_excerpt_at};
+use crate::agents::pipeline::snapshot::HierarchyLevel;
 use crate::agents::prompts::{prepass_system_for_source, with_style_bible_block};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, prepass_schema};
@@ -311,6 +313,8 @@ fn push_synopsis_section(out: &mut String, tag: &str, text: &str) {
 
 /// Concatenate a stratified sample from each raw chapter (in numeric order) under a global
 /// budget, so names/terms introduced later in the volume still get represented.
+/// Each per-chapter excerpt is attributed to the chapter level; the combined
+/// raw sample and the synopsis sections sit at the volume level.
 fn sample_volume_raw(ws: &Workspace) -> String {
     let mut chapters = raw_chapter_numbers(ws);
     chapters.sort_unstable();
@@ -339,11 +343,17 @@ fn sample_volume_raw(ws: &Workspace) -> String {
             continue;
         }
         let take = per_chapter.min(SAMPLE_BUDGET_CHARS - used);
-        let sample = super::excerpt::stratified_excerpt(raw, take).text;
-        used += sample.chars().count();
-        out.push_str(&format!("\n## บท {ch}\n{sample}\n"));
+        let sample = sample_chapter(raw, take);
+        used += sample.text.chars().count();
+        out.push_str(&format!("\n## บท {ch}\n{}\n", sample.text));
     }
     out
+}
+
+/// One chapter-level raw sample for the volume prepass (roadmap 5.1 tagging;
+/// sampling semantics match [`stratified_excerpt_at`]).
+fn sample_chapter(raw: &str, budget_chars: usize) -> StratifiedExcerpt {
+    stratified_excerpt_at(raw, budget_chars, HierarchyLevel::Chapter)
 }
 
 /// Chapter numbers with a `raw/ch_NNN.md` source on disk.
@@ -565,5 +575,12 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chapter_sample_is_tagged_at_the_chapter_level() {
+        let sample = sample_chapter("有月勇は聖剣を抜いた。", 1_500);
+        assert_eq!(sample.level, HierarchyLevel::Chapter);
+        assert!(!sample.truncated);
     }
 }
