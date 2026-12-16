@@ -387,6 +387,7 @@ mod tests {
             protected: Some(true),
             do_not_translate: Some(true),
             first_seen_chapter: Some(1),
+            ..Default::default()
         }];
 
         let msg = build_orchestrator_metadata_msg(7, &out, &protected);

@@ -113,6 +113,7 @@ mod tests {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: None,
+            ..Default::default()
         }
     }
 
@@ -129,6 +130,7 @@ mod tests {
             protected: None,
             do_not_translate: None,
             first_seen_chapter: None,
+            ..Default::default()
         }
     }
 

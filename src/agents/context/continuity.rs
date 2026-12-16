@@ -6,7 +6,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::model::{SourceLanguage, TargetLanguage};
+use crate::model::{CanonTier, MemoryMeta, Provenance, SourceLanguage, TargetLanguage};
 use crate::workspace::Workspace;
 use crate::workspace::translation::read_translated;
 
@@ -65,10 +65,31 @@ pub async fn last_translated_sentences(ws: &Workspace, chapter: u32, n: usize) -
 /// sentences (pronoun/flow anchor) plus the next chunk's head sentence
 /// (direction cue). Neither is ever translated — both only disambiguate the
 /// chunk under `<<SOURCE_JP>>`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceWindow {
     pub prev_tail: std::sync::Arc<str>,
     pub next_head: std::sync::Arc<str>,
+    /// Hierarchical memory mark (Roadmap 5.1): verbatim neighbouring source is
+    /// confirmed chunk-tier context, never model speculation.
+    pub memory: MemoryMeta,
+}
+
+impl Default for SourceWindow {
+    fn default() -> Self {
+        Self {
+            prev_tail: std::sync::Arc::from(""),
+            next_head: std::sync::Arc::from(""),
+            memory: chunk_memory(),
+        }
+    }
+}
+
+fn chunk_memory() -> MemoryMeta {
+    MemoryMeta {
+        provenance: Provenance::ConfirmedCanon,
+        canon_tier: CanonTier::Chunk,
+        ..MemoryMeta::default()
+    }
 }
 
 impl SourceWindow {
@@ -76,11 +97,16 @@ impl SourceWindow {
         Self {
             prev_tail,
             next_head,
+            memory: chunk_memory(),
         }
     }
     #[cfg(test)]
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    pub fn memory(&self) -> &MemoryMeta {
+        &self.memory
     }
 
     pub fn is_empty(&self) -> bool {
@@ -123,6 +149,7 @@ pub fn source_window_at(
     SourceWindow {
         prev_tail: std::sync::Arc::from(prev_tail.as_str()),
         next_head: std::sync::Arc::from(next_head.as_str()),
+        memory: chunk_memory(),
     }
 }
 
@@ -541,5 +568,19 @@ mod tests {
         let cont = source_window_at(prev, next, false);
         assert!(cont.prev_tail.contains("二文"));
         assert_eq!(cont, source_window(prev, next), "legacy window unchanged");
+    }
+
+    #[test]
+    fn source_window_carries_chunk_tier_canon_marker() {
+        let w = source_window(Some("一文。"), Some("二文。"));
+        assert_eq!(w.memory().canon_tier, CanonTier::Chunk);
+        assert_eq!(w.memory().provenance, Provenance::ConfirmedCanon);
+        assert_eq!(
+            SourceWindow::default().memory().canon_tier,
+            CanonTier::Chunk
+        );
+        let built = SourceWindow::new(std::sync::Arc::from("a"), std::sync::Arc::from("b"));
+        assert_eq!(built.memory().canon_tier, CanonTier::Chunk);
+        assert_eq!(built.memory().provenance, Provenance::ConfirmedCanon);
     }
 }

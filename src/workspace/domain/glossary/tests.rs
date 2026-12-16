@@ -103,6 +103,7 @@ fn term(
         protected,
         do_not_translate: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 
@@ -624,6 +625,100 @@ fn concurrent_upserts_of_distinct_terms_all_survive() {
         terms.len(),
         160,
         "every concurrent upsert must survive: {terms:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn glossary_entity_ids_are_stable_across_spellings_and_categories() {
+    let (base, ws) = temp_ws("stable_ids");
+    std::fs::write(
+        ws.glossary_md(),
+        r#"# Glossary
+
+<!-- honya:data
+{"terms":[{"jp_term":"Nighthawk","translated_term":"Nachtschwinge","category":"item"},{"jp_term":"Nighthawk","translated_term":"Nachtjäger","category":"concept"}]}
+honya:data -->
+"#,
+    )
+    .unwrap();
+
+    let first = load(&ws);
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|t| t.id.starts_with("term-")));
+    let item_id = first
+        .iter()
+        .find(|t| t.category.as_deref() == Some("item"))
+        .expect("item entry")
+        .id
+        .clone();
+    let concept_id = first
+        .iter()
+        .find(|t| t.category.as_deref() == Some("concept"))
+        .expect("concept entry")
+        .id
+        .clone();
+    assert_ne!(item_id, concept_id, "categories are distinct entities");
+
+    upsert(
+        &ws,
+        GlossaryTerm {
+            jp_term: "nighthawks".into(),
+            translated_term: "Nachtschwingen".into(),
+            category: Some("item".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after = load(&ws);
+    let same = after
+        .iter()
+        .find(|t| t.category.as_deref() == Some("item"))
+        .expect("merged item");
+    assert_eq!(
+        same.id, item_id,
+        "normalized compound key keeps the stable id across spelling variants"
+    );
+
+    let mut edited = same.clone();
+    edited.translated_term = "Nachtschwinge I".into();
+    replace(&ws, edited).unwrap();
+    let replaced = load(&ws);
+    let confirmed = replaced
+        .iter()
+        .find(|t| t.category.as_deref() == Some("item"))
+        .expect("replaced item");
+    assert_eq!(confirmed.id, item_id);
+    assert_eq!(
+        confirmed.memory.provenance,
+        crate::model::Provenance::ConfirmedCanon,
+        "a human replace confirms canon"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn legacy_protected_term_loads_as_confirmed_canon() {
+    let (base, ws) = temp_ws("legacy_canon");
+    std::fs::write(
+        ws.glossary_md(),
+        r#"# Glossary
+
+<!-- honya:data
+{"terms":[{"jp_term":"Gate","translated_term":"Tor","protected":true}]}
+honya:data -->
+"#,
+    )
+    .unwrap();
+    let loaded = load(&ws);
+    assert_eq!(loaded.len(), 1);
+    assert!(
+        loaded[0].id.starts_with("term-"),
+        "legacy rows get a stable id on load"
+    );
+    assert_eq!(
+        loaded[0].memory.provenance,
+        crate::model::Provenance::ConfirmedCanon
     );
     let _ = std::fs::remove_dir_all(&base);
 }

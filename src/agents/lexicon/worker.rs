@@ -101,12 +101,8 @@ impl GlossaryWorker {
                     }
                 }
             }
-            Err(mpsc::error::TrySendError::Full(env)) => {
-                self.inline_fallback_with(env.job)
-            }
-            Err(mpsc::error::TrySendError::Closed(env)) => {
-                self.inline_fallback_with(env.job)
-            }
+            Err(mpsc::error::TrySendError::Full(env)) => self.inline_fallback_with(env.job),
+            Err(mpsc::error::TrySendError::Closed(env)) => self.inline_fallback_with(env.job),
         }
     }
 
@@ -198,6 +194,7 @@ mod tests {
             protected: None,
             do_not_translate: Some(false),
             first_seen_chapter: Some(1),
+            ..Default::default()
         }
     }
 
@@ -241,10 +238,7 @@ mod tests {
             .await
             .unwrap();
         match outcome {
-            glossary::GlossaryUpsertOutcome::Protected {
-                existing,
-                conflict,
-            } => {
+            glossary::GlossaryUpsertOutcome::Protected { existing, conflict } => {
                 assert_eq!(existing.translated_term, "ดาบศักดิ์สิทธิ์");
                 assert!(conflict);
             }
@@ -266,7 +260,11 @@ mod tests {
             let w = worker.clone();
             let j = job(
                 &ws,
-                term(&format!("用語{i:02}"), &format!("คำศัพท์{i:02}"), Some("item")),
+                term(
+                    &format!("用語{i:02}"),
+                    &format!("คำศัพท์{i:02}"),
+                    Some("item"),
+                ),
             );
             handles.push(tokio::spawn(async move { w.upsert(j).await }));
         }

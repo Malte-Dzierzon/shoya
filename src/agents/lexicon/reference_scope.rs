@@ -59,21 +59,33 @@ pub async fn scope(
     overflow: &[GlossaryTerm],
 ) -> Option<ScopeOutcome> {
     let s1 = system_one?;
-    let absent = &absent[..absent.len().min(MAX_PRESENCE_CANDIDATES)];
+    // Stale entries are outdated memory (Roadmap 5.1): never spend a question
+    // on them and never let them into the scoped bundle. Original overflow
+    // indices stay stable in `term_order`.
+    let absent: Vec<&Character> = absent
+        .iter()
+        .filter(|c| !c.memory.provenance.is_stale())
+        .take(MAX_PRESENCE_CANDIDATES)
+        .collect();
+    let overflow: Vec<(usize, &GlossaryTerm)> = overflow
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.memory.provenance.is_stale())
+        .collect();
     if absent.is_empty() && overflow.is_empty() {
         return None;
     }
 
     let state = serde_json::json!({
         "passage": chunk_text.trim(),
-        "absent_characters": absent.iter().map(describe_character).collect::<Vec<_>>(),
+        "absent_characters": absent.iter().map(|c| describe_character(c)).collect::<Vec<_>>(),
         "terms": overflow
             .iter()
-            .map(|t| serde_json::json!({ "jp_term": t.jp_term, "translated": t.translated_term }))
+            .map(|(_, t)| serde_json::json!({ "jp_term": t.jp_term, "translated": t.translated_term }))
             .collect::<Vec<_>>(),
     });
     let mut questions = std::collections::BTreeMap::new();
-    for i in 0..absent.len() {
+    for (i, _) in absent.iter().enumerate() {
         questions.insert(
             format!("p{i}"),
             Question::noul(format!(
@@ -84,11 +96,11 @@ pub async fn scope(
             )),
         );
     }
-    for j in 0..overflow.len() {
+    for (k, _) in overflow.iter().enumerate() {
         questions.insert(
-            format!("t{j}"),
+            format!("t{k}"),
             Question::noul(format!(
-                "Getting the rendering of `terms[{j}].jp_term` right matters for translating \
+                "Getting the rendering of `terms[{k}].jp_term` right matters for translating \
                  `passage` — the term carries weight here, rather than appearing in passing."
             )),
         );
@@ -115,13 +127,13 @@ pub async fn scope(
     let mut ranked: Vec<(usize, f64)> = overflow
         .iter()
         .enumerate()
-        .map(|(j, _)| {
+        .map(|(k, (original, _))| {
             let p = resp
                 .answers
-                .get(&format!("t{j}"))
+                .get(&format!("t{k}"))
                 .and_then(|a| a.as_noul())
                 .unwrap_or(0.0);
-            (j, p)
+            (*original, p)
         })
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -172,6 +184,7 @@ mod tests {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: Some(1),
+            ..Default::default()
         }
     }
 
@@ -188,6 +201,7 @@ mod tests {
             protected: None,
             do_not_translate: None,
             first_seen_chapter: None,
+            ..Default::default()
         }
     }
 
@@ -261,5 +275,45 @@ mod tests {
                 .is_none()
         );
         assert!(scope(None, "彼女は。", &absent, &[]).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_memory_is_neither_asked_nor_implied() {
+        let mut stale_char = character("hina", "陽菜");
+        stale_char.memory.provenance = crate::model::Provenance::Veraltet;
+        let live_char = character("kenji", "健二");
+        let mut stale_term = term("聖剣");
+        stale_term.memory.provenance = crate::model::Provenance::Veraltet;
+        let live_term = term("学園");
+        let overflow = vec![stale_term, live_term];
+
+        let b = FakeBackend::nouls(&[("p0", 0.93), ("t0", 0.95)]);
+        let (h, fake) = handle(b, true);
+        let out = scope(
+            Some(&h),
+            "そして彼女は静かに歩き出した。",
+            &[stale_char, live_char],
+            &overflow,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.implied, vec!["kenji".to_string()]);
+        assert_eq!(
+            out.term_order,
+            vec![1],
+            "the live term keeps its original overflow index"
+        );
+        assert_eq!(fake.calls(), 1);
+
+        // Nothing live left -> no call at all.
+        let mut only_stale = vec![character("hina", "陽菜")];
+        only_stale[0].memory.provenance = crate::model::Provenance::Veraltet;
+        let (h, fake) = handle(FakeBackend::nouls(&[("p0", 0.99)]), true);
+        assert!(
+            scope(Some(&h), "彼女は。", &only_stale, &[])
+                .await
+                .is_none()
+        );
+        assert_eq!(fake.calls(), 0);
     }
 }

@@ -56,6 +56,8 @@ fn describe(c: &Character) -> serde_json::Value {
         "also_called": c.also_called.iter().map(|a| &a.jp).collect::<Vec<_>>(),
         "speech_style": c.speech_style,
         "notes": c.notes,
+        "provenance": c.memory.provenance,
+        "canon_tier": c.memory.canon_tier,
     })
 }
 
@@ -67,13 +69,19 @@ pub async fn align(
     roster: &[Character],
 ) -> Option<AlignOutcome> {
     let s1 = system_one?;
+    // Stale entries (Roadmap 5.1 provenance) must not absorb new facts via a
+    // guessed merge; the name rules still decide on their own.
+    let roster: Vec<&Character> = roster
+        .iter()
+        .filter(|c| !c.memory.provenance.is_stale() && !c.id.trim().is_empty())
+        .collect();
     if roster.is_empty() {
         return None;
     }
 
     let state = serde_json::json!({
         "incoming": describe(incoming),
-        "roster": roster.iter().map(describe).collect::<Vec<_>>(),
+        "roster": roster.iter().map(|c| describe(c)).collect::<Vec<_>>(),
     });
     // The options are the roster ids themselves, so the answer is always an
     // entry that exists; the companion Noul decides whether any of them applies,
@@ -214,6 +222,7 @@ mod tests {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: Some(1),
+            ..Default::default()
         }
     }
 
@@ -298,5 +307,28 @@ mod tests {
         assert!(align(None, &inc, &roster).await.is_none());
         assert_eq!(b_off.calls(), 0);
         assert_eq!(b_on.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_roster_entries_are_not_alignment_targets() {
+        let (inc, mut roster) = nickname_case();
+        roster[0].memory.provenance = crate::model::Provenance::Veraltet;
+
+        // The stale entry is not offered to the model, so an answer naming it
+        // settles nothing (and a new-person verdict only rules out live rows).
+        let (h, _b) = handle(align_backend("takahashi-hina", 0.99, 0.99), true);
+        let out = align(Some(&h), &inc, &roster).await.unwrap();
+        assert_eq!(out.alignment, Alignment::default());
+
+        let (h, _b) = handle(align_backend("sensei", 0.9, 0.03), true);
+        let out = align(Some(&h), &inc, &roster).await.unwrap();
+        assert_eq!(out.alignment.ruled_out, vec!["sensei".to_string()]);
+
+        for c in &mut roster {
+            c.memory.provenance = crate::model::Provenance::Veraltet;
+        }
+        let (h, b) = handle(align_backend("takahashi-hina", 0.99, 0.99), true);
+        assert!(align(Some(&h), &inc, &roster).await.is_none());
+        assert_eq!(b.calls(), 0, "all-stale roster needs no call");
     }
 }

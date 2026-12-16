@@ -261,6 +261,7 @@ mod tests {
             protected: None,
             do_not_translate: None,
             first_seen_chapter: None,
+            ..Default::default()
         };
         let clean = assess_review_risk(
             TargetLanguage::German,

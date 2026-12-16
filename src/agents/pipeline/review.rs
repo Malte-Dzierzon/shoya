@@ -573,6 +573,7 @@ pub fn reconcile_coherence_issue(
                 protected: None,
                 do_not_translate: None,
                 first_seen_chapter: None,
+                ..Default::default()
             };
             match glossary::upsert_from_orchestrator(ws, term) {
                 Ok(glossary::GlossaryUpsertOutcome::Protected { .. }) | Err(_) => None,

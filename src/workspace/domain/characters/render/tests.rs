@@ -14,6 +14,7 @@ fn ch(id: &str, jp: &str, translated: &str, romaji: Option<&str>) -> Character {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 

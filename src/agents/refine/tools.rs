@@ -315,6 +315,7 @@ pub(super) async fn dispatch_refine_tool_for_owner(
                 also_called: a.also_called,
                 notes: a.notes,
                 first_seen_chapter: a.first_seen_chapter,
+                ..Default::default()
             };
             match characters::upsert(&w, character) {
                 Ok(outcome) => {
@@ -393,6 +394,7 @@ pub(super) async fn dispatch_refine_tool_for_owner(
                 protected: None,
                 do_not_translate: a.do_not_translate,
                 first_seen_chapter: a.first_seen_chapter,
+                ..Default::default()
             };
             // Automatic refine writes respect controlled terminology: Protected
             // targets keep their saved form (conflicts park to the

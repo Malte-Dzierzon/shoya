@@ -177,6 +177,7 @@ pub async fn run_prepass(
             also_called: Vec::new(),
             notes: non_empty(&c.notes),
             first_seen_chapter: None,
+            ..Default::default()
         };
         // Blank translated_name so upsert preserves the existing rendering.
         if existing_chars
@@ -240,6 +241,7 @@ pub async fn run_prepass(
             protected: None,
             do_not_translate: None,
             first_seen_chapter: None,
+            ..Default::default()
         };
         // Automatic prepass seeds must never overwrite Protected targets:
         // conflicts park to the glossary-conflicts.json sidecar inside the
