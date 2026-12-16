@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.14.1 (2026-12-16)
+
+Upgrade note: data-compatible — workspace files load unchanged (the new
+memory metadata fields are additive; legacy records without a version stay
+in the snapshot). Runtime paths, markers, and CLI flags are unchanged.
+
+### Added
+
+- Hierarchical context memory (Roadmap 5.1): characters and glossary
+  entries carry additive provenance metadata — stable entity IDs,
+  provenance (`confirmed_canon` / `vermutung` / `veraltet`), a canon tier
+  (project → volume → chapter → scene → chunk), and the digest/bible
+  version a speculative entry was derived from. Entries derived from an
+  older digest or bible version are filtered out of the chapter snapshot,
+  alignment, and reference scope; confirmed canon is never
+  auto-invalidated. No second store or database.
+- Context hierarchy wiring: the chapter snapshot exposes a borrowed
+  five-level view (project, volume, chapter, scene, chunk) built from the
+  existing snapshot fields and the single `volume::load` read — running
+  recap, per-chapter summaries, synopsis, prepass, and excerpts carry
+  their hierarchy level, and per-level token budgets cap each level's
+  share of the context window without extra file reads or LLM calls.
+- Dashboard visual redesign: unified dark desktop design language across
+  all six pages and the app shell — shared design tokens, 4px corner
+  radii throughout (no pill controls), consistent typography, spacing,
+  and button hierarchy; Overview rebuilt with project cards, cover
+  crops, clearer progress and statistics, and grouped actions; Project,
+  Monitor, Settings, Lexicon, and QA & Reader restructured for scanning
+  and density. Existing functionality, callbacks, and session keys are
+  unchanged.
+- Crate and module rustdoc overhaul: crate-level overview, module docs,
+  and resolved intra-doc links (`cargo doc` warnings 7 → 0).
+
+### Fixed
+
+- Dashboard settings: removed the redundant top-level Save button; the
+  lexicon style editor's undefined save handler no longer raises a
+  `NameError`, and the missing-file guard is reachable for empty states.
+
 ## v0.14.0 (2026-12-15)
 
 Upgrade note: data-compatible — translation-memory files written as v1
