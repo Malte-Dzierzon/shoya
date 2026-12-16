@@ -1,3 +1,5 @@
+//! Character roster rendering unit tests.
+
 use super::*;
 
 fn ch(id: &str, jp: &str, translated: &str, romaji: Option<&str>) -> Character {

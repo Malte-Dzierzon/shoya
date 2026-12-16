@@ -1,3 +1,5 @@
+//! Character roster storage unit tests.
+
 use super::*;
 use crate::model::Relationship;
 use crate::workspace::characters::render_context_blurb;

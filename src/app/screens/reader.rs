@@ -1,4 +1,4 @@
-//! src/app/reader.rs — the Reader / Diff view (4 読).
+//! src/app/screens/reader.rs — the Reader / Diff view (4 読).
 //!
 //! Synced side-by-side Japanese source and target translation for proofreading. A single
 //! shared scroll position drives both panes; `z` decouples; `[`/`]` move between
@@ -1191,20 +1191,16 @@ impl ReaderScreen {
         // `g` (jump) is pinned: it draws explicitly between the toolbar and
         // the readout, so it can never drop into the toolbar's `…` with the
         // toggles at standard widths. The toolbar keeps every other control.
-        let jump = acts.iter().find(|a| {
-            a.id == A_JUMP && a.placement == action_table::Placement::Toolbar
-        });
+        let jump = acts
+            .iter()
+            .find(|a| a.id == A_JUMP && a.placement == action_table::Placement::Toolbar);
         let jump_full = jump
             .map(|a| crate::ui::kit::toolbar::control_width(a, false))
             .unwrap_or(0);
         let jump_narrow = jump
             .map(|a| crate::ui::kit::toolbar::control_width(a, true))
             .unwrap_or(0);
-        let bar_acts: Vec<Act> = acts
-            .iter()
-            .copied()
-            .filter(|a| a.id != A_JUMP)
-            .collect();
+        let bar_acts: Vec<Act> = acts.iter().copied().filter(|a| a.id != A_JUMP).collect();
 
         let bookmark_w = if self.bookmark_lines.is_empty() {
             0

@@ -1,4 +1,4 @@
-//! src/app/translate.rs — the Translate / Run screen (3 訳): the only live view.
+//! src/app/screens/translate.rs — the Translate / Run screen (3 訳): the only live view.
 //!
 //! Top panel: current chapter + chunk N/M LineGauge + three agent activity lines
 //! (role badge, spinner on the active one) + a token/retry meter. Bottom panel: the
@@ -316,10 +316,7 @@ impl TranslateScreen {
                 // per chunk. Transient states (Queued/Rejected/Approved) and
                 // the terminal states (Committed/NeedsReview, which always
                 // arrive with their `ChunkCommitted` event) need no counting.
-                if matches!(
-                    state,
-                    ChunkState::Translating | ChunkState::Reviewing
-                ) {
+                if matches!(state, ChunkState::Translating | ChunkState::Reviewing) {
                     self.mark_chunk_live(*chapter, *chunk);
                 }
             }
@@ -815,7 +812,11 @@ impl TranslateScreen {
         // stays visible mid-run rather than only back in Settings.
         // Short terminals compact the pipeline head (head + gauge only) so the
         // preview keeps its rows; the density is already resolved per frame.
-        let pipe_h = if ui.metrics.density.is_compact() { 4 } else { 9 };
+        let pipe_h = if ui.metrics.density.is_compact() {
+            4
+        } else {
+            9
+        };
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -841,18 +842,17 @@ impl TranslateScreen {
         // same `Breakpoint::Narrow` the Project and Reader screens collapse on,
         // instead of the old ad-hoc 56-column threshold that left a squeezed
         // ~22-column preview in the 56–79 band.
-        let (preview_col, queue_col) = if !self.queue.is_empty()
-            && !ui.metrics.breakpoint.is_narrow()
-        {
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Min(40), Constraint::Length(34)])
-                .split(body);
-            (cols[0], Some(cols[1]))
-        } else {
-            self.queue_area = Rect::default();
-            (body, None)
-        };
+        let (preview_col, queue_col) =
+            if !self.queue.is_empty() && !ui.metrics.breakpoint.is_narrow() {
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(40), Constraint::Length(34)])
+                    .split(body);
+                (cols[0], Some(cols[1]))
+            } else {
+                self.queue_area = Rect::default();
+                (body, None)
+            };
 
         // The queue draws through the kit; everything else is still on the old
         // path and takes the frame back out afterwards.
@@ -1241,8 +1241,8 @@ impl TranslateScreen {
         let parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // chunk header
-                Constraint::Length(1), // bounded gauge + chunk N/M · %
+                Constraint::Length(1),                           // chunk header
+                Constraint::Length(1),                           // bounded gauge + chunk N/M · %
                 Constraint::Length(if compact { 0 } else { 3 }), // agent lines
                 Constraint::Length(if compact { 0 } else { 1 }), // usage meter
                 Constraint::Min(0),
@@ -1262,7 +1262,9 @@ impl TranslateScreen {
                 ),
                 None => "idle".to_string(),
             },
-            RunPhase::Preparing => format!("{} pre-scan", glyphs::frame_of(&glyphs::SPINNER, frame)),
+            RunPhase::Preparing => {
+                format!("{} pre-scan", glyphs::frame_of(&glyphs::SPINNER, frame))
+            }
             RunPhase::Paused => "paused".to_string(),
             RunPhase::Running => {
                 if total > 0 && cur > 0 && cur <= total {
@@ -1379,8 +1381,7 @@ impl TranslateScreen {
                             glyphs::frame_of(&glyphs::SPINNER_ORCHESTRATOR, frame),
                         AgentRole::Translator =>
                             glyphs::frame_of(&glyphs::SPINNER_TRANSLATOR, frame),
-                        AgentRole::Reviewer =>
-                            glyphs::frame_of(&glyphs::SPINNER_REVIEWER, frame),
+                        AgentRole::Reviewer => glyphs::frame_of(&glyphs::SPINNER_REVIEWER, frame),
                     }
                 )
             } else {
@@ -1395,8 +1396,7 @@ impl TranslateScreen {
             );
             let body = truncate_cols(
                 &self.agent_lines[i],
-                (line_area.width as usize)
-                    .saturating_sub(14 + col_width(&suffix)),
+                (line_area.width as usize).saturating_sub(14 + col_width(&suffix)),
             );
             let body_style = if active {
                 Style::default().fg(theme.ink)
@@ -1712,7 +1712,6 @@ fn truncate_reasoning_spans(
     out.extend(tail);
     out
 }
-
 
 /// The last ~96 bytes of `s`, snapped to a UTF-8 boundary. Combined with the full
 /// length, this distinguishes the append-only growth of the streaming preview cheaply
@@ -2357,6 +2356,10 @@ mod queue_panel_tests {
             "compact head keeps the chunk line: {:?}",
             lines[1]
         );
-        assert!(lines[2].contains("1/3"), "compact gauge stays: {:?}", lines[2]);
+        assert!(
+            lines[2].contains("1/3"),
+            "compact gauge stays: {:?}",
+            lines[2]
+        );
     }
 }

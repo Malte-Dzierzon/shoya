@@ -1,3 +1,5 @@
+//! Character matching unit tests.
+
 use super::*;
 use crate::model::Relationship;
 
