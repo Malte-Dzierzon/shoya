@@ -39,15 +39,6 @@ _PIPE_KEYWORDS = ("chunk", "pipeline", "chapter", "worker", "translat",
 _WARN_KEYWORDS = ("warn", "error", "fail", "retry", "cooldown", "rate",
                   "panic", "denied")
 
-_SURFACE = "#1A1D21"
-_BORDER = "#1E293B"
-_MUTED = "#A1A1AA"
-_TEXT = "#F4F4F5"
-_ACCENT = "#3B82F6"
-_ACCENT_SOFT = "#93C5FD"
-_MONO = "ui-monospace,SFMono-Regular,Menlo,monospace"
-
-
 def _esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
@@ -75,47 +66,37 @@ def _runtime_str(proj_dir: Path) -> str:
 
 
 def _section_label(title: str, right: str = "") -> str:
-    meta = (f'<span style="font-size:12px;color:{_MUTED};font-family:{_MONO};">'
-            f"{_esc(right)}</span>") if right else ""
-    return ('<div style="display:flex;justify-content:space-between;'
-            'align-items:baseline;gap:12px;margin:20px 0 8px;padding-top:12px;'
-            f'border-top:1px solid {_BORDER};">'
-            '<span style="font-size:11px;font-weight:600;letter-spacing:.08em;'
-            f'text-transform:uppercase;color:{_MUTED};">{_esc(title)}</span>'
+    meta = (f'<span class="shoya-section-meta num">{_esc(right)}</span>'
+            if right else "")
+    return ('<div class="shoya-section-label">'
+            f'<span class="shoya-kicker">{_esc(title)}</span>'
             f"{meta}</div>")
 
 
 def _mini_label(text: str) -> str:
-    return ('<div style="font-size:11px;font-weight:600;letter-spacing:.06em;'
-            f'text-transform:uppercase;color:{_MUTED};margin-bottom:4px;">'
-            f"{_esc(text)}</div>")
+    return f'<div class="shoya-kicker">{_esc(text)}</div>'
 
 
 def _progress_row(left_html: str, right: str) -> str:
-    return ('<div style="display:flex;justify-content:space-between;'
-            'align-items:baseline;gap:12px;margin-bottom:4px;">'
-            f'<span style="font-size:14px;color:{_TEXT};">{left_html}</span>'
-            f'<span style="font-size:12px;color:{_MUTED};font-family:{_MONO};'
-            f'white-space:nowrap;">{_esc(right)}</span></div>')
+    return ('<div class="shoya-progress-row">'
+            f'<span class="shoya-progress-label">{left_html}</span>'
+            f'<span class="shoya-progress-meta num">{_esc(right)}</span></div>')
 
 
 def _muted_line(text: str) -> str:
-    return (f'<div style="font-size:13px;color:{_MUTED};padding:4px 0;">'
-            f"{_esc(text)}</div>")
+    return f'<div class="shoya-muted-line">{_esc(text)}</div>'
 
 
 def _facts_html(items: list[tuple[str, str]], *,
-                padding: str = "8px 0") -> str:
+                tight: bool = False) -> str:
     cells = "".join(
-        '<div style="display:flex;flex-direction:column;gap:4px;min-width:0;">'
-        '<span style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;'
-        f'color:{_MUTED};">{_esc(key)}</span>'
-        f'<span style="font-size:13px;color:{_TEXT};font-family:{_MONO};'
-        f'overflow-wrap:anywhere;">{_esc(value)}</span></div>'
+        '<div class="shoya-fact">'
+        f'<span class="shoya-fact-key">{_esc(key)}</span>'
+        f'<span class="shoya-fact-value num">{_esc(value)}</span></div>'
         for key, value in items
     )
-    return (f'<div style="display:flex;flex-wrap:wrap;gap:8px 24px;'
-            f'padding:{padding};">{cells}</div>')
+    tight_attr = ' data-tight="true"' if tight else ""
+    return f'<div class="shoya-facts"{tight_attr}>{cells}</div>'
 
 
 # ------------------------------------------------------------------- pipeline ---
@@ -166,29 +147,21 @@ def _pipeline_html(info: dict) -> str:
     parts = []
     for idx, (role, model) in enumerate(info["stages"]):
         if idx:
-            parts.append('<span style="color:#52525B;font-size:13px;'
-                         'align-self:center;">→</span>')
+            parts.append('<span class="shoya-pipeline-arrow" aria-hidden="true">→</span>')
         hot = role == "translator"
-        border = _ACCENT if hot else _BORDER
-        role_color = _ACCENT_SOFT if hot else _MUTED
         parts.append(
-            f'<div style="flex:1 1 120px;min-width:0;background:{_SURFACE};'
-            f'border:1px solid {border};border-radius:4px;padding:8px 12px;">'
-            '<div style="font-size:11px;font-weight:600;letter-spacing:.06em;'
-            f'text-transform:uppercase;color:{role_color};margin-bottom:4px;">'
-            f"{_esc(role)}</div>"
-            f'<div style="font-family:{_MONO};font-size:12px;color:{_TEXT};'
-            f'overflow-wrap:anywhere;">{_esc(model)}</div></div>'
+            f'<div class="shoya-pipeline-stage" data-hot="{str(hot).lower()}">'
+            f'<div class="shoya-pipeline-role">{_esc(role)}</div>'
+            f'<div class="shoya-pipeline-model">{_esc(model)}</div></div>'
         )
-    flow = ('<div style="display:flex;align-items:stretch;gap:8px;'
-            f'flex-wrap:wrap;">{"".join(parts)}</div>')
+    flow = f'<div class="shoya-pipeline">{"".join(parts)}</div>'
     facts = [
         ("workers", str(info["workers"])),
         ("pool", f'{info["healthy"]}/{info["pool_total"]} healthy'),
     ]
     if info["failover"]:
         facts.append(("failover", info["failover"]))
-    return flow + _facts_html(facts, padding="8px 0 0")
+    return flow + _facts_html(facts, tight=True)
 
 
 def _render_pipeline() -> None:
@@ -204,30 +177,23 @@ def _status_hero(proj: dict, proj_dir: Path, vol: dict, pid: str, run: dict,
     """Primary run status (most prominent surface) plus start/stop controls."""
     title = str(proj.get("title") or pid)
     status = "Running" if running else "Idle"
-    color = ui.STATUS_COLORS.get(status, _MUTED)
+    tone = ui.STATUS_TONES.get(status, "neutral")
     if running:
         meta = f"pid {run.get('pid') or '—'} · via {run.get('via') or '—'}"
         detail = f"{_vol_label(vol)} · live run in progress"
-        edge = _ACCENT
     else:
         meta = "no live run"
         detail = (f"{_vol_label(vol)} · no active run — Start / Resume runs "
                   "the project headless")
-        edge = _BORDER
     hero = (
-        f'<div style="background:{_SURFACE};border:1px solid {_BORDER};'
-        f'border-left:3px solid {edge};border-radius:4px;padding:16px 20px;">'
-        '<div style="display:flex;justify-content:space-between;align-items:center;'
-        'gap:8px;margin-bottom:8px;"><div style="display:flex;align-items:center;'
-        'gap:8px;"><span style="display:inline-block;width:8px;height:8px;'
-        f'border-radius:50%;background:{color};"></span>'
-        '<span style="font-size:12px;font-weight:600;letter-spacing:.08em;'
-        f'text-transform:uppercase;color:{color};">{_esc(status)}</span></div>'
-        f'<span style="font-size:12px;color:{_MUTED};font-family:{_MONO};">'
-        f"{_esc(meta)}</span></div>"
-        '<div style="font-size:22px;font-weight:600;line-height:1.25;'
-        f'color:{_TEXT};margin-bottom:4px;">{_esc(title)}</div>'
-        f'<div style="font-size:13px;color:{_MUTED};">{_esc(detail)}</div></div>'
+        f'<div class="shoya-hero" data-running="{str(running).lower()}">'
+        '<div class="shoya-hero-top">'
+        '<div class="shoya-hero-status">'
+        f'<span class="shoya-status-dot" data-tone="{tone}" aria-hidden="true"></span>'
+        f'<span class="shoya-hero-status-label" data-tone="{tone}">{_esc(status)}</span></div>'
+        f'<span class="shoya-hero-meta num">{_esc(meta)}</span></div>'
+        f'<div class="shoya-hero-title">{_esc(title)}</div>'
+        f'<div class="shoya-hero-detail">{_esc(detail)}</div></div>'
     )
     hero_c, btn_c = st.columns([3.4, 1], gap="medium", vertical_alignment="top")
     with hero_c:

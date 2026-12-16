@@ -287,6 +287,7 @@ mod tests {
             "components/model_catalog.py",
             "components/runner.py",
             "components/ui.py",
+            "components/theme.py",
             "components/widgets.py",
         ];
 
@@ -644,6 +645,7 @@ mod tests {
             "components/model_catalog.py",
             "components/runner.py",
             "components/ui.py",
+            "components/theme.py",
             "components/widgets.py",
         ];
 
@@ -788,6 +790,7 @@ mod tests {
             "components/model_catalog.py",
             "components/runner.py",
             "components/ui.py",
+            "components/theme.py",
             "components/widgets.py",
         ];
 

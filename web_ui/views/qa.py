@@ -37,26 +37,9 @@ _BANNER_DETAIL_RES = (
 )
 _CHUNK_NO_RE = re.compile(r"chunk\s+(\d+)", re.IGNORECASE)
 
-# Shared dark-theme palette (aligned with components.ui: surface/border/muted).
-_SURFACE = "#262626"
-_BORDER = "#1E293B"
-_MUTED = "#A1A1AA"
-_TEXT = "#E4E4E7"
-_WARN = "#F59E0B"
-
-_GUTTER = ("text-align:right;color:#A1A1AA;user-select:none;-webkit-user-select:none;"
-           "padding:0 12px;vertical-align:top;white-space:nowrap;min-width:3em;"
-           "border-right:1px solid #1E293B;font-variant-numeric:tabular-nums;"
-           "font-size:0.8em;")
-_BODY = ("white-space:pre-wrap;word-break:break-word;vertical-align:top;"
-         "padding:0 16px 0 12px;")
-
 # Blue glossary/character inline highlights, mirroring the Rust reader rules
 # (`src/app/screens/reader.rs` / `src/ui/markdown.rs`): case-insensitive,
 # stem-based (German inflections, genitive `'s`), with native `title` tooltip.
-_HIGHLIGHT_STYLE = ("background: rgba(59, 130, 246, 0.20); color: #BFDBFE; "
-                    "border-bottom: 1px solid #60A5FA; border-radius: 4px; "
-                    "padding: 0 2px;")
 _HIGHLIGHT_LATIN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]")
 _HIGHLIGHT_COMPILED: dict = {}
 
@@ -107,7 +90,7 @@ def highlight_line_html(line: str, terms, fallback_terms=None) -> str:
                     break
             title = (f' title="{html.escape(tip, quote=True)}"'
                      if tip else "")
-            parts.append(f'<span style="{_HIGHLIGHT_STYLE}"{title}>'
+            parts.append(f'<span class="shoya-highlight"{title}>'
                          f"{html.escape(word)}</span>")
             pos = m.end()
         parts.append(html.escape(seg[pos:]))
@@ -134,7 +117,7 @@ def highlight_line_html(line: str, terms, fallback_terms=None) -> str:
                 break
         title = (f' title="{html.escape(tip, quote=True)}"'
                  if tip else "")
-        out.append(f'<span style="{_HIGHLIGHT_STYLE}"{title}>'
+        out.append(f'<span class="shoya-highlight"{title}>'
                    f"{html.escape(word)}</span>")
         pos = m.end()
     out.append(_wrap_gap(text[pos:], fpat, ftips))
@@ -245,29 +228,21 @@ def _numbered_html(text: str, show_markers: bool, terms: tuple = (),
     Lexicon `terms` get blue inline highlights (none when empty); optional
     `fallback_terms` highlight only spans the first pass left plain."""
     rows = "".join(
-        f"<tr><td style=\"{_GUTTER}\">{i}</td>"
-        f"<td style=\"{_BODY}\">"
+        f'<tr><td class="shoya-reader-gutter num">{i}</td>'
+        '<td class="shoya-reader-cell">'
         f"{highlight_line_html(line, terms, fallback_terms) or '&nbsp;'}</td></tr>"
         for i, line in enumerate(_display_lines(text, show_markers), 1)
     )
     return (
-        '<div style="max-height:68vh;min-height:240px;overflow:auto;'
-        f'background:{_SURFACE};border:1px solid {_BORDER};border-radius:4px;'
-        'padding:8px 0;">'
-        '<table style="border-collapse:collapse;width:100%;'
-        'font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;'
-        f'font-size:0.9em;line-height:1.65;color:{_TEXT};">'
+        '<div class="shoya-md shoya-reader">'
+        '<table class="shoya-reader-table">'
         f"{rows}</table></div>"
     )
 
 
 def _reader_label(label: str) -> None:
-    st.markdown(
-        f'<div style="font-size:12px;font-weight:600;letter-spacing:0.04em;'
-        f'text-transform:uppercase;color:{_MUTED};margin:0 0 8px 0;">'
-        f"{html.escape(label)}</div>",
-        unsafe_allow_html=True,
-    )
+    st.markdown(f'<div class="shoya-kicker">{html.escape(label)}</div>',
+                unsafe_allow_html=True)
 
 
 def _chapter_header(proj_dir: Path, vol_no: int, ch: dict,
@@ -281,20 +256,14 @@ def _chapter_header(proj_dir: Path, vol_no: int, ch: dict,
     else:
         badge = "Idle"
     st.markdown(
-        '<div style="display:flex;justify-content:space-between;'
-        f'align-items:flex-start;gap:16px;background:{_SURFACE};'
-        f'border:1px solid {_BORDER};border-radius:4px;padding:12px 16px;'
-        'margin:16px 0;">'
-        '<div style="min-width:0;">'
-        f'<div style="font-size:12px;color:{_MUTED};letter-spacing:0.04em;'
-        'text-transform:uppercase;margin-bottom:4px;">'
+        '<div class="shoya-case-header">'
+        '<div class="shoya-case-header-text">'
+        '<div class="shoya-kicker">'
         f"{html.escape(proj_dir.name)} · Vol {vol_no:02} · "
         f"Chapter {ch['number']:03}</div>"
-        '<div style="font-size:22px;font-weight:600;line-height:1.3;'
-        f'color:#FAFAFA;word-break:break-word;">{html.escape(title)}</div>'
+        f'<div class="shoya-case-title">{html.escape(title)}</div>'
         "</div>"
-        f'<div style="flex:0 0 auto;padding-top:4px;">'
-        f"{ui.status_badge_html(badge)}</div>"
+        f'<div class="shoya-case-badge">{ui.status_badge_html(badge)}</div>'
         "</div>",
         unsafe_allow_html=True,
     )
@@ -303,33 +272,21 @@ def _chapter_header(proj_dir: Path, vol_no: int, ch: dict,
 def _diagnostics_html(diagnoses: list) -> str:
     blocks = []
     for label, points in diagnoses:
-        head = ""
-        if label:
-            head = (
-                '<span style="display:inline-block;padding:2px 8px;'
-                "border-radius:4px;background:rgba(245,158,11,0.14);"
-                "border:1px solid rgba(245,158,11,0.35);color:#FBBF24;"
-                'font-size:12px;font-weight:600;letter-spacing:0.03em;">'
-                f"{html.escape(str(label))}</span>"
-            )
+        head = ui.pill(str(label), "warn") if label else ""
         items = ""
         if points:
             items = (
-                '<ul style="margin:8px 0 0 0;padding-left:20px;'
-                f'color:{_TEXT};line-height:1.55;">'
+                '<ul class="shoya-diagnostics-points">'
                 + "".join(f"<li>{html.escape(str(p))}</li>" for p in points)
                 + "</ul>"
             )
         if head or items:
-            blocks.append(f'<div style="margin-top:8px;">{head}{items}</div>')
+            blocks.append(f'<div class="shoya-diagnostics-block">{head}{items}</div>')
     if not blocks:
         return ""
     return (
-        f'<div style="background:{_SURFACE};border:1px solid {_BORDER};'
-        f'border-left:3px solid {_WARN};border-radius:4px;padding:12px 16px;'
-        'margin:0 0 16px 0;">'
-        '<div style="font-size:14px;font-weight:600;color:#FDE68A;">'
-        "Reviewer diagnoses</div>"
+        '<div class="shoya-diagnostics">'
+        '<div class="shoya-diagnostics-title">Reviewer diagnoses</div>'
         f"{''.join(blocks)}</div>"
     )
 

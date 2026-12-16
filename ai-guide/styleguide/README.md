@@ -75,11 +75,11 @@ Source: [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.
   (`COLORS`, `RADIUS`, `SPACING`, `TYPE_SCALE`, `STATUS_COLORS`,
   `_GLOBAL_RULES`, helpers), `web_ui/.streamlit/config.toml` (4px radii,
   15px base, Dark theme, sidebar colors) and sidebar/views.
-- **Phase status:** specification only. This document and
-  `css-styleguide.md` changed no production code/config. Future styling
-  changes are limited to `web_ui/.streamlit/config.toml` and the
-  centralized CSS injection in `web_ui/components/ui.py`; no separate
-  frontend, JS framework or new dependencies.
+- **Phase status:** Dark design system implemented (Phase 2): token
+  tables in `web_ui/components/theme.py`, CSS injection in
+  `web_ui/components/ui.py`, theme chrome in
+  `web_ui/.streamlit/config.toml`; views use the shared classes only.
+  No separate frontend, JS framework or new dependencies.
 
 ### High-level rules (details in `css-styleguide.md`)
 
@@ -93,7 +93,7 @@ Source: [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.
   the styleguide.
 - No pills (except status dots/timeline nodes), no benchmark-specific
   styles, no extra frontends/deps, no raw hex/rgba outside the token
-  tables in `ui.py`.
+  tables in `theme.py`.
 - `tertiary` remains the legacy API key for the ghost button variant;
   `meta_pills_html()`/`pill()` remain legacy names for rectangular meta
   chips.

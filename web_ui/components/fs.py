@@ -937,9 +937,6 @@ def _import_character(cells: list[str]) -> dict:
 # case-insensitive and stem-based (German inflections, genitive `'s`) with a
 # native `title` tooltip. Read-only: the `honya:data` trailer stays untouched.
 
-HIGHLIGHT_STYLE = ("background: rgba(59, 130, 246, 0.18); color: #93C5FD; "
-                   "border-bottom: 1px solid #3B82F6; border-radius: 3px; "
-                   "padding: 0 3px;")
 _CJK_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿]")
 _LATIN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]")
 # Hand-edited tables sometimes carry an English header row the `日本語`-based

@@ -260,7 +260,8 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
     if not full:
         ui.render_empty_state(
             ":material/book:", "No glossary entries yet",
-            "Add terms here so names and key words translate consistently.")
+            "Add terms here so names and key words translate consistently.",
+            in_card=True)
         e1, e2, _ = st.columns([1.2, 1.2, 2.4], gap="small")
         with e1:
             _first_entry_button(slot, skey, {"Source": "", "Target": "",
@@ -390,7 +391,8 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
     if not full:
         ui.render_empty_state(
             ":material/person:", "No characters yet",
-            "Add the cast here so names stay consistent across chapters.")
+            "Add the cast here so names stay consistent across chapters.",
+            in_card=True)
         e1, e2, _ = st.columns([1.2, 1.2, 2.4], gap="small")
         with e1:
             _first_entry_button(slot, skey, {"ID": "", "Character": "",
@@ -575,7 +577,8 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
     if not slot["rules"]:
         ui.render_empty_state(
             ":material/format_quote:", "No style rules yet",
-            "Use Add Rule to write a rule or pick a template.")
+            "Use Add Rule to write a rule or pick a template.",
+            in_card=True)
     for i, text in enumerate(slot["rules"]):
         key = f"{skey}-rule-v{ver}-{i}"
         with st.container(border=True):

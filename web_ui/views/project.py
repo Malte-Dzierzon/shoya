@@ -20,36 +20,25 @@ from components.runner import requeue_needs_review, start_run
 
 _FILTERS = ("All", "NeedsReview", "Pending", "Done")
 
-# Inline tile tokens for the local stat strip (no global CSS rules).
-_TILE_BG = "#1E1E1E"
-_TILE_BORDER = "#1E293B"
-_MUTED = "#A1A1AA"
-_TEXT = "#F3F4F6"
-_TILE_RADIUS = "4px"
-
 
 def _esc(value: object) -> str:
     return escape(str(value), quote=True)
 
 
 def _stat_strip(items: list[tuple[str, str, str | None]]) -> None:
-    """Compact 4px-radius stat tiles; semantic colors come from shared ui."""
+    """Compact stat tiles; semantic tones come from shared ui tokens."""
     cells = []
     for label, value, tone in items:
-        color = ui.STATUS_COLORS.get(tone, _TEXT) if tone else _TEXT
+        semantic = ui.STATUS_TONES.get(tone, "") if tone else ""
+        tone_attr = f' data-tone="{_esc(semantic)}"' if semantic else ""
         cells.append(
-            '<div style="flex:1 1 104px;min-width:104px;padding:8px 12px;'
-            f"border:1px solid {_TILE_BORDER};border-radius:{_TILE_RADIUS};"
-            f'background:{_TILE_BG};">'
-            f'<div style="font-size:12px;line-height:16px;color:{_MUTED};">'
-            f"{_esc(label)}</div>"
-            f'<div style="font-size:20px;line-height:28px;font-weight:600;'
-            f'color:{color};">{_esc(value)}</div>'
+            f'<div class="shoya-stat-tile"{tone_attr}>'
+            f'<div class="shoya-stat-label">{_esc(label)}</div>'
+            f'<div class="shoya-stat-value num">{_esc(value)}</div>'
             "</div>"
         )
     st.markdown(
-        '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">'
-        f"{''.join(cells)}</div>",
+        f'<div class="shoya-stat-strip">{"".join(cells)}</div>',
         unsafe_allow_html=True,
     )
 
@@ -71,7 +60,8 @@ def _bible_popover(proj_dir: Path, vol_no: int) -> None:
 
 
 def _bar(done: int, total: int) -> None:
-    st.progress(min(max((done / total) if total else 0.0, 0.0), 1.0))
+    frac = min(max((done / total) if total else 0.0, 0.0), 1.0)
+    st.progress(frac, text=f"Done {done} / {total}")
 
 
 def _notify(msg: str, ok: bool = True) -> None:
@@ -343,7 +333,8 @@ def render(shelf: Path) -> None:
         if not window:
             ui.render_empty_state(":material/search:", "No chapters",
                                   "No chapters match this filter — clear the "
-                                  "search or pick another filter.")
+                                  "search or pick another filter.",
+                                  in_card=True)
             return
         st.divider()
         h1, h2, h3, h4, h5 = _chapter_top_cols()

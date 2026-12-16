@@ -195,6 +195,7 @@ components/config_store.py
 components/fs.py
 components/model_catalog.py
 components/runner.py
+components/theme.py
 components/ui.py
 components/widgets.py"
 # WEB_FILES-END

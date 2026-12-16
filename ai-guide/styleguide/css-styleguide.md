@@ -572,14 +572,19 @@ because reruns remount fragments and would cause distracting flicker.
 - **`web_ui/.streamlit/config.toml`** owns Streamlit-native theme chrome
   only (sidebar colors, widget border/radius, base font size, primary
   color, toolbar mode). No custom CSS/JS in config.
-- **`web_ui/components/ui.py`** owns all design tokens, `_root_vars()`,
+- **`web_ui/components/theme.py`** owns the raw token tables (`COLORS`,
+  `LIGHT_COLORS` future spec, `STATUS_TONES`/`STATUS_COLORS`, radii,
+  spacing, type scale, shadows); it is listed in `sha` `WEB_FILES`.
+- **`web_ui/components/ui.py`** owns `_root_vars()` (emits Dark tokens),
   `_GLOBAL_RULES`, `GLOBAL_CSS`, `inject_global_css()`, scoped button
-  variant CSS and pure HTML helpers. Views must not define tokens, hex
-  colors, `<style>` blocks or duplicate component CSS; they call helpers
-  (`render_page_header`, `render_empty_state`, `render_status_badge`,
-  `render_meta_pills`, `apply_button_variant`, `sidebar_status_html`).
-- In this phase neither file was modified. A later implementation changes
-  only these two files unless a separate task expands scope to views.
+  variant CSS and pure HTML helpers, and re-exports the `theme.py`
+  tables so existing imports keep working. Views must not define
+  tokens, hex colors, `<style>` blocks or duplicate component CSS;
+  they call helpers (`render_page_header`, `render_empty_state`,
+  `render_status_badge`, `render_meta_pills`, `apply_button_variant`,
+  `sidebar_status_html`).
+- Views may be touched only to remove hard-coded inline styling or to
+  connect the shared primitives/classes; no layout or IA changes.
 
 ### 6.2 `config.toml` target specification (not applied in this phase)
 
