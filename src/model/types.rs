@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::memory::MemoryMeta;
+
 /// Translator strict-schema output for `translation_result`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranslatorOut {
@@ -125,6 +127,10 @@ pub struct Character {
     pub notes: Option<String>,
     #[serde(default)]
     pub first_seen_chapter: Option<u32>,
+    /// Hierarchical memory metadata (Roadmap 5.1): provenance, canon tier and
+    /// the digest/bible version this entry was derived from.
+    #[serde(default, skip_serializing_if = "MemoryMeta::is_unset")]
+    pub memory: MemoryMeta,
 }
 
 /// Alternate address form with a fixed translated rendering.
@@ -163,6 +169,11 @@ pub struct GlossaryTerm {
     pub jp_term: String,
     #[serde(alias = "thai_term")]
     pub translated_term: String,
+    /// Stable entity ID derived from the normalized compound key
+    /// `(jp_term, category)`; preserved across updates/merges so references
+    /// survive spelling/case changes and chapter boundaries.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     #[serde(default)]
     pub romaji: Option<String>,
     #[serde(default)]
@@ -196,6 +207,10 @@ pub struct GlossaryTerm {
     pub do_not_translate: Option<bool>,
     #[serde(default)]
     pub first_seen_chapter: Option<u32>,
+    /// Hierarchical memory metadata (Roadmap 5.1), same shape as on
+    /// [`Character`]: provenance, canon tier and evidence version.
+    #[serde(default, skip_serializing_if = "MemoryMeta::is_unset")]
+    pub memory: MemoryMeta,
 }
 
 /// VOLUME.md honya:data payload.

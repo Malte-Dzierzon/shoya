@@ -2,10 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Character, Relationship};
+use crate::model::{CanonTier, Character, MemoryMeta, Provenance, Relationship};
 use crate::workspace::Workspace;
 use crate::workspace::data_block;
 use crate::workspace::domain::lexicon_lock;
+use crate::workspace::volume_bible;
 
 use super::matching::{
     absorb, contains_either, curator_append_notes, dedup_relationships, derive_id, fill_from,
@@ -31,7 +32,11 @@ pub fn load(ws: &Workspace) -> Vec<Character> {
 }
 
 fn load_block(ws: &Workspace) -> CharactersBlock {
-    data_block::read_data_block(&ws.characters_md())
+    let mut block: CharactersBlock = data_block::read_data_block(&ws.characters_md());
+    for character in &mut block.characters {
+        ensure_id(character);
+    }
+    block
 }
 
 /// What `upsert` did, so callers (notably the Orchestrator tool) can react —
@@ -98,6 +103,7 @@ pub fn replace(ws: &Workspace, mut c: Character) -> std::io::Result<()> {
     let lock = lexicon_lock::lock_for(&ws.characters_md());
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     ensure_id(&mut c);
+    c.memory.confirm();
     let restored_id = c.id.clone();
     let mut chars = load(ws);
     match chars.iter().position(|e| e.id == c.id) {
@@ -120,12 +126,21 @@ pub fn upsert_aligned(
     upsert_aligned_inner(ws, c, alignment)
 }
 
+fn stamp_guess(ws: &Workspace, memory: &mut MemoryMeta) {
+    if memory.provenance == Provenance::Vermutung && memory.version.is_empty() {
+        memory.canon_tier = CanonTier::Project;
+        memory.volume = Some(ws.volume_number());
+        memory.version = volume_bible::current_memory_version(ws);
+    }
+}
+
 fn upsert_aligned_inner(
     ws: &Workspace,
     mut c: Character,
     alignment: &Alignment,
 ) -> std::io::Result<CharacterUpsertOutcome> {
     ensure_id(&mut c);
+    stamp_guess(ws, &mut c.memory);
 
     let block = load_block(ws);
     if block.removed_ids.contains(&c.id) {
@@ -231,6 +246,27 @@ pub fn curator_apply_update(
     notes_append: Option<&str>,
     add_relationships: &[Relationship],
 ) -> std::io::Result<bool> {
+    curator_apply_update_with_memory(
+        ws,
+        target_id,
+        add_aliases,
+        notes_append,
+        add_relationships,
+        &MemoryMeta::default(),
+    )
+}
+
+/// [`curator_apply_update`] with the curator's memory stamp folded into the
+/// entry (a default stamp is a no-op, so callers that do not track memory keep
+/// working unchanged).
+pub fn curator_apply_update_with_memory(
+    ws: &Workspace,
+    target_id: &str,
+    add_aliases: &[String],
+    notes_append: Option<&str>,
+    add_relationships: &[Relationship],
+    memory: &MemoryMeta,
+) -> std::io::Result<bool> {
     let lock = lexicon_lock::lock_for(&ws.characters_md());
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut chars = load(ws);
@@ -246,6 +282,7 @@ pub fn curator_apply_update(
             curator_append_notes(target, extra);
         }
         union_relationships(&mut target.relationships, add_relationships.to_vec());
+        target.memory.merge_from(memory);
     }
     save(ws, chars)?;
     Ok(true)
@@ -271,6 +308,9 @@ fn save_inner(
         }
     }
     removed_ids.retain(|r| !clear_removed.contains(&r.as_str()));
+    for character in &mut chars {
+        ensure_id(character);
+    }
     chars.sort_by(|a, b| a.id.cmp(&b.id));
     let body = render_table(&chars);
     let block = CharactersBlock {
@@ -360,6 +400,29 @@ pub fn merge(ws: &Workspace, from_id: &str, into_id: &str) -> std::io::Result<bo
 
     save_inner(ws, chars, &[from_id], &[])?;
     Ok(true)
+}
+
+/// Mark speculative characters derived from an older digest/bible version as
+/// [`Provenance::Veraltet`]. Returns the number of entries changed; writes
+/// atomically through the existing character save path only when needed.
+pub fn invalidate_stale(ws: &Workspace, current_version: &str) -> std::io::Result<usize> {
+    let volume = ws.volume_number();
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chars = load(ws);
+    let mut invalidated = 0usize;
+    for character in &mut chars {
+        if character
+            .memory
+            .invalidate_if_stale(current_version, volume)
+        {
+            invalidated += 1;
+        }
+    }
+    if invalidated > 0 {
+        save(ws, chars)?;
+    }
+    Ok(invalidated)
 }
 
 /// Remove the character with the given `id`. No-op if absent.

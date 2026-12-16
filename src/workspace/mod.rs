@@ -30,6 +30,18 @@ impl Workspace {
         Self { root, vol_dir }
     }
 
+    /// 1-based volume number parsed from the active `Vol_NN` directory name
+    /// (defaults to 1 for non-standard paths). Single home for the parsing
+    /// `PipelineCtx::vol_number` and `volume_bible::current_memory_version` use.
+    pub fn volume_number(&self) -> u32 {
+        self.vol_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| name.strip_prefix("Vol_"))
+            .and_then(|digits| digits.trim_start_matches('0').parse::<u32>().ok())
+            .unwrap_or(1)
+    }
+
     /// `<root>/CHARACTERS.md`
     pub fn characters_md(&self) -> PathBuf {
         self.root.join("CHARACTERS.md")

@@ -21,6 +21,7 @@ fn ch(id: &str, jp: &str, translated: &str, romaji: &str) -> Character {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: Some(1),
+        ..Default::default()
     }
 }
 
@@ -37,6 +38,7 @@ fn term(jp: &str, translated: &str, policy: TermPolicy, forbidden: &[&str]) -> G
         protected: None,
         do_not_translate: None,
         first_seen_chapter: Some(1),
+        ..Default::default()
     }
 }
 

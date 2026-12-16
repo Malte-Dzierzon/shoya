@@ -29,16 +29,12 @@ use crate::workspace::{Workspace, characters, data_block, glossary, volume, volu
 
 use super::presync::{filter_character_roster, filter_glossary_terms};
 use super::style_refine::style_block_for;
+use crate::agents::lexicon::memory_model;
 
 /// 1-based volume number from the workspace's `Vol_NN` directory name.
 /// Single home for the parsing `PipelineCtx::vol_number` also uses.
 pub(crate) fn volume_number(ws: &Workspace) -> u32 {
-    ws.vol_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(|name| name.strip_prefix("Vol_"))
-        .and_then(|digits| digits.trim_start_matches('0').parse::<u32>().ok())
-        .unwrap_or(1)
+    ws.volume_number()
 }
 
 /// Per-chapter domain data, loaded once and filtered per chunk.
@@ -61,9 +57,22 @@ impl ChapterContextSnapshot {
         // One `volume::load` serves both examples and synopsis (the per-chunk
         // path loaded the file twice per chunk).
         let volume = volume::load(ws);
+        // Hierarchical memory (Roadmap 5.1): speculatively derived entries from
+        // an older digest/bible version are invalidated out of the chapter
+        // snapshot; confirmed canon and unversioned legacy records stay in.
+        let memory_version = volume_bible::current_memory_version(ws);
+        let current_volume = ws.volume_number();
+        let glossary = glossary::load(ws)
+            .into_iter()
+            .filter(|t| memory_model::is_live_term(t, &memory_version, current_volume))
+            .collect();
+        let characters = characters::load(ws)
+            .into_iter()
+            .filter(|c| memory_model::is_live_character(c, &memory_version, current_volume))
+            .collect();
         Self {
-            glossary: glossary::load(ws),
-            characters: characters::load(ws),
+            glossary,
+            characters,
             style_block: std::sync::Arc::from(style_block_for(ws, target_language).as_str()),
             project_body: data_block::read_body(&ws.project_md()),
             style_examples: volume.style_examples.clone(),
@@ -202,6 +211,59 @@ mod tranche_one_tests {
             snap.style_block()
         );
         assert_eq!(volume_number(&ws), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_filters_entities_from_an_older_digest_bible_version() {
+        let root = std::env::temp_dir().join(format!("shoya_snap_mem_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Vol_01")).unwrap();
+        let bible = root.join("Vol_01").join("VOLUME_BIBLE.md");
+        std::fs::write(&bible, "# Bible\none\n").unwrap();
+        let ws = Workspace::new(root.clone(), 1);
+
+        let old_version = volume_bible::current_memory_version(&ws);
+        let guessed = Character {
+            id: "hina".to_string(),
+            jp_name: "陽菜".to_string(),
+            memory: crate::model::MemoryMeta::guess(
+                crate::model::CanonTier::Project,
+                old_version.clone(),
+                Some(1),
+                Some("curator"),
+            ),
+            ..Character::default()
+        };
+        characters::upsert(&ws, guessed).unwrap();
+        let canon = Character {
+            id: "kenji".to_string(),
+            jp_name: "健二".to_string(),
+            memory: {
+                let mut m = crate::model::MemoryMeta::guess(
+                    crate::model::CanonTier::Project,
+                    old_version,
+                    Some(1),
+                    Some("manual"),
+                );
+                m.confirm();
+                m
+            },
+            ..Character::default()
+        };
+        characters::upsert(&ws, canon).unwrap();
+
+        std::fs::write(&bible, "# Bible\ntwo\n").unwrap();
+        let snap = ChapterContextSnapshot::load(&ws, TargetLanguage::Thai, 1);
+        assert!(
+            snap.character_lookup(None, Some("hina")).is_empty(),
+            "stale speculation must not reach the chapter context"
+        );
+        assert_eq!(
+            snap.character_lookup(None, Some("kenji")).len(),
+            1,
+            "confirmed canon survives digest/bible changes"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

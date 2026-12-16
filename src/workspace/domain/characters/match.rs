@@ -79,6 +79,7 @@ pub(crate) fn merge_into(target: &mut Character, incoming: Character) {
     }
     union_relationships(&mut target.relationships, incoming.relationships);
     union_also_called(&mut target.also_called, incoming.also_called);
+    target.memory.merge_from(&incoming.memory);
 }
 
 /// Union address forms by normalized JP; later non-empty Thai/`by` values win.
@@ -223,6 +224,7 @@ pub(crate) fn fill_from(target: &mut Character, src: &Character) {
         (None, b) => b,
         (a, None) => a,
     };
+    target.memory.merge_from(&src.memory);
 }
 
 /// Set `slot` from `src` only when `slot` is empty/None and `src` is non-empty.

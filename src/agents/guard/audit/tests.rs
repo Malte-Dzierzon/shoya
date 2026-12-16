@@ -159,6 +159,7 @@ fn term(jp: &str, translated: &str, policy: TermPolicy) -> GlossaryTerm {
         .then_some(true),
         do_not_translate: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 
@@ -189,6 +190,7 @@ fn character_with_named_voice(
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 
@@ -782,6 +784,7 @@ fn advisory_flags_mapped_character_surface_drift() {
         }],
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     };
 
     let hard = audit_translation_with_terms("雨野君は慌てた。", "คุณอามาโนะลนลาน", &[], &[]);
@@ -816,6 +819,7 @@ fn audit_does_not_retry_on_alias_inside_honorific() {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     };
 
     let source = "失礼します。雨野君はいらっしゃいますか？";
@@ -1175,6 +1179,7 @@ fn canonical_character_name_is_hard_and_present_rendering_passes() {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     };
     let missing = hard_character_name_findings(
         "雨野景太は慌てた。",
@@ -1202,6 +1207,7 @@ fn alias_character_name_is_advisory_with_confidence() {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     };
     let findings = advisory_findings_with_references("ケータは慌てた。", "เขาลนลาน", &[character]);
     assert!(
@@ -1467,6 +1473,7 @@ fn de_character(id: &str, speech_style: &str) -> Character {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 

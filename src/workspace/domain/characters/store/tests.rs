@@ -31,6 +31,7 @@ fn ch(id: &str, jp: &str, translated: &str, romaji: Option<&str>) -> Character {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 
@@ -707,5 +708,36 @@ fn concurrent_upserts_of_distinct_characters_all_survive() {
         120,
         "every concurrent upsert must survive: {chars:?}"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn legacy_blank_character_id_gets_a_stable_derived_id() {
+    let (base, ws) = temp_ws("legacy_id");
+    std::fs::write(
+        ws.characters_md(),
+        r#"# Characters
+
+<!-- honya:data
+{"characters":[{"id":"","jp_name":"高橋陽菜","translated_name":"ทาคาฮาชิ ฮินะ"}]}
+honya:data -->
+"#,
+    )
+    .unwrap();
+    let first = load(&ws);
+    assert_eq!(first.len(), 1);
+    assert!(
+        !first[0].id.is_empty(),
+        "legacy rows without an id get a deterministic one on load"
+    );
+    let id = first[0].id.clone();
+    assert_eq!(load(&ws)[0].id, id, "derived id is stable across loads");
+
+    let outcome = upsert(&ws, ch("", "高橋陽菜", "ทาคาฮาชิ ฮินะ", None)).expect("upsert legacy row");
+    assert!(
+        matches!(outcome, CharacterUpsertOutcome::Merged { into_id } if into_id == id),
+        "same surface merges into the stable id instead of duplicating"
+    );
+    assert_eq!(load(&ws).len(), 1);
     let _ = std::fs::remove_dir_all(&base);
 }
