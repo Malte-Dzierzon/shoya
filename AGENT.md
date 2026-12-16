@@ -72,7 +72,10 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
 ### 2.2 Module size (≤ 700 pure LOC)
 
 - **When:** new `.rs` files or touching `[MONOLITH]`
-  (`app/mod.rs`, `app/overlay/*`, `tests_e2e.rs` (test-only, accepted) —
+  (`app/mod.rs`, `app/overlay/*`, `tests_e2e.rs` (test-only, accepted);
+  known oversize, split pending: `app/screens/{translate,reader,lexicon,
+  project}.rs`, `agents/pipeline/flow.rs`, `agents/guard/audit/rules.rs`,
+  `ui/markdown.rs`, `agents/pipeline/worker.rs` —
   `agents/pipeline.rs`, `agents/refine.rs`, `app/refine.rs`, `model.rs`,
   `llm/client.rs` (+`client/tests_wire.rs`), `agents/lexicon/{prompts,
   tools}.rs`, `export/epub/mod.rs`, `epub/parse/segment/mod.rs`,
@@ -117,7 +120,7 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
 
 | LLM/telemetry | `llm/client.rs` (facade) + `llm/client/{retry,wire_flags,sse,client_set,openrouter,rate_limit,rate_source}.rs` + `llm/client/tests_wire.rs` (facade) + `llm/client/tests_wire/{policy,replay}.rs`, `llm/debug_log.rs`, `llm/providers/{google,mock}.rs`, `llm/{structured,tool_loop,decisions}.rs` + `llm/egress/mod.rs` (facade) + `llm/egress/{config,health,pool}.rs` | `ClientConfig::for_endpoint`, `RetryPolicy`, `Effort::Off`, `parse_limit_source`, `route_for`, `EgressPool`, `EgressConfig`, `EndpointHealth`, `debug.log` (0600, 5 MiB rotation, `HONYA_DEBUG=0` off) |
 | Translation memory | `llm/translation_memory.rs` + `agents/runtime/translator.rs` (`translate_chunk_streaming_cached`) | `TranslationMemory::{for_project,get,store,store_with_source,suggest,flush}`, `tm_key`, `context_version` (`translation-memory.json` v2: payloads + normalized source/context metadata for suggestion-only fuzzy search — `get()` stays the only replay path, `suggest()` candidates (same `context_version` only, conservative trigram+edit gates) ride as reference in the user context, never auto-hit; v1 files load exact-only; 0600, default ON; `--no-translation-memory`/`SHOYA_NO_TRANSLATION_MEMORY=1` off; feedback retries bypass exact+fuzzy) |
-| Debug monitor | `debug_{bus,calls,events,writer,feed,keys,monitor,session}.rs` (`sha debug` → sha here + monitor in 2nd terminal, file-backed bus, no sockets) | `Recorder::global`, `DebugScope`, `DebugClient`, `record_app_event`, `record_tm_suggestions`, `DebugRecord::TmSuggestions` (scores/counts only), `run_debug_monitor`, `FeedTail`, session `session-<ts>-pid<PID>.log` in project dir (keep 20), `debug-bus.jsonl` + `debug-snapshot.json` (0600, 5 MiB rotation, `HONYA_DEBUG=0` off) |
+| Debug monitor | `debug/{bus,calls,events,writer,feed,keys,monitor,session}.rs` (+`debug/mod.rs` facade) (`sha debug` → sha here + monitor in 2nd terminal, file-backed bus, no sockets) | `Recorder::global`, `DebugScope`, `DebugClient`, `record_app_event`, `record_tm_suggestions`, `DebugRecord::TmSuggestions` (scores/counts only), `run_debug_monitor`, `FeedTail`, session `session-<ts>-pid<PID>.log` in project dir (keep 20), `debug-bus.jsonl` + `debug-snapshot.json` (0600, 5 MiB rotation, `HONYA_DEBUG=0` off) |
 | Domain/config | `model.rs` (facade) + `model/{project,models,settings,config,types,events}.rs`, `config.rs`, `main.rs` | `ModelSet` (orchestrator/translator/repair?/reviewer/refine/curator?), `curator_or_orchestrator`, `AppConfig`, `AppEvent`, `TargetLanguage`, `SourceLanguage`, `resolve_opencode_key`, `live_opencode_key` |
 | Ops/launcher | `ops.rs` (facade) + `ops/{doctor,update,install_launcher}.rs`, `sha` (launcher script, `WEB_FILES` list) | `doctor`, `update`, `install-launcher`, `WEB_FILES`↔`web_ui/` parity (M4) |
 | Workspace | `workspace/domain/{volume_bible,glossary(+glossary/),characters(+characters/),kana,style,volume,consistency,data_block}.rs`, `workspace/io/{translation(+translation/{body,io,markers}.rs),scan,scaffold,session,sample,backlog,refine_session}.rs`, `fs.rs` | `read_body`, `BLOCK_OPEN/CLOSE`, `(source, persona)`, `Protected: yes` guard, `review-reasons-{ch:02}.json` |
