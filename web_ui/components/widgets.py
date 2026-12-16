@@ -67,8 +67,9 @@ def live_status_widget(proj_dir: str) -> None:
     state = session_checkpoint(Path(proj_dir))
     vol = (state or {}).get("vol", "?")
     chapters = (state or {}).get("chapters", [])
-    st.markdown(f"**Live** - pid `{pid}` - vol `{vol}` - "
-                f"queue `{len(chapters)} ch`")
+    ui.render_status_badge("Running")
+    ui.render_meta_pills([("pid", str(pid)), ("vol", str(vol)),
+                          ("queue", f"{len(chapters)} ch")])
     lines = debug_tail(12)
     if lines:
         st.code("\n".join(lines), language="text")
@@ -76,7 +77,8 @@ def live_status_widget(proj_dir: str) -> None:
         ui.render_empty_state(":material/inbox:", "No log lines yet",
                               "Waiting for the worker to emit output.")
     if st.button("Re-scan now", icon=":material/refresh:",
-                 key=f"live-rescan-{Path(proj_dir).name}"):
+                 key=f"live-rescan-{Path(proj_dir).name}",
+                 width="stretch"):
         from .fs import bust_and_rerun
 
         bust_and_rerun()
@@ -89,6 +91,9 @@ def run_control_buttons(pid: str, proj_dir: Path, running: bool, start_key: str,
     from .actions import stop_run
     from .fs import bust_and_rerun
     from .runner import start_run
+
+    # Stop is a destructive action: scoped to this button's key wrapper.
+    ui.apply_button_variant(stop_key, "danger")
 
     start_kwargs: dict = {"icon": ":material/play_arrow:", "key": start_key,
                           "disabled": running}

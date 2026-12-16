@@ -38,6 +38,13 @@ from components.fs import (
 )
 
 FILES = ("GLOSSARY.md", "CHARACTERS.md", "STYLE.md")
+_SECTION_LABELS = {"GLOSSARY.md": "Glossary", "CHARACTERS.md": "Characters",
+                   "STYLE.md": "Style"}
+
+
+def _section_label(name: str) -> str:
+    return _SECTION_LABELS.get(name, name)
+
 
 GLOSSARY_MAIN = ("Source", "Target", "Category", "Protected", "Policy", "Notes")
 GLOSSARY_ADV = ("Romaji", "DoNotTranslate", "Forbidden", "FirstCh")
@@ -85,13 +92,16 @@ def _save_body(path: Path, skey: str, new_body: str) -> None:
         st.rerun()
 
 
-def _pills(label: str, options: list[str], key: str, default: str) -> str:
-    """Pill selector (segmented control with radio fallback)."""
+def _segmented(label: str, options: list[str], key: str, default: str,
+               format_func=None) -> str:
+    """Single-choice segmented control (radio fallback); never returns None."""
     if hasattr(st, "segmented_control"):
-        sel = st.segmented_control(label, options, key=key, default=default)
+        sel = st.segmented_control(label, options, key=key, default=default,
+                                   format_func=format_func, width="stretch")
         return sel if sel is not None else default
     idx = options.index(default) if default in options else 0
-    return st.radio(label, options, key=key, horizontal=True, index=idx)
+    kw = {"format_func": format_func} if format_func is not None else {}
+    return st.radio(label, options, key=key, horizontal=True, index=idx, **kw)
 
 
 def _merge_view(full: list[dict], shown_ids: set, view: list, filtered: bool):
@@ -142,12 +152,16 @@ def _commit_merge(slot: dict, full: list[dict], edited: list, filtered: bool) ->
 
 
 def _paste_import(slot: dict, skey: str, kind: str, placeholder: str) -> None:
-    """Import / Paste drawer shared by the table editors (empty + filled)."""
-    with st.expander("Import / Paste Entries"):
+    """Import / Paste popover shared by the table editors (empty + filled)."""
+    with st.popover("Import / Paste", icon=":material/content_paste:",
+                    width="stretch"):
+        st.caption(f"Format: `{placeholder}` lines or Markdown table rows.")
         pasted = st.text_area("Paste entries", placeholder=placeholder,
-                              key=f"lex-paste-{skey}")
-        if st.button("Import", key=f"lex-paste-go-{skey}",
-                     icon=":material/upload:") and pasted.strip():
+                              height=140, key=f"lex-paste-{skey}")
+        if st.button("Import entries", key=f"lex-paste-go-{skey}",
+                     icon=":material/upload:", type="primary",
+                     disabled=not pasted.strip(),
+                     width="stretch") and pasted.strip():
             added = parse_import_lines(pasted, kind)
             for r in added:
                 r["_key"] = slot["next"]
@@ -155,18 +169,61 @@ def _paste_import(slot: dict, skey: str, kind: str, placeholder: str) -> None:
             slot["rows"] = [*slot["rows"], *added]
             _bump(skey)
             st.rerun()
-        st.caption(f"Format: `{placeholder}` or Markdown table rows.")
 
 
 def _first_entry_button(slot: dict, skey: str, blank: dict) -> None:
     """`+ Add First Entry` for the zero-entry empty state (no tall grid)."""
-    if st.button("Add First Entry", icon=":material/add:",
-                 key=f"lex-first-{skey}"):
+    if st.button("Add first entry", icon=":material/add:", type="primary",
+                 key=f"lex-first-{skey}", width="stretch"):
         blank["_key"] = slot["next"]
         slot["next"] += 1
         slot["rows"] = [blank]
         _bump(skey)
         st.rerun()
+
+
+def _synced_badge() -> None:
+    """Shared metadata status tag shown next to save actions."""
+    st.markdown(ui.pill("Metadata synced", "Healthy"),
+                unsafe_allow_html=True)
+
+
+def _raw_editor(path: Path, skey: str, body: str, filename: str,
+                note: str = "") -> None:
+    """Raw Markdown mode shared by GLOSSARY / CHARACTERS / STYLE."""
+    with st.container(border=True):
+        st.caption(note or "Raw Markdown — saving keeps the trailing "
+                           "`honya:data` block byte-identical.")
+        edited = st.text_area(f"{filename} (raw)", value=body, height=420,
+                              key=f"lex-rawtext-{skey}",
+                              label_visibility="collapsed")
+        c1, c2 = st.columns([1.2, 3], gap="small", vertical_alignment="center")
+        with c1:
+            save = st.button(f"Save {filename}", key=f"lex-rawsave-{skey}",
+                             icon=":material/save:", type="primary",
+                             width="stretch")
+        with c2:
+            _synced_badge()
+        if save:
+            _save_body(path, skey, edited)
+
+
+def _save_bar(label: str, key: str, disabled: bool = False,
+              filtered: bool = False) -> bool:
+    """Bottom save bar shared by the table and style editors."""
+    with st.container(border=True):
+        c1, c2 = st.columns([1.2, 3], gap="small", vertical_alignment="center")
+        with c1:
+            clicked = st.button(label, key=key, icon=":material/save:",
+                                type="primary", disabled=disabled,
+                                width="stretch")
+        with c2:
+            _synced_badge()
+            if disabled:
+                st.caption(":red[Save disabled — see warning above.]")
+            elif filtered:
+                st.caption("Filter active — hidden rows are kept when saving.")
+    return clicked
 
 
 def _table_height(n: int) -> int:
@@ -184,18 +241,18 @@ def _match_query(r: dict, q: str) -> bool:
 # ------------------------------------------------------------------ glossary ---
 @st.fragment
 def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None:
-    m1, m2 = st.columns(2)
-    with m1:
-        raw_mode = st.toggle("Raw Markdown Mode", key=f"lex-raw-{skey}")
-    with m2:
-        adv = st.toggle("Show advanced columns (Romaji, Forbidden, First Ch)",
-                        key=f"lex-adv-{skey}")
+    st.subheader("Glossary")
+    st.caption("Terms and names that must translate consistently. Inline edits "
+               "are written to `GLOSSARY.md`; the trailing data block is kept.")
+    t1, t2, t3 = st.columns([1.1, 1.6, 2.4], vertical_alignment="bottom")
+    with t1:
+        raw_mode = st.toggle("Raw Markdown", key=f"lex-raw-{skey}",
+                             help="Edit the raw GLOSSARY.md body.")
+    with t2:
+        adv = st.toggle("Advanced columns", key=f"lex-adv-{skey}",
+                        help="Show Romaji, DoNotTranslate, Forbidden, and FirstCh.")
     if raw_mode:
-        edited = st.text_area("GLOSSARY.md (raw)", value=body, height=420,
-                              key=f"lex-rawtext-{skey}")
-        if st.button("Save GLOSSARY.md", key=f"lex-rawsave-{skey}",
-                     icon=":material/save:"):
-            _save_body(path, skey, edited)
+        _raw_editor(path, skey, body, "GLOSSARY.md")
         return
 
     slot = _slot(skey, body, parse_glossary_body)
@@ -204,59 +261,77 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
         ui.render_empty_state(
             ":material/book:", "No glossary entries yet",
             "Add terms here so names and key words translate consistently.")
-        _first_entry_button(slot, skey, {"Source": "", "Target": "",
-                                         "Romaji": "", "Category": "",
-                                         "Policy": "preferred",
-                                         "Protected": False,
-                                         "DoNotTranslate": False,
-                                         "Forbidden": "", "FirstCh": "",
-                                         "Notes": ""})
-        _paste_import(slot, skey, "glossary", "Source | Target | Category")
+        e1, e2, _ = st.columns([1.2, 1.2, 2.4], gap="small")
+        with e1:
+            _first_entry_button(slot, skey, {"Source": "", "Target": "",
+                                             "Romaji": "", "Category": "",
+                                             "Policy": "preferred",
+                                             "Protected": False,
+                                             "DoNotTranslate": False,
+                                             "Forbidden": "", "FirstCh": "",
+                                             "Notes": ""})
+        with e2:
+            _paste_import(slot, skey, "glossary",
+                          "Source | Target | Category")
         return
 
-    fq1, fq2, fq3, fq4 = st.columns([3, 2, 2, 1],
-                                     vertical_alignment="bottom")
-    with fq1:
-        q = st.text_input("Search", key=f"lex-q-{skey}",
-                          placeholder="Source, Target, Notes …")
-    with fq2:
-        scope = _pills("Scope", ["All", "Protected only"], key=f"lex-scope-{skey}",
-                       default="All")
-    with fq3:
-        cats = sorted({str(r.get("Category", "") or "")
-                       for r in full} - {""})
-        catf = st.selectbox("Category", ["All", *cats], key=f"lex-catf-{skey}")
-    with fq4:
-        with st.popover(":material/add: Term", width="stretch"):
-            ns = st.text_input("Source *", key=f"lex-add-s-{skey}")
-            nt = st.text_input("Target", key=f"lex-add-t-{skey}")
-            nc = st.selectbox("Category", list(CATEGORY_OPTIONS),
-                              key=f"lex-add-c-{skey}")
-            np_ = st.selectbox("Policy", list(GLOSSARY_POLICIES),
-                               key=f"lex-add-p-{skey}")
-            nprot = st.checkbox("Protected", key=f"lex-add-prot-{skey}")
-            nn = st.text_input("Context / Notes", key=f"lex-add-n-{skey}")
-            if st.button("Add term", key=f"lex-add-go-{skey}",
-                         icon=":material/add:", width="stretch"):
-                if not ns.strip():
-                    st.error("Source is required.")
-                else:
-                    slot["rows"] = [{"Source": ns.strip(), "Target": nt.strip(),
-                                     "Romaji": "", "Category": nc, "Policy": np_,
-                                     "Protected": bool(nprot),
-                                     "DoNotTranslate": np_ == "do-not-translate",
-                                     "Forbidden": "", "FirstCh": "",
-                                     "Notes": nn.strip(),
-                                     "_key": slot["next"]}, *slot["rows"]]
-                    slot["next"] += 1
-                    _bump(skey)
-                    st.rerun()
+    with t3:
+        a1, a2 = st.columns(2, gap="small")
+        with a1:
+            with st.popover(":material/add: Add term", width="stretch"):
+                ns = st.text_input("Source *", key=f"lex-add-s-{skey}")
+                nt = st.text_input("Target", key=f"lex-add-t-{skey}")
+                nc = st.selectbox("Category", list(CATEGORY_OPTIONS),
+                                  key=f"lex-add-c-{skey}")
+                np_ = st.selectbox("Policy", list(GLOSSARY_POLICIES),
+                                   key=f"lex-add-p-{skey}")
+                nprot = st.checkbox(
+                    "Protected", key=f"lex-add-prot-{skey}",
+                    help="Locks the entry against automatic overwriting.")
+                nn = st.text_input("Context / Notes", key=f"lex-add-n-{skey}")
+                if st.button("Add term", key=f"lex-add-go-{skey}",
+                             icon=":material/add:", type="primary",
+                             width="stretch"):
+                    if not ns.strip():
+                        st.error("Source is required.")
+                    else:
+                        slot["rows"] = [
+                            {"Source": ns.strip(), "Target": nt.strip(),
+                             "Romaji": "", "Category": nc, "Policy": np_,
+                             "Protected": bool(nprot),
+                             "DoNotTranslate": np_ == "do-not-translate",
+                             "Forbidden": "", "FirstCh": "",
+                             "Notes": nn.strip(),
+                             "_key": slot["next"]}, *slot["rows"]]
+                        slot["next"] += 1
+                        _bump(skey)
+                        st.rerun()
+        with a2:
+            _paste_import(slot, skey, "glossary",
+                          "Source | Target | Category")
+
+    with st.container(border=True):
+        fq1, fq2, fq3 = st.columns([3, 2, 2], vertical_alignment="bottom")
+        with fq1:
+            q = st.text_input("Search", key=f"lex-q-{skey}",
+                              placeholder="Source, target, category, notes …")
+        with fq2:
+            scope = _segmented("Scope", ["All", "Protected only"],
+                               key=f"lex-scope-{skey}", default="All")
+        with fq3:
+            cats = sorted({str(r.get("Category", "") or "")
+                           for r in full} - {""})
+            catf = st.selectbox("Category", ["All", *cats],
+                                key=f"lex-catf-{skey}")
     filtered = bool(q.strip()) or scope != "All" or catf != "All"
     shown = [r for r in full
              if _match_query(r, q.strip())
              and (scope == "All" or r.get("Protected") is True)
              and (catf == "All" or str(r.get("Category", "")) == catf)]
     slot["shown"] = [r.get("_key") for r in shown]
+    st.caption(f"Showing **{len(shown)}** of **{len(full)}** entries."
+               + (" Filter active — hidden rows are kept when saving."
+                  if filtered else ""))
 
     # Legacy categories outside the fixed list stay selectable (no data loss).
     cat_opts = list(CATEGORY_OPTIONS) + sorted(
@@ -288,34 +363,26 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
         hide_index=True, key=wkey)
     merged = _commit_merge(slot, full, edited, filtered)
 
-    _paste_import(slot, skey, "glossary",
-                 "Source | Target | Category")
-
-    c1, c2 = st.columns([1, 3])
-    with c1:
-        if st.button("Save GLOSSARY.md", key=f"lex-save-{skey}",
-                     icon=":material/save:", disabled=merged is None):
-            kept = [r for r in merged if not is_blank_row(r)]
-            _save_body(path, skey, render_glossary_body(kept))
-    with c2:
-        st.markdown(ui.pill("Metadata synced", "Healthy"),
-                    unsafe_allow_html=True)
-        if filtered:
-            st.caption("filter active — hidden rows are kept")
+    if _save_bar("Save GLOSSARY.md", f"lex-save-{skey}",
+                 disabled=merged is None, filtered=filtered) \
+            and merged is not None:
+        kept = [r for r in merged if not is_blank_row(r)]
+        _save_body(path, skey, render_glossary_body(kept))
 
 
 # ---------------------------------------------------------------- characters ---
 @st.fragment
 def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> None:
-    st.info("Tip: list every reading in **Aliases** (comma-separated, e.g. "
-            "`Klein, Herr Klein`) — bare first names there are highlighted "
-            "blue in the QA reader.")
-    if st.toggle("Raw Markdown Mode", key=f"lex-raw-{skey}"):
-        edited = st.text_area("CHARACTERS.md (raw)", value=body, height=420,
-                              key=f"lex-rawtext-{skey}")
-        if st.button("Save CHARACTERS.md", key=f"lex-rawsave-{skey}",
-                     icon=":material/save:"):
-            _save_body(path, skey, edited)
+    st.subheader("Characters")
+    st.caption("Cast names and readings. List every reading in **Aliases** "
+               "(comma-separated, e.g. `Klein, Herr Klein`) — bare first names "
+               "are highlighted blue in the QA reader.")
+    t1, _t2, t3 = st.columns([1.1, 1.6, 2.4], vertical_alignment="bottom")
+    with t1:
+        raw_mode = st.toggle("Raw Markdown", key=f"lex-raw-{skey}",
+                             help="Edit the raw CHARACTERS.md body.")
+    if raw_mode:
+        _raw_editor(path, skey, body, "CHARACTERS.md")
         return
 
     slot = _slot(skey, body, parse_characters_body)
@@ -324,48 +391,62 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
         ui.render_empty_state(
             ":material/person:", "No characters yet",
             "Add the cast here so names stay consistent across chapters.")
-        _first_entry_button(slot, skey, {"ID": "", "Character": "",
-                                         "Target": "", "Romaji": "",
-                                         "Gender": "", "Honorific": "",
-                                         "Register": "", "Relations": "",
-                                         "FirstCh": "", "Notes": "",
-                                         "Aliases": ""})
-        _paste_import(slot, skey, "characters", "Character | Target | Aliases")
+        e1, e2, _ = st.columns([1.2, 1.2, 2.4], gap="small")
+        with e1:
+            _first_entry_button(slot, skey, {"ID": "", "Character": "",
+                                             "Target": "", "Romaji": "",
+                                             "Gender": "", "Honorific": "",
+                                             "Register": "", "Relations": "",
+                                             "FirstCh": "", "Notes": "",
+                                             "Aliases": ""})
+        with e2:
+            _paste_import(slot, skey, "characters",
+                          "Character | Target | Aliases")
         return
 
-    cq1, cq2 = st.columns([4, 1], vertical_alignment="bottom")
-    with cq1:
+    with t3:
+        a1, a2 = st.columns(2, gap="small")
+        with a1:
+            with st.popover(":material/add: Add character", width="stretch"):
+                nc = st.text_input("Character *", key=f"lex-add-c-{skey}")
+                nt = st.text_input("Target Name", key=f"lex-add-t-{skey}")
+                na = st.text_input("Aliases (comma-separated)",
+                                   key=f"lex-add-a-{skey}",
+                                   help="Add bare first names here (e.g. Klein) "
+                                        "so the reader highlights them blue.")
+                nr = st.selectbox("Register", list(REGISTERS),
+                                  key=f"lex-add-r-{skey}")
+                nn = st.text_input("Role / Notes", key=f"lex-add-n-{skey}")
+                if st.button("Add character", key=f"lex-add-go-{skey}",
+                             icon=":material/add:", type="primary",
+                             width="stretch"):
+                    if not nc.strip():
+                        st.error("Character is required.")
+                    else:
+                        slot["rows"] = [
+                            {"ID": "", "Character": nc.strip(),
+                             "Target": nt.strip(), "Romaji": "",
+                             "Gender": "", "Honorific": "",
+                             "Register": "" if nr == "—" else nr,
+                             "Relations": "", "FirstCh": "",
+                             "Notes": nn.strip(), "Aliases": na.strip(),
+                             "_key": slot["next"]}, *slot["rows"]]
+                        slot["next"] += 1
+                        _bump(skey)
+                        st.rerun()
+        with a2:
+            _paste_import(slot, skey, "characters",
+                          "Character | Target | Aliases")
+
+    with st.container(border=True):
         q = st.text_input("Search", key=f"lex-q-{skey}",
                           placeholder="Character, target name, notes …")
-    with cq2:
-        with st.popover(":material/add: Character", width="stretch"):
-            nc = st.text_input("Character *", key=f"lex-add-c-{skey}")
-            nt = st.text_input("Target Name", key=f"lex-add-t-{skey}")
-            na = st.text_input("Aliases (comma-separated)",
-                               key=f"lex-add-a-{skey}",
-                               help="Add bare first names here (e.g. Klein) "
-                                    "so the reader highlights them blue.")
-            nr = st.selectbox("Register", list(REGISTERS),
-                              key=f"lex-add-r-{skey}")
-            nn = st.text_input("Role / Notes", key=f"lex-add-n-{skey}")
-            if st.button("Add character", key=f"lex-add-go-{skey}",
-                         icon=":material/add:", width="stretch"):
-                if not nc.strip():
-                    st.error("Character is required.")
-                else:
-                    slot["rows"] = [{"ID": "", "Character": nc.strip(),
-                                     "Target": nt.strip(), "Romaji": "",
-                                     "Gender": "", "Honorific": "",
-                                     "Register": "" if nr == "—" else nr,
-                                     "Relations": "", "FirstCh": "",
-                                     "Notes": nn.strip(), "Aliases": na.strip(),
-                                     "_key": slot["next"]}, *slot["rows"]]
-                    slot["next"] += 1
-                    _bump(skey)
-                    st.rerun()
     filtered = bool(q.strip())
     shown = [r for r in full if _match_query(r, q.strip())]
     slot["shown"] = [r.get("_key") for r in shown]
+    st.caption(f"Showing **{len(shown)}** of **{len(full)}** characters."
+               + (" Filter active — hidden rows are kept when saving."
+                  if filtered else ""))
 
     exotic = {str(r.get("Register", "") or "")
               for r in full} - {"", "Du", "Sie", "—"}
@@ -394,19 +475,11 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
         width="stretch", hide_index=True, key=wkey)
     merged = _commit_merge(slot, full, edited, filtered)
 
-    _paste_import(slot, skey, "characters", "Character | Target | Aliases")
-
-    c1, c2 = st.columns([1, 3])
-    with c1:
-        if st.button("Save CHARACTERS.md", key=f"lex-save-{skey}",
-                     icon=":material/save:", disabled=merged is None):
-            kept = [r for r in merged if not is_blank_row(r)]
-            _save_body(path, skey, render_characters_body(kept))
-    with c2:
-        st.markdown(ui.pill("Metadata synced", "Healthy"),
-                    unsafe_allow_html=True)
-        if filtered:
-            st.caption("filter active — hidden rows are kept")
+    if _save_bar("Save CHARACTERS.md", f"lex-save-{skey}",
+                 disabled=merged is None, filtered=filtered) \
+            and merged is not None:
+        kept = [r for r in merged if not is_blank_row(r)]
+        _save_body(path, skey, render_characters_body(kept))
 
 
 # --------------------------------------------------------------------- style ---
@@ -427,18 +500,59 @@ def _harvest_style(skey: str, rules: list[str]) -> list[str]:
             for i, d in enumerate(rules)]
 
 
+def _save_style(path: Path, skey: str, blocks: list[tuple[str, str]],
+                rules: list[str]) -> None:
+    """Harvest live rule edits and save them over the preserved block skeleton."""
+    kept = [r for r in _harvest_style(skey, rules) if r.strip()]
+    _save_body(path, skey, render_style_blocks(blocks, kept))
+
+
 def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
-    if st.toggle("Raw Markdown Mode", key=f"lex-raw-{skey}"):
-        edited = st.text_area("STYLE.md (raw)", value=body, height=420,
-                              key=f"lex-rawtext-{skey}",
-                              help=f"Style budget: {STYLE_LINE_CAP} lines max.")
-        if st.button("Save STYLE.md", key=f"lex-rawsave-{skey}",
-                     icon=":material/save:"):
-            _save_body(path, skey, edited)
+    st.subheader("Style Rules")
+    st.caption("Writing and formatting rules rendered into `STYLE.md`. Rules "
+               "enter the model prompt, so stay within the line budget.")
+    t1, _t2, t3 = st.columns([1.1, 1.6, 2.4], vertical_alignment="bottom")
+    with t1:
+        raw_mode = st.toggle(
+            "Raw Markdown", key=f"lex-raw-{skey}",
+            help=f"Edit the raw STYLE.md body (budget: {STYLE_LINE_CAP} lines max).")
+    if raw_mode:
+        _raw_editor(path, skey, body, "STYLE.md",
+                    note=f"Raw Markdown · style budget: {STYLE_LINE_CAP} lines max.")
         return
 
     slot = _style_slot(skey, body)
     blocks, ver = slot["blocks"], _ver(skey)
+
+    with t3:
+        act1, act2 = st.columns(2, gap="small")
+        with act1:
+            new_key = f"{skey}-new-v{ver}"
+            with st.popover(":material/add: Add Rule", width="stretch"):
+                st.caption("Start from a template or write a custom rule.")
+                for name, tpl in STYLE_TEMPLATES.items():
+                    if st.button(name, key=f"{skey}-tpl-{ver}-{name}",
+                                 width="stretch"):
+                        st.session_state[new_key] = tpl
+                        st.rerun()
+                st.text_area("New rule", key=new_key, height=100,
+                             placeholder="Rule text … (multi-line allowed)")
+                if st.button("Add rule", key=f"{skey}-add-go",
+                             icon=":material/add:", type="primary",
+                             width="stretch"):
+                    addition = str(st.session_state.get(new_key, "") or "").rstrip()
+                    if not addition.strip():
+                        st.error("Rule text is empty.")
+                    else:
+                        slot["rules"] = (
+                            _harvest_style(skey, slot["rules"]) + [addition])
+                        st.session_state[new_key] = ""
+                        _bump(skey)
+                        st.rerun()
+        with act2:
+            if st.button("Save", icon=":material/save:", key=f"{skey}-save-top",
+                         width="stretch"):
+                _save_style(path, skey, blocks, slot["rules"])
 
     fixed = [t for k, t in blocks if k == "fixed"]
     with st.expander(f"Header & structure ({len(fixed)} lines, preserved)"):
@@ -448,8 +562,7 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
     current = _harvest_style(skey, slot["rules"])
     preview = render_style_blocks(blocks, [r for r in current if r.strip()])
     total = style_line_count(preview)
-    top_l, top_a, top_r = st.columns([3, 1, 1])
-    with top_l:
+    with st.container(border=True):
         if total < STYLE_LINE_CAP - 7:
             st.markdown(f":green[{total} / {STYLE_LINE_CAP} lines used]")
         elif total <= STYLE_LINE_CAP:
@@ -457,48 +570,28 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
         else:
             st.markdown(f":red[{total} / {STYLE_LINE_CAP} lines used — "
                         "over the limit, shoya truncates the KV prefix!]")
-    with top_a:
-        new_key = f"{skey}-new-v{ver}"
-        with st.popover("+ Add Rule", width="stretch"):
-            for name, tpl in STYLE_TEMPLATES.items():
-                if st.button(name, key=f"{skey}-tpl-{ver}-{name}",
-                             width="stretch"):
-                    st.session_state[new_key] = tpl
-                    st.rerun()
-            st.text_area("New rule", key=new_key, height=100,
-                         placeholder="Rule text … (multi-line allowed)")
-            if st.button("Add rule", key=f"{skey}-add-go",
-                         icon=":material/add:", width="stretch"):
-                addition = str(st.session_state.get(new_key, "") or "").rstrip()
-                if not addition.strip():
-                    st.error("Rule text is empty.")
-                else:
-                    slot["rules"] = _harvest_style(skey, slot["rules"]) + [addition]
-                    st.session_state[new_key] = ""
-                    _bump(skey)
-                    st.rerun()
-    with top_r:
-        if st.button("Save", icon=":material/save:", key=f"{skey}-save-top",
-                     width="stretch"):
-            _save_style(path, slot["blocks"], skey)
-    st.progress(min(total / STYLE_LINE_CAP, 1.0))
+        st.progress(min(total / STYLE_LINE_CAP, 1.0))
 
+    if not slot["rules"]:
+        ui.render_empty_state(
+            ":material/format_quote:", "No style rules yet",
+            "Use Add Rule to write a rule or pick a template.")
     for i, text in enumerate(slot["rules"]):
         key = f"{skey}-rule-v{ver}-{i}"
         with st.container(border=True):
             head = st.columns([6, 1, 1, 1], gap="small",
                               vertical_alignment="center")
             with head[0]:
-                st.markdown(f"**#{i + 1}**")
+                st.markdown(f"**Rule #{i + 1}**")
             up = head[1].button("Up", icon=":material/arrow_upward:",
                                 key=f"{key}-up", disabled=i == 0,
                                 width="stretch")
             down = head[2].button("Down", icon=":material/arrow_downward:",
-                                   key=f"{key}-dn",
-                                   disabled=i == len(slot["rules"]) - 1,
-                                   width="stretch")
+                                  key=f"{key}-dn",
+                                  disabled=i == len(slot["rules"]) - 1,
+                                  width="stretch")
             delete = head[3].button("Delete", icon=":material/delete:",
-                                     key=f"{key}-del", width="stretch")
+                                    key=f"{key}-del", width="stretch")
             if up or down or delete:
                 rules = _harvest_style(skey, slot["rules"])
                 if up:
@@ -515,49 +608,55 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
                          label_visibility="collapsed",
                          height=min(max(96, 28 * lines + 24), 320))
 
-    c1, c2 = st.columns([1, 3])
-    with c1:
-        if st.button("Save STYLE.md", key=f"lex-save-{skey}",
-                     icon=":material/save:"):
-            rules = [r for r in _harvest_style(skey, slot["rules"])
-                     if r.strip()]
-            _save_body(path, skey, render_style_blocks(blocks, rules))
-    with c2:
-        st.markdown(ui.pill("Metadata synced", "Healthy"),
-                    unsafe_allow_html=True)
+    if _save_bar("Save STYLE.md", f"lex-save-{skey}"):
+        _save_style(path, skey, blocks, slot["rules"])
 
 
 # ------------------------------------------------------------------------ view ---
 def render(shelf: Path) -> None:
-    st.header(":material/dictionary: Lexicon & Style Editor")
-    st.caption("Names, terms, and writing rules for this project.")
+    ui.render_page_header(
+        "Lexicon & Style Editor",
+        "Glossary terms, character names, and writing rules for this project.")
 
     projects = shelf_projects(shelf)
     if not projects:
-        st.warning("no projects on this shelf yet")
+        ui.render_empty_state(
+            ":material/library_books:", "No projects on this shelf",
+            "Import a book or check the shelf directory.")
         return
-    c1, c2, c3 = st.columns(3)
-    labels = [p.get("title") or p.get("id") for p in projects]
-    with c1:
-        sel = st.selectbox("Project", labels, key="lex-proj")
-    proj = next(p for p in projects
-                if (p.get("title") or p.get("id")) == sel)
-    vol_dirs = sorted((shelf / proj["id"]).glob("Vol_*"))
-    vlabel = [f"Project root ({proj['id']})",
-              *[f"Vol_{d.name.split('_', 1)[1]}" for d in vol_dirs]]
-    with c2:
-        vsel = st.selectbox("Volume", vlabel, key="lex-vol")
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([2.2, 1.8, 2.6], vertical_alignment="bottom")
+        labels = [p.get("title") or p.get("id") for p in projects]
+        with c1:
+            sel = st.selectbox("Project", labels, key="lex-proj")
+        proj = next(p for p in projects
+                    if (p.get("title") or p.get("id")) == sel)
+        vol_dirs = sorted((shelf / proj["id"]).glob("Vol_*"))
+        vlabel = [f"Project root ({proj['id']})",
+                  *[f"Vol_{d.name.split('_', 1)[1]}" for d in vol_dirs]]
+        with c2:
+            vsel = st.selectbox("Volume", vlabel, key="lex-vol")
+        with c3:
+            picked = _segmented("Section", list(FILES), key="lex-file",
+                                default=FILES[0], format_func=_section_label)
+            name = picked if picked in FILES else FILES[0]
     base = shelf / proj["id"] if vsel.startswith("Project") \
         else shelf / proj["id"] / f"Vol_{vsel.split('_', 1)[1]}"
-
-    with c3:
-        name = st.selectbox("File", FILES, key="lex-file")
     skey = f"{proj['id']}/{vsel}/{name}"
     path = base / name
     raw = read_text_cached(str(path), mtime(path))
-    if raw is None:
-        st.warning(f"{name} not found here yet")
+    if raw is None or not path.is_file():
+        ui.render_empty_state(
+            ":material/file_off:", f"{name} not found",
+            "No such file in the selected folder yet. Create it in the "
+            "project or volume directory to edit it here.")
         return
+    try:
+        rel = path.relative_to(shelf)
+    except ValueError:
+        rel = path
+    st.caption(f"Editing `{rel}` — saves keep the trailing `honya:data` "
+               "block byte-identical.")
     body, data = split_data_block(raw)
 
     if name == "GLOSSARY.md":

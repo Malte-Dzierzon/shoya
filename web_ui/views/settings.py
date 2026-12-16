@@ -1,4 +1,5 @@
-"""Settings: Agents & Models, Providers & Keys, Pipeline, Rotation, General.
+"""Settings: Agents & Models, Providers & Keys, Pipeline & Retries,
+Free Rotation, Export & General.
 
 Every save is read -> merge -> atomic write, so unknown/existing fields in
 `config.json` survive. Empty password fields never overwrite stored keys.
@@ -103,22 +104,15 @@ def _run_rotator(args: list[str]) -> tuple[bool, str]:
 
 
 def render(_shelf: Path) -> None:
-    head_l, head_r = st.columns([4, 1], vertical_alignment="bottom")
-    with head_l:
-        st.header(":material/tune: Settings")
-    with head_r:
-        if st.button("Save Settings", icon=":material/save:",
-                     key="settings-save-top",
-                     help="Saves Agents & Models without scrolling down."):
-            cfg = load_config()
-            models = cfg.get("models")
-            if not isinstance(models, dict):
-                models = {}
-            _save_agents(cfg, models, _agents_picks_from_state(models))
+    st.header(":material/tune: Settings")
     cfg = load_config()
-    tabs = st.tabs([":material/smart_toy: Agents & Models", ":material/key: Providers & Keys",
-                    ":material/settings_suggest: Pipeline & Retries",
-                    ":material/autorenew: Free-Model Rotation", ":material/tune: Export & General"])
+    tabs = st.tabs([
+        ":material/smart_toy: Agents & Models",
+        ":material/key: Providers & Keys",
+        ":material/settings_suggest: Pipeline & Retries",
+        ":material/autorenew: Free Rotation",
+        ":material/tune: Export & General",
+    ])
     with tabs[0]:
         _agents_tab(cfg)
     with tabs[1]:
@@ -151,17 +145,18 @@ def _catalog_status_row(snapshot: dict) -> None:
     for slug in PROVIDERS:
         cat = snapshot.get(slug)
         if cat is None:
-            parts.append(f"{slug}: fehlt")
+            parts.append(f"{slug}: missing")
         else:
-            state = "frisch" if cat.fresh else "veraltet"
-            parts.append(f"{slug}: {len(cat.ids)} Modelle, {state} ({age_label(cat.age_secs)})")
+            state = "fresh" if cat.fresh else "stale"
+            parts.append(f"{slug}: {len(cat.ids)} models, {state} ({age_label(cat.age_secs)})")
     left, right = st.columns([5, 1], vertical_alignment="bottom")
     with left:
-        st.caption("Backend-Katalog: " + " \u00b7 ".join(parts) + "."
-                   " Fehlt/veraltet \u2192 Fallback-Kette; die UI ruft nie Provider-APIs auf.")
+        st.caption("**Backend catalog:** " + " · ".join(parts) +
+                   ". Missing/stale falls back to the chain; the UI never calls provider APIs.")
     with right:
-        if st.button("Aktualisieren", icon=":material/refresh:", key="agents-catalog-refresh",
-                       help="Liest die Backend-Cache-Dateien neu ein (kein Provider-API-Aufruf)."):
+        if st.button("Refresh", icon=":material/refresh:", key="agents-catalog-refresh",
+                     help="Re-read the backend cache files (no provider API call).",
+                     width="stretch"):
             _catalog_snapshot.clear()
             st.rerun()
 
@@ -232,16 +227,19 @@ def _agents_tab(cfg: dict) -> None:
         models = {}
     _catalog_status_row(_catalog_snapshot())
     pool, _, _ = _pool_state()
-    for role in ROLES:
-        entry = models.get(role)
-        if isinstance(entry, str):
-            entry = {"model": entry}
-        if not isinstance(entry, dict):
-            entry = {}
-        stored_model = str(entry.get("model") or "").strip()
-        with st.container(border=True):
+    st.subheader("Agent roles")
+    with st.container(border=True):
+        for i, role in enumerate(ROLES):
+            if i:
+                st.divider()
+            entry = models.get(role)
+            if isinstance(entry, str):
+                entry = {"model": entry}
+            if not isinstance(entry, dict):
+                entry = {}
+            stored_model = str(entry.get("model") or "").strip()
             st.markdown(f"**{role}**")
-            c1, c2, c3 = st.columns([2, 3, 2])
+            c1, c2, c3 = st.columns([2, 3, 1.5])
             cur_prov = str(entry.get("provider") or "opencode-go")
             if cur_prov == "openrouter":  # legacy wire value, canonical is open-router
                 cur_prov = "open-router"
@@ -256,23 +254,23 @@ def _agents_tab(cfg: dict) -> None:
             mkey = f"ag-model-{role}-{prov}"
             state_val = st.session_state.get(mkey)
             default = stored_model if stored_model in options else options[0]
-            model = c2.selectbox("Modell", options,
+            model = c2.selectbox("Model", options,
                                  format_func=lambda o, _c=contexts, _r=role: format_option(o, _c, role=_r),
                                  index=_idx(options, state_val if state_val in options else default),
                                  key=mkey,
-                                 help="Tippen filtert die Liste. Fallback-Kette zuerst, dann Backend-Katalog.")
+                                 help="Type to filter. Fallback chain first, then backend catalog.")
             if model == CUSTOM_SENTINEL:
                 ckey = f"ag-custom-{role}-{prov}"
                 prefill = stored_model if stored_model and stored_model not in options[:-1] else ""
-                c2.text_input("Eigene Modell-ID", value=st.session_state.get(ckey, prefill),
+                c2.text_input("Custom model id", value=st.session_state.get(ckey, prefill),
                               placeholder=MODEL_PLACEHOLDERS.get(prov, ""),
                               key=ckey)
             cur_eff = str(entry.get("effort") or "off")
             c3.selectbox("Effort", EFFORTS, index=_idx(EFFORTS, cur_eff),
                          key=f"ag-eff-{role}")
             if role == "repair":
-                st.caption("Auto (folgt reviewer) saves `repair` as None (falls back to reviewer).")
-    if st.button("Save agents", icon=":material/save:", key="agents-save"):
+                st.caption("Auto (follows reviewer) saves `repair` as None (falls back to reviewer).")
+    if st.button("Save agents", icon=":material/save:", key="agents-save", type="primary"):
         _save_agents(cfg, models, _agents_picks_from_state(models))
 
 
@@ -287,51 +285,57 @@ def _providers_tab(cfg: dict) -> None:
         stored = bool(cfg.get(key))
         override = env_override(envs)
         if override:
-            state, detail = "env override active", f"`{override}` is set — it wins over config.json"
+            tone = "Healthy"
+            state = f"env override active — `{override}` is set and wins over config.json"
         elif stored:
-            state, detail = "stored in config.json", "value hidden — saving empty keeps it"
+            tone = "Done"
+            state = "stored in config.json — value hidden, saving empty keeps it"
         else:
-            state, detail = "not configured", "no env var, nothing in config.json, no opencode.key"
+            tone = "Idle"
+            state = "not configured — no env var, nothing in config.json, no opencode.key"
         with st.container(border=True):
-            tone = "Healthy" if override else ("Done" if stored else "Idle")
             st.markdown(f"**{label}** {ui.status_badge_html(tone)}",
                         unsafe_allow_html=True)
-            st.caption(detail)
-            pw = st.text_input(f"Set {label}", type="password", value="",
-                               key=f"key-set-{key}")
-            cols = st.columns(2)
-            with cols[0]:
-                if st.button("Save key", icon=":material/save:", key=f"key-save-{key}"):
-                    if not pw:
-                        st.info("empty — stored key untouched")
+            st.caption(state)
+            c_key, c_save = st.columns([5, 1.2], vertical_alignment="bottom")
+            pw = c_key.text_input(f"Set {label}", type="password", value="",
+                                  key=f"key-set-{key}")
+            if c_save.button("Save key", icon=":material/save:", key=f"key-save-{key}",
+                             width="stretch"):
+                if not pw:
+                    st.info("empty — stored key untouched")
+                else:
+                    try:
+                        save_config({key: pw})
+                    except OSError as exc:
+                        st.error(f"save failed: {exc}")
                     else:
-                        try:
-                            save_config({key: pw})
-                        except OSError as exc:
-                            st.error(f"save failed: {exc}")
-                        else:
-                            st.toast(f"{label} saved", icon=":material/save:")
-                            st.rerun()
-            with cols[1]:
-                confirm = st.checkbox(f"Clear {label}", key=f"key-clear-{key}")
-                if st.button("Delete key", icon=":material/delete:", key=f"key-del-{key}"):
-                    if not confirm:
-                        st.warning("tick the checkbox first to confirm deletion")
+                        st.toast(f"{label} saved", icon=":material/save:")
+                        st.rerun()
+            c_confirm, c_delete = st.columns([5, 1.2], vertical_alignment="bottom")
+            confirm = c_confirm.checkbox(f"Clear {label}", key=f"key-clear-{key}")
+            if c_delete.button("Delete key", icon=":material/delete:",
+                               key=f"key-del-{key}", width="stretch"):
+                if not confirm:
+                    st.warning("tick the checkbox first to confirm deletion")
+                else:
+                    try:
+                        clear_config_key(key)
+                    except OSError as exc:
+                        st.error(f"delete failed: {exc}")
                     else:
-                        try:
-                            clear_config_key(key)
-                        except OSError as exc:
-                            st.error(f"delete failed: {exc}")
-                        else:
-                            st.toast(f"{label} cleared", icon=":material/delete:")
-                            st.rerun()
+                        st.toast(f"{label} cleared", icon=":material/delete:")
+                        st.rerun()
     with st.container(border=True):
         st.markdown("**OpenRouter service tier**")
+        c_tier, c_save = st.columns([5, 1.2], vertical_alignment="bottom")
         cur = cfg.get("service_tier") or "off"
-        tier = st.selectbox("service_tier", SERVICE_TIERS, index=_idx(SERVICE_TIERS, cur),
-                            help="flex = cheaper/slower, priority = faster/costlier, off = provider default",
-                            key="service-tier")
-        if st.button("Save tier", icon=":material/save:", key="tier-save"):
+        tier = c_tier.selectbox("Service tier", SERVICE_TIERS,
+                                index=_idx(SERVICE_TIERS, cur),
+                                help="flex = cheaper/slower, priority = faster/costlier, "
+                                     "off = provider default", key="service-tier")
+        if c_save.button("Save tier", icon=":material/save:", key="tier-save",
+                         width="stretch"):
             try:
                 save_config({"service_tier": None if tier == "off" else tier})
             except OSError as exc:
@@ -346,62 +350,78 @@ def _providers_tab(cfg: dict) -> None:
 
 def _pipeline_tab(cfg: dict) -> None:
     with st.form("pipeline-form"):
-        with st.container(border=True):
-            st.markdown("**Concurrency & chunking**")
-            c1, c2 = st.columns(2)
-            workers = c1.number_input("parallel_workers", 1, 16,
-                                      int(cfg.get("parallel_workers", 4) or 4))
-            chunk = c2.number_input("chunk_target_tokens", 100, 20000,
-                                    int(cfg.get("chunk_target_tokens", 1200) or 1200), step=100)
-            c3, c4 = st.columns(2)
-            hard_cap = c3.number_input("chunk_hard_cap_tokens", 500, 20000,
-                                       int(cfg.get("chunk_hard_cap_tokens", 3400) or 3400),
-                                       step=100)
-            continuity = c4.number_input("continuity_sentences", 0, 20,
-                                         int(cfg.get("continuity_sentences", 3) or 0))
-        with st.container(border=True):
-            st.markdown("**Quality & orchestration**")
-            c1, c2 = st.columns(2)
-            cur_review = str(cfg.get("review_mode") or "guard-fallback")
-            review_opts = _options_with_current(REVIEW_MODES, cur_review)
-            review = c1.selectbox("review_mode", review_opts,
-                                      index=_idx(review_opts, cur_review))
-            orch = c2.selectbox("orchestrator_mode", ORCH_MODES,
-                                index=_idx(ORCH_MODES, str(cfg.get("orchestrator_mode",
-                                                                  "chapter-pre-sync"))))
-            c3, c4 = st.columns(2)
-            prepass = c3.toggle("prepass_extract", value=bool(cfg.get("prepass_extract", False)))
-            coherence = c4.toggle("coherence_check", value=bool(cfg.get("coherence_check", False)))
-            sys_one = cfg.get("system_one")
-            if not isinstance(sys_one, dict):
-                sys_one = {}
-            c5, c6 = st.columns(2)
-            sys_enabled = c5.toggle("system_one.enabled", value=bool(sys_one.get("enabled", False)),
-                                    help="master switch for the System One review gate")
-            cur_gate = str(sys_one.get("review_gate", "off"))
-            gate = c6.selectbox("system_one.review_gate", REVIEW_GATES,
-                                index=_idx(REVIEW_GATES, cur_gate),
-                                help="off = no gate calls, gate = block on fail, "
-                                     "standalone = report only")
-        with st.container(border=True):
-            st.markdown("**Timeouts & resilience**")
-            c1, c2, c3 = st.columns(3)
-            retry_n = c1.number_input("retry_attempts", 0, 50,
-                                      int(cfg.get("retry_attempts", 5) or 0))
-            cooldown = c2.number_input("retry_cooldown_secs", 0, 3600,
-                                       int(cfg.get("retry_cooldown_secs", 30) or 0))
-            req_timeout = c3.number_input("request_timeout_secs", 10, 3600,
-                                          int(cfg.get("request_timeout_secs", 120) or 0))
-            c4, c5, c6 = st.columns(3)
-            first_tok = c4.number_input("first_token_timeout_secs", 5, 3600,
-                                        int(cfg.get("first_token_timeout_secs", 60) or 0))
-            stall = c5.number_input("loop_stall_secs", 0, 7200,
-                                    int(cfg.get("loop_stall_secs", 600) or 0))
-            max_att = c6.number_input("max_attempts", 1, 20,
-                                      int(cfg.get("max_attempts", 2) or 0))
-            max_retrans = st.number_input("max_chapter_retranslates", 0, 20,
-                                          int(cfg.get("max_chapter_retranslates", 1) or 0))
-        if st.form_submit_button("Save pipeline", icon=":material/save:"):
+        st.subheader("Concurrency & chunking")
+        c1, c2 = st.columns(2)
+        workers = c1.number_input("Parallel workers", 1, 16,
+                                  int(cfg.get("parallel_workers", 4) or 4),
+                                  help="`parallel_workers`")
+        chunk = c2.number_input("Chunk target tokens", 100, 20000,
+                                int(cfg.get("chunk_target_tokens", 1200) or 1200),
+                                step=100, help="`chunk_target_tokens`")
+        c1, c2 = st.columns(2)
+        hard_cap = c1.number_input("Chunk hard-cap tokens", 500, 20000,
+                                   int(cfg.get("chunk_hard_cap_tokens", 3400) or 3400),
+                                   step=100, help="`chunk_hard_cap_tokens`")
+        continuity = c2.number_input("Continuity sentences", 0, 20,
+                                     int(cfg.get("continuity_sentences", 3) or 0),
+                                     help="`continuity_sentences`")
+        st.divider()
+        st.subheader("Quality & orchestration")
+        c1, c2 = st.columns(2)
+        cur_review = str(cfg.get("review_mode") or "guard-fallback")
+        review_opts = _options_with_current(REVIEW_MODES, cur_review)
+        review = c1.selectbox("Review mode", review_opts,
+                              index=_idx(review_opts, cur_review),
+                              help="`review_mode`")
+        orch = c2.selectbox("Orchestrator mode", ORCH_MODES,
+                            index=_idx(ORCH_MODES, str(cfg.get("orchestrator_mode",
+                                                              "chapter-pre-sync"))),
+                            help="`orchestrator_mode`")
+        c1, c2 = st.columns(2)
+        prepass = c1.toggle("Prepass extract", value=bool(cfg.get("prepass_extract", False)),
+                            help="`prepass_extract`")
+        coherence = c2.toggle("Coherence check", value=bool(cfg.get("coherence_check", False)),
+                              help="`coherence_check`")
+        sys_one = cfg.get("system_one")
+        if not isinstance(sys_one, dict):
+            sys_one = {}
+        c1, c2 = st.columns(2)
+        sys_enabled = c1.toggle("System One enabled", value=bool(sys_one.get("enabled", False)),
+                                help="Master switch for the System One review gate "
+                                     "(`system_one.enabled`).")
+        cur_gate = str(sys_one.get("review_gate", "off"))
+        gate = c2.selectbox("System One review gate", REVIEW_GATES,
+                            index=_idx(REVIEW_GATES, cur_gate),
+                            help="`system_one.review_gate` — off = no gate calls, "
+                                 "gate = block on fail, standalone = report only")
+        st.divider()
+        st.subheader("Timeouts & resilience")
+        c1, c2 = st.columns(2)
+        retry_n = c1.number_input("Retry attempts", 0, 50,
+                                  int(cfg.get("retry_attempts", 5) or 0),
+                                  help="`retry_attempts`")
+        cooldown = c2.number_input("Retry cooldown (s)", 0, 3600,
+                                   int(cfg.get("retry_cooldown_secs", 30) or 0),
+                                   help="`retry_cooldown_secs`")
+        c1, c2 = st.columns(2)
+        req_timeout = c1.number_input("Request timeout (s)", 10, 3600,
+                                      int(cfg.get("request_timeout_secs", 120) or 0),
+                                      help="`request_timeout_secs`")
+        first_tok = c2.number_input("First-token timeout (s)", 5, 3600,
+                                    int(cfg.get("first_token_timeout_secs", 60) or 0),
+                                    help="`first_token_timeout_secs`")
+        c1, c2 = st.columns(2)
+        stall = c1.number_input("Loop stall threshold (s)", 0, 7200,
+                                int(cfg.get("loop_stall_secs", 600) or 0),
+                                help="`loop_stall_secs`")
+        max_att = c2.number_input("Max attempts", 1, 20,
+                                  int(cfg.get("max_attempts", 2) or 0),
+                                  help="`max_attempts`")
+        c1, _ = st.columns(2)
+        max_retrans = c1.number_input("Max chapter retranslates", 0, 20,
+                                      int(cfg.get("max_chapter_retranslates", 1) or 0),
+                                      help="`max_chapter_retranslates`")
+        if st.form_submit_button("Save pipeline", icon=":material/save:", type="primary"):
             patch = {"parallel_workers": int(workers), "chunk_target_tokens": int(chunk),
                      "chunk_hard_cap_tokens": int(hard_cap),
                      "continuity_sentences": int(continuity), "review_mode": review,
@@ -427,8 +447,8 @@ def _pipeline_tab(cfg: dict) -> None:
 
 
 def _rotation_tab() -> None:
-    st.caption("Priority list for free-model rotation. A model whose cooldown "
-               "is in the future is skipped until it expires.")
+    st.caption("Priority list for free-model rotation (top = tried first). "
+               "A model whose cooldown is in the future is skipped until it expires.")
     try:
         failover = load_failover_state()
         active = failover.get("active") or {}
@@ -443,8 +463,8 @@ def _rotation_tab() -> None:
     if isinstance(budgets, dict) and budgets:
         st.caption("Daily failover budgets: " + ", ".join(
             f"`{p}`: {b}/day" for p, b in budgets.items()))
+    st.subheader("Priority list")
     with st.container(border=True):
-        st.markdown("**Priority list** (top = tried first)")
         if not entries:
             st.info("pool is empty — add models below")
         for i, e in enumerate(entries):
@@ -453,54 +473,59 @@ def _rotation_tab() -> None:
             state = "Healthy" if healthy else \
                 f"Cooldown until {datetime.fromtimestamp(cd).strftime('%Y-%m-%d %H:%M:%S')}"
             icon = ":material/check_circle:" if healthy else ":material/schedule:"
-            c1, cbtn = st.columns([5, 2], gap="small")
-            c1.markdown(f"{icon} `{e.get('provider', '?')}:{e.get('model', '?')}` — {state}")
-            if e.get("last_error"):
-                err_line = (str(e["last_error"]).splitlines() or [""])[0][:100]
-                c1.caption(err_line, help=str(e["last_error"])[:500])
-            bc = cbtn.columns(4, gap="small")
-            if bc[0].button("", icon=":material/arrow_upward:", key=f"pool-up-{i}",
-                            disabled=i == 0, help="Move up"):
+            c_info, c_up, c_dn, c_rm, c_rs = st.columns(
+                [6, 1, 1, 1, 1], vertical_alignment="center", gap="small")
+            with c_info:
+                st.markdown(f"{icon} `{e.get('provider', '?')}:{e.get('model', '?')}` — {state}")
+                if e.get("last_error"):
+                    err_line = (str(e["last_error"]).splitlines() or [""])[0][:100]
+                    st.caption(err_line, help=str(e["last_error"])[:500])
+            if c_up.button("", icon=":material/arrow_upward:", key=f"pool-up-{i}",
+                           disabled=i == 0, help="Move up", width="stretch"):
                 entries[i - 1], entries[i] = entries[i], entries[i - 1]
                 _persist_pool(entries, default_cd, raw)
-            if bc[1].button("", icon=":material/arrow_downward:", key=f"pool-dn-{i}",
-                            disabled=i == len(entries) - 1, help="Move down"):
+            if c_dn.button("", icon=":material/arrow_downward:", key=f"pool-dn-{i}",
+                           disabled=i == len(entries) - 1, help="Move down",
+                           width="stretch"):
                 entries[i + 1], entries[i] = entries[i], entries[i + 1]
                 _persist_pool(entries, default_cd, raw)
-            if bc[2].button("", icon=":material/delete:", key=f"pool-rm-{i}",
-                            help="Remove from pool"):
+            if c_rm.button("", icon=":material/delete:", key=f"pool-rm-{i}",
+                           help="Remove from pool", width="stretch"):
                 entries.pop(i)
                 _persist_pool(entries, default_cd, raw)
-            if bc[3].button("", icon=":material/restart_alt:", key=f"pool-rs-{i}",
-                            help="Clear cooldown for this model"):
+            if c_rs.button("", icon=":material/restart_alt:", key=f"pool-rs-{i}",
+                           help="Clear cooldown for this model", width="stretch"):
                 entries[i]["cooldown_until"] = 0
                 entries[i]["last_error"] = ""
                 _persist_pool(entries, default_cd, raw)
+    st.subheader("Add model")
     with st.container(border=True):
-        st.markdown("**Add model**")
-        c1, c2, c3 = st.columns([2, 3, 2])
+        c1, c2, c3, c4 = st.columns([2, 3, 2, 1.2], vertical_alignment="bottom")
         prov = c1.selectbox("Provider", PROVIDERS,
-                            format_func=lambda w: PROVIDER_LABELS.get(w, w), key="pool-add-prov")
+                            format_func=lambda w: PROVIDER_LABELS.get(w, w),
+                            key="pool-add-prov")
         model = c2.text_input("Model ID", placeholder=MODEL_PLACEHOLDERS.get(prov, ""),
                               key="pool-add-model")
-        minutes = c3.number_input("Cooldown (min)", 0, 10080, 120, step=10,
-                                  key="pool-add-min")
-        if st.button("Add to pool", icon=":material/add:", key="pool-add"):
+        c3.number_input("Cooldown (min)", 0, 10080, 120, step=10, key="pool-add-min")
+        if c4.button("Add to pool", icon=":material/add:", key="pool-add",
+                     width="stretch"):
             if not model.strip():
                 st.warning("model id is empty")
             else:
                 entries.append({"provider": prov, "model": model.strip(),
                                 "cooldown_until": 0, "last_error": ""})
                 _persist_pool(entries, default_cd, raw)
+    st.subheader("Cooldown & rotator")
     with st.container(border=True):
-        st.markdown("**Cooldown default & actions**")
-        new_cd = st.number_input("default_cooldown_secs", 0, 86400, int(default_cd or 0),
-                                 step=60, key="pool-default-cd")
-        if new_cd != (default_cd or 0) and st.button("Save default",
-                                                     icon=":material/save:",
-                                                     key="pool-cd-save"):
+        c_cd, c_save = st.columns([5, 1.2], vertical_alignment="bottom")
+        new_cd = c_cd.number_input("Default cooldown (s)", 0, 86400,
+                                   int(default_cd or 0), step=60,
+                                   key="pool-default-cd",
+                                   help="`default_cooldown_secs`")
+        if c_save.button("Save default", icon=":material/save:", key="pool-cd-save",
+                         width="stretch"):
             _persist_pool(entries, int(new_cd), raw)
-        a1, a2, a3 = st.columns([1, 1, 1], gap="small")
+        a1, a2, a3 = st.columns(3, gap="small")
         if a1.button("Probe active model", icon=":material/network_check:", key="pool-probe",
                      width="stretch"):
             ok, msg = _run_rotator(["--probe", "status"])
@@ -544,9 +569,8 @@ def _doctor_block() -> None:
 
     Zero idle overhead — the binary runs only on button click, the result
     is cached in session state across reruns."""
-    if st.button("Run Diagnostics (shoya doctor)",
-                 icon=":material/health_and_safety:", key="gen-doctor",
-                 width="stretch"):
+    if st.button("Run diagnostics (shoya doctor)",
+                 icon=":material/health_and_safety:", key="gen-doctor"):
         cands = [shutil.which("shoya"), shutil.which("honya"),
                  str(Path(__file__).resolve().parents[2]
                      / "target" / "release" / "shoya"),
@@ -575,16 +599,19 @@ def _doctor_block() -> None:
         ok, body = res
         (st.success if ok else st.warning)(
             "diagnostics passed" if ok else "diagnostics found issues")
-        with st.expander("Diagnostics output (system / config / keys)",
-                         icon=":material/visibility:", expanded=not ok):
-            st.code(body, language="text")
-            cfg = load_config()
-            have = [k for k, _lbl, envs in KEY_FIELDS
-                    if cfg.get(k) or env_override(envs)]
+        cfg = load_config()
+        have = [k for k, _lbl, envs in KEY_FIELDS
+                if cfg.get(k) or env_override(envs)]
+        c_state, c_count = st.columns([1, 4], vertical_alignment="center")
+        with c_state:
             ui.render_status_badge(
                 "Healthy" if len(have) == len(KEY_FIELDS)
                 else ("NeedsReview" if have else "Idle"))
+        with c_count:
             st.caption(f"{len(have)}/{len(KEY_FIELDS)} keys configured")
+        with st.expander("Diagnostics output (system / config / keys)",
+                         icon=":material/visibility:", expanded=not ok):
+            st.code(body, language="text")
 
 
 # ------------------------------------------------------ 5: general --------
@@ -592,28 +619,30 @@ def _doctor_block() -> None:
 
 def _general_tab(cfg: dict) -> None:
     with st.form("general-form"):
-        with st.container(border=True):
-            st.markdown("**Export & language defaults**")
-            c1, c2 = st.columns(2)
-            bilingual = c1.toggle("bilingual_epub",
-                                   value=bool(cfg.get("bilingual_epub", False)))
-            lang = c2.selectbox("preferred_language", LANGUAGES,
-                                index=_idx(LANGUAGES, str(cfg.get("preferred_language",
-                                                                 "english"))),
-                                help="default target language for new projects")
-        if st.form_submit_button("Save general", icon=":material/save:"):
+        st.subheader("Export & language defaults")
+        c1, c2 = st.columns(2)
+        bilingual = c1.toggle("Bilingual EPUB",
+                              value=bool(cfg.get("bilingual_epub", False)),
+                              help="`bilingual_epub` — include the source text "
+                                   "alongside the translation")
+        lang = c2.selectbox("Preferred language", LANGUAGES,
+                            index=_idx(LANGUAGES, str(cfg.get("preferred_language",
+                                                             "english"))),
+                            help="`preferred_language` — default target language "
+                                 "for new projects")
+        if st.form_submit_button("Save general", icon=":material/save:", type="primary"):
             try:
                 save_config({"bilingual_epub": bool(bilingual),
-                                   "preferred_language": lang})
+                             "preferred_language": lang})
             except OSError as exc:
                 st.error(f"save failed: {exc}")
             else:
                 st.toast("general saved", icon=":material/save:")
                 st.rerun()
-    with st.container(border=True):
-        st.markdown("**Diagnostics**")
-        _doctor_block()
-    with st.expander("Read-only JSON inspector (keys masked)", icon=":material/visibility:"):
+    st.subheader("Diagnostics")
+    _doctor_block()
+    with st.expander("Read-only JSON inspector (keys masked)",
+                     icon=":material/visibility:"):
         st.markdown("**config.json**")
         st.json(redacted_view(load_config()))
         st.markdown("**free_models.json**")

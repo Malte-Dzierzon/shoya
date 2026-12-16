@@ -15,38 +15,7 @@ from views import lexicon, monitor, overview, qa, settings
 
 st.set_page_config(page_title="shoya", layout="wide")
 
-st.markdown(
-    """<style>
-.block-container { font-size: 17px; }
-section.main .block-container { padding-top: 2rem; }
-.block-container .stDataFrame, .block-container table,
-.block-container .stTable { font-size: 1rem; line-height: 1.5; }
-.block-container .stTextInput input,
-.block-container .stSelectbox div[data-baseweb="select"],
-.block-container .stTextArea textarea { font-size: 1rem; }
-[data-testid="stSidebarNav"] a span { font-size: 1.05rem; }
-.stButton > button { padding: 0.55rem 1.1rem; margin: 0.15rem 0; }
-.stDownloadButton > button { width: 100%; }
-/* Global indigo accent (#3B82F6 / #60A5FA): override coral-red defaults. */
-.stButton > button[kind="primary"] { background-color: #3B82F6; border-color: #3B82F6; }
-.stButton > button[kind="primary"]:hover { background-color: #2563EB; border-color: #2563EB; }
-div[data-testid="stSegmentedControl"] button[aria-pressed="true"] {
-  background-color: rgba(59, 130, 246, 0.20); border-color: #3B82F6; color: #DBEAFE; }
-div[data-testid="stSegmentedControl"] button:focus-visible {
-  outline: 2px solid #60A5FA; outline-offset: 1px; }
-div[role="radiogroup"] label:has(input:checked) {
-  border-color: #3B82F6 !important; color: #DBEAFE !important; }
-div[data-testid="stCheckbox"] label:has(input:checked),
-div[data-testid="stToggle"] label:has(input:checked) { color: #DBEAFE; }
-div[data-testid="stToggle"] button[role="switch"][aria-checked="true"] {
-  background-color: #3B82F6 !important; }
-div[data-testid="stToggle"] button[role="switch"]:focus-visible,
-button:focus-visible, a:focus-visible, input:focus-visible {
-  outline: 2px solid #60A5FA !important; outline-offset: 1px; }
-span[data-baseweb="tag"] { background-color: rgba(59, 130, 246, 0.18) !important; }
-</style>""",
-    unsafe_allow_html=True,
-)
+ui.inject_global_css()
 
 
 def _shelf_str() -> str:
@@ -101,12 +70,15 @@ st.session_state["_pages"] = {"monitor": pg_monitor, "overview": pg_overview,
 
 st.sidebar.markdown("# :material/auto_stories: shoya")
 
-st.sidebar.text_input("Shelf directory", value=_shelf_str(), key="shelf-input")
+st.sidebar.text_input("Shelf directory", value=_shelf_str(), key="shelf-input",
+                      placeholder="/path/to/shelf")
 shelf_c1, shelf_c2 = st.sidebar.columns(2, gap="small")
 with shelf_c1:
-    _apply = st.button("Apply", icon=":material/check:", key="shelf-apply")
+    _apply = st.button("Apply", icon=":material/check:", key="shelf-apply",
+                       type="primary", width="stretch")
 with shelf_c2:
-    _rescan = st.button("Rescan", icon=":material/refresh:", key="rescan")
+    _rescan = st.button("Rescan", icon=":material/refresh:", key="rescan",
+                        width="stretch")
 if _apply:
     shelf = str(st.session_state.get("shelf-input", "")).strip()
     if shelf and shelf != st.session_state["shelf"]:
