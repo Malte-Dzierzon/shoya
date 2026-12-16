@@ -50,9 +50,11 @@ use crate::llm::client::LlmClient;
 use crate::llm::structured::chat_structured;
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::{
-    AgentModel, Character, GlossaryTerm, Relationship, SourceLanguage, TargetLanguage,
+    AgentModel, Character, GlossaryTerm, MemoryMeta, Relationship, SourceLanguage, TargetLanguage,
 };
 use crate::workspace::Workspace;
+
+use super::memory_model;
 
 /// One roster entry the digest refines, additively. Abilities, ranks and
 /// factions fold into appended note lines (`Ability: …`); `register_change`
@@ -280,7 +282,9 @@ pub fn apply_curator_delta(
         if c.jp_name.trim().is_empty() {
             continue;
         }
-        match characters::upsert_keep_translation(ws, c.clone(), &characters::Alignment::default())
+        let mut character = c.clone();
+        memory_model::stamp_curator_character(ws, &mut character);
+        match characters::upsert_keep_translation(ws, character, &characters::Alignment::default())
         {
             Ok(characters::CharacterUpsertOutcome::Inserted) => out.characters_added += 1,
             Ok(characters::CharacterUpsertOutcome::InsertedWithCandidates { .. }) => {
@@ -291,16 +295,19 @@ pub fn apply_curator_delta(
             Err(e) => return Err(e),
         }
     }
+    let mut update_memory = MemoryMeta::default();
+    memory_model::stamp_curator_guess(ws, &mut update_memory);
     for u in &delta.character_updates {
         if u.target_id.trim().is_empty() {
             continue;
         }
-        match characters::curator_apply_update(
+        match characters::curator_apply_update_with_memory(
             ws,
             &u.target_id,
             &u.add_aliases,
             update_notes_text(u).as_deref(),
             &u.add_relationships,
+            &update_memory,
         ) {
             Ok(true) => out.characters_updated += 1,
             Ok(false) => {}
@@ -311,7 +318,9 @@ pub fn apply_curator_delta(
         if t.jp_term.trim().is_empty() {
             continue;
         }
-        match curator_upsert(ws, t.clone()) {
+        let mut term = t.clone();
+        memory_model::stamp_curator_term(ws, &mut term);
+        match curator_upsert(ws, term) {
             Ok(GlossaryUpsertOutcome::Inserted) => out.terms_inserted += 1,
             Ok(GlossaryUpsertOutcome::Updated) => out.terms_updated += 1,
             Ok(GlossaryUpsertOutcome::Protected { .. }) => out.terms_protected += 1,
@@ -407,7 +416,7 @@ fn condense_all_profiles(ws: &Workspace) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::TermPolicy;
+    use crate::model::{CanonTier, Provenance, TermPolicy};
 
     #[test]
     fn curator_schema_demands_the_delta_shape_strictly() {
@@ -558,5 +567,52 @@ mod tests {
             }
         }
         assert!(gate_kept, "protected rendering survives curator apply");
+    }
+
+    #[test]
+    fn curator_stamps_speculative_memory_metadata() {
+        let Some((_dir, ws)) = temp_ws("memory_stamp") else {
+            return;
+        };
+        let delta = CuratorDelta {
+            missed_characters: vec![Character {
+                id: "c1".to_string(),
+                jp_name: "New Face".to_string(),
+                translated_name: "Neu".to_string(),
+                ..Default::default()
+            }],
+            character_updates: Vec::new(),
+            new_terms: vec![GlossaryTerm {
+                jp_term: "Harbor".to_string(),
+                translated_term: "Hafen".to_string(),
+                ..Default::default()
+            }],
+        };
+        let out = apply_curator_delta(&ws, &delta).expect("apply curator delta");
+        assert_eq!(out.characters_added, 1);
+        assert_eq!(out.terms_inserted, 1);
+        let version = super::memory_model::current_version(&ws);
+
+        let chars = crate::workspace::characters::load(&ws);
+        let c = chars
+            .iter()
+            .find(|c| c.id == "c1")
+            .expect("curated character");
+        assert_eq!(c.memory.provenance, Provenance::Vermutung);
+        assert_eq!(c.memory.canon_tier, CanonTier::Project);
+        assert_eq!(c.memory.volume, Some(1));
+        assert_eq!(c.memory.version, version);
+        assert_eq!(c.memory.source.as_deref(), Some("curator"));
+
+        let terms = crate::workspace::glossary::load(&ws);
+        let t = terms
+            .iter()
+            .find(|t| t.jp_term == "Harbor")
+            .expect("curated term");
+        assert_eq!(t.memory.provenance, Provenance::Vermutung);
+        assert_eq!(t.memory.canon_tier, CanonTier::Project);
+        assert_eq!(t.memory.version, version);
+        assert_eq!(t.memory.source.as_deref(), Some("curator"));
+        assert!(!t.id.is_empty(), "curated terms carry a stable entity id");
     }
 }

@@ -22,6 +22,7 @@ pub(crate) use matching::norm_romaji;
 pub use render::render_context_blurb;
 pub use render::{render_context_blurb_for_language, render_table};
 pub use store::{
-    Alignment, CharacterUpsertOutcome, curator_apply_update, get, get_in, load, merge, remove,
-    replace, update_entry_fields, upsert, upsert_aligned, upsert_keep_translation,
+    Alignment, CharacterUpsertOutcome, curator_apply_update, curator_apply_update_with_memory, get,
+    get_in, invalidate_stale, load, merge, remove, replace, update_entry_fields, upsert,
+    upsert_aligned, upsert_keep_translation,
 };

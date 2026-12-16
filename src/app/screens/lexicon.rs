@@ -9,9 +9,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use crate::model::{
-    AltName, Character, GlossaryTerm, LogLevel, SourceLanguage, TermPolicy,
-};
+use crate::model::{AltName, Character, GlossaryTerm, LogLevel, SourceLanguage, TermPolicy};
 use crate::theme::{self, Theme};
 use crate::ui::input::{self, EditOpts, Edited};
 use crate::ui::kit::list::ListState;
@@ -69,9 +67,7 @@ impl EditForm {
     /// Where the focused row sits among the rows this kind actually shows —
     /// which is what the form renders and what its zone ids count from.
     fn local(&self) -> usize {
-        self.rows()
-            .position(|f| f == self.field)
-            .unwrap_or(0)
+        self.rows().position(|f| f == self.field).unwrap_or(0)
     }
 
     fn kind(&self) -> EntryKind {
@@ -1691,6 +1687,7 @@ mod tests {
             }],
             notes: Some("นางเอก".into()),
             first_seen_chapter: None,
+            ..Default::default()
         }
     }
 
@@ -1700,8 +1697,7 @@ mod tests {
     #[test]
     fn character_columns_fill_width_no_dead_space() {
         let theme = crate::model::ThemeId::default().build();
-        let columns =
-            character_table_columns(&theme, crate::model::SourceLanguage::Japanese);
+        let columns = character_table_columns(&theme, crate::model::SourceLanguage::Japanese);
         for w in [10u16, 30, 47, 60, 67, 80, 200, 1900] {
             let cols = table::layout(&columns, w);
             let used: u16 =
@@ -1728,8 +1724,7 @@ mod tests {
         assert_eq!(jp[1].title, "Target name");
         let en = character_table_columns(&theme, crate::model::SourceLanguage::English);
         assert_eq!(en[0].title, "English name");
-        let gloss =
-            glossary_columns(&theme, crate::model::SourceLanguage::German);
+        let gloss = glossary_columns(&theme, crate::model::SourceLanguage::German);
         assert_eq!(gloss[0].title, "German term");
         assert_eq!(gloss[1].title, "Target term");
         // Legacy `Auto` reads as Japanese, its effective source.
@@ -1756,10 +1751,7 @@ mod tests {
                 .map(|&(_, cw)| cw)
                 .unwrap_or(0);
             if w >= 60 {
-                assert!(
-                    cat >= 13,
-                    "\"organization\" must fit Cat at {w}: {cols:?}"
-                );
+                assert!(cat >= 13, "\"organization\" must fit Cat at {w}: {cols:?}");
             }
         }
     }

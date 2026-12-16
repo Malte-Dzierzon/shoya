@@ -142,6 +142,7 @@ fn m5_guard_flags_empty_and_clears_clean() {
         protected: None,
         do_not_translate: None,
         first_seen_chapter: None,
+        ..Default::default()
     };
     let terms = [term];
     let empty = audit_translation_mechanical(TargetLanguage::German, "約束を守る。", "", &terms);

@@ -270,6 +270,7 @@ pub async fn dispatch_tool_inner(
                 also_called: a.also_called,
                 notes: a.notes,
                 first_seen_chapter: a.first_seen_chapter.or(Some(chapter)),
+                ..Default::default()
             };
             // Name matching cannot connect a nickname to the full name it
             // belongs to; ask before letting a duplicate onto the roster.
@@ -403,6 +404,7 @@ pub async fn dispatch_tool_inner(
                 protected: a.protected,
                 do_not_translate: a.do_not_translate,
                 first_seen_chapter: a.first_seen_chapter.or(Some(chapter)),
+                ..Default::default()
             };
             // M2: serialize automatic writes through the process-wide
             // single-writer so parallel chunk commits can't interleave

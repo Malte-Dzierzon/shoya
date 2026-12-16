@@ -388,6 +388,7 @@ fn term(jp: &str, translated: &str) -> GlossaryTerm {
         protected: None,
         do_not_translate: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 
@@ -405,6 +406,7 @@ fn character(id: &str, jp: &str, translated: &str) -> Character {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     }
 }
 
@@ -3701,6 +3703,7 @@ fn reference_ctx_scopes_to_chunk() {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -3931,6 +3934,7 @@ fn reference_ctx_matches_alias() {
         also_called: Vec::new(),
         notes: None,
         first_seen_chapter: None,
+        ..Default::default()
     };
     // Persist the canonical entry with its alias.
     characters::upsert(&ws, yuu).unwrap();
@@ -3966,6 +3970,7 @@ fn reference_ctx_carries_previous_chunk_character() {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -4066,11 +4071,12 @@ async fn scoped_ctx_injects_a_character_the_chunk_only_implies() {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: None,
+            ..Default::default()
         },
     )
     .unwrap();
 
-    let chunk = "そして彼女は歩き出した。";
+    let chunk = "彼女はそっと窓を開けた。";
     assert!(
         !build_reference_ctx(&ws, chunk, None).contains("ฮิคาริ"),
         "precondition: the string test cannot see a pronoun reference"
@@ -4140,6 +4146,7 @@ async fn scoped_ctx_skips_the_call_when_it_could_not_change_anything() {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: None,
+            ..Default::default()
         },
     )
     .unwrap();

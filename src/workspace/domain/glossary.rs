@@ -15,6 +15,8 @@ use crate::workspace::data_block;
 /// addition: protected/controlled rows still refuse automatic writes.
 #[path = "glossary/curator_guard.rs"]
 pub mod curator_guard;
+#[path = "glossary/memory.rs"]
+mod memory;
 #[path = "glossary/morphology.rs"]
 pub mod morphology;
 #[path = "glossary/render.rs"]
@@ -33,7 +35,10 @@ struct GlossaryBlock {
 
 /// Load all glossary terms (empty vec when absent/empty).
 pub fn load(ws: &Workspace) -> Vec<GlossaryTerm> {
-    let block: GlossaryBlock = data_block::read_data_block(&ws.glossary_md());
+    let mut block: GlossaryBlock = data_block::read_data_block(&ws.glossary_md());
+    for term in &mut block.terms {
+        memory::normalize_loaded(term);
+    }
     block.terms
 }
 
@@ -50,7 +55,7 @@ pub enum GlossaryUpsertOutcome {
     /// surface here with `conflict: true`; the attempt is logged to the
     /// `glossary-conflicts.json` sidecar, see [`conflicts`].
     Protected {
-        existing: GlossaryTerm,
+        existing: Box<GlossaryTerm>,
         conflict: bool,
     },
 }
@@ -192,6 +197,7 @@ fn upsert_inner(
     let lock = lexicon_lock::lock_for(&ws.glossary_md());
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     normalize_term_controls(&mut t);
+    memory::prepare_incoming(&mut t, ws);
     let key = compound_key(&t);
     let mut terms = load(ws);
     let outcome;
@@ -200,7 +206,7 @@ fn upsert_inner(
         if respect_protection && blocks_automatic_update(existing) {
             let conflict = controlled_conflict(existing, &t);
             return Ok(GlossaryUpsertOutcome::Protected {
-                existing: existing.clone(),
+                existing: Box::new(existing.clone()),
                 conflict,
             });
         }
@@ -223,7 +229,7 @@ fn upsert_inner(
                 },
             );
             return Ok(GlossaryUpsertOutcome::Protected {
-                existing: existing.clone(),
+                existing: Box::new(existing.clone()),
                 conflict: true,
             });
         }
@@ -240,7 +246,7 @@ fn upsert_inner(
         {
             let conflict = controlled_conflict(existing, &t);
             return Ok(GlossaryUpsertOutcome::Protected {
-                existing: existing.clone(),
+                existing: Box::new(existing.clone()),
                 conflict,
             });
         }
@@ -284,7 +290,7 @@ fn upsert_inner(
                     },
                 );
                 return Ok(GlossaryUpsertOutcome::Protected {
-                    existing: terms[idx].clone(),
+                    existing: Box::new(terms[idx].clone()),
                     conflict: true,
                 });
             }
@@ -308,7 +314,7 @@ fn upsert_inner(
                 },
             );
             return Ok(GlossaryUpsertOutcome::Protected {
-                existing: colliding.clone(),
+                existing: Box::new(colliding.clone()),
                 conflict: true,
             });
         }
@@ -326,6 +332,9 @@ fn upsert_inner(
 /// Sort into the stored order and write. Shared so the sort a reader depends on
 /// is decided in one place.
 fn save_all(ws: &Workspace, mut terms: Vec<GlossaryTerm>) -> std::io::Result<()> {
+    for term in &mut terms {
+        memory::ensure_id(term);
+    }
     // Stable order: category then jp_term.
     terms.sort_by(|a, b| {
         let ca = a.category.as_deref().unwrap_or("");
@@ -349,6 +358,8 @@ fn save_all(ws: &Workspace, mut terms: Vec<GlossaryTerm>) -> std::io::Result<()>
 /// entry even when two identities share one source name.
 pub fn replace(ws: &Workspace, mut t: GlossaryTerm) -> std::io::Result<()> {
     normalize_term_controls(&mut t);
+    memory::ensure_id(&mut t);
+    memory::confirm(&mut t);
     let lock = lexicon_lock::lock_for(&ws.glossary_md());
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let key = compound_key(&t);
@@ -561,6 +572,27 @@ pub fn top_k_terms_for_chunk(
     matched.into_iter().take(k).cloned().collect()
 }
 
+/// Mark speculative terms derived from an older digest/bible version as
+/// [`crate::model::Provenance::Veraltet`]. Returns the number of entries
+/// changed; writes atomically through the existing glossary path only when
+/// something actually changed.
+pub fn invalidate_stale(ws: &Workspace, current_version: &str) -> std::io::Result<usize> {
+    let volume = ws.volume_number();
+    let lock = lexicon_lock::lock_for(&ws.glossary_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut terms = load(ws);
+    let mut invalidated = 0usize;
+    for term in &mut terms {
+        if term.memory.invalidate_if_stale(current_version, volume) {
+            invalidated += 1;
+        }
+    }
+    if invalidated > 0 {
+        save_all(ws, terms)?;
+    }
+    Ok(invalidated)
+}
+
 fn merge_into(target: &mut GlossaryTerm, incoming: GlossaryTerm) {
     if !incoming.jp_term.trim().is_empty() {
         target.jp_term = incoming.jp_term;
@@ -591,6 +623,7 @@ fn merge_into(target: &mut GlossaryTerm, incoming: GlossaryTerm) {
             (a, None) => a,
         };
     }
+    target.memory.merge_from(&incoming.memory);
 }
 
 fn normalize_term_controls(t: &mut GlossaryTerm) {

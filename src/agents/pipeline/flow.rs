@@ -51,14 +51,37 @@ pub(super) async fn ensure_bible_before_volume(ctx: &PipelineCtx) {
         }
     };
     match volume_bible::ensure_volume_bible(&ctx.ws, vol, &ctx.models, client).await {
-        Ok(true) => ctx.tx.send(AppEvent::Log {
-            level: LogLevel::Info,
-            msg: format!("volume {vol}: volume bible created"),
-        }),
-        Ok(false) => {}
+        Ok(true) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Info,
+                msg: format!("volume {vol}: volume bible created"),
+            });
+            invalidate_stale_memory(ctx, vol);
+        }
+        Ok(false) => invalidate_stale_memory(ctx, vol),
         Err(e) => ctx.tx.send(AppEvent::Log {
             level: LogLevel::Warn,
             msg: format!("volume {vol}: bible build failed, continuing without: {e:#}"),
+        }),
+    }
+}
+
+/// Digest/bible changes invalidate speculatively derived memory entries
+/// (Roadmap 5.1). Best-effort, atomic through the existing CHAR/GLOSSARY
+/// stores, and a no-op when the version is unchanged.
+fn invalidate_stale_memory(ctx: &PipelineCtx, vol: u32) {
+    match crate::agents::lexicon::memory_model::invalidate_stale(&ctx.ws) {
+        Ok(outcome) if outcome.total() > 0 => ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "volume {vol}: digest/bible change invalidated {} character(s), {} term(s)",
+                outcome.characters, outcome.terms
+            ),
+        }),
+        Ok(_) => {}
+        Err(e) => ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!("volume {vol}: memory invalidation failed: {e}"),
         }),
     }
 }

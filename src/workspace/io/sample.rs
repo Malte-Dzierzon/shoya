@@ -52,6 +52,7 @@ fn write_glossary(ws: &Workspace) -> std::io::Result<()> {
             protected: Some(true),
             do_not_translate: None,
             first_seen_chapter: Some(1),
+            ..Default::default()
         },
         GlossaryTerm {
             jp_term: "魔導書".into(),
@@ -65,6 +66,7 @@ fn write_glossary(ws: &Workspace) -> std::io::Result<()> {
             protected: None,
             do_not_translate: None,
             first_seen_chapter: Some(1),
+            ..Default::default()
         },
         GlossaryTerm {
             jp_term: "魔法".into(),
@@ -78,6 +80,7 @@ fn write_glossary(ws: &Workspace) -> std::io::Result<()> {
             protected: None,
             do_not_translate: None,
             first_seen_chapter: Some(2),
+            ..Default::default()
         },
     ];
     for t in terms {
@@ -104,6 +107,7 @@ fn write_characters(ws: &Workspace) -> std::io::Result<()> {
             also_called: Vec::new(),
             notes: Some("ตัวเอก ผู้มาเยือนหอสมุดยามค่ำคืน".into()),
             first_seen_chapter: Some(1),
+            ..Default::default()
         },
     )?;
     characters::upsert(
@@ -124,6 +128,7 @@ fn write_characters(ws: &Workspace) -> std::io::Result<()> {
             also_called: Vec::new(),
             notes: Some("ผู้ขับขานดาราผมสีเงิน ผู้ดูแลหอสมุด".into()),
             first_seen_chapter: Some(1),
+            ..Default::default()
         },
     )?;
     Ok(())
@@ -313,6 +318,7 @@ mod tests {
                 protected: None,
                 do_not_translate: None,
                 first_seen_chapter: None,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -825,6 +825,7 @@ mod tranche_one_tests {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: None,
+            ..Default::default()
         }
     }
 

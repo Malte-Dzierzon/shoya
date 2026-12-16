@@ -25,7 +25,7 @@ use crate::llm::client::LlmClient;
 use crate::llm::structured::strip_fences;
 use crate::llm::translation_memory::hash_fields;
 use crate::llm::{ChatRequest, Message};
-use crate::model::ModelSet;
+use crate::model::{CanonTier, MemoryMeta, ModelSet, Provenance};
 
 use crate::workspace::Workspace;
 use crate::workspace::data_block;
@@ -51,6 +51,10 @@ pub struct ChapterDigest {
     pub persona_shifts: Vec<String>,
     #[serde(default)]
     pub source_hash: String,
+    /// Hierarchical memory mark (Roadmap 5.1): a digest is chapter-tier,
+    /// model-derived working knowledge.
+    #[serde(default, skip_serializing_if = "MemoryMeta::is_unset")]
+    pub memory: MemoryMeta,
 }
 
 /// `digests.json` envelope: format version + fingerprint over every chapter
@@ -132,12 +136,36 @@ fn raw_chapters(ws: &Workspace, vol: u32) -> Vec<u32> {
 }
 
 fn load_digests_file(path: &Path) -> DigestsFile {
-    data_block::read_json_or_default(path)
+    let mut file: DigestsFile = data_block::read_json_or_default(path);
+    for digest in file.chapters.values_mut() {
+        digest.memory.canon_tier = CanonTier::Chapter;
+    }
+    file
 }
 
 /// Contents of `Vol_NN/VOLUME_BIBLE.md`, or `""` when no prescan ran yet.
 pub fn volume_bible_text(ws: &Workspace, vol: u32) -> String {
     std::fs::read_to_string(bible_path(ws, vol)).unwrap_or_default()
+}
+
+/// Fingerprint of the current hierarchical memory evidence for `vol`: the
+/// stored digest content plus the volume bible text. Any digest or bible
+/// rewrite changes this version, so speculative `Character`/`GlossaryTerm`
+/// entries stamped with an older version can be invalidated without extra
+/// model calls. Repeated reads of unchanged files are stable.
+pub fn memory_version(ws: &Workspace, vol: u32) -> String {
+    let digests = std::fs::read_to_string(digests_path(ws, vol)).unwrap_or_default();
+    let bible = std::fs::read_to_string(bible_path(ws, vol)).unwrap_or_default();
+    memory_version_from(&digests, &bible)
+}
+
+/// [`memory_version`] for the workspace's active volume.
+pub fn current_memory_version(ws: &Workspace) -> String {
+    memory_version(ws, ws.volume_number())
+}
+
+fn memory_version_from(digests_json: &str, bible: &str) -> String {
+    hash_fields(&["shoya-memory-version-v1", digests_json, bible])
 }
 
 const MAP_SYSTEM: &str = "You are a volume prescan mapper. Reply with ONLY a single ultra-compact JSON object, no fences, no commentary: {\"chapter\":N,\"summary_3_sentences\":string,\"entities\":[names/terms, max 8],\"persona_shifts\":[identity/role changes, max 4]}.";
@@ -151,8 +179,18 @@ fn parse_digest(chapter: u32, raw: &str, content: &str) -> ChapterDigest {
         (Some(a), Some(b)) if b >= a => &cleaned[a..=b],
         _ => cleaned,
     };
+    let chapter_memory = MemoryMeta {
+        provenance: Provenance::Vermutung,
+        canon_tier: CanonTier::Chapter,
+        ..MemoryMeta::default()
+    };
     if let Ok(mut d) = serde_json::from_str::<ChapterDigest>(sliced) {
         d.chapter = chapter;
+        if d.memory.is_unset() {
+            d.memory = chapter_memory.clone();
+        } else {
+            d.memory.canon_tier = CanonTier::Chapter;
+        }
         return d;
     }
     // Degraded path: never fail the prescan on one unparsable chapter.
@@ -162,6 +200,7 @@ fn parse_digest(chapter: u32, raw: &str, content: &str) -> ChapterDigest {
         entities: Vec::new(),
         persona_shifts: Vec::new(),
         source_hash: String::new(),
+        memory: chapter_memory,
     }
 }
 
@@ -474,6 +513,7 @@ mod tests {
                 entities: vec!["Old".to_string()],
                 persona_shifts: Vec::new(),
                 source_hash: hash1,
+                memory: Default::default(),
             },
         );
         let stored = DigestsFile {

@@ -323,6 +323,7 @@ fn apply_delta(ws: &Workspace, chapter: u32, delta: &PreSyncDelta) -> usize {
             also_called: Vec::new(),
             notes: None,
             first_seen_chapter: Some(chapter),
+            ..Default::default()
         };
         if characters::upsert_keep_translation(ws, character, &characters::Alignment::default())
             .is_ok()
@@ -352,6 +353,7 @@ fn apply_delta(ws: &Workspace, chapter: u32, delta: &PreSyncDelta) -> usize {
             protected: None,
             do_not_translate: None,
             first_seen_chapter: Some(chapter),
+            ..Default::default()
         };
         if matches!(
             glossary::upsert_from_orchestrator(ws, term),
