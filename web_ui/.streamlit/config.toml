@@ -4,6 +4,17 @@ toolbarMode = "minimal"
 [theme]
 base = "dark"
 primaryColor = "#3B82F6"
-backgroundColor = "#141414"
-secondaryBackgroundColor = "#1E1E1E"
-textColor = "#F3F4F6"
+backgroundColor = "#111418"
+secondaryBackgroundColor = "#1D242D"
+textColor = "#E6EDF3"
+borderColor = "#2A323D"
+baseRadius = "4px"
+buttonRadius = "4px"
+baseFontSize = 15
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.sidebar]
+backgroundColor = "#171C23"
+secondaryBackgroundColor = "#1D242D"
+borderColor = "#2A323D"

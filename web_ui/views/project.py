@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape
 from pathlib import Path
 
 import streamlit as st
@@ -18,6 +19,39 @@ from components.fs import (
 from components.runner import requeue_needs_review, start_run
 
 _FILTERS = ("All", "NeedsReview", "Pending", "Done")
+
+# Inline tile tokens for the local stat strip (no global CSS rules).
+_TILE_BG = "#1E1E1E"
+_TILE_BORDER = "#1E293B"
+_MUTED = "#A1A1AA"
+_TEXT = "#F3F4F6"
+_TILE_RADIUS = "4px"
+
+
+def _esc(value: object) -> str:
+    return escape(str(value), quote=True)
+
+
+def _stat_strip(items: list[tuple[str, str, str | None]]) -> None:
+    """Compact 4px-radius stat tiles; semantic colors come from shared ui."""
+    cells = []
+    for label, value, tone in items:
+        color = ui.STATUS_COLORS.get(tone, _TEXT) if tone else _TEXT
+        cells.append(
+            '<div style="flex:1 1 104px;min-width:104px;padding:8px 12px;'
+            f"border:1px solid {_TILE_BORDER};border-radius:{_TILE_RADIUS};"
+            f'background:{_TILE_BG};">'
+            f'<div style="font-size:12px;line-height:16px;color:{_MUTED};">'
+            f"{_esc(label)}</div>"
+            f'<div style="font-size:20px;line-height:28px;font-weight:600;'
+            f'color:{color};">{_esc(value)}</div>'
+            "</div>"
+        )
+    st.markdown(
+        '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">'
+        f"{''.join(cells)}</div>",
+        unsafe_allow_html=True,
+    )
 
 
 def _vol_label(vol: dict) -> str:
@@ -51,7 +85,7 @@ def _notice_banner(proj_dir: Path) -> None:
     if not notice:
         return
     msg, ok = notice
-    n_c, b_c = st.columns([4, 1])
+    n_c, b_c = st.columns([5, 1], gap="small", vertical_alignment="center")
     with n_c:
         (st.success if ok else st.warning)(msg)
     with b_c:
@@ -79,7 +113,7 @@ def _matches(ch: dict, filt: str, query: str) -> bool:
     return True
 
 
-_CHAPTER_TOP = [0.6, 3.4, 1.1, 0.9, 2.4]
+_CHAPTER_TOP = [0.55, 3.0, 1.25, 0.95, 2.5]
 
 
 def _chapter_top_cols():
@@ -93,7 +127,7 @@ def _chapter_row(pid: str, proj_dir: Path, vol: dict, ch: dict) -> None:
     vol_dir = proj_dir / f"Vol_{vol_no:02}"
     status = ch.get("status", "Pending")
     tr = "Yes" if ch.get("has_translated") else "—"
-    # Single-line dense row: # | title | status pill | translated | actions.
+    # Single-line dense row: # | title | status badge | translated | actions.
     num_c, title_c, pill_c, tr_c, act_c = _chapter_top_cols()
     with num_c:
         st.markdown(f"**{number:03}**")
@@ -141,7 +175,9 @@ def render(shelf: Path) -> None:
     st.header(":material/menu_book: Project")
     projects = shelf_projects(shelf)
     if not projects:
-        st.info("No projects on this shelf — import one from the Overview tab.")
+        ui.render_empty_state(":material/menu_book:", "No projects",
+                              "No projects on this shelf — import one from "
+                              "the Overview tab.")
         return
     by_label = {f"{p.get('title') or p.get('id')} ({p.get('id')})": p
                 for p in projects}
@@ -152,139 +188,174 @@ def render(shelf: Path) -> None:
         if by_label[label].get("dir") == pick:
             default_idx = idx
             break
-    sel_c, vol_c = st.columns([2, 1])
-    with sel_c:
-        proj = by_label[st.selectbox("Project", labels, index=default_idx,
-                                     key="pr-proj")]
-    proj_dir = Path(proj.get("dir", ""))
-    pid = proj.get("id", "?")
-    vols = proj.get("volumes") or []
-    vol_labels = {_vol_label(v): v for v in vols}
-    with vol_c:
-        vol = vol_labels[st.selectbox("Volume", list(vol_labels),
-                                      key="pr-vol")] if vol_labels else None
+    with st.container(border=True):
+        sel_c, vol_c = st.columns([3, 2], gap="small",
+                                  vertical_alignment="bottom")
+        with sel_c:
+            proj = by_label[st.selectbox("Project", labels, index=default_idx,
+                                         key="pr-proj")]
+        proj_dir = Path(proj.get("dir", ""))
+        pid = proj.get("id", "?")
+        vols = proj.get("volumes") or []
+        vol_labels = {_vol_label(v): v for v in vols}
+        with vol_c:
+            vol = vol_labels[st.selectbox(
+                "Volume", list(vol_labels), key="pr-vol")] if vol_labels else None
     if vol is None:
-        st.info("No volumes (`Vol_NN`) in this project.")
+        ui.render_empty_state(":material/folder_off:", "No volumes",
+                              "No volumes (`Vol_NN`) in this project.")
         return
     vol_no = int(vol.get("number", 0) or 0)
 
-    st.subheader(proj.get("title") or pid)
-    _bar(proj.get("done", 0) or 0, proj.get("total", 0) or 0)
-    ui.render_meta_pills([
-        ("Project Done",
-         f"{proj.get('done', 0) or 0} / {proj.get('total', 0) or 0}"),
-        ("NeedsReview", str(proj.get('needs_review', 0) or 0))])
+    run = proj.get("run") or {}
+    running = bool(run.get("running"))
+    done_proj = proj.get("done", 0) or 0
+    total_proj = proj.get("total", 0) or 0
+    needs_proj = proj.get("needs_review", 0) or 0
+    if running:
+        status_tone = "Running"
+    elif needs_proj:
+        status_tone = "NeedsReview"
+    elif total_proj > 0 and done_proj >= total_proj:
+        status_tone = "Done"
+    else:
+        status_tone = "Idle"
+
     vol_chapters = vol.get("chapters") or []
     _done_n = sum(1 for c in vol_chapters if c.get("status") == "Done")
     _nr_n = sum(1 for c in vol_chapters if c.get("status") == "NeedsReview")
     _skip_n = sum(1 for c in vol_chapters if c.get("status") == "Skipped")
     _pend_n = len(vol_chapters) - _done_n - _nr_n - _skip_n
     _active_n = len(vol_chapters) - _skip_n
-    prog_c, bible_c = st.columns([4, 1])
-    with prog_c:
-        _bar(vol.get("done", 0) or 0, vol.get("total", 0) or 0)
-        ui.render_meta_pills([("Vol", f"{vol_no:02}"),
-                                ("Active", str(_active_n)),
-                                ("Done", str(_done_n)),
-                                ("NeedsReview", str(_nr_n)),
-                                ("Pending", str(_pend_n)),
-                                ("Skipped", str(_skip_n))])
-    with bible_c:
-        _bible_popover(proj_dir, vol_no)
 
-    run = proj.get("run") or {}
-    running = bool(run.get("running"))
-    cols = st.columns(5, gap="small")
-    with cols[0]:
-        if st.button("Start / Resume", icon=":material/play_arrow:",
-                     key="pr-start", disabled=running, width="stretch"):
-            ok, msg = start_run(pid, proj_dir)
-            _notify(msg, ok)
-            if ok:
-                bust_and_rerun()
-    with cols[1]:
-        if st.button("Translate Volume", icon=":material/translate:",
-                     key="pr-vol-run", disabled=running, width="stretch"):
-            ok, msg = start_run(pid, proj_dir, volume=vol_no)
-            if ok:
-                st.session_state["_monitor_pick"] = str(proj_dir)
-            _notify(msg, ok)
-            st.rerun()
-    with cols[2]:
-        if st.button("Requeue All", icon=":material/restart_alt:",
-                     key="pr-req-all", width="stretch"):
-            done, msg = requeue_needs_review(proj_dir, vol)
-            _notify(msg, bool(done))
-            st.rerun()
-    with cols[3]:
-        if st.button("Translate NeedsReview", icon=":material/translate:",
-                     key="pr-tr-all-nr", disabled=running,
-                     width="stretch",
-                     help="Requeue translated NeedsReview chapters, then "
-                          "start a headless run for this volume"):
-            done, msg = requeue_needs_review(proj_dir, vol)
-            if not done:
-                _notify(msg, False)
-            else:
-                ok, run_msg = start_run(pid, proj_dir, volume=vol_no)
+    with st.container(border=True):
+        info_c, badge_c = st.columns([5, 1], gap="small",
+                                     vertical_alignment="center")
+        with info_c:
+            st.subheader(proj.get("title") or pid)
+            st.caption(f"{pid} · {len(vols)} volume(s)")
+        with badge_c:
+            ui.render_status_badge(status_tone)
+        _bar(done_proj, total_proj)
+        _stat_strip([
+            ("Project done", f"{done_proj} / {total_proj}", None),
+            ("NeedsReview", str(needs_proj), "NeedsReview"),
+            ("Volumes", str(len(vols)), None),
+        ])
+        st.divider()
+        vol_head_c, bible_c = st.columns([5, 1], gap="small",
+                                         vertical_alignment="center")
+        with vol_head_c:
+            st.markdown(f"#### {_vol_label(vol)}")
+        with bible_c:
+            _bible_popover(proj_dir, vol_no)
+        _bar(vol.get("done", 0) or 0, vol.get("total", 0) or 0)
+        _stat_strip([
+            ("Active", str(_active_n), None),
+            ("Done", str(_done_n), "Done"),
+            ("NeedsReview", str(_nr_n), "NeedsReview"),
+            ("Pending", str(_pend_n), "Pending"),
+            ("Skipped", str(_skip_n), "Skipped"),
+        ])
+
+    with st.container(border=True):
+        cols = st.columns([1.2, 1.3, 1.1, 1.6, 0.8], gap="small")
+        with cols[0]:
+            if st.button("Start / Resume", icon=":material/play_arrow:",
+                         key="pr-start", disabled=running, width="stretch",
+                         type="primary"):
+                ok, msg = start_run(pid, proj_dir)
+                _notify(msg, ok)
+                if ok:
+                    bust_and_rerun()
+        with cols[1]:
+            if st.button("Translate Volume", icon=":material/translate:",
+                         key="pr-vol-run", disabled=running, width="stretch"):
+                ok, msg = start_run(pid, proj_dir, volume=vol_no)
                 if ok:
                     st.session_state["_monitor_pick"] = str(proj_dir)
-                _notify(f"{msg} — {run_msg}", ok)
-            st.rerun()
-    with cols[4]:
-        if st.button("Stop", icon=":material/stop:", key="pr-stop",
-                     disabled=not running, width="stretch"):
-            ok, msg = stop_run(proj_dir)
-            _notify(msg, ok)
-            if ok:
+                _notify(msg, ok)
                 st.rerun()
+        with cols[2]:
+            if st.button("Requeue All", icon=":material/restart_alt:",
+                         key="pr-req-all", width="stretch"):
+                done, msg = requeue_needs_review(proj_dir, vol)
+                _notify(msg, bool(done))
+                st.rerun()
+        with cols[3]:
+            if st.button("Translate NeedsReview", icon=":material/translate:",
+                         key="pr-tr-all-nr", disabled=running,
+                         width="stretch",
+                         help="Requeue translated NeedsReview chapters, then "
+                              "start a headless run for this volume"):
+                done, msg = requeue_needs_review(proj_dir, vol)
+                if not done:
+                    _notify(msg, False)
+                else:
+                    ok, run_msg = start_run(pid, proj_dir, volume=vol_no)
+                    if ok:
+                        st.session_state["_monitor_pick"] = str(proj_dir)
+                    _notify(f"{msg} — {run_msg}", ok)
+                st.rerun()
+        with cols[4]:
+            if st.button("Stop", icon=":material/stop:", key="pr-stop",
+                         disabled=not running, width="stretch"):
+                ok, msg = stop_run(proj_dir)
+                _notify(msg, ok)
+                if ok:
+                    st.rerun()
 
-    st.divider()
     _notice_banner(proj_dir)
-    f_c, s_c = st.columns([2, 3])
-    with f_c:
-        filt = st.segmented_control("Filter", _FILTERS, default="All",
-                                    key="pr-filter")
-    with s_c:
-        query = st.text_input("Search chapters", key="pr-search",
-                              placeholder="number or title…").strip().lower()
-    chapters = vol.get("chapters") or []
-    shown = [c for c in chapters if _matches(c, filt or "All", query)]
-    st.caption(f"{len(shown)} / {len(chapters)} chapters")
-    # Pagination: 50 rows per page, single top control row.
-    _PAGE = 50
-    _pages_n = max(1, (len(shown) + _PAGE - 1) // _PAGE)
-    _page = int(st.session_state.get("pr-page", 0) or 0)
-    _page = min(max(_page, 0), _pages_n - 1)
-    pg_l, pg_m, pg_r = st.columns([1, 1, 1], gap="small")
-    with pg_l:
-        if st.button("Prev", icon=":material/chevron_left:", key="pr-prev",
-                     disabled=(_page <= 0), width="stretch"):
-            st.session_state["pr-page"] = _page - 1
-            st.rerun()
-    with pg_m:
-        st.caption(f"Page {_page + 1} of {_pages_n}")
-    with pg_r:
-        if st.button("Next", icon=":material/chevron_right:", key="pr-next",
-                     disabled=(_page >= _pages_n - 1), width="stretch"):
-            st.session_state["pr-page"] = _page + 1
-            st.rerun()
-    window = shown[_page * _PAGE:(_page + 1) * _PAGE]
-    if not window:
-        ui.render_empty_state(":material/search:", "No chapters",
-                              "No chapters match this filter — clear the "
-                              "search or pick another filter.")
-        return
-    h1, h2, h3, h4, h5 = _chapter_top_cols()
-    with h1:
-        st.caption("#")
-    with h2:
-        st.caption("Chapter")
-    with h3:
-        st.caption("Status")
-    with h4:
-        st.caption("Translated")
-    with h5:
-        st.caption("Actions")
-    for ch in window:
-        _chapter_row(pid, proj_dir, vol, ch)
+
+    with st.container(border=True):
+        f_c, s_c = st.columns([2, 3], gap="small",
+                              vertical_alignment="bottom")
+        with f_c:
+            filt = st.segmented_control("Filter", _FILTERS, default="All",
+                                        key="pr-filter")
+        with s_c:
+            query = st.text_input("Search chapters", key="pr-search",
+                                  placeholder="number or title…").strip().lower()
+        chapters = vol.get("chapters") or []
+        shown = [c for c in chapters if _matches(c, filt or "All", query)]
+        # Pagination: 50 rows per page, compact toolbar above the table.
+        _PAGE = 50
+        _pages_n = max(1, (len(shown) + _PAGE - 1) // _PAGE)
+        _page = int(st.session_state.get("pr-page", 0) or 0)
+        _page = min(max(_page, 0), _pages_n - 1)
+        meta_c, pg_l, pg_m, pg_r = st.columns(
+            [5, 0.9, 1.1, 0.9], gap="small", vertical_alignment="center")
+        with meta_c:
+            st.caption(f"{len(shown)} / {len(chapters)} chapters")
+        with pg_l:
+            if st.button("Prev", icon=":material/chevron_left:", key="pr-prev",
+                         disabled=(_page <= 0), width="stretch"):
+                st.session_state["pr-page"] = _page - 1
+                st.rerun()
+        with pg_m:
+            st.caption(f"Page {_page + 1} of {_pages_n}")
+        with pg_r:
+            if st.button("Next", icon=":material/chevron_right:", key="pr-next",
+                         disabled=(_page >= _pages_n - 1), width="stretch"):
+                st.session_state["pr-page"] = _page + 1
+                st.rerun()
+        window = shown[_page * _PAGE:(_page + 1) * _PAGE]
+        if not window:
+            ui.render_empty_state(":material/search:", "No chapters",
+                                  "No chapters match this filter — clear the "
+                                  "search or pick another filter.")
+            return
+        st.divider()
+        h1, h2, h3, h4, h5 = _chapter_top_cols()
+        with h1:
+            st.caption("#")
+        with h2:
+            st.caption("Chapter")
+        with h3:
+            st.caption("Status")
+        with h4:
+            st.caption("Translated")
+        with h5:
+            st.caption("Actions")
+        for ch in window:
+            _chapter_row(pid, proj_dir, vol, ch)
