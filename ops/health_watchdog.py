@@ -11,7 +11,8 @@ Runs every 2-3h via ops/systemd/honya-watchdog.timer and performs:
 3. Disk + shelf sanity: free space, readable project dirs, writable config.
 4. Optional model_rotator hook: --with-rotator runs
    ops/model_rotator.py check-and-rotate as a subprocess.
-5. Status: atomic per-project <proj>/.honya-watchdog.json plus one
+5. Status: atomic per-project <proj>/.honya-watchdog.json (plus the
+   watchdog-status.json alias the WebUI shelf scan reads) and one
    global <configdir>/watchdog-status.json (tmp + rename).
 
 Exit codes: 0 ok (a removed stale lock is ok, reported as note),
@@ -30,7 +31,7 @@ import time
 from datetime import datetime, timezone
 
 TAIL_BYTES = 512 * 1024
-TS_RX = re.compile(r"\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
+TS_RX = re.compile(r"\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})(Z?)")
 ERROR_RX = [re.compile(p, re.IGNORECASE) for p in (
     r"✕", r"status[=:]\s*[45]\d\d\b", r"\bfailed\b", r"\btraceback\b",
     r"rate[\s_\-]*limit|rate_limit_exceeded|\bquota\b|http\s+429\b",
@@ -38,6 +39,19 @@ ERROR_RX = [re.compile(p, re.IGNORECASE) for p in (
 )]
 WARN_FREE_BYTES = 5 * 1024**3
 ERR_FREE_BYTES = 1 * 1024**3
+
+def line_ts(line):
+    """Epoch seconds of a leading [timestamp], or None (Z = UTC, else local)."""
+    m = TS_RX.search(line)
+    if not m:
+        return None
+    try:
+        dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    if m.group(2):
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def honya_dir():
@@ -50,6 +64,10 @@ def honya_dir():
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg and os.path.isabs(xdg):
         return os.path.join(xdg, "honya")
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return os.path.join(appdata, "honya")
     home = os.environ.get("HOME")
     if home:
         return os.path.join(home, ".config", "honya")
@@ -129,7 +147,7 @@ def check_lock(proj, sweep):
             "mode": lock.get("mode", "?")}, notes, False
 
 
-def scan_debug_log(log_path, minutes):
+def scan_debug_log(log_path, minutes, error_threshold=20):
     cutoff = time.time() - minutes * 60
     try:
         size = os.path.getsize(log_path)
@@ -140,15 +158,9 @@ def scan_debug_log(log_path, minutes):
         lines = fh.read().decode("utf-8", "replace").splitlines()
     errors, quota = 0, 0
     for line in lines:
-        m = TS_RX.search(line)
-        if m:
-            try:
-                ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(
-                    tzinfo=timezone.utc).timestamp()
-            except ValueError:
-                ts = None
-            if ts is not None and ts < cutoff:
-                continue
+        ts = line_ts(line)
+        if ts is not None and ts < cutoff:
+            continue
         low = line.lower()
         if any(rx.search(line) for rx in ERROR_RX):
             errors += 1
@@ -163,7 +175,7 @@ def scan_debug_log(log_path, minutes):
         notes.append("%d quota/rate-limit hits in last %dm — "
                      "consider model_rotator check-and-rotate" % (quota, minutes))
         is_error = True
-    elif errors >= 20:
+    elif errors >= error_threshold:
         summary["state"] = "noisy"
         notes.append("%d error lines in last %dm" % (errors, minutes))
     return summary, notes, is_error
@@ -250,7 +262,7 @@ def main(argv=None):
                 notes += ns
 
     log_summary, log_notes, log_err = scan_debug_log(
-        os.path.join(hdir, "debug.log"), args.minutes)
+        os.path.join(hdir, "debug.log"), args.minutes, args.error_threshold)
     (notes if not log_err else errors).extend(log_notes)
 
     disk_summary, disk_notes, disk_err, disk_warn = check_disk(
@@ -272,14 +284,19 @@ def main(argv=None):
     ok = not errors and not warn_flag
 
     # 5. atomic per-project + global status
+    proj_state = "error" if errors else ("warn" if not ok else "ok")
     for proj in projects:
         name = os.path.basename(proj.rstrip(os.sep)) or proj
-        atomic_write_json(os.path.join(proj, ".honya-watchdog.json"), {
+        payload = {
             "checked_at": checked_at,
+            "state": proj_state,
             "lock": lock_info.get(name, {"state": "idle"}),
             "log": {"errors": log_summary.get("errors"),
                     "state": log_summary.get("state")},
-            "ok": ok})
+            "ok": ok}
+        atomic_write_json(os.path.join(proj, ".honya-watchdog.json"), payload)
+        # Alias read by the WebUI shelf scan (web_ui/components/fs.py).
+        atomic_write_json(os.path.join(proj, "watchdog-status.json"), payload)
     global_status = {"checked_at": checked_at, "shelf": args.shelf,
                      "projects": lock_info, "log": log_summary,
                      "disk": disk_summary, "rotator": rot_summary,

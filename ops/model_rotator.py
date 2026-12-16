@@ -8,14 +8,16 @@ patterns, or an optional minimal --probe request against the active model).
 
 On exhaustion the active entry gets a cooldown timestamp (default 6h),
 the next healthy pool entry becomes the new model for the configured
-roles (default: translator, orchestrator, repair, reviewer, refine —
-the ModelSet of src/model/config.rs via src/model/models.rs), and
-config.json is rewritten atomically (tmp + fsync + rename; only the
-"models" object changes).
+roles. Default roles: translator, orchestrator, reviewer, refine plus
+repair/curator when those optional ModelSet slots are set in
+config.json (src/model/models.rs); an explicit --roles list may also
+create an absent optional slot. Only the "models" object changes in
+config.json (atomic tmp + fsync + rename).
 
 Reload of a running `shoya --headless` happens ONLY with --signal:
-`systemctl --user restart honya-worker.service` when the unit exists,
-else SIGTERM to live headless PIDs found in shelf .honya.lock files
+`systemctl --user restart shoya-worker.service` when that unit exists
+(the legacy `honya-worker.service` name is still recognised), else
+SIGTERM to live headless PIDs found in shelf .honya.lock files
 ({pid, mode, started_at} — format owned by the Rust lane).
 
 Subcommands: status | check-and-rotate | rotate-next | reset-cooldowns | failover.
@@ -33,11 +35,22 @@ import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 
-ROLES = ("translator", "orchestrator", "repair", "reviewer", "refine")
+ROLES = ("translator", "orchestrator", "repair", "reviewer", "refine", "curator")
+REQUIRED_ROLES = ("translator", "orchestrator", "reviewer", "refine")
+OPTIONAL_ROLES = ("repair", "curator")
 DEFAULT_COOLDOWN_SECS = 6 * 3600
 DEFAULT_MINUTES = 120
 DEFAULT_LINES = 3000
 TAIL_BYTES = 512 * 1024
+
+def default_roles(cfg):
+    """--roles default: required roles + optional slots set in config."""
+    roles = list(REQUIRED_ROLES)
+    models = cfg.get("models") or {}
+    for role in OPTIONAL_ROLES:
+        if isinstance(models, dict) and models.get(role):
+            roles.append(role)
+    return roles
 
 # Case-insensitive exhaustion markers. Plain "429" is deliberately NOT
 # matched (debug.log is full of port numbers); it only counts with
@@ -54,7 +67,26 @@ EXHAUSTION_RES = [
     r"credits?\s+exhausted|out of credits|monthly budget",
 ]
 EXHAUSTION_RX = [re.compile(p, re.IGNORECASE) for p in EXHAUSTION_RES]
-TS_RX = re.compile(r"\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
+TS_RX = re.compile(r"\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})(Z?)")
+
+
+def line_ts(line):
+    """Epoch seconds of a leading [timestamp], or None.
+
+    Rust debug.log lines carry local time with milliseconds
+    (src/llm/debug_log.rs); this script's own failover lines carry UTC
+    with a trailing Z. A trailing Z means UTC, anything else local.
+    """
+    m = TS_RX.search(line)
+    if not m:
+        return None
+    try:
+        dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    if m.group(2):
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def honya_dir():
@@ -79,8 +111,9 @@ def honya_dir():
 
 
 def canon_provider(provider):
-    """Legacy wire name -> canonical (`openrouter` -> `open-router`)."""
-    return "open-router" if provider == "openrouter" else provider
+    """Legacy wire names -> canonical (`openrouter`/`codex` -> `open-router`;
+    both are serde aliases in src/model/models.rs)."""
+    return "open-router" if provider in ("openrouter", "codex") else provider
 
 
 def load_json(path, default):
@@ -120,7 +153,7 @@ def entry_id(e):
 def seed_pool_from_config(cfg):
     """Build the initial pool from the config's distinct ModelSet entries."""
     pool, seen = [], set()
-    for role in ("translator", "orchestrator", "reviewer", "refine", "repair"):
+    for role in ("translator", "orchestrator", "reviewer", "refine", "repair", "curator"):
         m = (cfg.get("models") or {}).get(role)
         if isinstance(m, str):  # legacy bare model-id shape (OpenRouter)
             m = {"provider": "open-router", "model": m}
@@ -163,7 +196,7 @@ def active_entry(pool, cfg):
     if isinstance(cur, str):
         cur = {"model": cur}
     for e in pool:
-        if (e.get("provider") == cur.get("provider")
+        if (canon_provider(e.get("provider")) == canon_provider(cur.get("provider"))
                 and e.get("model") == cur.get("model")
                 and cur.get("model")):
             return e
@@ -189,15 +222,9 @@ def scan_log_for_exhaustion(log_path, minutes, max_lines):
     cutoff = time.time() - minutes * 60
     hits, matched = 0, []
     for line in tail_lines(log_path, max_lines=max_lines):
-        m = TS_RX.search(line)
-        if m:
-            try:
-                ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"
-                                       ).replace(tzinfo=timezone.utc).timestamp()
-            except ValueError:
-                ts = None
-            if ts is not None and ts < cutoff:
-                continue
+        ts = line_ts(line)
+        if ts is not None and ts < cutoff:
+            continue
         for rx in EXHAUSTION_RX:
             if rx.search(line):
                 hits += 1
@@ -216,10 +243,18 @@ def probe_active_model(entry, cfg):
     """1-token request (OpenRouter only). True/False/None (None: keep)."""
     if canon_provider(entry.get("provider")) != "open-router":
         return None  # shortcut: unknown endpoint, refuse to guess
-    key = (os.environ.get("OPENROUTER_API_KEY") or ""
-           or cfg.get("api_key", "") or cfg.get("openrouter_api_key", "")
-           or cfg.get("opencode_api_key", ""))
-    if not key or not isinstance(key, str):
+    # Mirror resolve_api_key (src/config.rs): SHOYA_API_KEY, then the
+    # deprecated HONYA_API_KEY, then OPENROUTER_API_KEY, then the saved
+    # config key. (opencode_api_key is the OpenCodeGo key — not usable here.)
+    key = ""
+    for var in ("SHOYA_API_KEY", "HONYA_API_KEY", "OPENROUTER_API_KEY"):
+        key = (os.environ.get(var) or "").strip()
+        if key:
+            break
+    if not key:
+        saved = cfg.get("api_key") or cfg.get("openrouter_api_key") or ""
+        key = saved.strip() if isinstance(saved, str) else ""
+    if not key:
         return None
     body = json.dumps({"model": entry["model"],
                        "messages": [{"role": "user", "content": "ping"}],
@@ -228,8 +263,8 @@ def probe_active_model(entry, cfg):
         OPENROUTER_URL, data=body,
         headers={"Content-Type": "application/json",
                  "Authorization": "Bearer " + key,
-                 "Referer": "https://github.com/altqx/honya",
-                 "X-Title": "honya model_rotator probe"})
+                 "Referer": "https://github.com/Malte-Dzierzon/shoya",
+                 "X-Title": "shoya model_rotator probe"})
 
     def send():
         with urllib.request.urlopen(req, timeout=25) as rsp:
@@ -467,7 +502,7 @@ def cmd_failover(args, pool_data, pool_path, cfg_path, cfg, hdir):
     if args.signal:
         send_reload_signal(args.shelf)
     else:
-        print("hint: restart honya --headless (or re-run with --signal)")
+        print("hint: restart shoya --headless (or re-run with --signal)")
     return 0
 
 
@@ -498,13 +533,16 @@ def live_headless_pids(shelf):
 
 def send_reload_signal(shelf):
     """Restart the worker unit if present, else SIGTERM live headless PIDs."""
-    unit = subprocess.run(["systemctl", "--user", "list-units",
-                           "honya-worker.service", "--no-legend"],
-                          capture_output=True, text=True)
-    if unit.returncode == 0 and "honya-worker.service" in unit.stdout:
-        r = subprocess.run(["systemctl", "--user", "restart",
-                            "honya-worker.service"])
-        print("reload: systemctl restart honya-worker.service (rc=%d)" % r.returncode)
+    unit = None
+    for name in ("shoya-worker.service", "honya-worker.service"):
+        r = subprocess.run(["systemctl", "--user", "list-units", name,
+                            "--no-legend"], capture_output=True, text=True)
+        if r.returncode == 0 and name in r.stdout:
+            unit = name
+            break
+    if unit:
+        r = subprocess.run(["systemctl", "--user", "restart", unit])
+        print("reload: systemctl restart %s (rc=%d)" % (unit, r.returncode))
         return r.returncode == 0
     pids = live_headless_pids(shelf)
     if not pids:
@@ -600,7 +638,7 @@ def cmd_check_and_rotate(args, pool_data, pool_path, cfg_path, cfg, hdir):
     if args.signal:
         send_reload_signal(args.shelf)
     else:
-        print("hint: restart honya --headless (or re-run with --signal)")
+        print("hint: restart shoya --headless (or re-run with --signal)")
     return 0
 
 
@@ -638,7 +676,7 @@ def cmd_reset(args, pool_data, pool_path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="honya free-model rotation (stdlib only)")
+        description="shoya free-model rotation (stdlib only)")
     ap.add_argument("--honya-dir", default=None)
     ap.add_argument("--pool", default=None)
     ap.add_argument("--config", default=None)
@@ -648,8 +686,9 @@ def main(argv=None):
     ap.add_argument("--threshold", type=int, default=3)
     ap.add_argument("--cooldown", type=int, default=0,
                     help="cooldown seconds (default: pool default, 6h)")
-    ap.add_argument("--roles", nargs="+", default=list(ROLES))
-    ap.add_argument("--shelf", default=os.environ.get("SHOYA_SHELF", os.environ.get("HONYA_SHELF", ".")))
+    ap.add_argument("--roles", nargs="+", default=None,
+                    help="roles to rewrite (default: required roles plus "
+                         "repair/curator when set in config; see default_roles)")
     ap.add_argument("--signal", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--probe", action="store_true")
@@ -663,7 +702,7 @@ def main(argv=None):
                              "reset-cooldowns", "failover"],
                     default="status")
     args = ap.parse_args(argv)
-    for r in args.roles:
+    for r in (args.roles or []):
         if r not in ROLES:
             ap.error("unknown role %r (choose from %s)" % (r, ",".join(ROLES)))
 
@@ -671,6 +710,8 @@ def main(argv=None):
     pool_data, pool_path = load_pool(hdir, args.pool)
     cfg_path = args.config or os.path.join(hdir, "config.json")
     cfg = load_json(cfg_path, {})
+    if args.roles is None:
+        args.roles = default_roles(cfg)
 
     if args.command == "status":
         return cmd_status(args, pool_data, cfg)

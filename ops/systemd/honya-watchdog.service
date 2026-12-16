@@ -8,6 +8,6 @@ Type=oneshot
 # Same shelf directory as honya-worker.service; override with --shelf or
 # the SHOYA_SHELF environment (HONYA_SHELF fallback) if the shelf lives elsewhere.
 WorkingDirectory=%h
-ExecStart=/usr/bin/python3 %h/honya-de/ops/health_watchdog.py --with-rotator
+ExecStart=/usr/bin/python3 %h/Projects/shoya/ops/health_watchdog.py --with-rotator
 NoNewPrivileges=true
 # Tiny footprint: short-lived, stdlib only, no background threads left behind.

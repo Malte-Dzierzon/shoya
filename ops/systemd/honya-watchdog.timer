@@ -1,5 +1,5 @@
 [Unit]
-Description=run honya shelf watchdog every 2-3 hours
+Description=run shoya shelf watchdog every 2-3 hours
 
 [Timer]
 # First run shortly after login, then roughly every 2.5h with jitter so
