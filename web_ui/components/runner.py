@@ -81,7 +81,7 @@ def start_run(project_id: str, proj_dir: Path, volume: int | None = None,
     is cleared first; a process that exits within seconds is reported with
     its exit code and log tail instead of a fake "started".
     """
-    from .fs import LOCK_NAME, honya_config_dir, pid_alive, read_lock_pid, run_state
+    from .fs import LOCK_NAME, shoya_config_dir, pid_alive, read_lock_pid, run_state
 
     state = run_state(proj_dir)
     if state.get("running"):
@@ -90,7 +90,7 @@ def start_run(project_id: str, proj_dir: Path, volume: int | None = None,
         return False, ("run binary not found — run manually:\n"
                        f"{run_command_text(project_id, volume, chapter)}")
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in project_id) or "project"
-    log_path = honya_config_dir() / f"runner-{safe}.log"
+    log_path = shoya_config_dir() / f"runner-{safe}.log"
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:

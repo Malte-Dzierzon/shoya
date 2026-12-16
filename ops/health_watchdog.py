@@ -11,7 +11,7 @@ Runs every 2-3h via ops/systemd/honya-watchdog.timer and performs:
 3. Disk + shelf sanity: free space, readable project dirs, writable config.
 4. Optional model_rotator hook: --with-rotator runs
    ops/model_rotator.py check-and-rotate as a subprocess.
-5. Status: atomic per-project <proj>/.honya-watchdog.json (plus the
+5. Status: atomic per-project <proj>/.shoya-watchdog.json (plus the
    watchdog-status.json alias the WebUI shelf scan reads) and one
    global <configdir>/watchdog-status.json (tmp + rename).
 
@@ -54,7 +54,7 @@ def line_ts(line):
     return dt.timestamp()
 
 
-def honya_dir():
+def shoya_dir():
     # Unified recipe (src/config.rs, web_ui/components/fs.py):
     # SHOYA_CONFIG_DIR (HONYA_CONFIG_DIR fallback) -> absolute XDG/honya ->
     # HOME/.config/honya -> ./.config/honya. Leaf stays `honya` (runtime data).
@@ -239,7 +239,7 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
-    hdir = args.shoya_dir or honya_dir()
+    hdir = args.shoya_dir or shoya_dir()
     checked_at = utcnow_iso()
     notes, errors = [], []
 
@@ -294,7 +294,7 @@ def main(argv=None):
             "log": {"errors": log_summary.get("errors"),
                     "state": log_summary.get("state")},
             "ok": ok}
-        atomic_write_json(os.path.join(proj, ".honya-watchdog.json"), payload)
+        atomic_write_json(os.path.join(proj, ".shoya-watchdog.json"), payload)
         # Alias read by the WebUI shelf scan (web_ui/components/fs.py).
         atomic_write_json(os.path.join(proj, "watchdog-status.json"), payload)
     global_status = {"checked_at": checked_at, "shelf": args.shelf,

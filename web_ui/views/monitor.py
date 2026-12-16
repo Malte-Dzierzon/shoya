@@ -23,7 +23,7 @@ from components.fs import (
     TOTAL_RE,
     bust_and_rerun,
     debug_tail,
-    honya_config_dir,
+    shoya_config_dir,
     mtime,
     read_text_cached,
     run_state,
@@ -33,7 +33,7 @@ from components.fs import (
 )
 from components.widgets import run_control_buttons, watchdog_line
 
-_HONYA_COMMENT_RE = re.compile(r"<!--\s*honya:.*?-->", re.DOTALL)
+_MARKER_COMMENT_RE = re.compile(r"<!--\s*honya:.*?-->", re.DOTALL)
 _PIPE_KEYWORDS = ("chunk", "pipeline", "chapter", "worker", "translat",
                   "agent", "usage", "token")
 _WARN_KEYWORDS = ("warn", "error", "fail", "retry", "cooldown", "rate",
@@ -301,12 +301,12 @@ def _current_state_panel(proj_dir: Path, vol_no: int, vol: dict, *,
 
 
 def _preview_text(path: Path, limit: int = 8) -> tuple[str, str]:
-    """`(heading, body)` — honya comments stripped, newest paragraphs last."""
+    """`(heading, body)` — shoya comments stripped, newest paragraphs last."""
     try:
         text = read_text_cached(str(path), mtime(path))
     except OSError:
         return "", ""
-    text = _HONYA_COMMENT_RE.sub("", text)
+    text = _MARKER_COMMENT_RE.sub("", text)
     paras = [p.strip() for p in text.split("\n\n") if p.strip()]
     heading, rest = "", [p for p in paras if not p.startswith("#")]
     for p in paras:
@@ -358,7 +358,7 @@ def _tail_lines(path: Path, n: int) -> list[str]:
 def _runner_log_path(pid: str) -> Path:
     """Runner log — same sanitized name as `runner.start_run` writes."""
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in pid) or "project"
-    return honya_config_dir() / f"runner-{safe}.log"
+    return shoya_config_dir() / f"runner-{safe}.log"
 
 
 def _filter_lines(lines: list[str], mode: str) -> list[str]:
@@ -452,7 +452,7 @@ def _diagnostics(proj: dict, proj_dir: Path, pid: str) -> None:
             f"pid `{state.get('pid')}` · via `{state.get('via')}`")
         st.markdown(f"- Lock: `{proj_dir / '.honya.lock'}`")
         st.markdown(f"- Runner log: `{_runner_log_path(pid)}`")
-        st.markdown(f"- Debug log: `{honya_config_dir() / 'debug.log'}`")
+        st.markdown(f"- Debug log: `{shoya_config_dir() / 'debug.log'}`")
         st.markdown(f"- {watchdog_line(proj)}")
         failover = load_failover_state()
         active = failover.get("active") or {}

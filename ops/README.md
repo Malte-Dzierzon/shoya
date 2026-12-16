@@ -166,7 +166,7 @@ records cooldowns in the pool file.
 4. **Optional model_rotator hook:** `--with-rotator` runs
    `ops/model_rotator.py check-and-rotate --minutes <minutes>` as a
    subprocess.
-5. **Status:** atomic per-project `<proj>/.honya-watchdog.json` plus
+5. **Status:** atomic per-project `<proj>/.shoya-watchdog.json` plus
    the `watchdog-status.json` alias in the same directory that the
    WebUI shelf scan reads (`web_ui/components/fs.py`), and one global
    `<configdir>/watchdog-status.json` (tmp + rename). Each payload
@@ -184,7 +184,7 @@ flowchart TD
     disk["3 · disk + shelf sanity<br/>5 GiB warn · 1 GiB error"]
     hook{"4 · --with-rotator?"}
     rotator["model_rotator.py check-and-rotate<br/>rotate on quota hits"]
-    status["5 · status JSON<br/>per-project .honya-watchdog.json<br/>+ watchdog-status.json alias · global watchdog-status.json"]
+    status["5 · status JSON<br/>per-project .shoya-watchdog.json<br/>+ watchdog-status.json alias · global watchdog-status.json"]
     timer --> watchdog --> locks --> log --> disk --> hook
     hook -- yes --> rotator --> status
     hook -- no --> status

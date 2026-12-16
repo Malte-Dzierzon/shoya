@@ -42,7 +42,7 @@ DEBUG_TAIL_LINES = 12
 # ---------------------------------------------------------------- paths ---
 
 
-def honya_config_dir() -> Path:
+def shoya_config_dir() -> Path:
     """Mirror of `crate::config::config_dir_from` (keep identical):
     1. SHOYA_CONFIG_DIR (HONYA_CONFIG_DIR fallback, non-empty),
     2. absolute XDG_CONFIG_HOME/honya, 3. Windows %APPDATA%/honya,
@@ -67,12 +67,12 @@ def session_dir() -> Path:
     if override:
         p = Path(override)
         return p if p.suffix != ".json" else (p.parent or Path("."))
-    return honya_config_dir() / "sessions"
+    return shoya_config_dir() / "sessions"
 
 
 def config_paths() -> tuple[Path, Path, Path]:
-    """`(config.json, free_models.json, debug.log)` under the honya config dir."""
-    base = honya_config_dir()
+    """`(config.json, free_models.json, debug.log)` under the shoya config dir."""
+    base = shoya_config_dir()
     return base / "config.json", base / "free_models.json", base / "debug.log"
 
 
@@ -395,7 +395,7 @@ def session_checkpoint(proj_dir: Path) -> dict | None:
         target = proj_dir
     best, best_mtime = None, -1.0
     for name in ("sessions",):
-        sdir = session_dir() if name == "sessions" else honya_config_dir()
+        sdir = session_dir() if name == "sessions" else shoya_config_dir()
         try:
             files = list(sdir.glob("*.json"))
         except OSError:
@@ -412,7 +412,7 @@ def session_checkpoint(proj_dir: Path) -> dict | None:
             mt = mtime(f)
             if mt > best_mtime:
                 best, best_mtime = cp, mt
-    legacy = honya_config_dir() / "session.json"
+    legacy = shoya_config_dir() / "session.json"
     if mtime(legacy) > best_mtime:
         cp = read_json(legacy)
         if isinstance(cp, dict) and cp.get("project_dir"):
@@ -440,7 +440,7 @@ def run_state(proj_dir: Path) -> dict:
 
 def debug_tail(n: int = DEBUG_TAIL_LINES) -> list[str]:
     """Last `n` lines of `~/.config/honya/debug.log` (seek, no full read)."""
-    path = honya_config_dir() / "debug.log"
+    path = shoya_config_dir() / "debug.log"
     try:
         with open(path, "rb") as fh:
             fh.seek(0, os.SEEK_END)

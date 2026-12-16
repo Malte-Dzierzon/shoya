@@ -89,9 +89,9 @@ def line_ts(line):
     return dt.timestamp()
 
 
-def honya_dir():
+def shoya_dir():
     # Unified recipe, mirror of src/config.rs config_dir_from and
-    # web_ui/components/fs.py honya_config_dir: SHOYA_CONFIG_DIR (HONYA_CONFIG_DIR
+    # web_ui/components/fs.py shoya_config_dir: SHOYA_CONFIG_DIR (HONYA_CONFIG_DIR
     # fallback) -> absolute XDG_CONFIG_HOME/honya -> Windows APPDATA/honya ->
     # HOME/.config/honya -> ./.config/honya. Leaf stays `honya` (runtime data).
     override = os.environ.get("SHOYA_CONFIG_DIR") or os.environ.get("HONYA_CONFIG_DIR")
@@ -677,7 +677,7 @@ def cmd_reset(args, pool_data, pool_path):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="shoya free-model rotation (stdlib only)")
-    ap.add_argument("--honya-dir", default=None)
+    ap.add_argument("--shoya-dir", "--honya-dir", default=None)
     ap.add_argument("--pool", default=None)
     ap.add_argument("--config", default=None)
     ap.add_argument("--log", default=None)
@@ -706,7 +706,7 @@ def main(argv=None):
         if r not in ROLES:
             ap.error("unknown role %r (choose from %s)" % (r, ",".join(ROLES)))
 
-    hdir = args.honya_dir or honya_dir()
+    hdir = args.shoya_dir or shoya_dir()
     pool_data, pool_path = load_pool(hdir, args.pool)
     cfg_path = args.config or os.path.join(hdir, "config.json")
     cfg = load_json(cfg_path, {})

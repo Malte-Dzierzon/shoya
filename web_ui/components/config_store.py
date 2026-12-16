@@ -13,7 +13,7 @@ import copy
 import os
 from pathlib import Path
 
-from .fs import atomic_write_text, config_paths, honya_config_dir
+from .fs import atomic_write_text, config_paths, shoya_config_dir
 
 SECRET_HINTS = ("key", "token", "secret", "auth")
 
@@ -210,4 +210,4 @@ def env_override(vars: tuple[str, ...]) -> str:
 
 
 def opencode_key_file() -> Path:
-    return honya_config_dir() / "opencode.key"
+    return shoya_config_dir() / "opencode.key"

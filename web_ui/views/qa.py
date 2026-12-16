@@ -325,7 +325,7 @@ def render(shelf: Path) -> None:
                                     key="qa-filter") or "NeedsReview only"
     with mark_c:
         show_markers = st.toggle("Markers", value=False, key="qa-markers",
-                                 help="Show honya markers + review banners inline.")
+                                 help="Show shoya markers + review banners inline.")
 
     chosen = flagged if mode == "NeedsReview only" else entries
     if not chosen:
