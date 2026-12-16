@@ -1,4 +1,4 @@
-# Conventional Commits cheat sheet (honya mapping)
+# Conventional Commits cheat sheet (shoya mapping)
 
 Source model: [googleapis/release-please](https://github.com/googleapis/release-please) —
 Conventional Commits on `main` → computed SemVer bump → release PR → merge tags and publishes.

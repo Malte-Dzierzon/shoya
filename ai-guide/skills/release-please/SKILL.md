@@ -1,6 +1,6 @@
 ---
 name: release-please
-description: Open a release PR for honya in the release-please style (Conventional Commits → version bump → changelog → merge lets CI tag and publish). Use when cutting a release, preparing a version bump, or checking what the next version should be.
+description: Open a release PR for shoya in the release-please style (Conventional Commits → version bump → changelog → merge lets CI tag and publish). Use when cutting a release, preparing a version bump, or checking what the next version should be.
 ---
 
 # Release PR (release-please style)
@@ -55,7 +55,7 @@ Rules:
    repo's `CLAUDE.md`). Do this only on an explicit release request, and link
    the relay commit in the release PR body.
 5. **Install scripts**: `install.sh`/`install.ps1` live in `honya-relay`
-   (`web/public/`). They need no version edit, but the `honya-<target>`
+   (`web/public/`). They need no version edit, but the `shoya-<target>`
    asset names in `.github/workflows/release.yml` must stay in sync with them —
    verify the archive names match before releasing.
 6. **Run the gate** (zero exceptions, per `CLAUDE.md` Commands):
@@ -84,6 +84,6 @@ Rules:
 ## 4. Verify (after merge)
 
 - Tag exists: `git ls-remote --tags origin v<X.Y.Z>`.
-- Release workflow green on the tag (binaries `honya-<target>.tar.gz`/`.zip` + `.sha256` attached).
-- New version installable: `cargo install honya --version <X.Y.Z>` (once published).
+- Release workflow green on the tag (binaries `shoya-<target>.tar.gz`/`.zip` + `.sha256` attached).
+- New version installable: `cargo install shoya --version <X.Y.Z>` (once published).
 - Relay changelog shows the release with `badge: 'latest'` moved.

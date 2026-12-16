@@ -43,4 +43,4 @@ Checklist before requesting review:
 - [ ] Only one pending release PR exists (this one)
 - [ ] Gate green (test + clippy + release build), fmt check green
 - [ ] Relay changelog commit linked (or explicitly deferred by the requester)
-- [ ] `honya-<target>` asset names in `release.yml` still match `install.sh`/`install.ps1`
+- [ ] `shoya-<target>` asset names in `release.yml` still match `install.sh`/`install.ps1`
