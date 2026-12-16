@@ -465,7 +465,7 @@ impl RefineTools {
                 Message::user(user),
             ],
         );
-        req.debug_scope = Some(crate::debug_bus::DebugScope::new("refine-subagent"));
+        req.debug_scope = Some(crate::debug::bus::DebugScope::new("refine-subagent"));
         req.tools = Some(role.tools());
         req.reasoning = self.model.reasoning_param();
         let checkpoint = SubagentCheckpointState::for_request(
@@ -510,7 +510,7 @@ impl RefineTools {
             .reasoning
             .clone()
             .or_else(|| self.model.reasoning_param());
-        req.debug_scope = Some(crate::debug_bus::DebugScope::new("refine-subagent"));
+        req.debug_scope = Some(crate::debug::bus::DebugScope::new("refine-subagent"));
         let initial_tool_call_count = checkpoint.tool_call_count;
         let checkpoint_id = checkpoint.id.clone();
         let title = checkpoint.task.clone();

@@ -230,7 +230,7 @@ async fn process_chunk_with_lookahead_inner(
                         attempt,
                     },
                     Some(
-                        crate::debug_bus::DebugScope::new("translator")
+                        crate::debug::bus::DebugScope::new("translator")
                             .with_chapter(chapter)
                             .with_chunk(chunk.index, attempt),
                     ),

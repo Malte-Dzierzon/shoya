@@ -666,7 +666,7 @@ pub(super) async fn run_reviewer_attempts(
                 previous_translation,
                 review_attempt,
                 Some(
-                    crate::debug_bus::DebugScope::new("reviewer")
+                    crate::debug::bus::DebugScope::new("reviewer")
                         .with_chapter(chapter)
                         .with_chunk(chunk.index, attempt),
                 ),

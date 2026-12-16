@@ -3,8 +3,8 @@
 //! plus the per-run human-readable session log. One background thread; any
 //! file failure only disables file output, never the producer.
 
-use crate::debug_bus::{FEED_MAX_BYTES, Recorder, SNAPSHOT_INTERVAL, WriterMsg};
-use crate::debug_session::SessionLog;
+use crate::debug::bus::{FEED_MAX_BYTES, Recorder, SNAPSHOT_INTERVAL, WriterMsg};
+use crate::debug::session::SessionLog;
 
 pub(crate) fn writer_loop(rec: Recorder, rx: std::sync::mpsc::Receiver<WriterMsg>) {
     let paths = rec.feed_paths();

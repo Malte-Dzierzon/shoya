@@ -123,7 +123,7 @@ impl EvalSummary {
     /// Sole observability path: one log line on the debug bus. No file,
     /// socket, or channel of its own is created.
     pub fn record_debug(&self) {
-        crate::debug_bus::global().record_log("info", &format!("eval 5.3: {}", self.one_line()));
+        crate::debug::bus::global().record_log("info", &format!("eval 5.3: {}", self.one_line()));
     }
 }
 

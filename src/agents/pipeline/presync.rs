@@ -538,7 +538,7 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
         temperature: Some(0.2),
         tools: Some(tools),
         reasoning: ctx.models.orchestrator.reasoning_param(),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("presync").with_chapter(chapter)),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("presync").with_chapter(chapter)),
         ..ChatRequest::default()
     };
     let executor = WorkspaceTools::new(
@@ -663,7 +663,7 @@ pub(super) async fn run_orchestrator_metadata_turn(
         temperature: Some(0.2),
         tools: Some(tools),
         reasoning: ctx.models.orchestrator.reasoning_param(),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("orchestrator").with_chapter(chapter)),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("orchestrator").with_chapter(chapter)),
         ..ChatRequest::default()
     };
 

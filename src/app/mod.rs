@@ -7,8 +7,8 @@ pub mod flows;
 pub mod input;
 pub mod overlay;
 pub mod refine;
-pub mod screens;
 mod remote_projection;
+pub mod screens;
 
 // Compatibility facade: every submodule stays addressable as `crate::app::<modul>`.
 // Some are only reached through `flows::`/`input::`/`screens::` (or future callers),
@@ -113,7 +113,9 @@ pub enum Action {
     /// A lexicon entry was saved from the Lexicon screen (which writes the
     /// file itself and reports here so the toast shows and any cached
     /// remote lexicon projection is invalidated).
-    LexiconSaved { msg: String },
+    LexiconSaved {
+        msg: String,
+    },
     /// Open a context menu over the active screen, listing actions from its
     /// table.
     OpenMenu(Box<crate::app::action_table::OpenMenu>),
@@ -920,7 +922,7 @@ impl App {
     pub fn on_app_event(&mut self, ev: AppEvent) {
         // Curated mirror for the `sha debug` second-terminal monitor
         // (high-frequency stream/usage deltas excluded inside).
-        crate::debug_bus::global().record_app_event(&ev);
+        crate::debug::bus::global().record_app_event(&ev);
         // Translate screen observes everything so its live panel stays current off-tab.
         self.translate.on_app_event(&ev);
         self.refine.on_app_event(&ev);
@@ -1845,7 +1847,6 @@ impl App {
             }
         }
     }
-
 
     /// The volume a pipeline event belongs to: the *running* volume during a run
     /// (recorded in the checkpoint), else the active volume. Chapter numbers are
@@ -4125,4 +4126,3 @@ pub(crate) fn remove_project_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
     std::fs::remove_dir_all(dir)
 }
-

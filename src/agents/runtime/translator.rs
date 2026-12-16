@@ -108,7 +108,7 @@ pub async fn translate_chunk_streaming<F>(
     on_delta: F,
     on_reasoning_delta: impl for<'a> FnMut(&'a str) + Send,
     on_thought_delta: impl for<'a> FnMut(ThoughtProcessField, &'a str) + Send,
-    scope: Option<crate::debug_bus::DebugScope>,
+    scope: Option<crate::debug::bus::DebugScope>,
 ) -> std::result::Result<(TranslatorOut, Usage, bool), TranslatorStreamError>
 where
     F: for<'a> FnMut(&'a str) + Send,
@@ -324,7 +324,7 @@ pub async fn translate_chunk_streaming_cached<F>(
     mut on_delta: F,
     on_reasoning_delta: impl for<'a> FnMut(&'a str) + Send,
     on_thought_delta: impl for<'a> FnMut(ThoughtProcessField, &'a str) + Send,
-    scope: Option<crate::debug_bus::DebugScope>,
+    scope: Option<crate::debug::bus::DebugScope>,
 ) -> std::result::Result<(TranslatorOut, Usage, bool), TranslatorStreamError>
 where
     F: for<'a> FnMut(&'a str) + Send,
@@ -354,7 +354,7 @@ where
         input
     } else {
         let best = suggestions.first().map_or(0, |s| s.score_permille);
-        crate::debug_bus::global().record_tm_suggestions(scope.as_ref(), suggestions.len(), best);
+        crate::debug::bus::global().record_tm_suggestions(scope.as_ref(), suggestions.len(), best);
         augmented = TranslatorInput {
             reference_ctx: format!(
                 "{}\n\n{}",

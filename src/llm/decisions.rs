@@ -337,11 +337,11 @@ impl SystemOneHandle {
             return None;
         }
         let model = self.config.model.clone();
-        let call = crate::debug_bus::global().start_llm(
+        let call = crate::debug::bus::global().start_llm(
             "system-one",
             &crate::llm::ChatRequest {
                 model: model.clone(),
-                debug_scope: Some(crate::debug_bus::DebugScope::new("system-one")),
+                debug_scope: Some(crate::debug::bus::DebugScope::new("system-one")),
                 ..Default::default()
             },
             false,

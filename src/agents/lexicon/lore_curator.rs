@@ -218,7 +218,7 @@ pub fn spawn_curate_join_handle(
             messages: vec![Message::system(system), Message::user(user_msg)],
             temperature: Some(0.2),
             reasoning: model.reasoning_param(),
-            debug_scope: Some(crate::debug_bus::DebugScope::new("curator")),
+            debug_scope: Some(crate::debug::bus::DebugScope::new("curator")),
             ..ChatRequest::default()
         };
         chat_structured::<CuratorDelta>(&*client, req, "curator_result", curator_schema(), 1)

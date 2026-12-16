@@ -89,7 +89,7 @@ pub(super) async fn maybe_refine_style(ctx: &PipelineCtx, acc: &mut Acc, chapter
         ],
         temperature: Some(0.2),
         max_tokens: Some(300),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("style-refine").with_chapter(chapter)),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("style-refine").with_chapter(chapter)),
         ..ChatRequest::default()
     };
     let res = client.chat(&req).await;

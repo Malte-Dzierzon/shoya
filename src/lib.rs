@@ -39,7 +39,7 @@
 //!   render primitives, and palettes.
 //! - [`remote`], [`headless`], [`ops`], [`lockfile`] — remote control,
 //!   offline queue, diagnostics/self-update, per-project run lock.
-//! - `debug_*` modules — the file-backed debug bus and the
+//! - [`debug`] — the file-backed debug bus and the
 //!   second-terminal monitor (`shoya debug-monitor`).
 //!
 //! # Example
@@ -59,14 +59,7 @@
 pub mod agents;
 pub mod app;
 pub mod config;
-pub mod debug_bus;
-pub mod debug_calls;
-pub mod debug_events;
-pub mod debug_feed;
-pub mod debug_keys;
-pub mod debug_monitor;
-pub mod debug_session;
-pub mod debug_writer;
+pub mod debug;
 pub mod epub;
 pub mod export;
 pub mod fs;

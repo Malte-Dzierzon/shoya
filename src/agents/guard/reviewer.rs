@@ -25,7 +25,7 @@ pub async fn review_chunk(
     advisory_findings: &[String],
     previous_translation: &[String],
     attempt: u32,
-    scope: Option<crate::debug_bus::DebugScope>,
+    scope: Option<crate::debug::bus::DebugScope>,
 ) -> Result<(ReviewerOut, Usage)> {
     let user = build_reviewer_user_for_source(
         target_language,
@@ -115,7 +115,11 @@ mod tranche_one_tests {
     }
 
     fn args() -> (AgentModel, TargetLanguage, SourceLanguage) {
-        (AgentModel::openrouter("test-model"), TargetLanguage::German, SourceLanguage::Japanese)
+        (
+            AgentModel::openrouter("test-model"),
+            TargetLanguage::German,
+            SourceLanguage::Japanese,
+        )
     }
 
     #[tokio::test]
@@ -123,7 +127,20 @@ mod tranche_one_tests {
         let client = MockClient::new("egal");
         let (model, target, source) = args();
         let (out, _usage) = review_chunk(
-            &client, &model, target, source, "style", "bible", "源", "Text", "ctx", &[], &[], &[], 1, None,
+            &client,
+            &model,
+            target,
+            source,
+            "style",
+            "bible",
+            "源",
+            "Text",
+            "ctx",
+            &[],
+            &[],
+            &[],
+            1,
+            None,
         )
         .await
         .unwrap();
@@ -136,7 +153,20 @@ mod tranche_one_tests {
         let client = RejectClient;
         let (model, target, source) = args();
         let (out, _usage) = review_chunk(
-            &client, &model, target, source, "style", "bible", "源", "Text", "ctx", &["a".to_string()], &["b".to_string()], &["c".to_string()], 2, None,
+            &client,
+            &model,
+            target,
+            source,
+            "style",
+            "bible",
+            "源",
+            "Text",
+            "ctx",
+            &["a".to_string()],
+            &["b".to_string()],
+            &["c".to_string()],
+            2,
+            None,
         )
         .await
         .unwrap();

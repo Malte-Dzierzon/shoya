@@ -1,6 +1,6 @@
 //! RAII call guards + the [`LlmClient`] decorator behind the debug bus.
 //!
-//! Split from [`crate::debug_bus`] to keep both modules under the size cap:
+//! Split from [`crate::debug::bus`] to keep both modules under the size cap:
 //! the bus owns records, snapshots and files; this module owns the live
 //! guards the transports hold during a call.
 
@@ -11,7 +11,7 @@ use std::sync::{
 
 use async_trait::async_trait;
 
-use crate::debug_bus::{CallLive, Recorder, global};
+use crate::debug::bus::{CallLive, Recorder, global};
 use crate::llm::client::{LlmClient, Result as LlmResult};
 use crate::llm::{ChatRequest, StreamDelta, Usage};
 
@@ -200,7 +200,7 @@ impl LlmClient for DebugClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debug_bus::{FEED_FILE, SNAPSHOT_FILE};
+    use crate::debug::bus::{FEED_FILE, SNAPSHOT_FILE};
     use crate::llm::providers::mock::MockClient;
 
     fn test_recorder(tag: &str) -> Recorder {
@@ -216,7 +216,7 @@ mod tests {
         let inner = Arc::new(MockClient::default()) as Arc<dyn LlmClient>;
         let client = DebugClient::wrap_with(inner, "openrouter", recorder.clone());
         let mut req = ChatRequest::new("test/model", vec![crate::llm::Message::user("hi")]);
-        req.debug_scope = Some(crate::debug_bus::DebugScope::new("translator").with_chapter(3));
+        req.debug_scope = Some(crate::debug::bus::DebugScope::new("translator").with_chapter(3));
         let mut seen = String::new();
         let mut push = |d: StreamDelta<'_>| {
             if let StreamDelta::Content(t) = d {
@@ -229,19 +229,19 @@ mod tests {
 
         let lines = recorder.feed_lines();
         assert!(lines.len() >= 2, "start + finish: {lines:?}");
-        let start: crate::debug_bus::DebugRecord = serde_json::from_str(&lines[0]).unwrap();
-        let finish: crate::debug_bus::DebugRecord =
+        let start: crate::debug::bus::DebugRecord = serde_json::from_str(&lines[0]).unwrap();
+        let finish: crate::debug::bus::DebugRecord =
             serde_json::from_str(&lines[lines.len() - 1]).unwrap();
         match (&start, &finish) {
             (
-                crate::debug_bus::DebugRecord::LlmStarted {
+                crate::debug::bus::DebugRecord::LlmStarted {
                     provider,
                     model,
                     agent,
                     chapter,
                     ..
                 },
-                crate::debug_bus::DebugRecord::LlmFinished {
+                crate::debug::bus::DebugRecord::LlmFinished {
                     ok,
                     completion_tokens,
                     ..

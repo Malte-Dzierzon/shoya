@@ -49,7 +49,7 @@ pub struct ChatRequest {
     /// Debug attribution for the `sha debug` monitor (agent/chapter/chunk).
     /// Skipped in serialization: never reaches the provider wire format.
     #[serde(skip_serializing)]
-    pub debug_scope: Option<crate::debug_bus::DebugScope>,
+    pub debug_scope: Option<crate::debug::bus::DebugScope>,
     /// OpenRouter `reasoning` control (e.g. `{"enabled": true}` to surface a
     /// reasoning model's thinking in the stream). Ignored by non-reasoning models.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -601,8 +601,11 @@ pub async fn dispatch_tool(
     args_json: &str,
     ctx: &ToolCtx<'_>,
 ) -> ToolResult {
-    let call =
-        crate::debug_bus::global().start_tool(name, format!("ch {chapter}"), args_json.to_string());
+    let call = crate::debug::bus::global().start_tool(
+        name,
+        format!("ch {chapter}"),
+        args_json.to_string(),
+    );
     let result = dispatch_tool_inner(ws, tx, chapter, name, args_json, ctx).await;
     call.finish(result.ok, result.message.clone());
     result

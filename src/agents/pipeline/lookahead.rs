@@ -247,7 +247,7 @@ pub(super) fn spawn_lookahead(
             &ctl,
             TranslatorEventSink::Buffered(Arc::clone(&task_events)),
             Some(
-                crate::debug_bus::DebugScope::new("translator")
+                crate::debug::bus::DebugScope::new("translator")
                     .with_chapter(chapter)
                     .with_chunk(chunk_index, task_input.attempt),
             ),

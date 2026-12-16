@@ -9,7 +9,7 @@ use super::{
     ChatRequest, ChatResponse, ClientConfig, GOOGLE_INTERACTIONS_BASE_URL, LlmClient,
     OPENCODEGO_BASE_URL, OpenRouterClient, Result, RetryPolicy, StreamDelta, TOKENROUTER_BASE_URL,
 };
-use crate::debug_calls::DebugClient;
+use crate::debug::calls::DebugClient;
 use crate::llm::decisions::{
     DECISIONS_TIMEOUT, DecisionsBackend, DecisionsClient, OPENROUTER_DECISIONS_URL,
     SystemOneHandle, TYPESAFE_SYSTEMONE_URL,

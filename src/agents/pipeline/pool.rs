@@ -365,7 +365,7 @@ async fn translate_chunk_parallel_worker_inner(
                 &ctx.ctl,
                 sink.clone(),
                 Some(
-                    crate::debug_bus::DebugScope::new("translator")
+                    crate::debug::bus::DebugScope::new("translator")
                         .with_chapter(chapter)
                         .with_chunk(chunk.index, attempt_no),
                 ),
@@ -554,7 +554,7 @@ async fn translate_chunk_parallel_worker_inner(
                             &ctx.ctl,
                             repair_sink,
                             Some(
-                                crate::debug_bus::DebugScope::new("translator")
+                                crate::debug::bus::DebugScope::new("translator")
                                     .with_chapter(chapter)
                                     .with_chunk(chunk.index, attempt_no + 1),
                             ),

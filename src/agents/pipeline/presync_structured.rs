@@ -187,7 +187,7 @@ pub(super) async fn run_structured_presync(
         ],
         temperature: Some(0.2),
         reasoning: ctx.models.orchestrator.reasoning_param(),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("presync").with_chapter(chapter)),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("presync").with_chapter(chapter)),
         ..ChatRequest::default()
     };
 

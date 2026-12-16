@@ -144,7 +144,7 @@ pub async fn translate_synopsis_with_context(
             Message::user(user),
         ],
         temperature: Some(temperature),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("synopsis")),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("synopsis")),
         ..ChatRequest::default()
     };
 
@@ -195,7 +195,7 @@ pub async fn translate_title(
             Message::user(user),
         ],
         temperature: Some(temperature),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("synopsis")),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("synopsis")),
         ..ChatRequest::default()
     };
 

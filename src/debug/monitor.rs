@@ -1,6 +1,6 @@
 //! Second-terminal debug monitor (`shoya debug-monitor`, launched via `sha debug`).
 //!
-//! Reads the file-backed [`crate::debug_bus`] transport — no sockets, no
+//! Reads the file-backed [`crate::debug::bus`] transport — no sockets, no
 //! coupling to the running app's event channel:
 //!
 //! ```text
@@ -23,9 +23,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Row, Table, Wrap};
 
-use crate::debug_bus::{ActiveCallView, DebugSnapshot};
-use crate::debug_feed::{FeedTail, MonitorPaths, MonitorRow, RowKind, call_ctx, paths};
-use crate::debug_keys::Pane;
+use crate::debug::bus::{ActiveCallView, DebugSnapshot};
+use crate::debug::feed::{FeedTail, MonitorPaths, MonitorRow, RowKind, call_ctx, paths};
+use crate::debug::keys::Pane;
 
 /// Cap for rows kept in memory (the feed file itself is the archive).
 const ROW_CAP: usize = 500;
@@ -163,7 +163,7 @@ impl Monitor {
         let Ok(snap) = serde_json::from_str::<DebugSnapshot>(&text) else {
             return;
         };
-        let now_ms = crate::debug_bus::snapshot_now_ms();
+        let now_ms = crate::debug::bus::snapshot_now_ms();
         self.snapshot_read_ms = Some(now_ms);
         let live_ids: std::collections::HashSet<&str> =
             snap.active_calls.iter().map(|c| c.id.as_str()).collect();
@@ -183,7 +183,7 @@ impl Monitor {
         let Some(read_ms) = self.snapshot_read_ms else {
             return ("waiting for source".to_string(), false);
         };
-        let now_ms = crate::debug_bus::snapshot_now_ms();
+        let now_ms = crate::debug::bus::snapshot_now_ms();
         let age_ms = now_ms.saturating_sub(read_ms);
         if age_ms > STALE_AFTER.as_millis() as u64 {
             return (format!("source stale ({}s ago)", age_ms / 1000), false);
@@ -597,7 +597,7 @@ pub async fn run_debug_monitor() -> anyhow::Result<()> {
             maybe_event = events.next() => {
                 match maybe_event {
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                        if crate::debug_keys::handle_key(&mut m, key.code, key.modifiers) {
+                        if crate::debug::keys::handle_key(&mut m, key.code, key.modifiers) {
                             break;
                         }
                     }
@@ -613,8 +613,8 @@ pub async fn run_debug_monitor() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debug_bus::{FEED_FILE, SNAPSHOT_FILE};
-    use crate::debug_feed::MonitorPaths;
+    use crate::debug::bus::{FEED_FILE, SNAPSHOT_FILE};
+    use crate::debug::feed::MonitorPaths;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 

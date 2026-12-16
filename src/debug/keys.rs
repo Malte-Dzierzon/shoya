@@ -3,7 +3,7 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::debug_monitor::Monitor;
+use crate::debug::monitor::Monitor;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pane {
     Calls,
@@ -79,9 +79,9 @@ pub(crate) fn set_sel(m: &mut Monitor, idx: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debug_bus::{FEED_FILE, SNAPSHOT_FILE};
-    use crate::debug_feed::{MonitorPaths, MonitorRow, RowKind};
-    use crate::debug_monitor::Monitor;
+    use crate::debug::bus::{FEED_FILE, SNAPSHOT_FILE};
+    use crate::debug::feed::{MonitorPaths, MonitorRow, RowKind};
+    use crate::debug::monitor::Monitor;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
     fn test_paths(tag: &str) -> MonitorPaths {

@@ -1,7 +1,7 @@
 //! File-backed debug bus feeding the second-terminal `sha debug` monitor.
 //!
 //! The running app records curated events, every LLM API call (via a
-//! [`crate::debug_calls::DebugClient`] wrapper on the leaf transports) and orchestrator tool
+//! [`crate::debug::calls::DebugClient`] wrapper on the leaf transports) and orchestrator tool
 //! executions here. A standalone `shoya debug-monitor` process in another
 //! terminal tails the feed plus a periodically rewritten snapshot — no
 //! sockets, no shared memory, no changes to the app event channel.
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::debug_calls::{LlmCall, ToolCall};
+use crate::debug::calls::{LlmCall, ToolCall};
 use crate::llm::{ChatRequest, StreamDelta, Usage};
 
 /// Append feed filename under the config dir.
@@ -413,7 +413,7 @@ impl Recorder {
     /// (keeps the newest 20). No-op when the bus is disabled.
     pub fn start_session(&self, dir: &std::path::Path, label: String) {
         self.send_writer(WriterMsg::SessionBegin {
-            path: dir.join(crate::debug_session::session_filename()),
+            path: dir.join(crate::debug::session::session_filename()),
             label,
         });
     }
@@ -440,7 +440,7 @@ impl Recorder {
         let rec = self.clone();
         std::thread::Builder::new()
             .name("shoya-debug-bus".to_string())
-            .spawn(move || crate::debug_writer::writer_loop(rec, rx))
+            .spawn(move || crate::debug::writer::writer_loop(rec, rx))
             .ok();
     }
 

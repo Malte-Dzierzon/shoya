@@ -3,7 +3,7 @@
 //! High-frequency stream/usage deltas are deliberately excluded — live call
 //! progress arrives via the snapshot, completions via the finish records.
 
-use crate::debug_bus::{DebugRecord, DebugScope, Recorder, now_ms, preview};
+use crate::debug::bus::{DebugRecord, DebugScope, Recorder, now_ms, preview};
 use crate::model::{AppEvent, LogLevel};
 
 impl Recorder {
@@ -317,8 +317,8 @@ mod tests {
             std::env::temp_dir().join(format!("honya-debugevents-{tag}-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         Recorder::with_paths(
-            dir.join(crate::debug_bus::FEED_FILE),
-            dir.join(crate::debug_bus::SNAPSHOT_FILE),
+            dir.join(crate::debug::bus::FEED_FILE),
+            dir.join(crate::debug::bus::SNAPSHOT_FILE),
         )
     }
 

@@ -161,7 +161,7 @@ pub async fn run_refine_agent(ctx: RefineCtx, mut rx: UnboundedReceiver<RefineCo
         ctx.model.model.clone(),
         vec![Message::system(refine_system_prompt(ctx.target_language))],
     );
-    req.debug_scope = Some(crate::debug_bus::DebugScope::new("refine"));
+    req.debug_scope = Some(crate::debug::bus::DebugScope::new("refine"));
     req.tools = Some(refine_tools_vec());
     // Keep configured effort; otherwise ask reasoning models to stream thinking.
     req.reasoning = ctx

@@ -90,7 +90,7 @@ pub async fn coherence_sweep(
         ],
         temperature: Some(0.0),
         reasoning: model.reasoning_param(),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("coherence")),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("coherence")),
         ..ChatRequest::default()
     };
 

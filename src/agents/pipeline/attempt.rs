@@ -604,7 +604,7 @@ pub(super) async fn run_translator_attempt(
     wd: &Watchdog,
     ctl: &RunControl,
     sink: TranslatorEventSink,
-    scope: Option<crate::debug_bus::DebugScope>,
+    scope: Option<crate::debug::bus::DebugScope>,
 ) -> TranslatorAttemptRun {
     wd.begin_chunk(&input.raw_chunk);
     let stream_sink = sink.clone();

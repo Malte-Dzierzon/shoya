@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
             return doctor::run();
         }
         Some("debug-monitor") => {
-            return shoya::debug_monitor::run_debug_monitor().await;
+            return shoya::debug::monitor::run_debug_monitor().await;
         }
         Some("install-launcher") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();

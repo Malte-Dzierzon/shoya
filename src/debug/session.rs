@@ -12,7 +12,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::debug_bus::DebugRecord;
+use crate::debug::bus::DebugRecord;
 
 /// Keep the newest N session files per project directory.
 pub const SESSION_KEEP: usize = 20;
@@ -47,7 +47,7 @@ fn fmt_dur(ms: u64) -> String {
 
 /// Empty chapter context renders as nothing so tool/log lines stay compact.
 fn ctx_prefix(chapter: Option<u32>, chunk: Option<usize>, attempt: Option<u32>) -> String {
-    let ctx = crate::debug_feed::call_ctx(chapter, chunk, attempt);
+    let ctx = crate::debug::feed::call_ctx(chapter, chunk, attempt);
     if ctx == "-" {
         String::new()
     } else {
@@ -224,7 +224,7 @@ impl SessionLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
-        let started_ms = crate::debug_bus::now_ms();
+        let started_ms = crate::debug::bus::now_ms();
         let mut s = Self {
             file: BufWriter::new(file),
             started_ms,
@@ -283,7 +283,7 @@ impl SessionLog {
     }
 
     pub(crate) fn close(mut self) {
-        let wall = fmt_dur(crate::debug_bus::now_ms().saturating_sub(self.started_ms));
+        let wall = fmt_dur(crate::debug::bus::now_ms().saturating_sub(self.started_ms));
         let _ = writeln!(
             self.file,
             "=== session end · {} · {} · {} api · {} tools · {} errors · {} tok · ${:.6} ===",
@@ -302,7 +302,7 @@ impl SessionLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debug_bus::{DebugRecord, now_ms};
+    use crate::debug::bus::{DebugRecord, now_ms};
     use std::time::SystemTime;
 
     fn started() -> DebugRecord {
@@ -393,7 +393,7 @@ mod tests {
     }
     #[test]
     fn session_file_collects_feed_lines_with_footer() {
-        use crate::debug_bus::Recorder;
+        use crate::debug::bus::Recorder;
         use crate::llm::{ChatRequest, Message};
 
         let dir = std::env::temp_dir().join(format!("honya-sessrun-{}/run", now_ms()));

@@ -351,7 +351,7 @@ pub async fn run_pipeline(ctx: PipelineCtx, chapters: Vec<u32>) -> anyhow::Resul
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".to_string());
-    crate::debug_bus::global()
+    crate::debug::bus::global()
         .start_session(&ctx.ws.root, format!("{project} vol {}", ctx.vol_number()));
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
@@ -371,7 +371,7 @@ pub async fn run_pipeline(ctx: PipelineCtx, chapters: Vec<u32>) -> anyhow::Resul
         stopped: matches!(halt, Halt::Stopped),
         run: acc.run,
     });
-    crate::debug_bus::global().end_session();
+    crate::debug::bus::global().end_session();
     Ok(())
 }
 
@@ -387,7 +387,7 @@ pub async fn run_project_pipeline(ctx: PipelineCtx, plan: Vec<VolumePlan>) -> an
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".to_string());
-    crate::debug_bus::global().start_session(&ctx.ws.root, format!("{project} project run"));
+    crate::debug::bus::global().start_session(&ctx.ws.root, format!("{project} project run"));
     let wd = Watchdog::new(&ctx.cfg);
     let mut acc = Acc::default();
     let mut totals = Totals::default();
@@ -457,7 +457,7 @@ pub async fn run_project_pipeline(ctx: PipelineCtx, plan: Vec<VolumePlan>) -> an
         stopped,
         run: acc.run,
     });
-    crate::debug_bus::global().end_session();
+    crate::debug::bus::global().end_session();
     Ok(())
 }
 

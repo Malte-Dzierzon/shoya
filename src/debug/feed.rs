@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::debug_bus::DebugRecord;
+use crate::debug::bus::DebugRecord;
 /// Feed + snapshot paths the monitor reads (same files the bus writes).
 pub struct MonitorPaths {
     pub feed: PathBuf,
@@ -13,8 +13,8 @@ pub struct MonitorPaths {
 pub fn paths() -> MonitorPaths {
     let dir = crate::config::config_dir();
     MonitorPaths {
-        feed: dir.join(crate::debug_bus::FEED_FILE),
-        snapshot: dir.join(crate::debug_bus::SNAPSHOT_FILE),
+        feed: dir.join(crate::debug::bus::FEED_FILE),
+        snapshot: dir.join(crate::debug::bus::SNAPSHOT_FILE),
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,7 +287,7 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debug_bus::{FEED_FILE, SNAPSHOT_FILE};
+    use crate::debug::bus::{FEED_FILE, SNAPSHOT_FILE};
 
     fn test_paths(tag: &str) -> MonitorPaths {
         let dir = std::env::temp_dir().join(format!("honya-debugmon-{tag}-{}", std::process::id()));

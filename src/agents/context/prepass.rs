@@ -145,7 +145,7 @@ pub async fn run_prepass(
         ],
         temperature: Some(0.2),
         reasoning: model.reasoning_param(),
-        debug_scope: Some(crate::debug_bus::DebugScope::new("prepass")),
+        debug_scope: Some(crate::debug::bus::DebugScope::new("prepass")),
         ..ChatRequest::default()
     };
 
