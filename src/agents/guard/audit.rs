@@ -24,10 +24,11 @@ pub use self::normalize::normalize_inner;
 pub use self::rules::{
     SemanticCandidate, SemanticCheck, SemanticFinding, audit_character_pronoun_rules,
     hard_character_name_findings, normalize_japanese_punctuation_residue, preferred_term_findings,
-    semantic_candidates, semantic_findings,
+    semantic_candidates, semantic_findings, semantic_findings_decided_by,
 };
 pub use self::span::{
-    SpanViolation, audit_dialogue_register, strip_copied_continuity_for_language,
+    FindingCounts, FindingKind, SpanViolation, audit_dialogue_register,
+    strip_copied_continuity_for_language,
 };
 
 static HTML_TAG: Lazy<Regex> = Lazy::new(|| {

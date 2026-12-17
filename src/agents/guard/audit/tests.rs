@@ -1439,6 +1439,30 @@ fn the_scan_finds_japanese_script_glosses() {
     assert!(found[0].heuristic);
 }
 
+/// U15: local scan candidates are heuristic-semantic; the default decider
+/// stamps findings heuristic, an LLM judge stamps them LLM-semantic.
+#[test]
+fn semantic_layer_kinds_stamp_candidates_and_deciders() {
+    let candidates = semantic_candidates(TargetLanguage::German, "田中 (たなか) lächelte.", &[]);
+    assert_eq!(candidates.len(), 1);
+    assert!(
+        candidates
+            .iter()
+            .all(|c| c.kind == FindingKind::HeuristicSemantic),
+        "every local candidate is heuristic-semantic: {candidates:?}"
+    );
+    let heuristic = semantic_findings(&candidates, |_, c| c.heuristic);
+    assert_eq!(heuristic.len(), 1);
+    assert_eq!(heuristic[0].kind, FindingKind::HeuristicSemantic);
+    let judged = semantic_findings_decided_by(&candidates, FindingKind::LlmSemantic, |_, _| true);
+    assert_eq!(judged.len(), 1);
+    assert_eq!(judged[0].kind, FindingKind::LlmSemantic);
+    assert_eq!(
+        judged[0].message, heuristic[0].message,
+        "only the layer differs"
+    );
+}
+
 #[test]
 fn latin_parentheses_raise_no_gloss_candidates() {
     assert!(
@@ -1555,6 +1579,11 @@ fn dialogue_register_flags_du_in_sie_dialogue_with_p_idx() {
     assert_eq!(findings.len(), 1, "one offending paragraph: {findings:?}");
     assert_eq!(findings[0].p_idx, 1, "points at the dialogue paragraph");
     assert!(findings[0].message.contains("Sie"));
+    assert_eq!(
+        findings[0].kind,
+        FindingKind::Mechanical,
+        "U15: the deterministic dialogue scan is mechanical, never semantic"
+    );
 }
 
 /// TEIL 2: correct usage stays quiet, and narrative-prose du outside

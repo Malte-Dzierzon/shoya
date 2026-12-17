@@ -18,15 +18,15 @@ use super::prescreen::prescreen_review;
 use super::presync::{MAX_CHARACTERS_IN_CTX, sync_lexicon_for_needs_review};
 use super::review::{
     ReviewerLoopOutcome, abort_on_rate_limit, assess_draft, combine_review_feedback,
-    commit_chunk_needs_review, emit_attempt_failed_retry, hold_for_network,
-    retry_feedback_preserving_reviews, run_reviewer_attempts,
+    commit_chunk_needs_review, commit_chunk_needs_review_with_kind, emit_attempt_failed_retry,
+    hold_for_network, retry_feedback_preserving_reviews, run_reviewer_attempts,
 };
 use super::snapshot::ChapterContextSnapshot;
 use super::telemetry::ChunkSpan;
 use super::watchdog::Watchdog;
 use super::{Acc, ChunkOutcome, PipelineCtx, note_served_tier};
 use crate::agents::audit::{
-    normalize_japanese_punctuation_residue, strip_copied_continuity_for_language,
+    FindingKind, normalize_japanese_punctuation_residue, strip_copied_continuity_for_language,
 };
 use crate::agents::chunk::Chunk;
 use crate::agents::continuity;
@@ -600,6 +600,7 @@ async fn process_chunk_with_lookahead_inner(
             pov.as_deref(),
         );
         span.add_guard_ms(g0.elapsed().as_millis() as u64);
+        span.add_finding_counts(assessment.finding_counts);
         let audit_findings = assessment.blocking;
         let advisory = assessment.advisory;
         ctx.tx.send(AppEvent::ChunkStateChanged {
@@ -732,8 +733,21 @@ async fn process_chunk_with_lookahead_inner(
                 // persist them instead of dropping the chunk's new names.
                 sync_lexicon_for_needs_review(ctx, acc, chapter, &out, &chunk.text, &translated)
                     .await;
-                return commit_chunk_needs_review(ctx, chapter, chunk, &translated, max, reason)
-                    .await;
+                let kind = if review.approved() {
+                    FindingKind::Mechanical
+                } else {
+                    FindingKind::LlmSemantic
+                };
+                return commit_chunk_needs_review_with_kind(
+                    ctx,
+                    chapter,
+                    chunk,
+                    &translated,
+                    max,
+                    reason,
+                    kind,
+                )
+                .await;
             }
             AttemptState::Aborted => {
                 anyhow::bail!(

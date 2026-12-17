@@ -22,9 +22,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::audit::{FindingCounts, FindingKind};
 use crate::llm::Usage;
 
 /// Schema version for the JSONL record. Bump on any field change.
+/// U15 (additive within v4): `findings_*` per-kind QA counters below,
+/// `#[serde(default)]` so pre-U15 lines parse as zero and old readers
+/// ignore the new fields — no version bump, same as the cached-token
+/// fields that landed in v4.
 pub(super) const SCHEMA_VERSION: u32 = 4;
 
 /// Bounded telemetry channel depth. Small: chunks are few, LLM calls are slow.
@@ -89,6 +94,15 @@ pub(super) struct ChunkTelemetry {
     /// M5 risk factors that fired; empty exactly when the draft was clean.
     #[serde(default)]
     pub(super) risk_factors: Vec<String>,
+    /// U15: findings by QA layer counted at this chunk's assessments
+    /// (accumulates across attempts/assessments of the chunk). A guard
+    /// PASS is `Mechanical` only — never a semantic verdict.
+    #[serde(default)]
+    pub(super) findings_mechanical: u32,
+    #[serde(default)]
+    pub(super) findings_heuristic_semantic: u32,
+    #[serde(default)]
+    pub(super) findings_llm_semantic: u32,
     /// Retries beyond the first translator call (`retry_causes.len()`).
     pub(super) retry_count: u32,
     pub(super) retry_causes: Vec<String>,
@@ -212,6 +226,9 @@ impl ChunkSpan {
                 review_verdict: None,
                 risk_score: None,
                 risk_factors: Vec::new(),
+                findings_mechanical: 0,
+                findings_heuristic_semantic: 0,
+                findings_llm_semantic: 0,
                 retry_count: 0,
                 retry_causes: Vec::new(),
                 aimd_slots: None,
@@ -298,6 +315,29 @@ impl ChunkSpan {
 
     pub(super) fn add_guard_ms(&mut self, ms: u64) {
         self.rec.guard_ms = self.rec.guard_ms.saturating_add(ms);
+    }
+
+    /// Count `n` findings of one QA layer (U15) into this chunk's record.
+    pub(super) fn add_findings(&mut self, kind: FindingKind, n: u32) {
+        match kind {
+            FindingKind::Mechanical => {
+                self.rec.findings_mechanical = self.rec.findings_mechanical.saturating_add(n)
+            }
+            FindingKind::HeuristicSemantic => {
+                self.rec.findings_heuristic_semantic =
+                    self.rec.findings_heuristic_semantic.saturating_add(n)
+            }
+            FindingKind::LlmSemantic => {
+                self.rec.findings_llm_semantic = self.rec.findings_llm_semantic.saturating_add(n)
+            }
+        }
+    }
+
+    /// Fold one assessment's per-kind tally (U15) into this chunk's record.
+    pub(super) fn add_finding_counts(&mut self, counts: FindingCounts) {
+        for kind in FindingKind::ALL {
+            self.add_findings(kind, counts.count(kind));
+        }
     }
 
     pub(super) fn add_repair_ms(&mut self, ms: u64) {
@@ -398,6 +438,11 @@ mod tests {
             span.set_review(Some("approve".to_string()));
             span.add_retry_cause("guard_repair");
             span.add_429();
+            span.add_findings(FindingKind::Mechanical, 3);
+            span.add_findings(FindingKind::LlmSemantic, 2);
+            let mut tally = FindingCounts::default();
+            tally.add_finding(FindingKind::HeuristicSemantic);
+            span.add_finding_counts(tally);
             span.set_outcome("committed");
         }
         drop(handle);
@@ -425,6 +470,9 @@ mod tests {
         assert_eq!(rec.aimd_slots, Some(4));
         assert_eq!(rec.model.as_deref(), Some("google/gemini-3-flash"));
         assert_eq!(rec.count_429, 1);
+        assert_eq!(rec.findings_mechanical, 3, "U15 per-kind counters");
+        assert_eq!(rec.findings_heuristic_semantic, 1);
+        assert_eq!(rec.findings_llm_semantic, 2);
         assert_eq!(rec.outcome, "committed");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -474,6 +522,9 @@ mod tests {
                 outcome: "committed".to_string(),
                 dropped: 0,
                 model: None,
+                findings_mechanical: 0,
+                findings_heuristic_semantic: 0,
+                findings_llm_semantic: 0,
             };
             handle.emit(&rec);
         }
@@ -545,6 +596,15 @@ mod tests {
         assert_eq!(span.rec.scene_start.as_deref(), Some("pov_change"));
         span.set_scene_start(crate::agents::chunk::ChunkStart::Continuation);
         assert_eq!(span.rec.scene_start, None);
+    }
+
+    #[test]
+    fn pre_u15_v4_line_defaults_finding_counts_to_zero() {
+        let line = r#"{"schema_version":4,"ts_unix_ms":1,"run_id":7,"chapter":1,"chunk":0,"attempts":1,"queue_wait_ms":0,"ttft_ms":null,"gen_duration_ms":10,"prompt_tokens":4000,"completion_tokens":2500,"total_tokens":6500,"toks_per_sec":250.0,"guard_ms":0,"repair_ms":0,"review_verdict":null,"retry_count":0,"retry_causes":[],"aimd_slots":null,"count_429":0,"count_5xx":0,"count_stall":0,"outcome":"committed","dropped":0}"#;
+        let rec: ChunkTelemetry = serde_json::from_str(line).expect("pre-U15 line parses");
+        assert_eq!(rec.findings_mechanical, 0);
+        assert_eq!(rec.findings_heuristic_semantic, 0);
+        assert_eq!(rec.findings_llm_semantic, 0);
     }
     #[tokio::test]
     async fn metered_run_records_cache_fields() {
