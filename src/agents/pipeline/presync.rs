@@ -116,366 +116,75 @@ fn controlled_term_matches_discovery(term: &GlossaryTerm, out: &TranslatorOut) -
 /// is only a candidate when it stands bare (not article-bound) at least
 /// twice or directly next to a speech verb — never by case alone.
 pub(super) struct PresyncProfile {
-    pub(super) articles: &'static [&'static str],
-    noise_words: &'static [&'static str],
-    speech_verbs: &'static [&'static str],
+    pub(super) articles: &'static str,
+    noise_words: &'static str,
+    speech_verbs: &'static str,
     title_bases: &'static [&'static str],
     pub(super) noun_capitalized: bool,
+}
+
+/// Exact membership in a space-separated word-list constant.
+fn in_word_list(list: &str, word: &str) -> bool {
+    list.split_whitespace().any(|w| w == word)
 }
 
 /// Closed-class English words that capitalize at a sentence start but
 /// never name anyone. Deliberately excludes name-shaped words ("Will",
 /// "Mark", "Rose", ...) even where they double as verbs or nouns.
-const EN_NOISE: &[&str] = &[
-    "a",
-    "an",
-    "the",
-    "i",
-    "you",
-    "he",
-    "she",
-    "it",
-    "we",
-    "they",
-    "me",
-    "him",
-    "her",
-    "us",
-    "them",
-    "my",
-    "your",
-    "his",
-    "its",
-    "our",
-    "their",
-    "mine",
-    "yours",
-    "hers",
-    "ours",
-    "theirs",
-    "this",
-    "that",
-    "these",
-    "those",
-    "who",
-    "whom",
-    "whose",
-    "which",
-    "what",
-    "and",
-    "but",
-    "or",
-    "nor",
-    "so",
-    "yet",
-    "for",
-    "if",
-    "after",
-    "before",
-    "then",
-    "than",
-    "when",
-    "where",
-    "while",
-    "because",
-    "since",
-    "until",
-    "although",
-    "though",
-    "however",
-    "therefore",
-    "thus",
-    "hence",
-    "also",
-    "just",
-    "even",
-    "still",
-    "already",
-    "now",
-    "here",
-    "there",
-    "well",
-    "yes",
-    "no",
-    "not",
-    "never",
-    "always",
-    "often",
-    "sometimes",
-    "usually",
-    "suddenly",
-    "today",
-    "tonight",
-    "yesterday",
-    "tomorrow",
-    "once",
-    "meanwhile",
-    "moreover",
-    "furthermore",
-    "instead",
-    "otherwise",
-    "indeed",
-    "perhaps",
-    "maybe",
-    "oh",
-    "ah",
-    "hey",
-    "hello",
-    "hi",
-    "please",
-];
+/// Word lists are space-separated strings (compact under the module
+/// LOC cap); membership is an exact `split_whitespace` match.
+const EN_NOISE: &str = concat!(
+    "a an the i you he she it we they me him her us them my your his its our their mine yours ",
+    "hers ours theirs this that these those who whom whose which what and but or nor so yet for ",
+    "if after before then than when where while because since until although though however ",
+    "therefore thus hence also just even still already now here there well yes no not never ",
+    "always often sometimes usually suddenly today tonight yesterday tomorrow once meanwhile ",
+    "moreover furthermore instead otherwise indeed perhaps maybe oh ah hey hello hi please",
+);
 
-const EN_SPEECH: &[&str] = &["said", "asked", "replied", "whispered", "shouted"];
-const DE_SPEECH: &[&str] = &[
-    "sagte",
-    "fragte",
-    "flüsterte",
-    "antwortete",
-    "rief",
-    "erklärte",
-    "erzählte",
-    "meinte",
-    "erwiderte",
-    "murmelte",
-];
+const EN_SPEECH: &str = "said asked replied whispered shouted";
+const DE_SPEECH: &str =
+    "sagte fragte flüsterte antwortete rief erklärte erzählte meinte erwiderte murmelte";
 /// Legacy union (EN+DE speech verbs) for the generic/Japanese profile:
 /// exactly the pre-U9 `is_speech_verb` set.
-const LEGACY_SPEECH: &[&str] = &[
-    "said",
-    "asked",
-    "replied",
-    "whispered",
-    "shouted",
-    "sagte",
-    "fragte",
-    "flüsterte",
-    "antwortete",
-];
+const LEGACY_SPEECH: &str =
+    "said asked replied whispered shouted sagte fragte flüsterte antwortete";
 
 /// German determiners/articles: a capitalized word right after one of
 /// these (allowing one intervening adjective) is a common noun, not a
 /// name. The same forms are part of `DE_NOISE`, so articles themselves
 /// are never candidates at any position.
-const DE_ARTICLES: &[&str] = &[
-    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines",
-    "kein", "keine", "keinen", "keinem", "keiner", "mein", "meine", "meinen", "meinem", "dein",
-    "deine", "sein", "seine", "ihr", "ihre", "unser", "unsere", "euer", "eure", "dieser", "diese",
-    "dieses", "diesem", "diesen", "jener", "jene", "jenes", "jeder", "jede", "jedem", "jeden",
-    "alle", "allem", "allen",
-];
+const DE_ARTICLES: &str = concat!(
+    "der die das den dem des ein eine einen einem einer eines kein keine keinen keinem keiner ",
+    "mein meine meinen meinem dein deine sein seine ihr ihre unser unsere euer eure dieser diese ",
+    "dieses diesem diesen jener jene jenes jeder jede jedem jeden alle allem allen",
+);
 
 /// Closed-class German words (articles included): pronouns, conjunctions,
 /// prepositions and adverbs that capitalize sentence-initially or as
 /// nouns lookalikes, but never name anyone.
-const DE_NOISE: &[&str] = &[
-    "der",
-    "die",
-    "das",
-    "den",
-    "dem",
-    "des",
-    "ein",
-    "eine",
-    "einen",
-    "einem",
-    "einer",
-    "eines",
-    "kein",
-    "keine",
-    "keinen",
-    "keinem",
-    "keiner",
-    "er",
-    "sie",
-    "es",
-    "wir",
-    "ihr",
-    "ich",
-    "du",
-    "mich",
-    "ihn",
-    "ihnen",
-    "uns",
-    "mein",
-    "meine",
-    "dein",
-    "deine",
-    "sein",
-    "seine",
-    "ihr",
-    "ihre",
-    "unser",
-    "unsere",
-    "euer",
-    "eure",
-    "dieser",
-    "diese",
-    "dieses",
-    "diesem",
-    "diesen",
-    "jener",
-    "jene",
-    "jenes",
-    "wer",
-    "wen",
-    "wem",
-    "was",
-    "welcher",
-    "welche",
-    "welchem",
-    "welchen",
-    "und",
-    "aber",
-    "oder",
-    "denn",
-    "weil",
-    "dass",
-    "wenn",
-    "als",
-    "ob",
-    "obwohl",
-    "damit",
-    "in",
-    "an",
-    "auf",
-    "aus",
-    "bei",
-    "mit",
-    "nach",
-    "von",
-    "zu",
-    "zum",
-    "zur",
-    "im",
-    "am",
-    "ans",
-    "ins",
-    "vom",
-    "beim",
-    "ist",
-    "sind",
-    "war",
-    "waren",
-    "wird",
-    "werden",
-    "hat",
-    "haben",
-    "hatte",
-    "nicht",
-    "auch",
-    "schon",
-    "noch",
-    "nur",
-    "sehr",
-    "heute",
-    "gestern",
-    "morgen",
-    "jetzt",
-    "dann",
-    "dort",
-    "hier",
-    "da",
-    "nun",
-    "doch",
-    "ja",
-    "nein",
-    "jeder",
-    "jede",
-    "jedem",
-    "jeden",
-    "alle",
-    "allem",
-    "allen",
-    "man",
-    "jemand",
-    "niemand",
-    "etwas",
-    "nichts",
-    "außerdem",
-    "jedoch",
-    "daher",
-    "deshalb",
-    "trotzdem",
-    "danach",
-    "zuvor",
-    "schließlich",
-    "endlich",
-    "zuerst",
-];
+const DE_NOISE: &str = concat!(
+    "der die das den dem des ein eine einen einem einer eines kein keine keinen keinem keiner ",
+    "er sie es wir ihr ich du mich ihn ihnen uns mein meine dein deine sein seine ihr ihre ",
+    "unser unsere euer eure dieser diese dieses diesem diesen jener jene jenes wer wen wem was ",
+    "welcher welche welchem welchen und aber oder denn weil dass wenn als ob obwohl damit in an ",
+    "auf aus bei mit nach von zu zum zur im am ans ins vom beim ist sind war waren wird werden ",
+    "hat haben hatte nicht auch schon noch nur sehr heute gestern morgen jetzt dann dort hier da ",
+    "nun doch ja nein jeder jede jedem jeden alle allem allen man jemand niemand etwas nichts ",
+    "außerdem jedoch daher deshalb trotzdem danach zuvor schließlich endlich zuerst",
+);
 
-const FR_ARTICLES: &[&str] = &["le", "la", "les", "un", "une", "des", "du", "de"];
-const FR_NOISE: &[&str] = &[
-    "le",
-    "la",
-    "les",
-    "un",
-    "une",
-    "des",
-    "du",
-    "de",
-    "ce",
-    "cet",
-    "cette",
-    "ces",
-    "je",
-    "tu",
-    "il",
-    "elle",
-    "nous",
-    "vous",
-    "ils",
-    "elles",
-    "mon",
-    "ton",
-    "son",
-    "notre",
-    "votre",
-    "leur",
-    "ma",
-    "ta",
-    "sa",
-    "mes",
-    "tes",
-    "ses",
-    "nos",
-    "vos",
-    "leurs",
-    "et",
-    "mais",
-    "ou",
-    "donc",
-    "car",
-    "que",
-    "qui",
-    "quoi",
-    "dont",
-    "dans",
-    "sur",
-    "chez",
-    "avec",
-    "sans",
-    "pour",
-    "vers",
-    "par",
-    "en",
-    "au",
-    "aux",
-    "est",
-    "sont",
-    "hier",
-    "demain",
-    "maintenant",
-    "alors",
-    "ici",
-    "aussi",
-    "déjà",
-    "encore",
-    "non",
-];
-const FR_SPEECH: &[&str] = &["dit", "demanda", "cria", "murmura", "expliqua", "raconta"];
+const FR_ARTICLES: &str = "le la les un une des du de";
+const FR_NOISE: &str = concat!(
+    "le la les un une des du de ce cet cette ces je tu il elle nous vous ils elles mon ton son ",
+    "notre votre leur ma ta sa mes tes ses nos vos leurs et mais ou donc car que qui quoi dont ",
+    "dans sur chez avec sans pour vers par en au aux est sont hier demain maintenant alors ici ",
+    "aussi déjà encore non",
+);
+const FR_SPEECH: &str = "dit demanda cria murmura expliqua raconta";
 
 const EN_PROFILE: PresyncProfile = PresyncProfile {
-    articles: &["the", "a", "an"],
+    articles: "the a an",
     noise_words: EN_NOISE,
     speech_verbs: EN_SPEECH,
     title_bases: entity_candidates::TITLE_BASES_EN,
@@ -503,7 +212,7 @@ const FR_PROFILE: PresyncProfile = PresyncProfile {
 /// resolves here via the legacy Japanese effective source, so JP and
 /// unresolved projects behave byte-identically to before U9.
 const GENERIC_PROFILE: PresyncProfile = PresyncProfile {
-    articles: &["the", "a", "an"],
+    articles: "the a an",
     noise_words: EN_NOISE,
     speech_verbs: LEGACY_SPEECH,
     title_bases: entity_candidates::TITLE_BASES_EN,
@@ -618,9 +327,7 @@ fn candidates_with_profile(text: &str, profile: &PresyncProfile) -> Vec<String> 
             let article_before = |back: usize| -> bool {
                 idx >= back
                     && spans.get(idx - back).is_some_and(|(_, t)| {
-                        profile
-                            .articles
-                            .contains(&lower_base(trim_span_token(t)).as_str())
+                        in_word_list(profile.articles, &lower_base(trim_span_token(t)))
                     })
             };
             bound[idx] = article_before(1) || article_before(2);
@@ -725,17 +432,15 @@ fn lower_base(token: &str) -> String {
 
 /// True when the token is a closed-class word of the profile's language
 /// (compared case-insensitively on [`lower_base`]).
-fn is_noise_for(token: &str, words: &[&str]) -> bool {
-    words.contains(&lower_base(token).as_str())
+fn is_noise_for(token: &str, words: &str) -> bool {
+    in_word_list(words, &lower_base(token))
 }
 
 /// True when the token is a speech verb of the profile's language. A
 /// capitalized word directly next to one is a speaker name ("Klein
 /// said" / "Klein sagte"), not capitalization noise.
 fn is_speech_for(token: &str, profile: &PresyncProfile) -> bool {
-    profile
-        .speech_verbs
-        .contains(&token.to_lowercase().as_str())
+    in_word_list(profile.speech_verbs, &token.to_lowercase())
 }
 /// True when every proper-noun candidate in the chunk already matches a known
 /// glossary term or character (case-insensitive, inflection-tolerant), so an
