@@ -20,15 +20,78 @@ pub struct TmStats {
 }
 /// Per-entry source metadata persisted since format v2: the normalized
 /// source plaintext plus the context version it was rendered under.
-/// Fuzzy candidates are only ever drawn from entries whose context
-/// version equals the query's. Kept in the same 0600 snapshot/journal
-/// as the payloads; never logged.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Since format v3 the entry also carries its fuzzy binding (source/
+/// target code, prompt version, provider/model/effort — the same
+/// discriminator fields the exact key hashes). Fuzzy candidates are
+/// only ever drawn from entries whose context version *and* binding
+/// equal the query's; v2 entries deserialize with empty binding
+/// fields and therefore never match a real binding (they keep hitting
+/// exactly via `get()`, but stay suggestion-invisible — cold, never
+/// silently trusted). Kept in the same 0600 snapshot/journal as the
+/// payloads; never logged.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TmSourceMeta {
     #[serde(rename = "s")]
     pub source: String,
     #[serde(rename = "c")]
     pub context_version: String,
+    #[serde(rename = "l", default)]
+    pub source_code: String,
+    #[serde(rename = "t", default)]
+    pub target_code: String,
+    #[serde(rename = "pv", default)]
+    pub prompt_version: String,
+    #[serde(rename = "pr", default)]
+    pub provider: String,
+    #[serde(rename = "md", default)]
+    pub model: String,
+    #[serde(rename = "ef", default)]
+    pub effort: String,
+}
+
+/// Binding a fuzzy query/store pair must agree on before a stored
+/// entry may be suggested: effective source code, target code,
+/// prompt version and provider/model/effort — the exact-key
+/// discriminators minus the source text itself (which fuzzy matching
+/// compares lexically) and the context version (passed separately).
+/// Built by [`super::keys::fuzzy_binding`]; never construct empty
+/// fields for a real query (an all-empty binding only matches
+/// binding-less legacy entries, which `matches` still rejects).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TmFuzzyBinding {
+    pub source_code: String,
+    pub target_code: String,
+    pub prompt_version: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+}
+
+impl TmFuzzyBinding {
+    /// Stamp this binding onto stored metadata (v3 write path).
+    pub fn stamp(&self, meta: &mut TmSourceMeta) {
+        meta.source_code.clone_from(&self.source_code);
+        meta.target_code.clone_from(&self.target_code);
+        meta.prompt_version.clone_from(&self.prompt_version);
+        meta.provider.clone_from(&self.provider);
+        meta.model.clone_from(&self.model);
+        meta.effort.clone_from(&self.effort);
+    }
+    /// True when `meta` was stored under exactly this binding. The
+    /// always-non-empty discriminators (source/target/prompt) must
+    /// be present on the entry, so binding-less v2 metadata can
+    /// never match — not even an accidental empty query binding.
+    pub fn matches(&self, meta: &TmSourceMeta) -> bool {
+        !meta.source_code.is_empty()
+            && !meta.target_code.is_empty()
+            && !meta.prompt_version.is_empty()
+            && meta.source_code == self.source_code
+            && meta.target_code == self.target_code
+            && meta.prompt_version == self.prompt_version
+            && meta.provider == self.provider
+            && meta.model == self.model
+            && meta.effort == self.effort
+    }
 }
 /// One suggestion-only fuzzy candidate. Carrying the payload here is
 /// not a license to replay it: callers inject it as reference material
@@ -73,6 +136,18 @@ pub(super) struct JournalLineWrite<'a> {
     pub(super) s: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) c: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) l: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) t: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pv: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pr: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) md: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ef: Option<&'a str>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct JournalLine {
@@ -82,6 +157,18 @@ pub(super) struct JournalLine {
     pub(super) s: Option<String>,
     #[serde(default)]
     pub(super) c: Option<String>,
+    #[serde(default)]
+    pub(super) l: Option<String>,
+    #[serde(default)]
+    pub(super) t: Option<String>,
+    #[serde(default)]
+    pub(super) pv: Option<String>,
+    #[serde(default)]
+    pub(super) pr: Option<String>,
+    #[serde(default)]
+    pub(super) md: Option<String>,
+    #[serde(default)]
+    pub(super) ef: Option<String>,
 }
 /// One pending delta: key, payload, optional source metadata.
 pub(super) type PendingEntry = (String, String, Option<TmSourceMeta>);

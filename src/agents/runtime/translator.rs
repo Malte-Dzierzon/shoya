@@ -342,13 +342,22 @@ where
         on_delta(&out.translated_text);
         return Ok((out, Usage::default(), true));
     }
-    // Exact miss: lexical fuzzy suggestions (same context version only)
+    // Exact miss: lexical fuzzy suggestions (same context version and
+    // same fuzzy binding — languages, prompt version, model/effort)
     // ride along as reference material in the user-side context. They
     // never replay a draft — the model call below always runs, and the
     // fresh result is stored under the exact key. Feedback retries are
     // not cacheable, so they never see suggestions either.
     let suggestions = match (tm, versions.as_ref()) {
-        (Some(mem), Some((ctx, _))) => mem.suggest(&input.raw_chunk, ctx),
+        (Some(mem), Some((ctx, prompt_version))) => {
+            let binding = crate::llm::translation_memory::fuzzy_binding(
+                input.source_language,
+                input.target_language,
+                &input.model,
+                prompt_version,
+            );
+            mem.suggest(&input.raw_chunk, ctx, &binding)
+        }
         _ => Vec::new(),
     };
     let augmented;
@@ -380,14 +389,21 @@ where
     // Only complete drafts reach this store: a length-truncated salvage
     // returns Err from `translate_chunk_streaming`, so it can never be
     // cached here ahead of audit/review. The store carries source +
-    // context metadata (v2) so later chunks can fuzzy-suggest it.
+    // context + binding metadata (v3) so later chunks can fuzzy-suggest it.
     if cacheable
         && let Ok((out, _, _)) = &res
         && !out.translated_text.is_empty()
-        && let (Some(mem), Some(key), Some((ctx, _))) = (tm, key.as_deref(), versions.as_ref())
+        && let (Some(mem), Some(key), Some((ctx, prompt_version))) =
+            (tm, key.as_deref(), versions.as_ref())
         && let Ok(payload) = serde_json::to_string(out)
     {
-        mem.store_with_source(key.to_string(), payload, &input.raw_chunk, ctx);
+        let binding = crate::llm::translation_memory::fuzzy_binding(
+            input.source_language,
+            input.target_language,
+            &input.model,
+            prompt_version,
+        );
+        mem.store_with_source(key.to_string(), payload, &input.raw_chunk, ctx, &binding);
     }
     res
 }
@@ -1065,7 +1081,18 @@ mod tests {
             ..Default::default()
         })
         .expect("old payload serializes");
-        tm.store_with_source(stored_key, old_payload, BASE, &ctx);
+        tm.store_with_source(
+            stored_key,
+            old_payload,
+            BASE,
+            &ctx,
+            &crate::llm::translation_memory::fuzzy_binding(
+                input.source_language,
+                input.target_language,
+                &input.model,
+                &prompt,
+            ),
+        );
 
         let (out, _, _) = translate_chunk_streaming_cached(
             &client,

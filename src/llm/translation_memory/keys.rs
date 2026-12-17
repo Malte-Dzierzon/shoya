@@ -1,5 +1,6 @@
 use sha2::{Digest, Sha256};
 
+use super::types::TmFuzzyBinding;
 use crate::model::{AgentModel, SourceLanguage, TargetLanguage};
 
 /// Normalize source text for keying: unify line endings, trim trailing
@@ -98,6 +99,30 @@ pub fn tm_key(
         context_version,
         prompt_version,
     ])
+}
+
+/// Fuzzy binding for one translator render: the same discriminator
+/// fields [`tm_key`] hashes (effective source code — `Auto` resolves
+/// through `effective()`, never a hardcoded `"ja"` at the call site —
+/// target code, provider + model + effort, prompt version), carried
+/// per entry since format v3 so `suggest()` can filter exactly like
+/// the exact key. The caller passes its already-resolved
+/// `SourceLanguage`; an `Auto` project therefore binds the effective
+/// language its exact key used.
+pub fn fuzzy_binding(
+    source_language: SourceLanguage,
+    target_language: TargetLanguage,
+    model: &AgentModel,
+    prompt_version: &str,
+) -> TmFuzzyBinding {
+    TmFuzzyBinding {
+        source_code: source_code(source_language).to_string(),
+        target_code: target_language.code().to_string(),
+        prompt_version: prompt_version.to_string(),
+        provider: format!("{:?}", model.provider),
+        model: model.model.clone(),
+        effort: model.effort.map(|e| e.as_str()).unwrap_or("").to_string(),
+    }
 }
 #[cfg(test)]
 mod tests {
