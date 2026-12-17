@@ -56,6 +56,7 @@ fn resolved(lang: TargetLanguage) -> &'static Resolved {
         TargetLanguage::German => &DE_CATALOG,
         TargetLanguage::Thai => &TH_CATALOG,
         TargetLanguage::English => &EN_CATALOG,
+        _ => &EN_CATALOG,
     }
 }
 

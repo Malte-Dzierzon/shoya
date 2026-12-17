@@ -170,6 +170,11 @@ pub fn audit_translation_mechanical(
                 "translated_text contains no German text; translate the Japanese prose into German"
                     .to_string()
             }
+            _ => format!(
+                "translated_text contains no {} text; translate the Japanese prose into {}",
+                target_language.label(),
+                target_language.label()
+            ),
         });
     }
 
@@ -249,6 +254,7 @@ pub fn advisory_findings_mechanical(
         // German runs 15–30% longer than English for the same content, so the
         // short-flag threshold is looser than the English one.
         TargetLanguage::German => target_chars * 5 < jp * 2,
+        _ => target_chars * 2 < jp,
     };
     if jp >= 80 && looks_too_short {
         findings.push(format!(

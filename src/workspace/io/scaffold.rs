@@ -64,7 +64,7 @@ pub fn set_title(ws: &Workspace, title: &str, translated_title: &str) -> std::io
     meta.translated_title = translated_title.to_string();
     let title_prefix = match meta.target_language {
         TargetLanguage::Thai => TITLE_TH_LINE_PREFIX,
-        TargetLanguage::English | TargetLanguage::German => TITLE_TARGET_LINE_PREFIX,
+        _ => TITLE_TARGET_LINE_PREFIX,
     };
 
     let mut heading_rewritten = false;
@@ -164,7 +164,7 @@ pub fn sync_status(ws: &Workspace, status: ProjectStatus) -> std::io::Result<()>
     let (project_body, project_meta) = data_block::read_parts::<ProjectMeta>(&project_path);
     let label = match project_meta.target_language {
         TargetLanguage::Thai => status.label_th(),
-        TargetLanguage::English | TargetLanguage::German => status.label_en(),
+        _ => status.label_en(),
     };
     // STYLE.md: update both the human-readable line and the machine status field.
     let style_path = ws.style_md();
@@ -464,7 +464,7 @@ fn write_volume_md(
     {
         data.running_recap = match target_language {
             TargetLanguage::Thai => format!("เล่ม: {}", lbl.trim()),
-            TargetLanguage::English | TargetLanguage::German => format!("Volume: {}", lbl.trim()),
+            _ => format!("Volume: {}", lbl.trim()),
         };
     }
 

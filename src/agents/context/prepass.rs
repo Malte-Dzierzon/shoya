@@ -100,7 +100,7 @@ pub async fn run_prepass(
 
     let instruction = match target_language {
         TargetLanguage::Thai => "ตัวอย่างเนื้อหาต้นฉบับภาษาญี่ปุ่นจากหลายบทของเล่มนี้ ใช้สกัดข้อมูลอ้างอิงก่อนเริ่มแปล",
-        TargetLanguage::English | TargetLanguage::German => {
+        _ => {
             "Japanese source samples from across this volume; extract reference data before English translation begins"
         }
     };

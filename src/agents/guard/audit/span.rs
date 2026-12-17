@@ -319,6 +319,10 @@ pub(super) fn target_script_char_count(target_language: TargetLanguage, text: &s
             .chars()
             .filter(|ch| ch.is_alphabetic() && !is_cjk_ideograph(*ch))
             .count(),
+        _ => text
+            .chars()
+            .filter(|ch| ch.is_alphabetic() && !is_cjk_ideograph(*ch))
+            .count(),
     }
 }
 

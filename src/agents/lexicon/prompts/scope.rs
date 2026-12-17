@@ -89,6 +89,7 @@ pub fn reviewer_system(target: TargetLanguage) -> &'static str {
         TargetLanguage::Thai => REVIEWER_SYSTEM.as_str(),
         TargetLanguage::English => REVIEWER_SYSTEM_ENGLISH.as_str(),
         TargetLanguage::German => REVIEWER_SYSTEM_GERMAN.as_str(),
+        _ => REVIEWER_SYSTEM_ENGLISH.as_str(),
     }
 }
 
@@ -161,6 +162,7 @@ pub fn prepass_system(target: TargetLanguage) -> &'static str {
         TargetLanguage::Thai => PREPASS_SYSTEM.as_str(),
         TargetLanguage::English => PREPASS_SYSTEM_ENGLISH.as_str(),
         TargetLanguage::German => PREPASS_SYSTEM_GERMAN.as_str(),
+        _ => PREPASS_SYSTEM_ENGLISH.as_str(),
     }
 }
 
@@ -174,6 +176,7 @@ pub fn coherence_system(target: TargetLanguage) -> &'static str {
         TargetLanguage::Thai => COHERENCE_SYSTEM.as_str(),
         TargetLanguage::English => COHERENCE_SYSTEM_ENGLISH.as_str(),
         TargetLanguage::German => COHERENCE_SYSTEM_GERMAN.as_str(),
+        _ => COHERENCE_SYSTEM_ENGLISH.as_str(),
     }
 }
 

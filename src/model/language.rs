@@ -21,20 +21,29 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-/// Backing store of a [`LanguageCode`]. The dedicated codes are interned
-/// as `Static` so the associated constants are const-constructible and
-/// usable in patterns; any other canonical code is `Owned`. Invariant:
-/// `LanguageCode::new` interns exactly the dedicated set, so derived
-/// equality never compares `Static("de")` against `Owned("de")`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CodeInner {
-    Static(&'static str),
-    Owned(String),
-}
+/// Maximum canonical code length in bytes. Real BCP-47 tags are far
+/// shorter (`zh-Hans-CN` is 10); the cap is what keeps the type `Copy`.
+const MAX_CODE_LEN: usize = 32;
 
 /// Canonical BCP-47-shaped language code, e.g. `de`, `en`, `zh-Hans-CN`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct LanguageCode(CodeInner);
+///
+/// Backed by a fixed-capacity inline byte string (canonical form is pure
+/// ASCII, at most [`MAX_CODE_LEN`] bytes) rather than an owned `String`:
+/// the pre-U1 language enums were `Copy` and callers across the pipeline
+/// move them freely, so the code type stays `Copy` and allocation-free.
+/// Bytes past `len` are always zero (only the constructors below build
+/// values), which keeps derived equality/hash canonical.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanguageCode {
+    buf: [u8; MAX_CODE_LEN],
+    len: u8,
+}
+
+impl fmt::Debug for LanguageCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
 
 /// A code was neither a legacy long form nor `[a-z]{2,3}(-[A-Za-z0-9]{2,8})*`
 /// (case-insensitive).
@@ -104,38 +113,47 @@ fn canonicalize(input: &str) -> Option<String> {
 }
 
 impl LanguageCode {
-    pub const TH: Self = Self(CodeInner::Static("th"));
-    pub const EN: Self = Self(CodeInner::Static("en"));
-    pub const DE: Self = Self(CodeInner::Static("de"));
-    pub const FR: Self = Self(CodeInner::Static("fr"));
-    pub const JA: Self = Self(CodeInner::Static("ja"));
-    pub const ZH: Self = Self(CodeInner::Static("zh"));
-    pub const KO: Self = Self(CodeInner::Static("ko"));
+    const fn from_static(s: &'static str) -> Self {
+        let mut buf = [0u8; MAX_CODE_LEN];
+        let mut i = 0;
+        while i < s.len() {
+            buf[i] = s.as_bytes()[i];
+            i += 1;
+        }
+        Self {
+            buf,
+            len: s.len() as u8,
+        }
+    }
+
+    pub const TH: Self = Self::from_static("th");
+    pub const EN: Self = Self::from_static("en");
+    pub const DE: Self = Self::from_static("de");
+    pub const FR: Self = Self::from_static("fr");
+    pub const JA: Self = Self::from_static("ja");
+    pub const ZH: Self = Self::from_static("zh");
+    pub const KO: Self = Self::from_static("ko");
 
     /// Parse and canonicalise a code. Legacy long forms (`thai`,
     /// `english`, …) map to their short code; input is case-insensitive,
-    /// output is canonical (`DE-de` → `de-DE`).
+    /// output is canonical (`DE-de` → `de-DE`). Canonical forms longer
+    /// than [`MAX_CODE_LEN`] bytes are rejected.
     pub fn new(input: &str) -> Result<Self, LanguageCodeError> {
         let mapped = legacy_code(input).unwrap_or(input);
-        let canon = canonicalize(mapped).ok_or_else(|| LanguageCodeError(input.to_owned()))?;
-        Ok(match canon.as_str() {
-            "th" => Self::TH,
-            "en" => Self::EN,
-            "de" => Self::DE,
-            "fr" => Self::FR,
-            "ja" => Self::JA,
-            "zh" => Self::ZH,
-            "ko" => Self::KO,
-            _ => Self(CodeInner::Owned(canon)),
+        let canon = canonicalize(mapped)
+            .filter(|c| c.len() <= MAX_CODE_LEN)
+            .ok_or_else(|| LanguageCodeError(input.to_owned()))?;
+        let mut buf = [0u8; MAX_CODE_LEN];
+        buf[..canon.len()].copy_from_slice(canon.as_bytes());
+        Ok(Self {
+            len: canon.len() as u8,
+            buf,
         })
     }
 
     /// The canonical code string, e.g. `"de-DE"`.
     pub fn as_str(&self) -> &str {
-        match &self.0 {
-            CodeInner::Static(s) => s,
-            CodeInner::Owned(s) => s,
-        }
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("")
     }
 
     /// Primary subtag (`"de"` of `"de-DE"`); selects the dedicated profile.
@@ -160,6 +178,14 @@ impl FromStr for LanguageCode {
 
 impl AsRef<str> for LanguageCode {
     fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::ops::Deref for LanguageCode {
+    type Target = str;
+
+    fn deref(&self) -> &str {
         self.as_str()
     }
 }
@@ -530,7 +556,7 @@ fn dedicated_profile(primary: &str) -> Option<&'static LanguageProfile> {
 pub fn profile_for(code: &LanguageCode) -> Cow<'static, LanguageProfile> {
     match dedicated_profile(code.primary_subtag()) {
         Some(profile) => Cow::Borrowed(profile),
-        None => Cow::Owned(generic_profile(code.clone())),
+        None => Cow::Owned(generic_profile(*code)),
     }
 }
 
@@ -690,7 +716,7 @@ mod tests {
         assert_eq!(generic.code, xx);
         assert_eq!(generic.script, ScriptClass::Other);
         assert!(!generic.pack_rules.contains("English"));
-        assert!(!generic_profile(xx.clone()).has_dedicated);
+        assert!(!generic_profile(xx).has_dedicated);
         assert_eq!(profile_label_en(&LanguageCode::DE), "German");
         assert_eq!(profile_label_en(&xx), "xx");
     }

@@ -41,6 +41,14 @@ pub fn build_reviewer_user_for_language(
             advisory_findings,
             previous,
         ),
+        _ => build_reviewer_user_english(
+            source_jp,
+            translated,
+            reference_ctx,
+            audit_findings,
+            advisory_findings,
+            previous,
+        ),
     }
 }
 

@@ -1,7 +1,8 @@
 //! Run modes, theme/update channels, languages and tiers (from model.rs; unchanged).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use super::language::{LanguageCode, profile_label_en};
 use super::models::cycle_in;
 
 /// How much of the review step the deterministic Rust guard takes over.
@@ -229,87 +230,142 @@ impl ServiceTier {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum TargetLanguage {
-    Thai,
-    English,
-    #[default]
-    German,
+/// Target language of a translation run: a [`LanguageCode`] newtype (U1),
+/// so any registered (or generically handled) language is a target
+/// without a new code-level variant. Transparent serde stores the short
+/// code (`"de"`); legacy long forms (`"german"`, …) still parse through
+/// `LanguageCode`'s legacy mapping. Default is German.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TargetLanguage(LanguageCode);
+
+impl Default for TargetLanguage {
+    fn default() -> Self {
+        Self::GERMAN
+    }
 }
 
 impl TargetLanguage {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Thai => "Thai",
-            Self::English => "English",
-            Self::German => "German",
-        }
+    pub const THAI: Self = Self(LanguageCode::TH);
+    pub const ENGLISH: Self = Self(LanguageCode::EN);
+    pub const GERMAN: Self = Self(LanguageCode::DE);
+    pub const FRENCH: Self = Self(LanguageCode::FR);
+
+    /// Compatibility aliases for the pre-U1 variant names, so existing
+    /// value-position uses (`TargetLanguage::German`) keep compiling.
+    #[allow(non_upper_case_globals)]
+    pub const Thai: Self = Self::THAI;
+    #[allow(non_upper_case_globals)]
+    pub const English: Self = Self::ENGLISH;
+    #[allow(non_upper_case_globals)]
+    pub const German: Self = Self::GERMAN;
+    #[allow(non_upper_case_globals)]
+    pub const French: Self = Self::FRENCH;
+
+    pub fn new(code: LanguageCode) -> Self {
+        Self(code)
     }
 
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Thai => "th",
-            Self::English => "en",
-            Self::German => "de",
-        }
+    pub fn code(&self) -> &LanguageCode {
+        &self.0
     }
 
-    /// UI language cycle: German and English only. Thai stays a parseable
-    /// variant for legacy project/config data but is no longer selectable.
+    /// Display name from the registry profile (`"German"`, `"French"`, …);
+    /// the code itself for languages without a dedicated profile.
+    pub fn label(&self) -> &str {
+        profile_label_en(&self.0)
+    }
+
+    /// UI language cycle: German and English only. Thai stays parseable
+    /// legacy data but is no longer selectable; any other code (French,
+    /// generic codes) cycles to English, as Thai always did.
     pub fn cycled(self) -> Self {
-        match self {
-            Self::Thai => Self::English,
-            Self::English => Self::German,
-            Self::German => Self::English,
+        if self == Self::ENGLISH {
+            Self::GERMAN
+        } else {
+            Self::ENGLISH
         }
+    }
+}
+
+impl From<LanguageCode> for TargetLanguage {
+    fn from(code: LanguageCode) -> Self {
+        Self(code)
     }
 }
 
 /// The language a project's raw chapters are written in. Stored per project
 /// (PROJECT.md data block); auto-detected at import, defaulting to Auto.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+/// `Known` carries the canonical [`LanguageCode`] (U1); `"auto"` is the
+/// unresolved legacy form. Serde stores short codes and still parses the
+/// legacy long forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceLanguage {
     /// Unresolved (legacy data, or detection found nothing to hold on to).
     #[default]
     Auto,
-    English,
-    German,
-    Chinese,
-    Japanese,
-    Korean,
+    Known(LanguageCode),
 }
 
 impl SourceLanguage {
-    pub fn label(self) -> &'static str {
+    /// Compatibility aliases for the pre-U1 variant values, so existing
+    /// value-position uses (`SourceLanguage::Japanese`) keep compiling.
+    #[allow(non_upper_case_globals)]
+    pub const English: Self = Self::Known(LanguageCode::EN);
+    #[allow(non_upper_case_globals)]
+    pub const German: Self = Self::Known(LanguageCode::DE);
+    #[allow(non_upper_case_globals)]
+    pub const Chinese: Self = Self::Known(LanguageCode::ZH);
+    #[allow(non_upper_case_globals)]
+    pub const Japanese: Self = Self::Known(LanguageCode::JA);
+    #[allow(non_upper_case_globals)]
+    pub const Korean: Self = Self::Known(LanguageCode::KO);
+
+    pub const fn known(code: LanguageCode) -> Self {
+        Self::Known(code)
+    }
+
+    pub fn label(&self) -> &str {
         match self {
             Self::Auto => "Auto",
-            Self::English => "English",
-            Self::German => "German",
-            Self::Chinese => "Chinese",
-            Self::Japanese => "Japanese",
-            Self::Korean => "Korean",
+            Self::Known(code) => profile_label_en(code),
         }
     }
 
     /// Raw-pane header label in the Reader, e.g. `English (Source)`.
-    pub fn raw_label(self) -> String {
+    pub fn raw_label(&self) -> String {
         format!("{} (Source)", self.label())
     }
 
-    /// Effective source for prompt/audit branching: Auto is legacy data and
-    /// behaves like Japanese (all legacy projects are JP imports).
-    pub fn effective(self) -> Self {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn known_code(&self) -> Option<&LanguageCode> {
         match self {
-            Self::Auto => Self::Japanese,
-            other => other,
+            Self::Auto => None,
+            Self::Known(code) => Some(code),
         }
     }
 
-    /// True for Japanese and for unresolved Auto (legacy default).
-    pub fn is_japanese(self) -> bool {
-        matches!(self.effective(), Self::Japanese)
+    /// Effective source for prompt/audit branching: Auto is legacy data and
+    /// behaves like Japanese (all legacy projects are JP imports). This
+    /// silent fallback is legacy behaviour kept for now — U5 (wave 2)
+    /// replaces it with honest auto semantics.
+    pub fn effective(&self) -> Self {
+        match self {
+            Self::Auto => Self::Japanese,
+            Self::Known(code) => Self::Known(*code),
+        }
+    }
+
+    /// True for Japanese (by primary subtag) and for unresolved Auto
+    /// (legacy default).
+    pub fn is_japanese(&self) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Known(code) => code.primary_subtag() == "ja",
+        }
     }
 
     /// Local script-distribution heuristic over the raw text — no LLM.
@@ -318,8 +374,8 @@ impl SourceLanguage {
     /// heuristic, falling back to Auto when there is nothing to hold on to.
     pub fn detect(text: &str) -> Self {
         let mut hiragana_katakana = 0u32;
-        let mut hangul = 0u32;
         let mut han = 0u32;
+        let mut hangul = 0u32;
         let mut latin = 0u32;
         let mut umlaut = 0u32;
         for ch in text.chars() {
@@ -360,6 +416,27 @@ impl SourceLanguage {
             return Self::German;
         }
         Self::English
+    }
+}
+
+impl Serialize for SourceLanguage {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Known(code) => code.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SourceLanguage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if raw.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        LanguageCode::new(&raw)
+            .map(Self::Known)
+            .map_err(de::Error::custom)
     }
 }
 

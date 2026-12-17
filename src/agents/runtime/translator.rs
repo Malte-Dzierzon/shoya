@@ -622,7 +622,7 @@ fn format_retry_feedback_reminder(target: TargetLanguage, attempt: u32) -> Strin
              ทุกข้อที่ถูกตีกลับต้องถูกแก้จริง ห้ามปล่อยความผิดเดิมค้าง และห้ามเขียนคำอธิบายการแก้\n\
              <<END_RETRY_CONFIRMATION>>"
         ),
-        TargetLanguage::English | TargetLanguage::German => format!(
+        _ => format!(
             "<<RETRY_CONFIRMATION: RETRY {attempt}>>\nBefore returning JSON, verify that translated_text actually fixes every item in REVIEWER_FEEDBACK. Leave no rejected error in place and add no explanation of your edits.\n<<END_RETRY_CONFIRMATION>>"
         ),
     }

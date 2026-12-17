@@ -90,6 +90,7 @@ pub fn orchestrator_system(target: TargetLanguage) -> &'static str {
         TargetLanguage::Thai => ORCHESTRATOR_SYSTEM.as_str(),
         TargetLanguage::English => ORCHESTRATOR_SYSTEM_ENGLISH.as_str(),
         TargetLanguage::German => ORCHESTRATOR_SYSTEM_GERMAN.as_str(),
+        _ => ORCHESTRATOR_SYSTEM_ENGLISH.as_str(),
     }
 }
 
@@ -106,6 +107,7 @@ pub fn curator_system(target: TargetLanguage) -> &'static str {
         TargetLanguage::Thai => CURATOR_SYSTEM.as_str(),
         TargetLanguage::English => CURATOR_SYSTEM_ENGLISH.as_str(),
         TargetLanguage::German => CURATOR_SYSTEM_GERMAN.as_str(),
+        _ => CURATOR_SYSTEM_ENGLISH.as_str(),
     }
 }
 
@@ -143,6 +145,7 @@ pub fn translator_system(target: TargetLanguage) -> &'static str {
         TargetLanguage::Thai => TRANSLATOR_SYSTEM.as_str(),
         TargetLanguage::English => TRANSLATOR_SYSTEM_ENGLISH.as_str(),
         TargetLanguage::German => TRANSLATOR_SYSTEM_GERMAN.as_str(),
+        _ => TRANSLATOR_SYSTEM_ENGLISH.as_str(),
     }
 }
 
