@@ -228,11 +228,15 @@ pub enum ScriptClass {
 }
 
 impl ScriptClass {
-    /// Estimated tokens per character (today's global estimator: CJK
-    /// ≈1.05 tok/char, everything else 0.30 — see `tokenize`).
+    /// Estimated tokens per char by script class (U10): CJK ≈1.05 and
+    /// Latin 0.30 keep the former estimator values; Hangul syllables
+    /// (0.65) and Thai chars (0.60) are denser under byte-level BPE than
+    /// Latin and were systematically underestimated at 0.30.
     pub const fn token_weight(self) -> f32 {
         match self {
             Self::CjkKana | Self::CjkHan => 1.05,
+            Self::Hangul => 0.65,
+            Self::Thai => 0.60,
             _ => 0.30,
         }
     }
@@ -845,13 +849,14 @@ mod tests {
 
         let th = profile_for(&LanguageCode::TH);
         assert_eq!(th.len_ratio.0, 0.75);
+        assert_eq!(th.token_weight, 0.60);
         assert_eq!(th.script, ScriptClass::Thai);
         assert_eq!(profile_for(&LanguageCode::EN).len_ratio.0, 0.5);
         assert_eq!(profile_for(&LanguageCode::JA).script, ScriptClass::CjkKana);
         assert_eq!(profile_for(&LanguageCode::JA).token_weight, 1.05);
         assert_eq!(profile_for(&LanguageCode::ZH).script, ScriptClass::CjkHan);
         assert_eq!(profile_for(&LanguageCode::KO).script, ScriptClass::Hangul);
-        assert_eq!(profile_for(&LanguageCode::KO).token_weight, 0.30);
+        assert_eq!(profile_for(&LanguageCode::KO).token_weight, 0.65);
         assert!(th.sentence_terminators.contains(&'.'));
         assert!(!th.sentence_terminators.contains(&'。'));
         assert!(de.quotes.contains(&("„", "“")));

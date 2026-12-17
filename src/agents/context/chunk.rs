@@ -9,7 +9,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::agents::tokenize::{detect_script_profile, estimate_tokens, is_cjk};
+use crate::agents::tokenize::{detect_script_profile, estimate_tokens_for, script_weight};
 use crate::model::LanguageProfile;
 
 /// How a chunk starts relative to its predecessor: plain continuation, at a
@@ -110,14 +110,14 @@ pub fn chunk_chapter_with_profile(
     // Break over-cap paragraphs before packing.
     let mut units: Vec<String> = Vec::new();
     for para in paragraphs {
-        if estimate_tokens(&para) > hard_cap {
+        if estimate_tokens_for(&para, profile) > hard_cap {
             for piece in split_sentences_capped(&para, target, hard_cap, profile) {
                 if piece.trim().is_empty() {
                     continue;
                 }
                 // No sentence break: force under the cap.
-                if estimate_tokens(&piece) > hard_cap {
-                    units.extend(hard_split_unit(&piece, hard_cap));
+                if estimate_tokens_for(&piece, profile) > hard_cap {
+                    units.extend(hard_split_unit(&piece, hard_cap, profile));
                 } else {
                     units.push(piece);
                 }
@@ -139,7 +139,10 @@ pub fn chunk_chapter_with_profile(
     // computed once over the packed units, consulted by the shape rule and
     // the packing loop below. Pure text functions — see `chunk::signals`.
     let signals = signals::signals_before_units(&units, profile);
-    let counts: Vec<usize> = units.iter().map(|u| estimate_tokens(u)).collect();
+    let counts: Vec<usize> = units
+        .iter()
+        .map(|u| estimate_tokens_for(u, profile))
+        .collect();
     let total: usize = counts.iter().sum();
     if total <= 2200.min(hard_cap)
         || (paragraph_count <= 6 && total <= hard_cap)
@@ -149,7 +152,12 @@ pub fn chunk_chapter_with_profile(
             && !signals.iter().any(Option::is_some))
     {
         let mut chunks: Vec<Chunk> = Vec::new();
-        push_chunk(&mut chunks, units.join("\n\n"), ChunkStart::Continuation);
+        push_chunk(
+            &mut chunks,
+            units.join("\n\n"),
+            ChunkStart::Continuation,
+            profile,
+        );
         return chunks;
     }
 
@@ -182,7 +190,12 @@ pub fn chunk_chapter_with_profile(
         // with the previous one. The marker(s) ride at the head of the next chunk.
         if is_structural_break(&unit) {
             if has_prose {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
             }
@@ -209,7 +222,12 @@ pub fn chunk_chapter_with_profile(
             append(&mut current, &mut current_tokens, &unit, unit_tokens);
             has_prose = true;
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
                 current_start = ChunkStart::Continuation;
@@ -221,12 +239,22 @@ pub fn chunk_chapter_with_profile(
         // without an explicit divider): it opens a fresh chunk exactly like a
         // structural break, but the paragraph itself heads the new chunk.
         if let Some(signal) = signals[i] {
-            push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+            push_chunk(
+                &mut chunks,
+                std::mem::take(&mut current),
+                current_start,
+                profile,
+            );
             current = unit;
             current_tokens = unit_tokens;
             current_start = ChunkStart::NarrativeBreak(signal);
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
                 current_start = ChunkStart::Continuation;
@@ -235,12 +263,22 @@ pub fn chunk_chapter_with_profile(
         }
 
         if current_tokens + unit_tokens > target {
-            push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+            push_chunk(
+                &mut chunks,
+                std::mem::take(&mut current),
+                current_start,
+                profile,
+            );
             current = unit;
             current_tokens = unit_tokens;
             current_start = ChunkStart::Continuation;
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
             }
@@ -250,7 +288,12 @@ pub fn chunk_chapter_with_profile(
     }
 
     if has_prose {
-        push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+        push_chunk(
+            &mut chunks,
+            std::mem::take(&mut current),
+            current_start,
+            profile,
+        );
     } else if !current.trim().is_empty() {
         // Trailing break-only markers (a chapter ending on `---`): attach to the last
         // chunk to keep their position instead of emitting a prose-less chunk.
@@ -258,9 +301,9 @@ pub fn chunk_chapter_with_profile(
             Some(last) => {
                 last.text.push_str("\n\n");
                 last.text.push_str(current.trim());
-                last.est_tokens = estimate_tokens(&last.text);
+                last.est_tokens = estimate_tokens_for(&last.text, profile);
             }
-            None => push_chunk(&mut chunks, current, current_start),
+            None => push_chunk(&mut chunks, current, current_start, profile),
         }
     }
 
@@ -306,14 +349,14 @@ fn is_scene_divider(unit: &str) -> bool {
     has_symbol || glyphs.chars().count() >= 3
 }
 
-fn push_chunk(chunks: &mut Vec<Chunk>, text: String, start: ChunkStart) {
+fn push_chunk(chunks: &mut Vec<Chunk>, text: String, start: ChunkStart, profile: &LanguageProfile) {
     let text = text.trim().to_string();
     if text.is_empty() {
         return;
     }
     let index = chunks.len();
     // Recompute tokens from the trimmed text so the figure matches the payload.
-    let est_tokens = estimate_tokens(&text);
+    let est_tokens = estimate_tokens_for(&text, profile);
     chunks.push(Chunk {
         index,
         text,
@@ -632,7 +675,7 @@ fn split_sentences_capped(
     let mut current_tokens = 0usize;
 
     for sentence in sentences {
-        let s_tokens = estimate_tokens(&sentence);
+        let s_tokens = estimate_tokens_for(&sentence, profile);
 
         if current.is_empty() {
             current = sentence;
@@ -665,7 +708,7 @@ fn split_sentences_capped(
 }
 
 /// Last-resort split: keep protected atoms whole and cap plain-text runs.
-fn hard_split_unit(text: &str, hard_cap: usize) -> Vec<String> {
+fn hard_split_unit(text: &str, hard_cap: usize, profile: &LanguageProfile) -> Vec<String> {
     let cap = hard_cap.max(1);
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -683,11 +726,11 @@ fn hard_split_unit(text: &str, hard_cap: usize) -> Vec<String> {
     for atom in atomize(text) {
         let fragments = match atom {
             Atom::Protected(s) => vec![s],
-            Atom::Plain(s) if estimate_tokens(&s) <= cap => vec![s],
+            Atom::Plain(s) if estimate_tokens_for(&s, profile) <= cap => vec![s],
             Atom::Plain(s) => break_plain_capped(&s, cap),
         };
         for frag in fragments {
-            let t = estimate_tokens(&frag);
+            let t = estimate_tokens_for(&frag, profile);
             if !current.is_empty() && current_tokens + t > cap {
                 flush(&mut current, &mut current_tokens, &mut out);
             }
@@ -714,7 +757,7 @@ fn break_plain_capped(s: &str, cap: usize) -> Vec<String> {
     // in O(1) instead of re-summing.
     let mut ws_weight = 0.0_f64;
 
-    let char_weight = |c: char| if is_cjk(c) { 1.05 } else { 0.30 };
+    let char_weight = |c: char| f64::from(script_weight(c));
 
     for ch in s.chars() {
         let w = char_weight(ch);

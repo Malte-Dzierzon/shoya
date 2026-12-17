@@ -512,3 +512,16 @@ fn de_profile_chunk_keeps_dialogue_intact() {
         "hard cap stays binding: {chunks:?}"
     );
 }
+
+/// U10/S2: a Korean chapter under the KO profile weighs Hangul at the
+/// corrected 0.65 tok/char (100 syllables = 65 tokens, not the former
+/// flat 0.30 = 31), while JP/EN/DE budgets stay unchanged.
+#[test]
+fn ko_profile_weighs_hangul_at_corrected_weight() {
+    let text = "가".repeat(100);
+    let chunks = chunk_chapter_with_profile(&text, 1000, 1000, &profile_for(&LanguageCode::KO));
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].est_tokens, 65);
+    let ja = chunk_chapter_with_profile("あ", 1000, 1000, &profile_for(&LanguageCode::JA));
+    assert_eq!(ja[0].est_tokens, 2); // ceil(1.05): CJK weight unchanged
+}
