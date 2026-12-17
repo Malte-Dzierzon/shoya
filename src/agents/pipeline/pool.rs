@@ -350,14 +350,11 @@ async fn translate_chunk_parallel_worker_inner(
         );
         span.set_cache_tags(&input);
         let t0 = Instant::now();
-        // M3: pick the healthy egress slot per attempt (direct fallback when
-        // the pool is off); a dead endpoint is skipped inside the retry loop.
-        let (attempt_client, routed) = crate::llm::egress::route_client(&client);
         let tm = ctx.translation_memory();
         let run = {
             let _active = ActiveAttemptGuard::new(&active_attempts);
             run_translator_attempt(
-                attempt_client.as_ref(),
+                client.as_ref(),
                 &input,
                 tm.as_deref(),
                 &wd,
@@ -381,10 +378,6 @@ async fn translate_chunk_parallel_worker_inner(
             TranslatorAttemptRun::Finished(boxed) => match *boxed {
                 Ok((mut out, translator_usage, _streamed)) => {
                     result.usage.add(&translator_usage);
-                    // M3: clean attempt resets the slot's failure streak.
-                    if let Some(r) = &routed {
-                        r.pool.note_success(&r.slot);
-                    }
                     ctx.tx.send(AppEvent::TranslatorReturned {
                         chapter,
                         chunk: chunk.index,
@@ -663,13 +656,6 @@ async fn translate_chunk_parallel_worker_inner(
                     return result;
                 }
                 Err(e) => {
-                    // M3: feed terminal attempt faults back into the slot cooldown.
-                    if let Some(r) = &routed
-                        && let Some(kind) =
-                            crate::llm::egress::FailureKind::from_llm_error(e.llm_error())
-                    {
-                        r.pool.mark_failure(&r.slot, kind);
-                    }
                     // Same classification as the serial worker; control flow
                     // differs deliberately: rate limits and pure infrastructure
                     // faults retire the lookahead here (the serial path holds

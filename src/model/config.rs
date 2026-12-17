@@ -8,8 +8,6 @@ use super::settings::{
     ThemeId, UpdateMode,
 };
 
-use crate::llm::egress::EgressConfig;
-
 /// One extra provider lane: another OpenRouter-compatible base URL plus the
 /// models it serves (empty = every model). Built by `ClientSet::build` into
 /// direct clients with their own scheduler keys; timeouts come from
@@ -212,10 +210,6 @@ pub struct AppConfig {
     /// exports (Path A only). Off by default; toggled in Settings.
     #[serde(default = "default_false")]
     pub bilingual_epub: bool,
-    /// Optional in-process egress/relay pool. Empty (default) = direct only,
-    /// byte-identical wire behavior.
-    #[serde(default)]
-    pub egress: EgressConfig,
 }
 
 /// Serde default for opt-in-by-default booleans (so older configs enable them).
@@ -329,7 +323,6 @@ impl Default for AppConfig {
             prepass_extract: false,
             coherence_check: false,
             bilingual_epub: false,
-            egress: EgressConfig::default(),
         }
     }
 }

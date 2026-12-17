@@ -14,14 +14,13 @@ use crate::llm::decisions::{
     DECISIONS_TIMEOUT, DecisionsBackend, DecisionsClient, OPENROUTER_DECISIONS_URL,
     SystemOneHandle, TYPESAFE_SYSTEMONE_URL,
 };
-use crate::llm::egress::{EgressPool, EndpointHealth, EndpointSlot, install_pool};
 use crate::llm::google::GoogleInteractionsClient;
 use crate::model::{AgentModel, AppConfig, DecisionsProvider, Provider};
 
 /// One extra provider lane: a direct client for another base URL plus the
 /// models it serves (empty = every model). Same transport as the default
 /// client, but a new scheduler key — a 429 gate on one lane never blocks
-/// another. The shared-URL egress pool stays on the default client only.
+/// another.
 #[derive(Clone)]
 pub struct LaneClient {
     /// Direct client for the lane's endpoint.
@@ -148,10 +147,9 @@ pub struct ClientSet {
 impl ClientSet {
     pub fn build(cfg: &AppConfig) -> Result<Self> {
         let openrouter = match crate::config::resolve_api_key(cfg) {
-            Some(key) => Some(Self::openrouter_client(
-                cfg,
-                ClientConfig::from_app_config(cfg, key),
-            )?),
+            Some(key) => Some(Self::openrouter_client(ClientConfig::from_app_config(
+                cfg, key,
+            ))?),
             None => None,
         };
         let tokenrouter = match crate::config::resolve_tokenrouter_key(cfg) {
@@ -227,60 +225,13 @@ impl ClientSet {
         }) as Arc<dyn LlmClient>)
     }
 
-    /// Default OpenRouter client, pooled when `cfg.egress` configures proxies
-    /// (M3). An empty proxy list returns the direct client untouched
-    /// (byte-identical wire behavior). A malformed proxy URL skips that slot
-    /// with a debug-log line — startup never fails for a bad proxy entry.
-    fn openrouter_client(cfg: &AppConfig, client_cfg: ClientConfig) -> Result<Arc<dyn LlmClient>> {
-        if !cfg.egress.is_enabled() {
-            return Ok(DebugClient::wrap(
-                Arc::new(OpenRouterClient::new(client_cfg)?) as Arc<dyn LlmClient>,
-                "openrouter",
-            ));
-        }
-        let direct_health = Arc::new(EndpointHealth::new());
-        let direct: Arc<dyn LlmClient> = DebugClient::wrap(
-            Arc::new(
-                OpenRouterClient::new(client_cfg.clone())?
-                    .with_egress_health(Arc::clone(&direct_health)),
-            ) as Arc<dyn LlmClient>,
+    /// Default OpenRouter client. Failover over lanes and fallback models is
+    /// layered on by [`Self::with_failover`].
+    fn openrouter_client(client_cfg: ClientConfig) -> Result<Arc<dyn LlmClient>> {
+        Ok(DebugClient::wrap(
+            Arc::new(OpenRouterClient::new(client_cfg)?) as Arc<dyn LlmClient>,
             "openrouter",
-        );
-        let key = direct.scheduler_key();
-        let direct_slot = Arc::new(EndpointSlot::new(
-            key.clone(),
-            None,
-            key,
-            Arc::clone(&direct),
-            direct_health,
-        ));
-        let mut slots = Vec::new();
-        for url in cfg.egress.proxy_urls() {
-            let health = Arc::new(EndpointHealth::new());
-            match OpenRouterClient::new_with_proxy(client_cfg.clone(), &url) {
-                Ok(proxied) => {
-                    let client: Arc<dyn LlmClient> = DebugClient::wrap(
-                        Arc::new(proxied.with_egress_health(Arc::clone(&health)))
-                            as Arc<dyn LlmClient>,
-                        "openrouter",
-                    );
-                    slots.push(Arc::new(EndpointSlot::new(
-                        client_cfg.base_url.clone(),
-                        Some(url),
-                        client.scheduler_key(),
-                        client,
-                        health,
-                    )));
-                }
-                Err(e) => {
-                    crate::llm::debug_log::append(&format!(
-                        "◉ egress: skipping malformed proxy slot ({e})"
-                    ));
-                }
-            }
-        }
-        install_pool(EgressPool::with_slots(&cfg.egress, direct_slot, slots));
-        Ok(direct)
+        ))
     }
 
     /// Extra lanes from `AppConfig::extra_lanes`: the same

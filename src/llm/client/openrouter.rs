@@ -1,6 +1,5 @@
 //! OpenRouter-compatible chat transport (moved verbatim from `super`; behavior unchanged).
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
@@ -8,12 +7,10 @@ use futures::StreamExt;
 use reqwest::StatusCode;
 
 use super::{
-    ClientConfig, GONE_410_HINT, LlmClient, LlmError, NETWORK_HOLD_MAX, OPENCODE_SESSION_HEADER,
-    RateRoute, Result, StreamDelta, StreamResponse, delta_sink, handle_sse_line,
-    normalize_opencode_go_model, parse_429, parse_error_envelope, parse_retry_after_headers,
-    tracking,
+    ClientConfig, GONE_410_HINT, LlmClient, LlmError, OPENCODE_SESSION_HEADER, RateRoute, Result,
+    StreamDelta, StreamResponse, delta_sink, handle_sse_line, normalize_opencode_go_model,
+    parse_429, parse_error_envelope, parse_retry_after_headers, tracking,
 };
-use crate::llm::egress::health::EndpointHealth;
 use crate::llm::{ChatRequest, ChatResponse, Role};
 use crate::model::ServiceTier;
 
@@ -128,10 +125,6 @@ pub struct OpenRouterClient {
     /// (`stream_idle`) instead of the wall-clock `timeout`.
     http_stream: reqwest::Client,
     pub(super) cfg: ClientConfig,
-    /// Egress-pool health handle (M3): the pool slot holding this client's
-    /// twin reports 429/5xx/stall/transport outcomes into it. `None` = direct
-    /// client outside any pool; a leaf of atomics, never a back-edge.
-    egress_health: Option<Arc<EndpointHealth>>,
 }
 
 impl OpenRouterClient {
@@ -142,42 +135,7 @@ impl OpenRouterClient {
             http,
             http_stream,
             cfg,
-            egress_health: None,
         })
-    }
-
-    /// Same client with both transports routed through the HTTP proxy at
-    /// `proxy_url` (M3 pool slot). A malformed proxy URL is a construction
-    /// error so the caller can fall back to direct with a debug-log line —
-    /// never a silent direct send.
-    pub fn new_with_proxy(cfg: ClientConfig, proxy_url: &str) -> Result<Self> {
-        let proxy = reqwest::Proxy::all(proxy_url)?;
-        let http = reqwest::Client::builder()
-            .timeout(cfg.timeout)
-            .proxy(proxy.clone())
-            .build()?;
-        let http_stream = reqwest::Client::builder().proxy(proxy).build()?;
-        Ok(Self {
-            http,
-            http_stream,
-            cfg,
-            egress_health: None,
-        })
-    }
-
-    /// Attach the pool slot's health handle (builder style; called once by
-    /// `ClientSet::build` before the client is shared).
-    pub fn with_egress_health(mut self, health: Arc<EndpointHealth>) -> Self {
-        self.egress_health = Some(health);
-        self
-    }
-
-    /// Report an egress outcome into the pool slot's health handle.
-    /// No-op for direct clients outside any pool.
-    fn note_health(&self, f: impl Fn(&EndpointHealth)) {
-        if let Some(h) = &self.egress_health {
-            f(h);
-        }
     }
 
     /// Classify one 429 and build its error: the `limit_source` marker in the
@@ -210,9 +168,6 @@ impl OpenRouterClient {
     }
 
     fn transport_error(&self, ctx: &WireCtx, source: reqwest::Error) -> LlmError {
-        self.note_health(|h| {
-            h.note_transport_error(NETWORK_HOLD_MAX);
-        });
         crate::llm::debug_log::append(&format!(
             "✕ {} {} send failed: {source}",
             ctx.provider, ctx.url
@@ -284,11 +239,6 @@ impl OpenRouterClient {
             ));
         }
         if !status.is_success() {
-            if status.is_server_error() {
-                self.note_health(|h| {
-                    h.note_5xx(NETWORK_HOLD_MAX);
-                });
-            }
             let body = Self::recv_body(resp, ctx).await;
             let (status_code, message) = match body {
                 Ok((status, _, bytes)) => (status.as_u16(), api_message(status.as_u16(), &bytes)),
@@ -465,17 +415,6 @@ impl OpenRouterClient {
             };
             let chunk = match tokio::time::timeout(wait, bytes.next()).await {
                 Err(_) => {
-                    // M3: stalled slot cools down; the counter rides the same
-                    // debug-log line family as 429 (M3.4 observability).
-                    self.note_health(|h| {
-                        h.note_stall(NETWORK_HOLD_MAX);
-                        crate::llm::debug_log::append(&format!(
-                            "◉ {} {url} stall on egress slot (slot_stall={}, idle={}s)",
-                            ctx.provider,
-                            h.count_stall(),
-                            wait.as_secs(),
-                        ));
-                    });
                     crate::llm::debug_log::log_stream_stall(
                         ctx.provider,
                         &ctx.url,
