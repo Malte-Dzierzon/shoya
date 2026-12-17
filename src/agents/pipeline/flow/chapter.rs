@@ -1,0 +1,752 @@
+//! Chapter runner: watchdog wrapper, phase decomposition and the pause gate.
+
+use std::collections::BTreeSet;
+
+use std::time::Duration;
+
+use super::super::commit::{
+    PoolOutcome, process_chapter_parallel, resume_style_fingerprint, translator_model_id,
+};
+use super::super::curator::{CuratorHandle, join_and_apply_curator, spawn_curator};
+use super::super::lookahead::{
+    LookaheadOwner, LookaheadState, PreparedLookahead, abort_owned_lookahead,
+    discard_prepared_lookahead,
+};
+use super::super::pool::SharedChapterPool;
+use super::super::presync::{
+    PresyncOutcome, chunk_proper_nouns_covered, run_chapter_presync, spawn_next_chapter_presync,
+};
+use super::super::review::run_coherence_sweep;
+use super::super::snapshot::ChapterContextSnapshot;
+use super::super::style_refine::maybe_refine_style;
+use super::super::watchdog::{LoopReason, Watchdog};
+use super::super::worker::process_chunk_with_lookahead;
+use super::super::{Acc, ChunkOutcome, Outcome, PipelineCtx};
+use crate::agents::chunk::{Chunk, chunk_chapter};
+use crate::cleanse;
+use crate::model::{AppEvent, ChapterStatus, LogLevel, TargetLanguage};
+use crate::workspace::translation;
+
+use super::volume::SharedBudgetManager;
+
+/// Clean-committed set after a pool pass that did NOT drain (stall abort,
+/// gate stop): chunks the pool already flushed to disk carry source hashes,
+/// so re-derive the hash-verified clean set from the on-disk text exactly
+/// like chapter resume does. Without this the pool retry re-translates
+/// (and re-spends on) chunks the pool committed before aborting.
+pub(in crate::agents::pipeline) fn clean_committed_after_pool_abort(
+    on_disk: &str,
+    sources: &[(u32, &str)],
+    translator_model: &str,
+    style_fp: &str,
+    lang: TargetLanguage,
+) -> BTreeSet<u32> {
+    translation::hash_verified_clean_indices(on_disk, sources, translator_model, style_fp, lang)
+}
+
+/// What `process_chapter` does after a pool pass returns `Partial`
+/// (GuardFallback only): rerun the remainder through the pool, stop, or
+/// abort the chapter. Pure helper so the decision is unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PartialNext {
+    /// The pass committed new chunks: retry the remainder via the pool.
+    RetryPool,
+    /// The run was stopped: end the chapter as stopped, nothing else runs.
+    Stopped,
+    /// Nothing gained and not stopped (e.g. dispatcher stall): explicit,
+    /// logged chapter abort instead of a silent path switch.
+    AbortChapter,
+}
+
+/// Pool-partial decision (Q1 = R4 Stufe A): a `Partial` pool pass in
+/// GuardFallback mode never falls through to the serial reviewer loop.
+/// Termination: `RetryPool` requires the on-disk committed count to have
+/// grown during the pass; the count is bounded by the chapter's chunk
+/// total, so retries cannot loop forever. Stopped wins over progress
+/// (a stop pressed during the pass ends the chapter immediately).
+pub(super) fn partial_next_action(
+    stopped: bool,
+    committed_before: usize,
+    committed_after: usize,
+) -> PartialNext {
+    if stopped {
+        PartialNext::Stopped
+    } else if committed_after > committed_before {
+        PartialNext::RetryPool
+    } else {
+        PartialNext::AbortChapter
+    }
+}
+
+/// Chapter status a stopped/aborted chapter rests at, from what is
+/// actually on disk: untouched chapters stay `Pending`, everything else
+/// is `Partial`. Mirrors the serial loop's gate-failure resting state.
+fn resting_chapter_state(on_disk: &str) -> ChapterStatus {
+    if translation::committed_chunk_indices_in(on_disk).is_empty() {
+        ChapterStatus::Pending
+    } else {
+        ChapterStatus::Partial
+    }
+}
+
+/// Process a chapter under the outer stall watchdog. Active model-call stalls are
+/// retried inside the current chunk; if the chapter stalls outside that tracked
+/// chunk work, the in-flight chapter is cancelled and re-translated whole — up to
+/// `cfg.max_chapter_retranslates` times, after which the run halts.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn process_chapter_watched(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    acc: &mut Acc,
+    wd: &Watchdog,
+    lookahead: &mut LookaheadState,
+    next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
+    next_curator: &mut Option<CuratorHandle>,
+    shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
+    budget: &SharedBudgetManager,
+    overlap: bool,
+) -> anyhow::Result<Outcome> {
+    let max_retranslates = ctx.cfg.max_chapter_retranslates;
+    let mut retranslates = 0u32;
+    loop {
+        wd.reset_chapter();
+        let owner = LookaheadOwner::default();
+        let run = tokio::select! {
+            biased;
+            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync, next_curator, shared_pool.clone(), budget, overlap) => ChapterRun::Finished(res),
+            reason = wd.watch(&ctx.ctl) => ChapterRun::Looped(reason),
+        };
+
+        let cleanup_reason = match &run {
+            ChapterRun::Finished(_) => "the chapter attempt ended",
+            ChapterRun::Looped(_) => "the chapter watchdog reset the attempt",
+        };
+        abort_owned_lookahead(ctx, &owner, acc, lookahead, cleanup_reason).await;
+
+        match run {
+            ChapterRun::Finished(res) => return res,
+            ChapterRun::Looped(reason) => {
+                if retranslates >= max_retranslates {
+                    let msg = format!(
+                        "chapter {chapter} stalled ({}) after {retranslates} re-translation(s) — aborting run",
+                        reason.describe()
+                    );
+                    ctx.tx.send(AppEvent::Log {
+                        level: LogLevel::Error,
+                        msg: msg.clone(),
+                    });
+                    return Ok(Outcome::Aborted { reason: msg });
+                }
+                retranslates += 1;
+                ctx.tx.send(AppEvent::ChapterLooping {
+                    chapter,
+                    reason: reason.describe().to_string(),
+                    attempt: retranslates,
+                    max: max_retranslates,
+                });
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!(
+                        "chapter {chapter} {} — re-queueing unfinished chunks ({retranslates}/{max_retranslates})",
+                        reason.describe()
+                    ),
+                });
+                // Chunk-isolated stall recovery: keep already-committed chunks on
+                // disk (process_chapter resumes via clean_committed) and only
+                // re-queue the unfinished chunk indices instead of wiping the
+                // whole chapter.
+                ctx.tx.send(AppEvent::ChapterStateChanged {
+                    chapter,
+                    state: ChapterStatus::Chunking,
+                });
+            }
+        }
+    }
+}
+
+/// Result of one watchdog-guarded chapter attempt.
+enum ChapterRun {
+    /// `process_chapter` ran to its own conclusion (the watchdog never tripped).
+    Finished(anyhow::Result<Outcome>),
+    /// The watchdog tripped; the attempt was cancelled.
+    Looped(LoopReason),
+}
+
+/// Resume analysis for one chapter: what is already on disk and which chunks
+/// this run may skip.
+struct ChapterResume {
+    existing: String,
+    committed: BTreeSet<u32>,
+    clean_committed: BTreeSet<u32>,
+    translator_model_id: String,
+    style_fp: String,
+    skipped: usize,
+}
+
+/// Read and chunk the raw chapter, then analyse the translated file for
+/// resume. `None` means the chapter is already complete (image-only, or no
+/// translatable prose).
+async fn prepare_chapter(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    budget: &SharedBudgetManager,
+) -> anyhow::Result<Option<(String, Vec<Chunk>, usize, ChapterResume)>> {
+    let raw_path = ctx.ws.raw(chapter);
+    let raw = tokio::fs::read_to_string(&raw_path)
+        .await
+        .map_err(|e| anyhow::anyhow!("read {}: {e}", raw_path.display()))?;
+    if raw.trim().is_empty() {
+        anyhow::bail!("chapter {chapter} has no raw source");
+    }
+
+    // Image-only chapters skip the agents entirely.
+    if cleanse::is_image_only(&raw) {
+        translation::write_image_only(&ctx.ws, chapter, &raw)?;
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!("chapter {chapter}: image-only, copied straight to translated/"),
+        });
+        return Ok(None);
+    }
+
+    let chunks = {
+        // M8: the chunk target flows through the token-budget manager. With no
+        // learned history it returns the configured target unchanged; once the
+        // volume telemetry holds per-model means it only shrinks toward the
+        // context budget (growth past the target needs an explicit opt-in, and
+        // the hard cap is never exceeded). Snapshot prompt overhead is not
+        // known yet here — it is accounted at output-cap time from the
+        // measured prompt instead. R9.1: the manager is hoisted to the volume
+        // driver and observed incrementally, so mid-run lines still feed later
+        // chapters' means without a full file replay per chapter.
+        let mut budget = budget.lock().await;
+        budget
+            .observe_volume_history_incremental(&ctx.ws.vol_dir.join("telemetry.jsonl"), 500)
+            .await;
+        let model_id = ctx.models.translator.model.as_str();
+        if let (Some(prompt), Some(completion)) = (
+            budget.predicted_prompt(model_id),
+            budget.predicted_completion(model_id),
+        ) {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Info,
+                msg: format!(
+                    "chapter {chapter}: token budget learned for {model_id}: prompt ~{prompt}, completion ~{completion}"
+                ),
+            });
+        }
+        let target = budget.propose_chunk_target(
+            model_id,
+            ctx.cfg.chunk_target_tokens,
+            ctx.cfg.chunk_hard_cap_tokens,
+            0,
+            false,
+        );
+        drop(budget);
+        chunk_chapter(&raw, target, ctx.cfg.chunk_hard_cap_tokens)
+    };
+    if chunks.is_empty() {
+        // No translatable prose after chunking — treat as image-only passthrough.
+        translation::write_image_only(&ctx.ws, chapter, &raw)?;
+        return Ok(None);
+    }
+
+    let est_total: usize = chunks.iter().map(|c| c.est_tokens).sum();
+    ctx.tx.send(AppEvent::ChapterChunked {
+        chapter,
+        total_chunks: chunks.len(),
+        est_tokens_total: est_total,
+    });
+
+    let total = chunks.len();
+
+    // Record the expected total up front so a stop/crash mid-chapter leaves a
+    // file `scan::derive_status` can recognize as Partial instead of Done.
+    if let Err(e) = translation::record_total_chunks(&ctx.ws, chapter, total as u32).await {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!("chapter {chapter}: could not record chunk total: {e}"),
+        });
+    }
+
+    // Resume support: translated files are append-only, chunk-marked logs. If a
+    // previous run failed after committing chunk N, a re-run should start at the
+    // next missing marker instead of re-spending tokens on chunks already on disk.
+    // A chunk is only skipped when its stored resume hash still matches the
+    // current slice, translator model, style stand and target language:
+    // edited sources, shifted boundaries or a model/style switch
+    // retranslate exactly the affected chunks. Entries without a stored
+    // hash (pre-hash files) are never silently trusted.
+    let existing = translation::read_translated(&ctx.ws, chapter).await;
+    let committed = translation::committed_chunk_indices_in(&existing);
+    let needs_review = translation::review_needed_chunk_indices_in(&existing);
+    let sources: Vec<(u32, &str)> = chunks
+        .iter()
+        .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
+        .collect();
+    let translator_model_id = translator_model_id(&ctx.models.translator);
+    let style_fp = resume_style_fingerprint(&ctx.ws);
+    let clean_committed: BTreeSet<u32> = translation::hash_verified_clean_indices(
+        &existing,
+        &sources,
+        &translator_model_id,
+        &style_fp,
+        ctx.target_language,
+    );
+    let stale = committed
+        .difference(&needs_review)
+        .count()
+        .saturating_sub(clean_committed.len());
+    let skipped = chunks
+        .iter()
+        .filter(|chunk| clean_committed.contains(&(chunk.index as u32)))
+        .count();
+    if skipped > 0 {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: resuming from translated file · skipping {skipped}/{total} committed chunk(s)"
+            ),
+        });
+    }
+    if stale > 0 {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: retranslating {stale} stale chunk(s) with changed source or settings"
+            ),
+        });
+    }
+
+    if !needs_review.is_empty() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: rechecking {} review-needed chunk(s)",
+                needs_review.len()
+            ),
+        });
+    }
+
+    Ok(Some((
+        raw,
+        chunks,
+        total,
+        ChapterResume {
+            existing,
+            committed,
+            clean_committed,
+            translator_model_id,
+            style_fp,
+            skipped,
+        },
+    )))
+}
+
+/// GuardFallback pool engine for one chapter. Returns `Some(outcome)` when the
+/// chapter ends early (stopped or aborted), `None` once the pool drained.
+#[allow(clippy::too_many_arguments)]
+async fn run_pool_phase(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunks: &[Chunk],
+    acc: &mut Acc,
+    wd: &Watchdog,
+    resume: &mut ChapterResume,
+    snapshot: std::sync::Arc<ChapterContextSnapshot>,
+    shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
+) -> anyhow::Result<Option<Outcome>> {
+    if ctx.ctl.is_stopped() {
+        ctx.tx.send(AppEvent::ChapterStateChanged {
+            chapter,
+            state: resting_chapter_state(&resume.existing),
+        });
+        return Ok(Some(Outcome::Stopped));
+    }
+    let sources: Vec<(u32, &str)> = chunks
+        .iter()
+        .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
+        .collect();
+    let mut pool_existing = std::mem::take(&mut resume.existing);
+    let mut committed_before = resume.committed.len();
+    loop {
+        match process_chapter_parallel(
+            ctx,
+            chapter,
+            chunks,
+            acc,
+            wd,
+            &pool_existing,
+            &resume.clean_committed,
+            chunks.len(),
+            snapshot.clone(),
+            shared_pool.clone(),
+        )
+        .await?
+        {
+            PoolOutcome::Drained => {
+                let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+                resume.committed = translation::committed_chunk_indices_in(&on_disk);
+                resume.clean_committed = resume.committed.clone();
+                break;
+            }
+            PoolOutcome::Partial => {
+                // Pool pass aborted/stopped partway: chunks it already flushed
+                // are on disk with source hashes — adopt the hash-verified
+                // clean set so the retry does not re-translate
+                // (double-spend on) them; only genuinely pending chunks rerun.
+                let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+                resume.clean_committed = clean_committed_after_pool_abort(
+                    &on_disk,
+                    &sources,
+                    &resume.translator_model_id,
+                    &resume.style_fp,
+                    ctx.target_language,
+                );
+                let committed_after = translation::committed_chunk_indices_in(&on_disk);
+                let remaining = chunks.len().saturating_sub(committed_after.len());
+                match partial_next_action(
+                    ctx.ctl.is_stopped(),
+                    committed_before,
+                    committed_after.len(),
+                ) {
+                    PartialNext::Stopped => {
+                        ctx.tx.send(AppEvent::Log {
+                            level: LogLevel::Warn,
+                            msg: format!(
+                                "chapter {chapter}: pool pass stopped partway; {remaining} chunk(s) stay pending for resume (no serial fallback)"
+                            ),
+                        });
+                        ctx.tx.send(AppEvent::ChapterStateChanged {
+                            chapter,
+                            state: resting_chapter_state(&on_disk),
+                        });
+                        return Ok(Some(Outcome::Stopped));
+                    }
+                    PartialNext::AbortChapter => {
+                        let reason = format!(
+                            "chapter {chapter}: pool pass ended partial without progress (dispatcher stall or gate stop); aborting chapter — committed chunks stay on disk, remainder stays pending for resume"
+                        );
+                        ctx.tx.send(AppEvent::Log {
+                            level: LogLevel::Warn,
+                            msg: reason.clone(),
+                        });
+                        ctx.tx.send(AppEvent::ChapterStateChanged {
+                            chapter,
+                            state: resting_chapter_state(&on_disk),
+                        });
+                        return Ok(Some(Outcome::Aborted { reason }));
+                    }
+                    PartialNext::RetryPool => {
+                        ctx.tx.send(AppEvent::Log {
+                            level: LogLevel::Info,
+                            msg: format!(
+                                "chapter {chapter}: pool pass partial after {} committed chunk(s); retrying {remaining} remaining chunk(s) via the pool (no reviewer)",
+                                committed_after.len()
+                            ),
+                        });
+                        committed_before = committed_after.len();
+                        pool_existing = on_disk;
+                    }
+                }
+            }
+            PoolOutcome::Aborted { reason } => {
+                // Controlled chapter abort: finished siblings and shells
+                // are already on disk; the run halts here instead of
+                // erroring through to the next chapter.
+                return Ok(Some(Outcome::Aborted { reason }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Explicit serial reviewer loop (`always`/`selective` review modes).
+/// Returns `Some(outcome)` on an early stop/abort, `None` after the last chunk.
+#[allow(clippy::too_many_arguments)]
+async fn run_serial_phase(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunks: &[Chunk],
+    total: usize,
+    clean_committed: &BTreeSet<u32>,
+    acc: &mut Acc,
+    wd: &Watchdog,
+    lookahead: &mut LookaheadState,
+    owner: &LookaheadOwner,
+    snapshot: &ChapterContextSnapshot,
+    prepared: &mut Option<PreparedLookahead>,
+) -> anyhow::Result<Option<Outcome>> {
+    // First-person narrator carried chunk-to-chunk within this chapter so a POV
+    // section that spans a chunk boundary keeps the right "I". Reset per chapter.
+    let mut pov_carry: Option<String> = None;
+    // The previous chunk's source, in reading order, so a character referred to only
+    // by pronoun in this chunk stays in the injected roster (see build_reference_ctx).
+    let mut prev_chunk_text: Option<&str> = None;
+    for (position, chunk) in chunks.iter().enumerate() {
+        if clean_committed.contains(&(chunk.index as u32)) {
+            if let Some(draft) = prepared.take() {
+                discard_prepared_lookahead(
+                    ctx,
+                    draft,
+                    acc,
+                    lookahead,
+                    "the target chunk was already committed",
+                )
+                .await;
+            }
+            prev_chunk_text = Some(chunk.text.as_str());
+            continue;
+        }
+
+        // Honor pause/stop between chunks ("current chunk finishes, then halts").
+        if (ctx.ctl.is_paused() || ctx.ctl.is_stopped())
+            && let Some(draft) = prepared.take()
+        {
+            let reason = if ctx.ctl.is_stopped() {
+                "the run stopped"
+            } else {
+                "the run paused"
+            };
+            discard_prepared_lookahead(ctx, draft, acc, lookahead, reason).await;
+        }
+        if !gate(ctx, chapter).await {
+            // Leave the interrupted chapter showing its true resting state — a
+            // stop mid-chapter must not linger as Translating/Paused (or read
+            // back as Done on the next scan).
+            let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+            let state = resting_chapter_state(&on_disk);
+            ctx.tx
+                .send(AppEvent::ChapterStateChanged { chapter, state });
+            return Ok(Some(Outcome::Stopped));
+        }
+        ctx.tx.send(AppEvent::ChunkStarted {
+            chapter,
+            chunk: chunk.index,
+            total,
+            est_tokens: chunk.est_tokens,
+        });
+        // Fresh repetition state per chunk so one chunk's tail can't trip on the
+        // next chunk's start.
+        wd.reset_chunk();
+        let next_chunk = chunks
+            .get(position + 1)
+            .filter(|next| !clean_committed.contains(&(next.index as u32)));
+        let next_next_text = chunks.get(position + 2).map(|c| c.text.as_str());
+        match process_chunk_with_lookahead(
+            ctx,
+            snapshot,
+            chapter,
+            chunk,
+            acc,
+            wd,
+            &mut pov_carry,
+            prev_chunk_text,
+            prepared.take(),
+            next_chunk,
+            next_next_text,
+            lookahead,
+            prepared,
+            owner,
+        )
+        .await?
+        {
+            ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
+            ChunkOutcome::Aborted { reason } => {
+                let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+                let state = resting_chapter_state(&on_disk);
+                ctx.tx
+                    .send(AppEvent::ChapterStateChanged { chapter, state });
+                return Ok(Some(Outcome::Aborted { reason }));
+            }
+        }
+        prev_chunk_text = Some(chunk.text.as_str());
+    }
+    Ok(None)
+}
+
+/// Post-chunk chapter work: join the previous curator, coherence sweep, style
+/// refinement, spawn this chapter's curator and map the final outcome.
+#[allow(clippy::too_many_arguments)]
+async fn finish_chapter(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    raw: &str,
+    total: usize,
+    snapshot: &ChapterContextSnapshot,
+    acc: &mut Acc,
+    wd: &Watchdog,
+    next_curator: &mut Option<CuratorHandle>,
+) -> Outcome {
+    // The previous chapter's lore curator ran beside this chapter's chunks;
+    // join it now so its delta lands before this chapter returns.
+    if let Some(handle) = next_curator.take() {
+        join_and_apply_curator(ctx, acc, handle).await;
+    }
+
+    // Whole-chapter coherence sweep: catch cross-chunk drift the per-chunk reviewer
+    // can't see. Findings land as continuity notes (surfaced in the QA inbox), never
+    // auto-applied. Best-effort — never fails the chapter.
+    if ctx.cfg.coherence_check {
+        run_coherence_sweep(ctx, snapshot, chapter, raw, acc, wd).await;
+    }
+
+    // Style refinement (parallel phase 5): every 6th chapter, at most 3 rules,
+    // STYLE.md capped at 45 lines, never rewritten without a change.
+    maybe_refine_style(ctx, acc, chapter).await;
+    // Spawn this chapter's lore curator beside the next chapter's chunks;
+    // it is joined at the end of N+1 before that chapter returns.
+    // R8 prefilter (single-chunk chapters only): when every proper noun in
+    // the chapter is already indexed, spawning the curator would only
+    // restate the roster, so skip the call. Multi-chunk chapters keep the
+    // curator unconditionally: beyond seeding names it also files implicit
+    // register/relationship updates for already-known characters, which
+    // the name prefilter cannot see.
+    if total == 1 && chunk_proper_nouns_covered(&ctx.ws, raw) {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: lore curator skipped: all names already indexed - 0 calls"
+            ),
+        });
+    } else {
+        *next_curator = spawn_curator(ctx, chapter, snapshot, raw);
+    }
+
+    let any_needs_review = translation::read_translated(&ctx.ws, chapter)
+        .await
+        .contains(translation::REVIEW_NEEDED_MARKER);
+
+    // All chunks are written either way; the run loop maps the outcome to the
+    // chapter's final status (Done vs NeedsReview).
+    ctx.tx.send(AppEvent::ChapterStateChanged {
+        chapter,
+        state: ChapterStatus::Appended,
+    });
+    if any_needs_review {
+        Outcome::NeedsReview
+    } else {
+        Outcome::Completed
+    }
+}
+
+/// Process one chapter end to end. Image-only chapters short-circuit (the image
+/// markdown is copied straight to `translated/`); prose chapters are chunked and
+/// each chunk is translated + reviewed + committed.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn process_chapter(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    acc: &mut Acc,
+    wd: &Watchdog,
+    lookahead: &mut LookaheadState,
+    owner: &LookaheadOwner,
+    next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
+    next_curator: &mut Option<CuratorHandle>,
+    shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
+    budget: &SharedBudgetManager,
+    overlap: bool,
+) -> anyhow::Result<Outcome> {
+    let Some((raw, chunks, total, mut resume)) = prepare_chapter(ctx, chapter, budget).await?
+    else {
+        return Ok(Outcome::Completed);
+    };
+
+    // Chapter pre-sync (parallel phase 1): seed the chapter's names/terms into
+    // GLOSSARY/CHARACTERS before the chunk phase, so workers translate against
+    // warm files. Skipped on full resume hits.
+    if ctx.cfg.orchestrator_mode == crate::model::OrchestratorMode::ChapterPreSync
+        && resume.skipped < total
+    {
+        run_chapter_presync(ctx, acc, chapter, &raw).await;
+    }
+
+    // M4: the chapter snapshot is built once here, after the pre-sync sealed
+    // the chapter-start glossary/characters. Both the pool and the serial
+    // loop below filter this in-memory copy — no per-chunk file reads.
+    let snapshot = std::sync::Arc::new(ChapterContextSnapshot::load(
+        &ctx.ws,
+        ctx.target_language,
+        ctx.vol_number(),
+    ));
+    // OVERLAP (serial driver only): fire chapter N+1's pre-sync once, now
+    // that N's own seed is in and the long pool drain starts. The concurrent
+    // driver (`overlap == false`) disables this chaining — each chapter
+    // foreground-pre-syncs itself and builds its own frozen snapshot, so no
+    // chapter's discoveries can leak into a neighbour already in flight.
+    if overlap && next_presync.is_none() {
+        *next_presync = spawn_next_chapter_presync(ctx, chapter);
+    }
+
+    // GuardFallback (default): the pool is the only engine. A `Partial`
+    // pass (dispatcher stall / gate stop with chunks uncommitted) retries
+    // the remainder through the pool itself — Q1 = R4 Stufe A decouples
+    // the partial fallback from the serial reviewer loop, which stays
+    // reachable only via the explicit `always`/`selective` modes below.
+    let pool_mode = ctx.cfg.review_mode == crate::model::ReviewMode::GuardFallback;
+    if pool_mode
+        && let Some(outcome) = run_pool_phase(
+            ctx,
+            chapter,
+            &chunks,
+            acc,
+            wd,
+            &mut resume,
+            snapshot.clone(),
+            shared_pool,
+        )
+        .await?
+    {
+        return Ok(outcome);
+    }
+
+    let mut prepared: Option<PreparedLookahead> = None;
+    if !pool_mode
+        && let Some(outcome) = run_serial_phase(
+            ctx,
+            chapter,
+            &chunks,
+            total,
+            &resume.clean_committed,
+            acc,
+            wd,
+            lookahead,
+            owner,
+            &snapshot,
+            &mut prepared,
+        )
+        .await?
+    {
+        return Ok(outcome);
+    }
+
+    if let Some(draft) = prepared.take() {
+        discard_prepared_lookahead(ctx, draft, acc, lookahead, "the chapter scope ended").await;
+    }
+
+    Ok(finish_chapter(ctx, chapter, &raw, total, &snapshot, acc, wd, next_curator).await)
+}
+
+/// Block while paused; return `false` if the run is (or becomes) stopped so the
+/// caller aborts. Emits `PipelinePaused`/`PipelineResumed` and flips the active
+/// chapter to `Paused` so the UI reflects the held state.
+pub(in crate::agents::pipeline) async fn gate(ctx: &PipelineCtx, chapter: u32) -> bool {
+    if ctx.ctl.is_stopped() {
+        return false;
+    }
+    if ctx.ctl.is_paused() {
+        ctx.tx.send(AppEvent::PipelinePaused);
+        ctx.tx.send(AppEvent::ChapterStateChanged {
+            chapter,
+            state: ChapterStatus::Paused,
+        });
+        while ctx.ctl.is_paused() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        if ctx.ctl.is_stopped() {
+            return false;
+        }
+        ctx.tx.send(AppEvent::PipelineResumed);
+    }
+    true
+}
