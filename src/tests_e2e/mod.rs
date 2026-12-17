@@ -2,6 +2,7 @@
 //! (synthetic EPUB -> cleanse -> mock translation pipeline -> translated file on disk).
 
 mod bindings;
+mod corpus;
 mod export_epub;
 mod live;
 mod pipeline;
