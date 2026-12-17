@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use super::extract::{extract_all, locate_opf_from_dir, open_archive, read_entry_to_string};
 use super::media::{MediaRelocation, relocate_images, relocate_images_with_prefix};
 use super::opf::{ParsedOpf, parse_opf};
-use super::toc::{parse_nav_xhtml, parse_ncx};
 use super::paths::join_archive_path;
+use super::toc::{parse_nav_xhtml, parse_ncx};
 use crate::epub::{EpubBook, Result, TocEntry};
 
 /// Import an EPUB into `work_dir`, returning the parsed book (no media relocation).
@@ -76,7 +76,12 @@ fn zip_fingerprint(epub_path: &Path, entry_count: usize) -> Option<String> {
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
-    Some(format!("{} {} {}\n", meta.len(), mtime.as_nanos(), entry_count))
+    Some(format!(
+        "{} {} {}\n",
+        meta.len(),
+        mtime.as_nanos(),
+        entry_count
+    ))
 }
 
 fn fingerprint_path(work_dir: &Path) -> PathBuf {
@@ -91,7 +96,11 @@ fn extracted_is_fresh(entry_count: usize, epub_path: &Path, work_dir: &Path) -> 
     let Some(fp) = zip_fingerprint(epub_path, entry_count) else {
         return false;
     };
-    if std::fs::read_to_string(fingerprint_path(work_dir)).ok().as_deref() != Some(fp.as_str()) {
+    if std::fs::read_to_string(fingerprint_path(work_dir))
+        .ok()
+        .as_deref()
+        != Some(fp.as_str())
+    {
         return false;
     }
     let Ok(opf_rel) = locate_opf_from_dir(work_dir) else {
@@ -131,7 +140,7 @@ fn extract_if_stale(
     }
     extract_all(archive, work_dir)?;
     if let Some(fp) = zip_fingerprint(epub_path, archive.len()) {
-        let _ = crate::workspace::data_block::atomic_write(&fingerprint_path(work_dir), &fp);
+        let _ = crate::workspace::io::data_block::atomic_write(&fingerprint_path(work_dir), &fp);
     }
     Ok(true)
 }

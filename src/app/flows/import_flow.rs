@@ -119,9 +119,7 @@ async fn run_epub_import(
         let same = file_fingerprint(&epub)
             .and_then(|src| file_fingerprint(&vol_original).map(|dst| src == dst))
             .unwrap_or(false);
-        if !same
-            && let Err(e) = std::fs::copy(&epub, &vol_original)
-        {
+        if !same && let Err(e) = std::fs::copy(&epub, &vol_original) {
             tx.send(AppEvent::Log {
                 level: LogLevel::Warn,
                 msg: format!("could not store original.epub: {e}"),
@@ -356,14 +354,8 @@ pub(crate) async fn run_volume_image_refresh(
         .join(".epub_image_refresh")
         .join(format!("Vol_{vol:02}"));
     let _ = tokio::fs::remove_dir_all(&work_dir).await;
-    let prepared = prepare_epub_import(
-        source.clone(),
-        work_dir,
-        dest.join("images"),
-        vol,
-        tx,
-    )
-    .await?;
+    let prepared =
+        prepare_epub_import(source.clone(), work_dir, dest.join("images"), vol, tx).await?;
     let ws = Workspace::new(dest, vol);
     crate::workspace::volume::set_source_metadata(
         &ws,
@@ -541,7 +533,10 @@ pub(crate) fn volume_image_prefix(vol: u32) -> String {
     format!("vol{vol}_")
 }
 
-pub(crate) fn rewrite_markdown_image_file(path: &Path, image_names: &[String]) -> std::io::Result<bool> {
+pub(crate) fn rewrite_markdown_image_file(
+    path: &Path,
+    image_names: &[String],
+) -> std::io::Result<bool> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -551,7 +546,7 @@ pub(crate) fn rewrite_markdown_image_file(path: &Path, image_names: &[String]) -
     if rewrites == 0 || updated == text {
         return Ok(false);
     }
-    crate::workspace::data_block::atomic_write(path, &updated)?;
+    crate::workspace::io::data_block::atomic_write(path, &updated)?;
     Ok(true)
 }
 
@@ -565,7 +560,10 @@ pub(crate) fn markdown_image_basenames(markdown: &str) -> Vec<String> {
     names
 }
 
-pub(crate) fn rewrite_markdown_image_links(markdown: &str, image_names: &[String]) -> (String, usize) {
+pub(crate) fn rewrite_markdown_image_links(
+    markdown: &str,
+    image_names: &[String],
+) -> (String, usize) {
     let mut out = String::with_capacity(markdown.len());
     let mut cursor = 0;
     let mut search = 0;

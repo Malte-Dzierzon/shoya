@@ -668,7 +668,7 @@ pub(super) async fn write_chapter_atomic(
     let path = path.to_path_buf();
     let content = content.to_string();
     match tokio::task::spawn_blocking(move || {
-        crate::workspace::data_block::atomic_write(&path, &content)
+        crate::workspace::io::data_block::atomic_write(&path, &content)
     })
     .await
     {

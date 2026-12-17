@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 
 use crate::cleanse;
 use crate::model::{Chapter, ChapterKind, ChapterStatus, Project, Volume, VolumeData};
-use crate::workspace::data_block;
+use crate::workspace::io::data_block;
 
 /// Discover projects one level under `root` (a child dir with `PROJECT.md`),
 /// ascending by id, each fully populated with volumes and chapters.
@@ -183,8 +183,7 @@ fn build_chapter(
     let tr_text = std::fs::read_to_string(tr_path).unwrap_or_default();
     let scan = super::translation::scan_chapter_markers(&tr_text);
     let status = derive_status_from_scan(kind, tr_path.is_file(), &tr_text, &scan);
-    let last_run =
-        file_modified(tr_path).or_else(|| file_modified(raw_path));
+    let last_run = file_modified(tr_path).or_else(|| file_modified(raw_path));
 
     Chapter {
         number,
@@ -261,13 +260,7 @@ fn chapter_cache_get(
     }
 }
 
-fn chapter_cache_put(
-    vol_dir: &Path,
-    number: u32,
-    raw_fp: FileFp,
-    tr_fp: FileFp,
-    chapter: Chapter,
-) {
+fn chapter_cache_put(vol_dir: &Path, number: u32, raw_fp: FileFp, tr_fp: FileFp, chapter: Chapter) {
     let Ok(mut cache) = CHAPTER_CACHE.lock() else {
         return;
     };
@@ -361,7 +354,6 @@ fn derive_status_from_scan(
         ChapterStatus::Done
     }
 }
-
 
 /// Best-effort source-segment count: non-empty lines of the raw markdown.
 fn count_segments(raw_md: &str) -> u32 {

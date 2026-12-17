@@ -3,6 +3,7 @@
 //! modules like `config` and `llm::debug_log` can use them without pulling
 //! in the workspace→llm dependency edge.
 
+use std::io::Write;
 use std::path::Path;
 
 /// Create the parent directory of `path` when one exists.
@@ -26,42 +27,100 @@ pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
 /// rename, so the destination is never briefly wider than intended; `mode`
 /// is ignored elsewhere. The temp file is removed on error.
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    atomic_write_with(path, |file| file.write_all(bytes), Some(mode))
+}
+
+/// The one atomic-write implementation: fill a temp sibling via `fill`,
+/// flush + sync it, rename it over `path`, then sync the parent dir
+/// (best-effort, Unix). `mode` sets explicit Unix permissions before the
+/// rename; `None` keeps the platform default (`0666 & umask`), which the
+/// metadata writers rely on. The temp file is removed when `fill` or the
+/// rename fails.
+pub(crate) fn atomic_write_with<T>(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
+    mode: Option<u32>,
+) -> std::io::Result<T> {
     ensure_parent_dir(path)?;
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!(
-        ".tmp-{}-{seq}-{}",
-        std::process::id(),
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".into())
-    );
-    let tmp = path.with_file_name(tmp_name);
-    let write = (|| -> std::io::Result<()> {
-        std::fs::write(&tmp, bytes)?;
+    let tmp = temp_sibling(path);
+    let filled = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        let out = fill(&mut f)?;
+        f.flush()?;
         #[cfg(unix)]
-        {
+        if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         #[cfg(not(unix))]
-        {
-            let _ = mode;
-        }
-        std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::File::open(dir).map(|d| d.sync_all());
-            }
-        }
-        Ok(())
+        let _ = mode;
+        f.sync_all()?;
+        Ok::<T, std::io::Error>(out)
     })();
-    if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let out = match filled {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    match replace_through(&tmp, path) {
+        Ok(()) => {
+            sync_parent_dir(path);
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
-    write
+}
+
+/// Best-effort directory sync after a rename so the rename itself survives a
+/// power loss (Unix only; Windows has no equivalent file handle for dirs).
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Move `tmp` onto `dst`, overwriting when the platform permits it.
+#[cfg(not(windows))]
+fn replace_through(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
+}
+
+#[cfg(windows)]
+fn replace_through(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(dst);
+            std::fs::rename(tmp, dst)
+        }
+    }
+}
+
+/// Temp sibling next to `path` (same dir so `rename` stays on one filesystem);
+/// name uses pid + file name to avoid clobbering.
+pub(crate) fn temp_sibling(path: &Path) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "shoya-tmp".to_string());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq);
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    }
 }
 
 /// Last path segment of `src`, splitting on both '/' and '\\' and dropping

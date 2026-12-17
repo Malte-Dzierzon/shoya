@@ -172,7 +172,7 @@ fn write_translated(ws: &Workspace, chapter: u32, translated: &str) -> std::io::
         translated.trim_end_matches('\n')
     );
     // Crash-safe write; this file is the resume substrate.
-    crate::workspace::data_block::atomic_write(&ws.translated(chapter), &body)
+    crate::workspace::io::data_block::atomic_write(&ws.translated(chapter), &body)
 }
 
 /// Seed Reader marks for first-open discovery.

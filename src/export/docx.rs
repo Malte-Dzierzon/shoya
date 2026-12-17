@@ -61,17 +61,15 @@ pub fn write(book: &ExportBook, out_path: &Path) -> io::Result<()> {
 
     let document = document_xml(book, &embedded);
 
-    crate::workspace::data_block::atomic_write_with(out_path, |file| {
+    crate::workspace::io::data_block::atomic_write_with(out_path, |file| {
         let mut zip = ZipWriter::new(file);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        let add = |zip: &mut ZipWriter<&mut std::fs::File>,
-                   name: &str,
-                   bytes: &[u8]|
-         -> io::Result<()> {
-            zip.start_file(name, opts)?;
-            zip.write_all(bytes)?;
-            Ok(())
-        };
+        let add =
+            |zip: &mut ZipWriter<&mut std::fs::File>, name: &str, bytes: &[u8]| -> io::Result<()> {
+                zip.start_file(name, opts)?;
+                zip.write_all(bytes)?;
+                Ok(())
+            };
 
         add(&mut zip, "[Content_Types].xml", content_types().as_bytes())?;
         add(&mut zip, "_rels/.rels", ROOT_RELS.as_bytes())?;

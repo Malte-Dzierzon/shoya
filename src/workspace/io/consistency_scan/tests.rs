@@ -3,7 +3,7 @@
 use super::project::{apply_repairs, scan_project};
 use super::scan::{FindingKind, Repair, ScanChapter, scan_chapters};
 use crate::model::{AltName, Character, GlossaryTerm, TermPolicy};
-use crate::workspace::{Workspace, characters, data_block, glossary, translation};
+use crate::workspace::{Workspace, characters, glossary, io::data_block, translation};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

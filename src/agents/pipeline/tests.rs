@@ -7943,7 +7943,7 @@ fn chapter_snapshot_loads_once_and_filters_match_fixtures() {
     );
     assert_eq!(
         snap.project_body(),
-        &crate::workspace::data_block::read_body(&ws.project_md())
+        &crate::workspace::io::data_block::read_body(&ws.project_md())
     );
     assert_eq!(
         snap.volume_synopsis(),

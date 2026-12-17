@@ -135,7 +135,7 @@ pub async fn run_prepass(
                     .unwrap_or(1);
                 with_style_bible_block(
                     &prepass_system_for_source(target_language, source_language),
-                    &crate::workspace::data_block::read_body(&ws.style_md()),
+                    &crate::workspace::io::data_block::read_body(&ws.style_md()),
                     &crate::workspace::volume_bible::volume_bible_text(ws, vol_number),
                 )
             }),

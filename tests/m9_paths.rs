@@ -16,7 +16,7 @@ use shoya::workspace::translation::{
     ChunkResumeKey, hash_verified_clean_indices, read_review_reason, source_chunk_hash,
     source_hash_marker, total_chunks_in, write_review_reason,
 };
-use shoya::workspace::{Workspace, data_block, volume_bible};
+use shoya::workspace::{Workspace, io::data_block, volume_bible};
 
 fn sandbox_ws(tag: &str) -> (Workspace, std::path::PathBuf) {
     let base = std::env::temp_dir().join(format!("shoya_m9_{tag}_{}", std::process::id()));

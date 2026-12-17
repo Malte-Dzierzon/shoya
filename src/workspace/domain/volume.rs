@@ -11,7 +11,7 @@ use crate::model::{
     RunHistoryStatus, StyleExample, UsageStats, VolumeData,
 };
 use crate::workspace::Workspace;
-use crate::workspace::data_block;
+use crate::workspace::io::data_block;
 
 /// Load the volume metadata (defaults when VOLUME.md is absent/empty).
 pub fn load(ws: &Workspace) -> VolumeData {
@@ -630,14 +630,7 @@ pub fn render_body(data: &VolumeData) -> String {
     bookmarks.sort_by_key(|b| (b.chapter, b.line, b.created_at));
     let bookmark_rows: Vec<String> = bookmarks
         .iter()
-        .map(|b| {
-            format!(
-                "| {} | {} | {} |\n",
-                b.chapter,
-                b.line,
-                cell(&b.label),
-            )
-        })
+        .map(|b| format!("| {} | {} | {} |\n", b.chapter, b.line, cell(&b.label),))
         .collect();
     push_table_section(
         &mut s,

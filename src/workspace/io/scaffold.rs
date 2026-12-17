@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{GlossaryTerm, ModelSet, ProjectStatus, SourceLanguage, TargetLanguage};
 use crate::workspace::Workspace;
-use crate::workspace::data_block;
+use crate::workspace::io::data_block;
 use crate::workspace::{characters, glossary, volume};
 
 /// PROJECT.md machine payload (kept minimal; expanded by the app over time).

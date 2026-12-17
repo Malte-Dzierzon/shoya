@@ -1652,7 +1652,7 @@ impl App {
         match std::fs::read_to_string(ws.vol_rel(&rel)) {
             Ok(content) => {
                 if let Err(e) =
-                    crate::workspace::data_block::atomic_write(&ws.translated(ch), &content)
+                    crate::workspace::io::data_block::atomic_write(&ws.translated(ch), &content)
                 {
                     self.toast = Some(Toast::error(format!("undo failed: {e}")));
                     return;
@@ -1888,7 +1888,8 @@ impl App {
         }
         let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
         let fname = format!("{stamp}.md");
-        if let Err(e) = crate::workspace::data_block::atomic_write(&dir.join(&fname), &content) {
+        if let Err(e) = crate::workspace::io::data_block::atomic_write(&dir.join(&fname), &content)
+        {
             self.push_log(
                 LogLevel::Warn,
                 format!("could not archive prior translation for ch {chapter}: {e}"),
@@ -3171,12 +3172,7 @@ impl App {
         }
         // Rebuild the active clients so changed keys, providers, or service tier
         // (snapshotted into ClientConfig) take hold without reopening.
-        if keys_changed
-            || tier_changed
-            || models_changed
-            || retry_changed
-            || lanes_changed
-        {
+        if keys_changed || tier_changed || models_changed || retry_changed || lanes_changed {
             if let Some(active) = self.active.as_mut() {
                 active.clients = crate::build_clients(&self.cfg).ok();
             }
@@ -3401,7 +3397,7 @@ impl App {
             self.toast = Some(Toast::warn("couldn't locate that chunk to save"));
             return;
         };
-        match crate::workspace::data_block::atomic_write(&path, &updated) {
+        match crate::workspace::io::data_block::atomic_write(&path, &updated) {
             Ok(()) => {
                 self.reader.reload_if_showing(&workspace, chapter);
                 self.refresh_active_project();

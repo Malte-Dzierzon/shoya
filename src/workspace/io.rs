@@ -1,10 +1,12 @@
 //! Workspace file I/O: project scanning and scaffolding, sessions and
-//! backlog, samples, refine sessions, and translated-chapter storage.
+//! backlog, samples, refine sessions, the `honya:data` block format, and
+//! translated-chapter storage.
 
 use std::path::Path;
 
 pub mod backlog;
 pub mod consistency_scan;
+pub mod data_block;
 pub mod refine_session;
 pub mod sample;
 pub mod scaffold;

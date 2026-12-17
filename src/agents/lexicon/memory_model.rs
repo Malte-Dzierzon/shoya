@@ -100,7 +100,7 @@ pub fn is_live_term(t: &GlossaryTerm, version: &str, volume: u32) -> bool {
 mod tests {
     use super::*;
     use crate::model::TermPolicy;
-    use crate::workspace::data_block;
+    use crate::workspace::io::data_block;
 
     fn temp_ws(tag: &str) -> (std::path::PathBuf, Workspace) {
         let stamp = std::time::SystemTime::now()

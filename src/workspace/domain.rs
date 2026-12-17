@@ -1,10 +1,9 @@
 //! Workspace domain model: characters, glossary, style, volume and
-//! volume bible, consistency checks, and the `honya:data` block format
-//! embedded in project Markdown files.
+//! volume bible, consistency checks. File persistence lives in
+//! `workspace::io`.
 
 pub mod characters;
 pub mod consistency;
-pub mod data_block;
 pub mod glossary;
 pub(crate) mod kana;
 pub(crate) mod lexicon_lock;

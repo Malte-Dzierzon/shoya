@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use super::scan::{Repair, Report, ScanChapter, scan_chapters};
-use crate::workspace::data_block;
 use crate::workspace::domain::volume_bible;
+use crate::workspace::io::data_block;
 use crate::workspace::{
     Workspace, characters, glossary, scan as project_scan, translation, volume,
 };

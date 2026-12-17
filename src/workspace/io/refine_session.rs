@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::Message;
-use crate::workspace::data_block;
+use crate::workspace::io::data_block;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefineSession {

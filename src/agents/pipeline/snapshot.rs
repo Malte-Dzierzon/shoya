@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use crate::model::{Character, GlossaryTerm, StyleExample, TargetLanguage};
-use crate::workspace::{Workspace, characters, data_block, glossary, volume, volume_bible};
+use crate::workspace::{Workspace, characters, glossary, io::data_block, volume, volume_bible};
 
 use super::presync::{filter_character_roster, filter_glossary_terms};
 use super::style_refine::style_block_for;

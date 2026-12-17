@@ -1,7 +1,7 @@
 //! STYLE.md is free-form translation-memory prose. Appended bullet notes go into
 //! the body ABOVE the `honya:data` block so the block stays valid.
 
-use crate::workspace::{Workspace, data_block};
+use crate::workspace::{Workspace, io::data_block};
 
 /// Append a `- {note}` bullet to STYLE.md's body, preserving the data block.
 pub fn append_note(ws: &Workspace, note: &str) -> std::io::Result<()> {

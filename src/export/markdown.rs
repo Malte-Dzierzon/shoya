@@ -33,7 +33,7 @@ pub fn write(book: &ExportBook, out_path: &Path) -> io::Result<()> {
     }
 
     // Crash-safe write via temp sibling + rename.
-    crate::workspace::data_block::atomic_write(out_path, doc.trim_start())?;
+    crate::workspace::io::data_block::atomic_write(out_path, doc.trim_start())?;
 
     if !book.images.is_empty() {
         let img_out = dir.join("images");

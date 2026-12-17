@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::{cell, lexicon_lock, opt_cell as opt};
 use crate::model::{GlossaryTerm, TermPolicy};
 use crate::workspace::Workspace;
-use crate::workspace::data_block;
+use crate::workspace::io::data_block;
 
 /// Curator write-guard: the lore Curator's automatic glossary path. Only
 /// addition: protected/controlled rows still refuse automatic writes.
