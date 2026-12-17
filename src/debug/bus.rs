@@ -30,8 +30,6 @@ use crate::llm::{ChatRequest, StreamDelta, Usage};
 pub const FEED_FILE: &str = "debug-bus.jsonl";
 /// Atomically rewritten snapshot filename under the config dir.
 pub const SNAPSHOT_FILE: &str = "debug-snapshot.json";
-/// Feed rotation threshold (mirrors `debug.log`'s 5 MiB).
-pub const FEED_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// In-memory ring cap for the feed (tests + `--here` readers, never unbounded).
 const FEED_MEM_CAP: usize = 256;
 /// Preview cap for tool args / result details / error strings.
@@ -314,7 +312,6 @@ pub(crate) enum WriterMsg {
 }
 
 struct Inner {
-    enabled: AtomicBool,
     feed_mem: Mutex<VecDeque<String>>,
     active: Mutex<HashMap<String, Arc<CallLive>>>,
     tools: Mutex<HashMap<String, ActiveTool>>,
@@ -336,12 +333,8 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn with_paths(feed_path: std::path::PathBuf, snapshot_path: std::path::PathBuf) -> Self {
-        let enabled = crate::config::env_var("HONYA_DEBUG")
-            .map(|v| v != "0")
-            .unwrap_or(true);
         Self {
             inner: Arc::new(Inner {
-                enabled: AtomicBool::new(enabled),
                 feed_mem: Mutex::new(VecDeque::new()),
                 active: Mutex::new(HashMap::new()),
                 tools: Mutex::new(HashMap::new()),
@@ -357,7 +350,7 @@ impl Recorder {
     }
 
     pub fn enabled(&self) -> bool {
-        self.inner.enabled.load(Ordering::Relaxed)
+        crate::debug::enabled()
     }
 
     pub(crate) fn set_run_active(&self, active: bool) {

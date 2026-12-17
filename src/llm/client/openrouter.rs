@@ -616,7 +616,7 @@ impl WireCtx {
     }
 
     fn log_request(&self, cfg: &ClientConfig) {
-        if !crate::debug::wire::enabled() {
+        if !crate::debug::enabled() {
             return;
         }
         let mut headers = reqwest::header::HeaderMap::new();
