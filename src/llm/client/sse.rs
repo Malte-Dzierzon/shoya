@@ -374,9 +374,19 @@ mod tranche_one_tests {
     fn stream_errors_and_bad_lines_surface_as_api_zero() {
         let mut resp = StreamResponse::default();
         let mut noop = |_d: StreamDelta<'_>| {};
-        let err = handle_sse_line(b"data: {\"error\":{\"message\":\"boom\"}}", &mut noop, &mut resp).unwrap_err();
+        let err = handle_sse_line(
+            b"data: {\"error\":{\"message\":\"boom\"}}",
+            &mut noop,
+            &mut resp,
+        )
+        .unwrap_err();
         assert!(matches!(err, LlmError::Api { status: 0, .. }));
-        let err = handle_sse_line(b"data: {\"choices\":[{\"finish_reason\":\"error\"}]}", &mut noop, &mut resp).unwrap_err();
+        let err = handle_sse_line(
+            b"data: {\"choices\":[{\"finish_reason\":\"error\"}]}",
+            &mut noop,
+            &mut resp,
+        )
+        .unwrap_err();
         assert!(matches!(err, LlmError::Api { status: 0, .. }));
         let err = handle_sse_line(b"data: {broken json", &mut noop, &mut resp).unwrap_err();
         assert!(matches!(err, LlmError::Api { status: 0, .. }));
@@ -406,16 +416,27 @@ mod tranche_one_tests {
             "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}",
         ]);
         let usage = resp.usage.unwrap();
-        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (10, 5, 15));
+        assert_eq!(
+            (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.total_tokens
+            ),
+            (10, 5, 15)
+        );
     }
 
     #[test]
     fn error_envelope_maps_codes_and_hints() {
         let err = parse_error_envelope("{\"error\":{\"message\":\"slow\",\"code\":429}}").unwrap();
         assert!(matches!(err, LlmError::Api { status: 429, .. }));
-        let err = parse_error_envelope("{\"error\":{\"message\":\"gone\",\"code\":\"410\"}}").unwrap();
+        let err =
+            parse_error_envelope("{\"error\":{\"message\":\"gone\",\"code\":\"410\"}}").unwrap();
         match err {
-            LlmError::Api { status: 410, message } => assert!(message.contains("410"), "{message}"),
+            LlmError::Api {
+                status: 410,
+                message,
+            } => assert!(message.contains("410"), "{message}"),
             other => panic!("{other:?}"),
         }
         let err = parse_error_envelope("{\"error\":{\"message\":\"x\",\"code\":9999}}").unwrap();
@@ -430,7 +451,10 @@ mod tranche_one_tests {
         assert_eq!(parse_retry_after_headers(&headers), 1);
         headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("7"));
         assert_eq!(parse_retry_after_headers(&headers), 7);
-        headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("soon"));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_static("soon"),
+        );
         assert_eq!(parse_retry_after_headers(&headers), 1);
     }
 

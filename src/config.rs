@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 
-use crate::model::AppConfig;
+use crate::llm::client::wire_flags::{KeySpec, OPENCODE_KEY_FILE, provider_spec};
+use crate::model::{AppConfig, Provider};
 
 /// Resolve shoya's config directory.
 ///
@@ -76,9 +77,7 @@ pub fn config_dir() -> PathBuf {
     // leak into the suite.
     if let Some(xdg) = env_path("XDG_CONFIG_HOME").filter(|p| p.is_absolute()) {
         #[cfg(not(test))]
-        if let Some(dir) =
-            env_path("HONYA_CONFIG_DIR").filter(|p| !p.as_os_str().is_empty())
-        {
+        if let Some(dir) = env_path("HONYA_CONFIG_DIR").filter(|p| !p.as_os_str().is_empty()) {
             return dir;
         }
         return xdg.join("honya");
@@ -165,10 +164,7 @@ fn remember_baseline_value(path: &std::path::Path, value: serde_json::Value) {
 /// differ from the canonical in-memory config and the first save rewrites
 /// them canonically), missing keys take the loaded defaults, unknown keys
 /// are pruned (the diff must never delete fields this build doesn't know).
-fn project_onto(
-    raw: &serde_json::Value,
-    shape: &serde_json::Value,
-) -> serde_json::Value {
+fn project_onto(raw: &serde_json::Value, shape: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match (raw, shape) {
         (Value::Object(raw_obj), Value::Object(shape_obj)) => {
@@ -291,10 +287,7 @@ fn backup_if_absent(path: &std::path::Path, bytes: &[u8]) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &bak,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
         }
     }
 }
@@ -481,36 +474,10 @@ fn apply_diff(target: &mut serde_json::Value, diff: &Diff) {
     }
 }
 
-const OPENROUTER_VARS: &[&str] = &["SHOYA_API_KEY", "HONYA_API_KEY", "OPENROUTER_API_KEY"];
-const TOKENROUTER_VARS: &[&str] = &[
-    "SHOYA_TOKENROUTER_API_KEY",
-    "HONYA_TOKENROUTER_API_KEY",
-    "TOKENROUTER_API_KEY",
-];
-const OPENCODE_VARS: &[&str] = &[
-    "SHOYA_OPENCODE_API_KEY",
-    "HONYA_OPENCODE_API_KEY",
-    "OPENCODE_API_KEY",
-];
-const TYPESAFE_VARS: &[&str] = &["SHOYA_TYPESAFE_API_KEY", "HONYA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"];
-const GOOGLE_VARS: &[&str] = &[
-    "SHOYA_GOOGLE_API_KEY",
-    "HONYA_GOOGLE_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-];
-const CLOUDFLARE_ACCOUNT_VARS: &[&str] = &[
-    "SHOYA_CLOUDFLARE_ACCOUNT_ID",
-    "HONYA_CLOUDFLARE_ACCOUNT_ID",
-    "CLOUDFLARE_ACCOUNT_ID",
-    "CF_ACCOUNT_ID",
-];
-const CLOUDFLARE_TOKEN_VARS: &[&str] = &[
-    "SHOYA_CLOUDFLARE_API_TOKEN",
-    "HONYA_CLOUDFLARE_API_TOKEN",
-    "CLOUDFLARE_API_TOKEN",
-    "CLOUDFLARE_API_KEY",
-    "CF_API_TOKEN",
+const TYPESAFE_VARS: &[&str] = &[
+    "SHOYA_TYPESAFE_API_KEY",
+    "HONYA_TYPESAFE_API_KEY",
+    "TYPESAFE_API_KEY",
 ];
 
 fn non_empty(v: &str) -> Option<String> {
@@ -523,12 +490,37 @@ fn resolve_key(vars: &[&str], saved: Option<&str>) -> Option<String> {
     first_env(vars).or_else(|| saved.and_then(non_empty))
 }
 
+/// Resolve one provider's credential from its registry row: env vars, then
+/// the saved config field, then the row's fallback key file (if any).
+/// Empty/whitespace values count as absent at every step, so persisting an
+/// emptied provider field never shadows a fallback with a blank.
+pub fn resolve_provider_key(provider: Provider, cfg: &AppConfig) -> Option<String> {
+    let key = provider_spec(provider).key;
+    resolve_key_from_sources(
+        first_env(key.env()),
+        key.saved().get(cfg).map(str::to_string),
+        key.file()
+            .and_then(|name| read_key_file(&config_dir().join(name))),
+    )
+}
+
+/// First non-empty of env, saved config, fallback file.
+fn resolve_key_from_sources(
+    env: Option<String>,
+    saved: Option<String>,
+    file: Option<String>,
+) -> Option<String> {
+    [env, saved, file]
+        .iter()
+        .find_map(|c| c.as_deref().and_then(non_empty))
+}
+
 /// Resolve the OpenRouter API key. The environment wins (SHOYA_API_KEY, then
 /// the deprecated HONYA_API_KEY, then OPENROUTER_API_KEY); otherwise the key
 /// persisted in the config is used.
 /// Empty/whitespace values are treated as absent.
 pub fn resolve_api_key(cfg: &AppConfig) -> Option<String> {
-    resolve_key(OPENROUTER_VARS, cfg.api_key.as_deref())
+    resolve_provider_key(Provider::OpenRouter, cfg)
 }
 
 /// First non-empty value among `vars`.
@@ -549,15 +541,15 @@ fn first_env(vars: &[&str]) -> Option<String> {
 /// then OPENROUTER_API_KEY), if any. When this is set it overrides the saved config
 /// key, so the in-app Settings editor surfaces it as read-only.
 pub fn api_key_from_env() -> Option<String> {
-    first_env(OPENROUTER_VARS)
+    first_env(provider_spec(Provider::OpenRouter).key.env())
 }
 
 pub fn resolve_tokenrouter_key(cfg: &AppConfig) -> Option<String> {
-    resolve_key(TOKENROUTER_VARS, cfg.tokenrouter_api_key.as_deref())
+    resolve_provider_key(Provider::Tokenrouter, cfg)
 }
 
 pub fn tokenrouter_key_from_env() -> Option<String> {
-    first_env(TOKENROUTER_VARS)
+    first_env(provider_spec(Provider::Tokenrouter).key.env())
 }
 
 /// OpenCodeGo key: the environment (SHOYA_OPENCODE_API_KEY, then the
@@ -566,21 +558,7 @@ pub fn tokenrouter_key_from_env() -> Option<String> {
 /// Empty/whitespace values count as absent at every step, so persisting an
 /// emptied provider field never shadows a fallback with a blank.
 pub fn resolve_opencode_key(cfg: &AppConfig) -> Option<String> {
-    resolve_opencode_key_from(
-        opencode_key_from_env(),
-        cfg.opencode_api_key.clone(),
-        read_opencode_key_file(),
-    )
-}
-
-fn resolve_opencode_key_from(
-    env: Option<String>,
-    saved: Option<String>,
-    file: Option<String>,
-) -> Option<String> {
-    [env, saved, file]
-        .iter()
-        .find_map(|c| c.as_deref().and_then(non_empty))
+    resolve_provider_key(Provider::OpenCodeGo, cfg)
 }
 
 /// Sibling fallback file `<config dir>/opencode.key`: one line holding the raw
@@ -589,7 +567,7 @@ fn resolve_opencode_key_from(
 /// once (e.g. `install -m 600 <(printf 'sk-...') ~/.config/honya/opencode.key`)
 /// outside the git repo.
 pub fn opencode_key_file() -> PathBuf {
-    config_dir().join("opencode.key")
+    config_dir().join(OPENCODE_KEY_FILE)
 }
 
 /// The fallback file next to the *real* user config, even under `cfg(test)`
@@ -630,7 +608,7 @@ fn backfill_opencode_key_from_sibling_file(cfg: &mut AppConfig, path: &std::path
         return;
     }
     if let Some(dir) = path.parent()
-        && let Some(key) = read_key_file(&dir.join("opencode.key"))
+        && let Some(key) = read_key_file(&dir.join(OPENCODE_KEY_FILE))
     {
         cfg.opencode_api_key = Some(key);
     }
@@ -650,9 +628,7 @@ fn first_env_live(vars: &[&str]) -> Option<String> {
 /// never be written into a tracked file.
 #[cfg(test)]
 pub fn live_opencode_key() -> Option<String> {
-    if let Some(key) =
-        first_env_live(&["SHOYA_OPENCODE_API_KEY", "HONYA_OPENCODE_API_KEY", "OPENCODE_API_KEY"])
-    {
+    if let Some(key) = first_env_live(provider_spec(Provider::OpenCodeGo).key.env()) {
         return Some(key);
     }
     if let Ok(bytes) = std::fs::read(real_config_dir().join("config.json"))
@@ -669,7 +645,7 @@ pub fn live_opencode_key() -> Option<String> {
 }
 
 pub fn opencode_key_from_env() -> Option<String> {
-    first_env(OPENCODE_VARS)
+    first_env(provider_spec(Provider::OpenCodeGo).key.env())
 }
 
 /// TypeSafe key for the System One review gate. Only the TypeSafe transport
@@ -683,30 +659,31 @@ pub fn typesafe_key_from_env() -> Option<String> {
 }
 
 pub fn resolve_google_key(cfg: &AppConfig) -> Option<String> {
-    resolve_key(GOOGLE_VARS, cfg.google_api_key.as_deref())
+    resolve_provider_key(Provider::Google, cfg)
 }
 
 pub fn google_key_from_env() -> Option<String> {
-    first_env(GOOGLE_VARS)
+    first_env(provider_spec(Provider::Google).key.env())
 }
 
 pub fn resolve_cloudflare_account_id(cfg: &AppConfig) -> Option<String> {
+    let key = provider_spec(Provider::Cloudflare).key;
     resolve_key(
-        CLOUDFLARE_ACCOUNT_VARS,
-        cfg.cloudflare_account_id.as_deref(),
+        key.account_env(),
+        key.account_saved().and_then(|field| field.get(cfg)),
     )
 }
 
 pub fn cloudflare_account_id_from_env() -> Option<String> {
-    first_env(CLOUDFLARE_ACCOUNT_VARS)
+    first_env(provider_spec(Provider::Cloudflare).key.account_env())
 }
 
 pub fn resolve_cloudflare_api_token(cfg: &AppConfig) -> Option<String> {
-    resolve_key(CLOUDFLARE_TOKEN_VARS, cfg.cloudflare_api_token.as_deref())
+    resolve_provider_key(Provider::Cloudflare, cfg)
 }
 
 pub fn cloudflare_api_token_from_env() -> Option<String> {
-    first_env(CLOUDFLARE_TOKEN_VARS)
+    first_env(provider_spec(Provider::Cloudflare).key.env())
 }
 
 pub fn resolve_cloudflare_credentials(cfg: &AppConfig) -> Option<(String, String)> {
@@ -720,11 +697,12 @@ pub fn resolve_cloudflare_credentials(cfg: &AppConfig) -> Option<(String, String
 /// The TypeSafe key is deliberately excluded: a System One model cannot
 /// translate, so it alone does not make the app usable.
 pub fn any_provider_key(cfg: &AppConfig) -> bool {
-    resolve_api_key(cfg).is_some()
-        || resolve_tokenrouter_key(cfg).is_some()
-        || resolve_opencode_key(cfg).is_some()
-        || resolve_google_key(cfg).is_some()
-        || resolve_cloudflare_credentials(cfg).is_some()
+    Provider::ALL
+        .iter()
+        .any(|provider| match provider_spec(*provider).key {
+            KeySpec::Single { .. } => resolve_provider_key(*provider, cfg).is_some(),
+            KeySpec::Cloudflare { .. } => resolve_cloudflare_credentials(cfg).is_some(),
+        })
 }
 
 /// Truthiness helper for opt-in env flags. `SHOYA_*` wins when present;
@@ -750,7 +728,7 @@ fn is_truthy(v: &str) -> bool {
 mod tests {
     use super::{
         any_provider_key, api_key_from_env, env_truthy, env_var, first_env, read_key_file,
-        resolve_opencode_key, resolve_opencode_key_from,
+        resolve_key_from_sources, resolve_opencode_key,
     };
     use crate::model::AppConfig;
 
@@ -778,7 +756,10 @@ mod tests {
             Some("yes"),
             "HONYA_* alone still resolves"
         );
-        assert!(env_truthy("HONYA_TEST_FALLBACK"), "HONYA_* alone still counts");
+        assert!(
+            env_truthy("HONYA_TEST_FALLBACK"),
+            "HONYA_* alone still counts"
+        );
         unsafe { std::env::set_var("SHOYA_TEST_FALLBACK", "primary") };
         assert_eq!(
             env_var("HONYA_TEST_FALLBACK").as_deref(),
@@ -825,7 +806,7 @@ mod tests {
         // nothing. (`resolve_opencode_key` itself also consults
         // `~/.config/honya/opencode.key`, which exists on machines whose
         // owner stored a real key, so it cannot be asserted empty here.)
-        assert_eq!(resolve_opencode_key_from(None, None, None), None);
+        assert_eq!(resolve_key_from_sources(None, None, None), None);
         // No `!any_provider_key` assert here: it also consults the real
         // `~/.config/honya/opencode.key`, which exists on machines whose
         // owner stored a key (see the true-path assert above).
@@ -835,7 +816,7 @@ mod tests {
     /// at any step falls through instead of shadowing a later source.
     #[test]
     fn opencode_key_resolution_order_is_env_then_saved_then_file() {
-        let order = resolve_opencode_key_from;
+        let order = resolve_key_from_sources;
         assert_eq!(
             order(
                 Some("env".into()),
@@ -883,7 +864,7 @@ mod tests {
     mod load_tests {
         use super::super::{config_dir_from, config_path, load_from_path, save_to};
         use crate::model::{
-            AgentModel, AppConfig, Provider, TargetLanguage, ThemeId, CURRENT_SCHEMA_VERSION,
+            AgentModel, AppConfig, CURRENT_SCHEMA_VERSION, Provider, TargetLanguage, ThemeId,
         };
         use std::path::PathBuf;
 
@@ -1172,10 +1153,7 @@ mod tests {
                 config_dir_from(Some(pb("")), None, None, Some(home.clone())),
                 home_runtime
             );
-            assert_eq!(
-                config_dir_from(None, None, None, None),
-                pb(".config/honya")
-            );
+            assert_eq!(config_dir_from(None, None, None, None), pb(".config/honya"));
         }
 
         /// A saved OpenCodeGo key survives a save/load round-trip with 0600

@@ -1,13 +1,14 @@
 //! Live clients keyed by provider (moved verbatim from `super`; behavior unchanged).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 
+use super::wire_flags::{ProviderSpec, REGISTRY, Wire};
 use super::{
-    ChatRequest, ChatResponse, ClientConfig, GOOGLE_INTERACTIONS_BASE_URL, LlmClient,
-    OPENCODEGO_BASE_URL, OpenRouterClient, Result, StreamDelta, TOKENROUTER_BASE_URL,
+    ChatRequest, ChatResponse, ClientConfig, LlmClient, OpenRouterClient, Result, StreamDelta,
 };
 use crate::debug::calls::DebugClient;
 use crate::llm::google::GoogleInteractionsClient;
@@ -125,104 +126,83 @@ impl LlmClient for FailoverClient {
     }
 }
 
-/// Live clients keyed by [`Provider`], built once per run from the resolved keys.
-/// Each agent routes to the client for its configured provider.
+/// Live clients keyed by [`Provider`], built once per run from the resolved
+/// keys. Each agent routes to the client for its configured provider.
 #[derive(Clone, Default)]
 pub struct ClientSet {
-    openrouter: Option<Arc<dyn LlmClient>>,
-    tokenrouter: Option<Arc<dyn LlmClient>>,
-    opencodego: Option<Arc<dyn LlmClient>>,
-    google: Option<Arc<dyn LlmClient>>,
-    cloudflare: Option<Arc<dyn LlmClient>>,
+    clients: BTreeMap<Provider, Arc<dyn LlmClient>>,
 }
 
 impl ClientSet {
+    /// Build every provider client that has usable credentials, following
+    /// the registry's identity rows.
     pub fn build(cfg: &AppConfig) -> Result<Self> {
-        let openrouter = match crate::config::resolve_api_key(cfg) {
-            Some(key) => Some(Self::openrouter_client(ClientConfig::from_app_config(
-                cfg, key,
-            ))?),
-            None => None,
-        };
-        let tokenrouter = match crate::config::resolve_tokenrouter_key(cfg) {
-            Some(key) => Some(DebugClient::wrap(
-                Arc::new(OpenRouterClient::new(ClientConfig::for_endpoint(
-                    cfg,
-                    TOKENROUTER_BASE_URL,
-                    key,
-                ))?) as Arc<dyn LlmClient>,
-                "tokenrouter",
-            )),
-            None => None,
-        };
-        let opencodego = match crate::config::resolve_opencode_key(cfg) {
-            Some(key) => Some(DebugClient::wrap(
-                Arc::new(OpenRouterClient::new(ClientConfig::for_endpoint(
-                    cfg,
-                    OPENCODEGO_BASE_URL,
-                    key,
-                ))?) as Arc<dyn LlmClient>,
-                "opencode-go",
-            )),
-            None => None,
-        };
-        let google = match crate::config::resolve_google_key(cfg) {
-            Some(key) => Some(DebugClient::wrap(
-                Arc::new(GoogleInteractionsClient::new(ClientConfig::for_endpoint(
-                    cfg,
-                    GOOGLE_INTERACTIONS_BASE_URL,
-                    key,
-                ))?) as Arc<dyn LlmClient>,
-                "google",
-            )),
-            None => None,
-        };
-        let cloudflare = match crate::config::resolve_cloudflare_credentials(cfg) {
-            Some((account_id, api_token)) => Some(DebugClient::wrap(
-                Arc::new(OpenRouterClient::new(
-                    ClientConfig::for_cloudflare_workers_ai(cfg, &account_id, api_token),
-                )?) as Arc<dyn LlmClient>,
-                "cloudflare",
-            )),
-            None => None,
-        };
         let lanes = Self::extra_lanes(cfg)?;
         let fallback_models = cfg.fallback_models.clone();
-        Ok(Self {
-            openrouter: Self::with_failover(openrouter, &lanes, &fallback_models),
-            tokenrouter: Self::with_failover(tokenrouter, &lanes, &fallback_models),
-            google: Self::with_failover(google, &lanes, &fallback_models),
-            cloudflare: Self::with_failover(cloudflare, &lanes, &fallback_models),
-            opencodego: Self::with_failover(opencodego, &lanes, &fallback_models),
-        })
+        let mut clients = BTreeMap::new();
+        for spec in REGISTRY {
+            let Some(client) = Self::provider_client(cfg, spec)? else {
+                continue;
+            };
+            clients.insert(
+                spec.provider,
+                Self::with_failover(client, &lanes, &fallback_models),
+            );
+        }
+        Ok(Self { clients })
+    }
+
+    /// One provider client from its registry row: the wire decides transport
+    /// and endpoint, the credential shape decides what counts as configured.
+    fn provider_client(cfg: &AppConfig, spec: ProviderSpec) -> Result<Option<Arc<dyn LlmClient>>> {
+        let provider = spec.provider;
+        let client: Arc<dyn LlmClient> = match spec.wire {
+            Wire::OpenAiCompatible(base) => {
+                let Some(key) = crate::config::resolve_provider_key(provider, cfg) else {
+                    return Ok(None);
+                };
+                Arc::new(OpenRouterClient::new(ClientConfig::for_endpoint(
+                    cfg, base, key,
+                ))?)
+            }
+            Wire::GoogleInteractions(base) => {
+                let Some(key) = crate::config::resolve_provider_key(provider, cfg) else {
+                    return Ok(None);
+                };
+                Arc::new(GoogleInteractionsClient::new(ClientConfig::for_endpoint(
+                    cfg, base, key,
+                ))?)
+            }
+            Wire::CloudflareWorkersAi { .. } => {
+                let Some((account_id, api_token)) =
+                    crate::config::resolve_cloudflare_credentials(cfg)
+                else {
+                    return Ok(None);
+                };
+                Arc::new(OpenRouterClient::new(
+                    ClientConfig::for_cloudflare_workers_ai(cfg, &account_id, api_token),
+                )?)
+            }
+        };
+        Ok(Some(DebugClient::wrap(client, spec.debug_label)))
     }
 
     /// Wrap a provider client in [`FailoverClient`] when lanes or fallback
     /// models are configured; otherwise return it untouched (byte-identical
     /// legacy behavior, no extra call layer).
     fn with_failover(
-        primary: Option<Arc<dyn LlmClient>>,
+        primary: Arc<dyn LlmClient>,
         lanes: &[LaneClient],
         fallback_models: &[String],
-    ) -> Option<Arc<dyn LlmClient>> {
-        let primary = primary?;
+    ) -> Arc<dyn LlmClient> {
         if lanes.is_empty() && fallback_models.is_empty() {
-            return Some(primary);
+            return primary;
         }
-        Some(Arc::new(FailoverClient {
+        Arc::new(FailoverClient {
             primary,
             lanes: lanes.to_vec(),
             fallback_models: fallback_models.to_vec(),
-        }) as Arc<dyn LlmClient>)
-    }
-
-    /// Default OpenRouter client. Failover over lanes and fallback models is
-    /// layered on by [`Self::with_failover`].
-    fn openrouter_client(client_cfg: ClientConfig) -> Result<Arc<dyn LlmClient>> {
-        Ok(DebugClient::wrap(
-            Arc::new(OpenRouterClient::new(client_cfg)?) as Arc<dyn LlmClient>,
-            "openrouter",
-        ))
+        })
     }
 
     /// Extra lanes from `AppConfig::extra_lanes`: the same
@@ -276,13 +256,7 @@ impl ClientSet {
     /// The client for a provider, or `None` when that provider has no usable key
     /// or auth configured.
     pub fn for_provider(&self, provider: Provider) -> Option<Arc<dyn LlmClient>> {
-        match provider {
-            Provider::OpenRouter => self.openrouter.clone(),
-            Provider::Tokenrouter => self.tokenrouter.clone(),
-            Provider::OpenCodeGo => self.opencodego.clone(),
-            Provider::Google => self.google.clone(),
-            Provider::Cloudflare => self.cloudflare.clone(),
-        }
+        self.clients.get(&provider).cloned()
     }
 
     /// The client for an agent's configured provider.
@@ -292,11 +266,7 @@ impl ClientSet {
 
     /// True when no provider has a key configured (fully unconfigured).
     pub fn is_empty(&self) -> bool {
-        self.openrouter.is_none()
-            && self.tokenrouter.is_none()
-            && self.opencodego.is_none()
-            && self.google.is_none()
-            && self.cloudflare.is_none()
+        self.clients.is_empty()
     }
 
     /// A set with a single client serving the default (OpenRouter) provider.
@@ -304,24 +274,14 @@ impl ClientSet {
     #[cfg(test)]
     pub fn single(client: Arc<dyn LlmClient>) -> Self {
         Self {
-            openrouter: Some(client),
-            tokenrouter: None,
-            opencodego: None,
-            google: None,
-            cloudflare: None,
+            clients: BTreeMap::from([(Provider::OpenRouter, client)]),
         }
     }
 
     /// Override a single provider's client (used by tests to inject a mock).
     #[cfg(test)]
     pub fn with_provider(mut self, provider: Provider, client: Arc<dyn LlmClient>) -> Self {
-        match provider {
-            Provider::OpenRouter => self.openrouter = Some(client),
-            Provider::Tokenrouter => self.tokenrouter = Some(client),
-            Provider::OpenCodeGo => self.opencodego = Some(client),
-            Provider::Google => self.google = Some(client),
-            Provider::Cloudflare => self.cloudflare = Some(client),
-        }
+        self.clients.insert(provider, client);
         self
     }
 }
