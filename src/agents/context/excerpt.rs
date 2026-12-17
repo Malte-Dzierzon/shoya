@@ -44,8 +44,11 @@ impl StratifiedExcerpt {
 /// Candidate-hit positions (char indices): starts of capitalized Latin
 /// words of length ≥ 2 and katakana runs of length ≥ 2. Mirrors the signal
 /// in `proper_noun_candidates` without coupling this low-level helper to
-/// the pipeline layer.
-fn candidate_hits(chars: &[char]) -> Vec<usize> {
+/// the pipeline layer. With `noun_capitalized` (U9, e.g. German sources)
+/// capitalized Latin words are *not* hits — every noun is capitalized, so
+/// cluster scoring would degenerate to "everywhere" — and only katakana
+/// runs count; the sampler then falls back to evenly spread gap fill.
+fn candidate_hits(chars: &[char], noun_capitalized: bool) -> Vec<usize> {
     let mut hits = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -58,7 +61,7 @@ fn candidate_hits(chars: &[char]) -> Vec<usize> {
             if i - start >= 2 {
                 hits.push(start);
             }
-        } else if c.is_ascii_uppercase() {
+        } else if !noun_capitalized && c.is_ascii_uppercase() {
             let start = i;
             while i < chars.len()
                 && (chars[i].is_ascii_alphanumeric()
@@ -84,7 +87,19 @@ fn is_katakana(c: char) -> bool {
 
 /// Sample `text` down to at most `budget_chars` chars, stratified across
 /// the whole chapter. At or under budget the input is returned unchanged.
+/// Legacy profile: capitalized Latin words count as name hits.
 pub fn stratified_excerpt(text: &str, budget_chars: usize) -> StratifiedExcerpt {
+    stratified_excerpt_for_source(text, budget_chars, false)
+}
+
+/// [`stratified_excerpt`] with the source language's capitalization
+/// semantics: `noun_capitalized` sources (German) get no Latin-capital
+/// hits, so windows come from katakana clusters and even gap fill.
+pub fn stratified_excerpt_for_source(
+    text: &str,
+    budget_chars: usize,
+    noun_capitalized: bool,
+) -> StratifiedExcerpt {
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
     if total <= budget_chars {
@@ -134,7 +149,7 @@ pub fn stratified_excerpt(text: &str, budget_chars: usize) -> StratifiedExcerpt 
     push(&mut segments, &mut used, (mid_end, total));
 
     // Windows around the densest hit clusters in the middle, best first.
-    let hits: Vec<usize> = candidate_hits(&chars)
+    let hits: Vec<usize> = candidate_hits(&chars, noun_capitalized)
         .into_iter()
         .filter(|&h| h >= mid_start && h < mid_end)
         .collect();
@@ -294,5 +309,39 @@ mod tests {
             );
             assert!(!ex.text.is_empty());
         }
+    }
+
+    #[test]
+    fn noun_capitalized_profile_suppresses_latin_hits_but_keeps_katakana() {
+        let chars: Vec<char> = "Der Mann kam. Klein ging. ヒカリ lächelte."
+            .chars()
+            .collect();
+        let legacy = candidate_hits(&chars, false);
+        let profiled = candidate_hits(&chars, true);
+        assert!(
+            legacy.len() > profiled.len(),
+            "legacy {legacy:?} vs profiled {profiled:?}"
+        );
+        assert_eq!(
+            profiled.len(),
+            1,
+            "only the katakana run hits: {profiled:?}"
+        );
+        assert_eq!(chars[profiled[0]], 'ヒ');
+    }
+
+    #[test]
+    fn noun_capitalized_excerpt_still_stratifies_within_budget() {
+        let filler_de = "der mann öffnete die tür und sah den garten. ".repeat(30);
+        let text = format!("Kopf {filler_de} Zielwort {filler_de} Ende");
+        let ex = stratified_excerpt_for_source(&text, 800, true);
+        assert!(ex.truncated);
+        assert!(
+            ex.text.chars().count() <= 800,
+            "{}",
+            ex.text.chars().count()
+        );
+        assert!(ex.text.starts_with("Kopf"), "{}", ex.text);
+        assert!(ex.text.ends_with("Ende"), "{}", ex.text);
     }
 }

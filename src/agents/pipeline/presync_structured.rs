@@ -165,7 +165,14 @@ pub(super) async fn run_structured_presync(
     };
 
     const PRESYNC_SOURCE_CAP: usize = 8000;
-    let excerpt = crate::agents::context::excerpt::stratified_excerpt(raw, PRESYNC_SOURCE_CAP);
+    // U9: excerpt hit clusters follow the source capitalization profile
+    // (German nouns are capitalized, so Latin capitals are no hits there).
+    let noun_capitalized = super::presync::profile_for_source(ctx.source_language).noun_capitalized;
+    let excerpt = crate::agents::context::excerpt::stratified_excerpt_for_source(
+        raw,
+        PRESYNC_SOURCE_CAP,
+        noun_capitalized,
+    );
     let user = format!(
         "Chapter {chapter} - list NEW characters and terminology as strict JSON (no prose). Seed only what is missing from GLOSSARY.md / CHARACTERS.md; empty arrays when nothing is new. Title-led names stay whole ('Miss Justice', never bare 'Justice'); variants incl. the bare given name go in aliases.{}\n<<CHAPTER_SOURCE_JP>>\n{}\n<<END_CHAPTER_SOURCE_JP>>",
         excerpt.prompt_note(),
