@@ -3,11 +3,12 @@
 //! Each agent has ONE English core prompt with `{LANG}`/`{RULES}` slots; the
 //! per-language rules come from [`super::language`] packs.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use crate::model::{SourceLanguage, TargetLanguage};
+use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
 
-use super::language::{ENGLISH, GERMAN, THAI, compose};
+use super::language::prompt_for;
 
 const ORCHESTRATOR_CORE: &str = r#"You are the metadata Orchestrator for an autonomous Japanese-to-{LANG} light-novel translation pipeline. A Translator and Reviewer have already approved the current chunk; do not translate it again.
 
@@ -65,31 +66,44 @@ Success criteria:
 Stop once SOURCE and `translated_text` match line-by-line and schema fields are filled."#;
 
 pub static ORCHESTRATOR_SYSTEM: LazyLock<String> =
-    LazyLock::new(|| compose(ORCHESTRATOR_CORE, &THAI, THAI.orchestrator));
+    LazyLock::new(|| prompt_for(ORCHESTRATOR_CORE, &LanguageCode::TH, |p| p.orchestrator));
 pub static ORCHESTRATOR_SYSTEM_ENGLISH: LazyLock<String> =
-    LazyLock::new(|| compose(ORCHESTRATOR_CORE, &ENGLISH, ENGLISH.orchestrator));
+    LazyLock::new(|| prompt_for(ORCHESTRATOR_CORE, &LanguageCode::EN, |p| p.orchestrator));
 pub static ORCHESTRATOR_SYSTEM_GERMAN: LazyLock<String> =
-    LazyLock::new(|| compose(ORCHESTRATOR_CORE, &GERMAN, GERMAN.orchestrator));
+    LazyLock::new(|| prompt_for(ORCHESTRATOR_CORE, &LanguageCode::DE, |p| p.orchestrator));
+pub static ORCHESTRATOR_SYSTEM_FRENCH: LazyLock<String> =
+    LazyLock::new(|| prompt_for(ORCHESTRATOR_CORE, &LanguageCode::FR, |p| p.orchestrator));
 
 pub static CURATOR_SYSTEM: LazyLock<String> =
-    LazyLock::new(|| compose(CURATOR_CORE, &THAI, THAI.curator));
+    LazyLock::new(|| prompt_for(CURATOR_CORE, &LanguageCode::TH, |p| p.curator));
 pub static CURATOR_SYSTEM_ENGLISH: LazyLock<String> =
-    LazyLock::new(|| compose(CURATOR_CORE, &ENGLISH, ENGLISH.curator));
+    LazyLock::new(|| prompt_for(CURATOR_CORE, &LanguageCode::EN, |p| p.curator));
 pub static CURATOR_SYSTEM_GERMAN: LazyLock<String> =
-    LazyLock::new(|| compose(CURATOR_CORE, &GERMAN, GERMAN.curator));
+    LazyLock::new(|| prompt_for(CURATOR_CORE, &LanguageCode::DE, |p| p.curator));
+pub static CURATOR_SYSTEM_FRENCH: LazyLock<String> =
+    LazyLock::new(|| prompt_for(CURATOR_CORE, &LanguageCode::FR, |p| p.curator));
 
 pub static TRANSLATOR_SYSTEM: LazyLock<String> =
-    LazyLock::new(|| compose(TRANSLATOR_CORE, &THAI, THAI.translator));
+    LazyLock::new(|| prompt_for(TRANSLATOR_CORE, &LanguageCode::TH, |p| p.translator));
 pub static TRANSLATOR_SYSTEM_ENGLISH: LazyLock<String> =
-    LazyLock::new(|| compose(TRANSLATOR_CORE, &ENGLISH, ENGLISH.translator));
+    LazyLock::new(|| prompt_for(TRANSLATOR_CORE, &LanguageCode::EN, |p| p.translator));
 pub static TRANSLATOR_SYSTEM_GERMAN: LazyLock<String> =
-    LazyLock::new(|| compose(TRANSLATOR_CORE, &GERMAN, GERMAN.translator));
+    LazyLock::new(|| prompt_for(TRANSLATOR_CORE, &LanguageCode::DE, |p| p.translator));
+pub static TRANSLATOR_SYSTEM_FRENCH: LazyLock<String> =
+    LazyLock::new(|| prompt_for(TRANSLATOR_CORE, &LanguageCode::FR, |p| p.translator));
 
-pub fn orchestrator_system(target: TargetLanguage) -> &'static str {
+/// Dedicated languages return their cached static prompt; any other code
+/// composes from the generic registry profile (see `pack_for`, which
+/// warns once per code).
+pub fn orchestrator_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
-        TargetLanguage::Thai => ORCHESTRATOR_SYSTEM.as_str(),
-        TargetLanguage::English => ORCHESTRATOR_SYSTEM_ENGLISH.as_str(),
-        TargetLanguage::German => ORCHESTRATOR_SYSTEM_GERMAN.as_str(),
+        TargetLanguage::Thai => Cow::Borrowed(ORCHESTRATOR_SYSTEM.as_str()),
+        TargetLanguage::English => Cow::Borrowed(ORCHESTRATOR_SYSTEM_ENGLISH.as_str()),
+        TargetLanguage::German => Cow::Borrowed(ORCHESTRATOR_SYSTEM_GERMAN.as_str()),
+        TargetLanguage::French => Cow::Borrowed(ORCHESTRATOR_SYSTEM_FRENCH.as_str()),
+        _ => Cow::Owned(prompt_for(ORCHESTRATOR_CORE, target.code(), |p| {
+            p.orchestrator
+        })),
     }
 }
 
@@ -98,14 +112,16 @@ pub fn orchestrator_system(target: TargetLanguage) -> &'static str {
 /// kana residue, politeness registers) do not apply — the appended note
 /// cancels them so the non-JP path carries no JP assumptions.
 pub fn orchestrator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(orchestrator_system(target), source)
+    with_source_note(&orchestrator_system(target), source)
 }
 
-pub fn curator_system(target: TargetLanguage) -> &'static str {
+pub fn curator_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
-        TargetLanguage::Thai => CURATOR_SYSTEM.as_str(),
-        TargetLanguage::English => CURATOR_SYSTEM_ENGLISH.as_str(),
-        TargetLanguage::German => CURATOR_SYSTEM_GERMAN.as_str(),
+        TargetLanguage::Thai => Cow::Borrowed(CURATOR_SYSTEM.as_str()),
+        TargetLanguage::English => Cow::Borrowed(CURATOR_SYSTEM_ENGLISH.as_str()),
+        TargetLanguage::German => Cow::Borrowed(CURATOR_SYSTEM_GERMAN.as_str()),
+        TargetLanguage::French => Cow::Borrowed(CURATOR_SYSTEM_FRENCH.as_str()),
+        _ => Cow::Owned(prompt_for(CURATOR_CORE, target.code(), |p| p.curator)),
     }
 }
 
@@ -113,7 +129,7 @@ pub fn curator_system(target: TargetLanguage) -> &'static str {
 /// non-Japanese sources the base prompt's Japanese-specific assumptions do
 /// not apply; the appended note cancels them.
 pub fn curator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(curator_system(target), source)
+    with_source_note(&curator_system(target), source)
 }
 
 /// Appended to agent prompts when the raw chapters are not Japanese
@@ -138,17 +154,19 @@ pub(crate) fn source_note(source: SourceLanguage) -> Option<String> {
     ))
 }
 
-pub fn translator_system(target: TargetLanguage) -> &'static str {
+pub fn translator_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
-        TargetLanguage::Thai => TRANSLATOR_SYSTEM.as_str(),
-        TargetLanguage::English => TRANSLATOR_SYSTEM_ENGLISH.as_str(),
-        TargetLanguage::German => TRANSLATOR_SYSTEM_GERMAN.as_str(),
+        TargetLanguage::Thai => Cow::Borrowed(TRANSLATOR_SYSTEM.as_str()),
+        TargetLanguage::English => Cow::Borrowed(TRANSLATOR_SYSTEM_ENGLISH.as_str()),
+        TargetLanguage::German => Cow::Borrowed(TRANSLATOR_SYSTEM_GERMAN.as_str()),
+        TargetLanguage::French => Cow::Borrowed(TRANSLATOR_SYSTEM_FRENCH.as_str()),
+        _ => Cow::Owned(prompt_for(TRANSLATOR_CORE, target.code(), |p| p.translator)),
     }
 }
 
 /// Source-aware Translator system prompt (see `orchestrator_system_for_source`).
 pub fn translator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(translator_system(target), source)
+    with_source_note(&translator_system(target), source)
 }
 
 /// Targeted GuardFallback repair instruction: the repair model receives the
@@ -390,6 +408,25 @@ mod tests {
             coherence_system(TargetLanguage::German),
             COHERENCE_SYSTEM_GERMAN.as_str()
         );
+    }
+
+    #[test]
+    fn french_and_generic_dispatch_compose_from_registry() {
+        let fr = translator_system(TargetLanguage::FRENCH);
+        assert!(fr.contains("French light-novel"), "{fr:.200}");
+        assert!(fr.contains("French target: publication-ready French prose"));
+        assert_eq!(
+            translator_system(TargetLanguage::FRENCH),
+            TRANSLATOR_SYSTEM_FRENCH.as_str()
+        );
+        let generic = TargetLanguage::new(LanguageCode::new("xx").unwrap());
+        let composed = translator_system(generic);
+        assert!(
+            composed.contains("Target-language text:"),
+            "{composed:.200}"
+        );
+        assert!(!composed.contains("English target:"));
+        assert!(composed.contains("xx light-novel"));
     }
 
     #[test]

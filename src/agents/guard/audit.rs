@@ -5,7 +5,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::model::{Character, GlossaryTerm, TargetLanguage};
+use crate::model::{Character, GlossaryTerm, ScriptClass, TargetLanguage, profile_for};
 
 mod normalize;
 mod rules;
@@ -157,20 +157,17 @@ pub fn audit_translation_mechanical(
     let source_jp_chars = japanese_char_count(source);
     let target_chars = target_script_char_count(target_language, translated);
     if source_jp_chars > 0 && target_chars == 0 {
-        findings.push(match target_language {
-            TargetLanguage::Thai => {
-                "translated_text contains no Thai characters; translate the Japanese prose into Thai"
-                    .to_string()
-            }
-            TargetLanguage::English => {
-                "translated_text contains no English text; translate the Japanese prose into English"
-                    .to_string()
-            }
-            TargetLanguage::German => {
-                "translated_text contains no German text; translate the Japanese prose into German"
-                    .to_string()
-            }
-        });
+        let profile = profile_for(target_language.code());
+        let label = profile.label_en.as_ref();
+        // Thai wording historically says "characters", the other packs "text".
+        let unit = if profile.script == ScriptClass::Thai {
+            "characters"
+        } else {
+            "text"
+        };
+        findings.push(format!(
+            "translated_text contains no {label} {unit}; translate the Japanese prose into {label}"
+        ));
     }
 
     let translated_jp_chars = japanese_char_count(translated);
@@ -243,13 +240,14 @@ pub fn advisory_findings_mechanical(
 
     let jp = japanese_char_count(source);
     let target_chars = target_script_char_count(target_language, translated);
-    let looks_too_short = match target_language {
-        TargetLanguage::Thai => target_chars * 4 < jp * 3,
-        TargetLanguage::English => target_chars * 2 < jp,
-        // German runs 15–30% longer than English for the same content, so the
-        // short-flag threshold is looser than the English one.
-        TargetLanguage::German => target_chars * 5 < jp * 2,
-    };
+    // Too-short threshold from the target profile's length corridor:
+    // min ratio recovered as exact twentieths (TH 15/20, EN 10/20,
+    // DE 8/20 — the pre-registry integer formulas), avoiding float
+    // boundary drift at exact-ratio lengths.
+    let min_twentieths =
+        (f64::from(profile_for(target_language.code()).len_ratio.0) * 20.0).round() as u64;
+    let looks_too_short = u64::try_from(target_chars).unwrap_or(u64::MAX) * 20
+        < u64::try_from(jp).unwrap_or(u64::MAX) * min_twentieths;
     if jp >= 80 && looks_too_short {
         findings.push(format!(
             "translation looks much shorter than the source ({target_chars} {} letters vs {jp} Japanese chars); verify no sentences or details were omitted",

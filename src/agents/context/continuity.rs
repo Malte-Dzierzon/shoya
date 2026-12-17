@@ -434,7 +434,7 @@ pub fn build_translator_user_msg_for_language(
             retry_feedback,
             attempt,
         ),
-        TargetLanguage::English | TargetLanguage::German => build_translator_user_msg_english(
+        _ => build_translator_user_msg_english(
             previous,
             current_pov,
             window,

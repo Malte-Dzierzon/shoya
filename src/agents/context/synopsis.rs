@@ -31,7 +31,7 @@ pub async fn translate_synopsis(
         TargetLanguage::Thai => {
             "นี่คือเรื่องย่อของทั้งเล่ม แปลเป็นภาษาไทยที่สละสลวยและเป็นธรรมชาติ คงสาระให้ครบถ้วน"
         }
-        TargetLanguage::English | TargetLanguage::German => {
+        _ => {
             "Translate this volume synopsis into concise, polished, natural English for light-novel readers while preserving every material plot point"
         }
     };
@@ -83,7 +83,7 @@ pub async fn translate_title(
         TargetLanguage::Thai => {
             "นี่คือชื่อเรื่องของไลท์โนเวล แปลเป็นชื่อภาษาไทยที่เป็นธรรมชาติและน่าสนใจ คงความหมายและอารมณ์ของต้นฉบับ ตอบเป็นชื่อเรื่องบรรทัดเดียว ไม่ต้องอธิบาย"
         }
-        TargetLanguage::English | TargetLanguage::German => {
+        _ => {
             "Translate this light-novel title into one natural, appealing English title that preserves the meaning, hook, and tone; return the title only"
         }
     };

@@ -62,14 +62,10 @@ pub fn context_version(
 pub fn prompt_version(system_prompt: &str, schema: &str) -> String {
     hash_fields(&["shoya-tm-prompt-v1", system_prompt, schema])
 }
-fn source_code(source: SourceLanguage) -> &'static str {
-    match source.effective() {
-        SourceLanguage::English => "en",
-        SourceLanguage::German => "de",
-        SourceLanguage::Chinese => "zh",
-        SourceLanguage::Korean => "ko",
-        SourceLanguage::Japanese => "ja",
-        SourceLanguage::Auto => "ja",
+fn source_code(source: SourceLanguage) -> String {
+    match source.effective().known_code() {
+        Some(code) => code.as_str().to_owned(),
+        None => "ja".to_owned(),
     }
 }
 /// Exact-match TM key: SHA-256 hex over normalized source, source and
@@ -87,11 +83,12 @@ pub fn tm_key(
     let normalized = normalize_source(source);
     let provider = format!("{:?}", model.provider);
     let effort = model.effort.map(|e| e.as_str()).unwrap_or("");
+    let source = source_code(source_language);
     hash_fields(&[
         "shoya-tm-v1",
         &normalized,
-        source_code(source_language),
-        target_language.code(),
+        &source,
+        target_language.code().as_str(),
         &provider,
         &model.model,
         effort,

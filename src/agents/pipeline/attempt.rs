@@ -138,7 +138,7 @@ fn render_reference_ctx(
         TargetLanguage::Thai => {
             "<<GLOSSARY: นโยบายคำศัพท์ (hard lock / preferred / forbidden / context)>>"
         }
-        TargetLanguage::English | TargetLanguage::German => {
+        _ => {
             "<<GLOSSARY: target terminology policies (hard lock / preferred / forbidden / context)>>"
         }
     };
@@ -158,6 +158,9 @@ fn render_reference_ctx(
             TargetLanguage::German => {
                 "<<STYLE_EXAMPLES: Japanisch→Deutsch-Beispiele für die gewünschte Erzählstimme; Stil übernehmen, Text nie übernehmen>>"
             }
+            _ => {
+                "<<STYLE_EXAMPLES: Japanese→English examples defining the desired voice; imitate the style, never copy their text>>"
+            }
         },
         &render_style_examples(snapshot.style_examples(), target_language),
         "<<END_STYLE_EXAMPLES>>",
@@ -166,9 +169,7 @@ fn render_reference_ctx(
         &mut s,
         match target_language {
             TargetLanguage::Thai => "<<VOLUME_SYNOPSIS: เรื่องย่อของเล่มนี้ ใช้เป็นบริบทภาพรวม>>",
-            TargetLanguage::English | TargetLanguage::German => {
-                "<<VOLUME_SYNOPSIS: translated volume synopsis for high-level context>>"
-            }
+            _ => "<<VOLUME_SYNOPSIS: translated volume synopsis for high-level context>>",
         },
         &excerpt(snapshot.volume_synopsis(), 1200),
         "<<END_VOLUME_SYNOPSIS>>",
@@ -177,9 +178,7 @@ fn render_reference_ctx(
         &mut s,
         match target_language {
             TargetLanguage::Thai => "<<PROJECT: บริบท/โครงเรื่องโดยรวม>>",
-            TargetLanguage::English | TargetLanguage::German => {
-                "<<PROJECT: project-wide story context>>"
-            }
+            _ => "<<PROJECT: project-wide story context>>",
         },
         &excerpt(snapshot.project_body(), 1400),
         "<<END_PROJECT>>",
@@ -190,9 +189,7 @@ fn render_reference_ctx(
         &mut s,
         match target_language {
             TargetLanguage::Thai => "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
-            TargetLanguage::English | TargetLanguage::German => {
-                "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>"
-            }
+            _ => "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>",
         },
         &characters::render_context_blurb_for_language(&chars, target_language),
         "<<END_CHARACTERS>>",
@@ -273,10 +270,14 @@ fn render_style_examples(
         }
         s.push_str("- JP: ");
         s.push_str(jp);
-        s.push_str(match target_language {
-            TargetLanguage::Thai => "\n  TH: ",
-            TargetLanguage::English => "\n  EN: ",
-            TargetLanguage::German => "\n  DE: ",
+        s.push_str(&match target_language {
+            TargetLanguage::Thai => std::borrow::Cow::Borrowed("\n  TH: "),
+            TargetLanguage::English => std::borrow::Cow::Borrowed("\n  EN: "),
+            TargetLanguage::German => std::borrow::Cow::Borrowed("\n  DE: "),
+            _ => std::borrow::Cow::Owned(format!(
+                "\n  {}: ",
+                target_language.code().primary_subtag().to_ascii_uppercase()
+            )),
         });
         s.push_str(translated);
         if let Some(note) = ex.note.as_deref().filter(|n| !n.trim().is_empty()) {

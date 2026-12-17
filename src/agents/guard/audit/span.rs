@@ -3,7 +3,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::model::{Character, TargetLanguage};
+use crate::model::{Character, ScriptClass, TargetLanguage, profile_for};
 use crate::workspace::characters::{PersonaRegister, expected_register};
 
 /// A blank-line run — two or more newlines with any surrounding spaces/tabs —
@@ -312,10 +312,15 @@ fn thai_char_count(text: &str) -> usize {
 }
 
 pub(super) fn target_script_char_count(target_language: TargetLanguage, text: &str) -> usize {
-    match target_language {
-        TargetLanguage::Thai => thai_char_count(text),
-        TargetLanguage::English => text.chars().filter(char::is_ascii_alphabetic).count(),
-        TargetLanguage::German => text
+    let profile = profile_for(target_language.code());
+    match profile.script {
+        ScriptClass::Thai => thai_char_count(text),
+        // English historically counts ASCII letters only; the other Latin
+        // profiles (German today) count non-CJK alphabetic characters.
+        ScriptClass::Latin if target_language.code().primary_subtag() == "en" => {
+            text.chars().filter(char::is_ascii_alphabetic).count()
+        }
+        _ => text
             .chars()
             .filter(|ch| ch.is_alphabetic() && !is_cjk_ideograph(*ch))
             .count(),

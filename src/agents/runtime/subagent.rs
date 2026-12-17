@@ -138,7 +138,7 @@ impl SubagentRole {
     pub fn system_prompt(self, target: TargetLanguage) -> String {
         let base = match target {
             TargetLanguage::Thai => SUBAGENT_SYSTEM_THAI,
-            TargetLanguage::English | TargetLanguage::German => SUBAGENT_SYSTEM_ENGLISH,
+            _ => SUBAGENT_SYSTEM_ENGLISH,
         };
         format!("{base}\n\n{}", self.charge())
     }

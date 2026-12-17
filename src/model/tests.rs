@@ -277,10 +277,7 @@ fn source_language_detect_label_and_serde() {
     assert_eq!(SourceLanguage::detect("12345 … —"), SourceLanguage::Auto);
     let ja: SourceLanguage = serde_json::from_str(r#""japanese""#).unwrap();
     assert_eq!(ja, SourceLanguage::Japanese);
-    assert_eq!(
-        serde_json::to_value(SourceLanguage::English).unwrap(),
-        "english"
-    );
+    assert_eq!(serde_json::to_value(SourceLanguage::English).unwrap(), "en");
 }
 
 #[test]
@@ -296,10 +293,38 @@ fn german_target_language_label_code_cycle_and_serde() {
     assert_eq!(TargetLanguage::default(), TargetLanguage::German);
     let de: TargetLanguage = serde_json::from_str(r#""german""#).unwrap();
     assert_eq!(de, TargetLanguage::German);
+    assert_eq!(serde_json::to_value(TargetLanguage::German).unwrap(), "de");
+}
+
+#[test]
+fn language_auto_and_legacy_serde_round_trip() {
     assert_eq!(
-        serde_json::to_value(TargetLanguage::German).unwrap(),
-        "german"
+        serde_json::from_str::<SourceLanguage>(r#""auto""#).unwrap(),
+        SourceLanguage::Auto
     );
+    assert_eq!(serde_json::to_value(SourceLanguage::Auto).unwrap(), "auto");
+    assert!(SourceLanguage::Auto.is_auto());
+    assert_eq!(SourceLanguage::Auto.known_code(), None);
+    for (json, expected) in [
+        (r#""japanese""#, SourceLanguage::Japanese),
+        (r#""korean""#, SourceLanguage::Korean),
+        (r#""chinese""#, SourceLanguage::Chinese),
+        (r#""ja""#, SourceLanguage::Japanese),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<SourceLanguage>(json).unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        SourceLanguage::Japanese.known_code(),
+        Some(&LanguageCode::JA)
+    );
+    assert!(serde_json::from_str::<SourceLanguage>(r#""d!""#).is_err());
+    assert!(serde_json::from_str::<TargetLanguage>(r#""""#).is_err());
+    assert_eq!(TargetLanguage::FRENCH.label(), "French");
+    assert_eq!(TargetLanguage::FRENCH.code().as_str(), "fr");
+    assert_eq!(TargetLanguage::FRENCH.cycled(), TargetLanguage::English);
 }
 
 #[test]
@@ -402,7 +427,7 @@ fn app_config_round_trips_english_preferred_language() {
         ..AppConfig::default()
     };
     let value = serde_json::to_value(&cfg).unwrap();
-    assert_eq!(value["preferred_language"], "english");
+    assert_eq!(value["preferred_language"], "en");
     assert!(value.get("target_language").is_none());
 
     let loaded: AppConfig = serde_json::from_value(value).unwrap();

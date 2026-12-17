@@ -661,7 +661,7 @@ const MAX_SEMANTIC_CANDIDATES: usize = 12;
 pub struct SemanticCandidate {
     pub check: SemanticCheck,
     /// Target-language label, for the findings that name it.
-    target_label: &'static str,
+    target_label: String,
     /// The exact text found, quoted back in the finding.
     pub span: String,
     /// Surrounding text; for `SelfPronoun` and `CasualParticle` the frame *is*
@@ -725,7 +725,7 @@ pub fn semantic_candidates(
     if !previous.is_empty() {
         out.push(SemanticCandidate {
             check: SemanticCheck::ContinuityEcho,
-            target_label: target_language.label(),
+            target_label: target_language.label().to_owned(),
             span: String::new(),
             context: excerpt(&previous.join("\n"), CONTINUITY_CONTEXT_CHARS),
             heuristic: copied_continuity(target_language, previous, text),
@@ -798,7 +798,7 @@ fn collect_gloss_candidates(
         }
         out.push(SemanticCandidate {
             check: SemanticCheck::Gloss,
-            target_label: target_language.label(),
+            target_label: target_language.label().to_owned(),
             span: format!("{open}{content}{close}"),
             context: context_around(translated, open_idx, end + close.len_utf8()),
             heuristic: true,
