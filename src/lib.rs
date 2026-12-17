@@ -81,7 +81,6 @@ pub use ops::{doctor, install_launcher, update};
 // Binary-only integration suite, compiled into the library test build where
 // the `cfg(test)` seams and `pub(crate)` helpers it exercises are visible.
 #[cfg(test)]
-#[path = "tests_e2e.rs"]
 mod tests_e2e;
 
 /// Build the LLM client set from config. Lives here (not in `main.rs`) so
