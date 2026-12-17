@@ -37,7 +37,7 @@ pub(crate) fn style_block_fingerprint(style_block: &str) -> String {
 
 /// Effective source-language code bound into resume hashes — the TM
 /// `source_code` mapping (`Auto` resolves through `effective()`).
-pub(crate) fn resume_source_code(source: SourceLanguage) -> &'static str {
+pub(crate) fn resume_source_code(source: SourceLanguage) -> String {
     crate::llm::translation_memory::source_code(source)
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn resume_prompt_version(
 pub(crate) struct ResumeBinding {
     pub translator_model: String,
     pub style_fingerprint: String,
-    pub source_code: &'static str,
+    pub source_code: String,
     pub effort: &'static str,
     pub prompt_version: String,
 }
@@ -110,7 +110,7 @@ impl ResumeBinding {
             translator_model: &self.translator_model,
             style_fingerprint: &self.style_fingerprint,
             target_language,
-            source_code: self.source_code,
+            source_code: &self.source_code,
             effort: self.effort,
             prompt_version: &self.prompt_version,
         }

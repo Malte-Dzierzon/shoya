@@ -3236,7 +3236,7 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
             ),
             style_fingerprint: &super::commit::resume_style_fingerprint(&ws, TargetLanguage::Thai),
             target_language: TargetLanguage::Thai,
-            source_code: super::commit::resume_source_code(SourceLanguage::Auto),
+            source_code: &super::commit::resume_source_code(SourceLanguage::Auto),
             effort: super::commit::resume_effort(&crate::model::ModelSet::default().translator),
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
@@ -8111,7 +8111,7 @@ fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
         &super::commit::ResumeBinding {
             translator_model: "model-a".to_string(),
             style_fingerprint: "style-a".to_string(),
-            source_code: "ja",
+            source_code: "ja".to_string(),
             effort: "",
             prompt_version: "prompt-a".to_string(),
         },
@@ -9012,7 +9012,7 @@ mod resume_audit {
             ),
             &super::super::commit::resume_style_fingerprint(ws, TargetLanguage::German),
             TargetLanguage::German,
-            super::super::commit::resume_source_code(SourceLanguage::Auto),
+            &super::super::commit::resume_source_code(SourceLanguage::Auto),
             super::super::commit::resume_effort(&crate::model::ModelSet::default().translator),
             &prompt_version,
         )

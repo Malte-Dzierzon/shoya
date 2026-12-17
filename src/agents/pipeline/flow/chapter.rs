@@ -44,7 +44,7 @@ pub(in crate::agents::pipeline) fn clean_committed_after_pool_abort(
         &binding.translator_model,
         &binding.style_fingerprint,
         lang,
-        binding.source_code,
+        &binding.source_code,
         binding.effort,
         &binding.prompt_version,
     )
@@ -331,7 +331,7 @@ async fn prepare_chapter(
         &binding.translator_model,
         &binding.style_fingerprint,
         ctx.target_language,
-        binding.source_code,
+        &binding.source_code,
         binding.effort,
         &binding.prompt_version,
     );
