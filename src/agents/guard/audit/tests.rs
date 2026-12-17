@@ -591,7 +591,8 @@ fn audit_character_pronoun_rule_allows_chan_against_older_roster_voice() {
     let source = "俺は大きくため息をついた。";
     let translated = "ฉันถอนหายใจเฮือกใหญ่";
 
-    let findings = audit_character_pronoun_rules(source, translated, None, &[character]);
+    let findings =
+        audit_character_pronoun_rules(TargetLanguage::Thai, source, translated, None, &[character]);
 
     assert!(
         findings.is_empty(),
@@ -608,7 +609,8 @@ fn audit_character_pronoun_rule_ignores_chan_inside_non_ore_dialogue() {
     let source = "“……えとえと、それに、あの様子では、たとえ本人達に直接訊ねたところで、普通に否定するだけだったと思います……”\n\nだが、しかし。今の俺達三人が知りたいのは……そういうことでは、ないわけで。\n\n“ところで、上原君と亜玖璃さんがお付き合いなさっているというのは私も把握しておりますので”";
     let translated = "“……เอ่อ คือว่า แล้วก็ ดูจากท่าทางแบบนั้นแล้ว ต่อให้ไปถามเจ้าตัวโดยตรง ฉันคิดว่าพวกเขาก็คงแค่ปฏิเสธตามปกติค่ะ……”\n\nแต่ว่า สิ่งที่พวกผมทั้งสามคนในตอนนี้อยากรู้……มันไม่ใช่เรื่องแบบนั้นนี่นา\n\n“จะว่าไป เรื่องที่อุเอฮาระคุงกับอากุริคบกันอยู่ฉันเองก็รับทราบแล้ว”";
 
-    let findings = audit_character_pronoun_rules(source, translated, None, &[character]);
+    let findings =
+        audit_character_pronoun_rules(TargetLanguage::Thai, source, translated, None, &[character]);
 
     assert!(
         findings.is_empty(),
@@ -624,6 +626,7 @@ fn audit_character_pronoun_rule_allows_chan_in_ore_dialogue() {
     );
 
     let findings = audit_character_pronoun_rules(
+        TargetLanguage::Thai,
         "“んなの、俺じゃなく当人達に──”",
         "“เรื่องแบบนั้น แทนที่จะมาถามฉัน ไปถามเจ้าตัวเขาเอง—”",
         None,
@@ -643,8 +646,13 @@ fn audit_character_pronoun_rule_allows_explicit_chan_voice() {
         "ตัวละครชาย ใช้สรรพนาม 俺 ในญี่ปุ่น แต่ฉบับไทยให้ใช้ 'ฉัน' ตามเสียงประจำตัว",
     );
 
-    let findings =
-        audit_character_pronoun_rules("俺は首をかしげた。", "ฉันเอียงคอ", None, &[character]);
+    let findings = audit_character_pronoun_rules(
+        TargetLanguage::Thai,
+        "俺は首をかしげた。",
+        "ฉันเอียงคอ",
+        None,
+        &[character],
+    );
 
     assert!(
         findings.is_empty(),
@@ -659,8 +667,13 @@ fn audit_character_pronoun_rule_ignores_non_ore_source() {
         "ผู้บรรยายชาย ใช้สรรพนาม 俺 (Ore); ในไทยให้ใช้ 'ผม' ไม่ใช้ 'ฉัน'",
     );
 
-    let findings =
-        audit_character_pronoun_rules("彼は首をかしげた。", "ฉันเอียงคอ", None, &[character]);
+    let findings = audit_character_pronoun_rules(
+        TargetLanguage::Thai,
+        "彼は首をかしげた。",
+        "ฉันเอียงคอ",
+        None,
+        &[character],
+    );
 
     assert!(
         findings.is_empty(),
@@ -682,6 +695,7 @@ fn audit_character_pronoun_rule_ignores_anchor_when_multiple_roster_rules_match(
     );
 
     let findings = audit_character_pronoun_rules(
+        TargetLanguage::Thai,
         "佐藤一郎は言った。\n“俺は帰る。”",
         "ซาโต้ อิจิโร่พูดขึ้น\n“ฉันจะกลับ”",
         None,
@@ -708,6 +722,7 @@ fn audit_character_pronoun_rule_skips_unanchored_multiple_matches() {
     );
 
     let findings = audit_character_pronoun_rules(
+        TargetLanguage::Thai,
         "俺は帰る。",
         "ฉันจะกลับ",
         Some("POV: บุคคลไม่ชัดเจน"),
@@ -734,6 +749,7 @@ fn audit_character_pronoun_rule_ignores_current_pov_anchor() {
     );
 
     let findings = audit_character_pronoun_rules(
+        TargetLanguage::Thai,
         "俺は大きくため息をついた。",
         "ฉันถอนหายใจเฮือกใหญ่",
         Some("อุเอฮาระ ทาสุคุ / self-pronoun: ผม"),
@@ -1505,6 +1521,7 @@ fn de_character(id: &str, speech_style: &str) -> Character {
 fn de_register_guard_flags_du_in_sie_dialogue() {
     let chars = vec![de_character("a", "Ansprache: Sie (formal, siezt)")];
     let findings = audit_character_pronoun_rules(
+        TargetLanguage::German,
         "",
         "„Kommen Sie bitte?“ fragte er. „Du musst gehen.“",
         None,
@@ -1521,8 +1538,13 @@ fn de_register_guard_flags_du_in_sie_dialogue() {
 #[test]
 fn de_register_guard_flags_sie_in_du_dialogue() {
     let chars = vec![de_character("a", "Ansprache: du (informal, duzt)")];
-    let findings =
-        audit_character_pronoun_rules("", "„Kommst du mit?“ „Sie müssen bleiben.“", None, &chars);
+    let findings = audit_character_pronoun_rules(
+        TargetLanguage::German,
+        "",
+        "„Kommst du mit?“ „Sie müssen bleiben.“",
+        None,
+        &chars,
+    );
     assert!(
         findings
             .iter()
@@ -1534,11 +1556,20 @@ fn de_register_guard_flags_sie_in_du_dialogue() {
 #[test]
 fn de_register_guard_quiet_without_markers_or_dialogue() {
     let chars = vec![de_character("a", "freundlich, ruhig")];
-    assert!(audit_character_pronoun_rules("", "„Kommst du mit?“", None, &chars).is_empty());
+    assert!(
+        audit_character_pronoun_rules(TargetLanguage::German, "", "„Kommst du mit?“", None, &chars)
+            .is_empty()
+    );
     let sie = vec![de_character("a", "siezt (formal)")];
     assert!(
-        audit_character_pronoun_rules("", "Erzählung ohne Dialog mit du darin.", None, &sie)
-            .is_empty(),
+        audit_character_pronoun_rules(
+            TargetLanguage::German,
+            "",
+            "Erzähltext ohne Dialog mit du darin.",
+            None,
+            &sie
+        )
+        .is_empty(),
         "narrative prose without dialogue must stay quiet"
     );
 }
@@ -1548,7 +1579,7 @@ fn de_register_guard_runs_fast() {
     let chars = vec![de_character("a", "Ansprache: Sie, siezt formal")];
     let text = "„".to_owned() + &"Kommen Sie bitte mit, es ist wichtig. ".repeat(50) + "“";
     let start = std::time::Instant::now();
-    let _ = audit_character_pronoun_rules("", &text, None, &chars);
+    let _ = audit_character_pronoun_rules(TargetLanguage::German, "", &text, None, &chars);
     assert!(
         start.elapsed().as_millis() < 100,
         "dialogue scan must stay far below 1ms-scale budgets"

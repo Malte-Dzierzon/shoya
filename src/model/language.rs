@@ -248,15 +248,25 @@ impl ScriptClass {
     }
 }
 
-/// Address-register word lists of a profile (Sie/Du for German today;
-/// T/V-style lists for other languages are profile data, U20). German
-/// semantics in today's guard: `formal` words are matched
-/// case-sensitively, `informal` words against the lowercased text — the
-/// lists below copy the guard's current word sets verbatim.
+/// Address-register word lists of a profile (U20): `formal` words are
+/// matched case-sensitively, `informal` words against the lowercased
+/// dialogue text — the guard's long-standing scan semantics. The
+/// lists carry the deterministic address forms (pronouns, possessives,
+/// and high-signal T/V verb forms such as FR `êtes`/`es`); full verb
+/// inflection is conjugated per verb and stays Reviewer territory.
+/// `formal_switch`/`informal_switch` are the short label lists the
+/// guard names in its findings ("switch to …") — profile data, so a
+/// finding speaks the target profile's own register words (for German
+/// these reproduce the pre-U20 message literals byte-for-byte).
+/// French `formal` also carries the sentence-start capital variants
+/// (`Vous`, `Votre`, …) because the case-sensitive match would
+/// otherwise miss dialogue openers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegisterTerms {
     pub formal: &'static [&'static str],
     pub informal: &'static [&'static str],
+    pub formal_switch: &'static str,
+    pub informal_switch: &'static str,
 }
 
 const DE_REGISTER_TERMS: RegisterTerms = RegisterTerms {
@@ -266,6 +276,36 @@ const DE_REGISTER_TERMS: RegisterTerms = RegisterTerms {
     informal: &[
         "du", "dich", "dir", "dein", "deine", "deinem", "deinen", "deiner", "deines", "deinem",
     ],
+    formal_switch: "Sie/Ihnen/Ihr",
+    informal_switch: "du/dich/dir/dein",
+};
+
+/// French tu/vous (U20): pronouns, possessives, and the standalone
+/// T/V verb forms that survive a word-boundary scan (`vous êtes` vs
+/// `tu es`, `allez`/`vas`, `devez`/`dois`).
+const FR_REGISTER_TERMS: RegisterTerms = RegisterTerms {
+    formal: &[
+        "vous", "Vous", "votre", "Votre", "vos", "Vos", "vôtre", "vôtres", "êtes", "avez", "allez",
+        "devez",
+    ],
+    informal: &[
+        "tu", "toi", "te", "ton", "ta", "tes", "tien", "tienne", "tiens", "tiennes", "es", "vas",
+        "dois",
+    ],
+    formal_switch: "vous/votre/vos",
+    informal_switch: "tu/ton/ta",
+};
+
+/// Spanish tú/usted (U20): data only — `es` has no dedicated profile,
+/// so these terms ride the generic profile (see [`generic_profile`])
+/// until a Spanish profile exists.
+const ES_REGISTER_TERMS: RegisterTerms = RegisterTerms {
+    formal: &["usted", "Usted", "ustedes", "Ustedes"],
+    informal: &[
+        "tú", "ti", "te", "tu", "tus", "tuyo", "tuya", "tuyos", "tuyas", "contigo",
+    ],
+    formal_switch: "usted/ustedes",
+    informal_switch: "tú/ti/te",
 };
 
 /// Generic-fallback sentence data (U10): codes without a dedicated
@@ -585,9 +625,10 @@ pub struct LanguageProfile {
     /// source character count). No upper bound exists today, so `max`
     /// is `f32::INFINITY` everywhere.
     pub len_ratio: (f32, f32),
-    /// Address-register word lists, where the language has a register
-    /// distinction the guard enforces (German today). Consumer migration
-    /// of the Sie/Du rule onto this data is U20 (wave 3).
+    /// Address-register word lists where the language has a register
+    /// distinction the guard enforces (DE Sie/Du, FR tu/vous, ES
+    /// tú/usted via the generic profile). `None` silences the
+    /// register guard for the profile.
     pub register: Option<RegisterTerms>,
     /// Prompt-pack version, for resume/TM identity (U6 consumes it).
     pub prompt_version: u32,
@@ -761,7 +802,7 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     transitions: &[],
     token_weight: ScriptClass::Latin.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
-    register: None,
+    register: Some(FR_REGISTER_TERMS),
     prompt_version: 1,
     has_dedicated: true,
 };
@@ -899,7 +940,13 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         transitions: &[],
         token_weight: ScriptClass::Other.token_weight(),
         len_ratio: (0.5, f32::INFINITY),
-        register: None,
+        register: match code.primary_subtag() {
+            // ES is data-only (U20): no dedicated profile, but the
+            // generic profile carries the tú/usted register terms so
+            // the guard can enforce them once a Spanish target runs.
+            "es" => Some(ES_REGISTER_TERMS),
+            _ => None,
+        },
         prompt_version: 1,
         has_dedicated: false,
     }
@@ -1139,5 +1186,43 @@ mod tests {
         );
         assert!(profile_for(&LanguageCode::EN).abbreviations.contains(&"dr"));
         assert!(profile_for(&LanguageCode::EN).register.is_none());
+    }
+    /// U20: register terms are profile data beyond German — FR carries
+    /// the tu/vous system (incl. switch labels the guard quotes), ES
+    /// rides the generic profile (no dedicated profile) with tú/usted
+    /// data only, and the German labels still reproduce the pre-U20
+    /// finding literals the DE guard messages are built from.
+    #[test]
+    fn registry_register_terms_cover_fr_and_generic_es() {
+        let de = profile_for(&LanguageCode::DE)
+            .register
+            .expect("DE register");
+        assert_eq!(de.formal_switch, "Sie/Ihnen/Ihr");
+        assert_eq!(de.informal_switch, "du/dich/dir/dein");
+
+        let fr = profile_for(&LanguageCode::new("fr").unwrap());
+        let fr_reg = fr.register.expect("French carries tu/vous terms");
+        assert!(fr_reg.formal.contains(&"vous") && fr_reg.formal.contains(&"Vous"));
+        assert!(fr_reg.informal.contains(&"tu") && fr_reg.informal.contains(&"ton"));
+        assert_eq!(fr_reg.formal_switch, "vous/votre/vos");
+        assert_eq!(fr_reg.informal_switch, "tu/ton/ta");
+
+        let es_code = LanguageCode::new("es").unwrap();
+        let es = profile_for(&es_code);
+        assert!(
+            !es.has_dedicated,
+            "ES stays on the generic profile (U20 data only)"
+        );
+        let es_reg = es
+            .register
+            .expect("generic ES profile carries register data");
+        assert!(es_reg.formal.contains(&"usted") && es_reg.formal.contains(&"Usted"));
+        assert!(es_reg.informal.contains(&"tú") && es_reg.informal.contains(&"ti"));
+        assert!(
+            profile_for(&LanguageCode::new("xx").unwrap())
+                .register
+                .is_none(),
+            "unknown generic codes stay register-free"
+        );
     }
 }

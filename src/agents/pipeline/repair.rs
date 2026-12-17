@@ -35,7 +35,7 @@ pub(super) struct AssessOptions {
     /// Semantic candidates: their blocking findings join `blocking`, their
     /// advisory findings (and the mechanical-advisory tier) join `advisory`.
     pub semantic: bool,
-    /// `audit_character_pronoun_rules` (roster Sie/du rules) blocks.
+    /// `audit_character_pronoun_rules` (roster register rules) blocks.
     pub pronoun_rules: bool,
     /// `audit_dialogue_register` violations are reported per paragraph.
     pub dialogue_register: bool,
@@ -99,7 +99,7 @@ pub(super) fn assess(
     }
     if options.pronoun_rules {
         blocking.extend(audit::audit_character_pronoun_rules(
-            source, translated, pov, characters,
+            target, source, translated, pov, characters,
         ));
     }
     // Canonical character names are hard in both paths: the roster pins

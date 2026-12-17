@@ -110,29 +110,53 @@ fn split_paragraphs(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Persona-sensitive Sie/Du guard for [`TargetLanguage::German`] (TEIL 2).
-/// The expected register comes from the active speaker/addressee pair via
-/// [`expected_register`]: the speaker's directed relationship entry first,
-/// then the speaker's persona default, then the addressee's persona default.
-/// Dialogue spans (`„…"`, `"…"`) of each paragraph are scanned for
-/// du/dich/dir/dein vs Sie/Ihnen/Ihr mismatches; narrative prose stays quiet.
-/// Non-German targets and rule-less pairs yield no findings. Word-boundary
-/// scan, no regex, early exit — well under 1 ms on chunk sizes.
+/// Persona-sensitive register guard (U20: profile-driven). The word
+/// lists come from the target profile's register data
+/// ([`RegisterTerms`](crate::model::RegisterTerms): DE Sie/Du, FR
+/// tu/vous, ES tú/usted) instead of a German hardcode; the expected
+/// side still comes from the active speaker/addressee pair via
+/// [`expected_register`]: the speaker's directed relationship entry
+/// first, then the speaker's persona default, then the addressee's
+/// persona default. Dialogue spans (`„…"`, `"…"`, `«…»`) of each
+/// paragraph are scanned for the other register's words; narrative
+/// prose stays quiet. Profiles without register data and rule-less
+/// pairs yield no findings. Word-boundary scan, no regex, early
+/// exit — well under 1 ms on chunk sizes.
 pub fn audit_dialogue_register(
     target_language: TargetLanguage,
     translated: &str,
     speaker: Option<&Character>,
     addressee: Option<&Character>,
 ) -> Vec<SpanViolation> {
-    if target_language != TargetLanguage::German {
+    let profile = profile_for(target_language.code());
+    let Some(terms) = profile.register else {
         return Vec::new();
-    }
+    };
     let Some(expected) = expected_register(speaker, addressee) else {
         return Vec::new();
     };
-    let (want, have_label, switch_to) = match expected {
-        PersonaRegister::Sie => ("formal Sie", "informal du/dich/dir/dein", "Sie/Ihnen/Ihr"),
-        PersonaRegister::Du => ("informal du", "formal Sie/Ihnen/Ihr", "du/dich/dir/dein"),
+    // German labels reproduce the pre-U20 literals byte-for-byte from
+    // the DE profile's switch lists; other profiles speak their own
+    // register words.
+    let (want, have_label, switch_to, register_name) = match expected {
+        PersonaRegister::Sie => (
+            format!(
+                "formal {}",
+                terms.formal.first().copied().unwrap_or_default()
+            ),
+            format!("informal {}", terms.informal_switch),
+            terms.formal_switch,
+            capitalize_first(terms.formal.first().copied().unwrap_or_default()),
+        ),
+        PersonaRegister::Du => (
+            format!(
+                "informal {}",
+                terms.informal.first().copied().unwrap_or_default()
+            ),
+            format!("formal {}", terms.formal_switch),
+            terms.informal_switch,
+            capitalize_first(terms.informal.first().copied().unwrap_or_default()),
+        ),
     };
     let mut out = Vec::new();
     for (p_idx, para) in split_paragraphs(translated).iter().enumerate() {
@@ -141,19 +165,8 @@ pub fn audit_dialogue_register(
             continue;
         }
         let hay = spans.join("\n");
-        let has_formal = contains_word_case_sensitive(
-            &hay,
-            &[
-                "Sie", "Ihnen", "Ihrer", "Ihren", "Ihrem", "Ihre", "Ihres", "Ihr",
-            ],
-        );
-        let has_informal = contains_word_lowercased(
-            &hay.to_lowercase(),
-            &[
-                "du", "dich", "dir", "dein", "deine", "deinem", "deinen", "deiner", "deines",
-                "deinem",
-            ],
-        );
+        let has_formal = contains_word_case_sensitive(&hay, terms.formal);
+        let has_informal = contains_word_lowercased(&hay.to_lowercase(), terms.informal);
         let mismatch = match expected {
             PersonaRegister::Sie => has_informal,
             PersonaRegister::Du => has_formal,
@@ -162,8 +175,7 @@ pub fn audit_dialogue_register(
             out.push(SpanViolation {
                 p_idx,
                 message: format!(
-                    "register mismatch in dialogue paragraph {p_idx}: speaker rule expects {want} ({} register), found {have_label} — switch to {switch_to}",
-                    expected.as_str()
+                    "register mismatch in dialogue paragraph {p_idx}: speaker rule expects {want} ({register_name} register), found {have_label} — switch to {switch_to}"
                 ),
                 kind: FindingKind::Mechanical,
             });
@@ -172,19 +184,27 @@ pub fn audit_dialogue_register(
     out
 }
 
+fn capitalize_first(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 pub(super) fn extract_dialogue_spans(text: &str) -> Vec<String> {
     let mut spans = Vec::new();
     let mut cur = String::new();
     let mut open: Option<char> = None;
     for ch in text.chars() {
         if open.is_none() {
-            if ch == '„' || ch == '"' || ch == '“' {
+            if ch == '„' || ch == '"' || ch == '“' || ch == '«' {
                 open = Some(ch);
                 cur.clear();
             }
             continue;
         }
-        if ch == '“' || ch == '"' || ch == '”' {
+        if ch == '“' || ch == '"' || ch == '”' || ch == '»' {
             if !cur.trim().is_empty() {
                 spans.push(std::mem::take(&mut cur));
             } else {
@@ -615,5 +635,50 @@ mod tranche_one_tests {
             glyphs_absent_from_source("source текст Ж", "текст Ж", is_non_cjk_alien),
             None
         );
+    }
+    #[test]
+    fn dialogue_register_fr_flags_tu_for_vous_speaker_and_accepts_consistent_address() {
+        // U20: the expectation marker is language-neutral ("formal" /
+        // "informal"); the scanned word lists come from the FR profile.
+        let formal_speaker = Character {
+            id: "a".to_string(),
+            jp_name: "A".to_string(),
+            translated_name: "A".to_string(),
+            speech_style: Some("Register: formal".to_string()),
+            ..Default::default()
+        };
+        let bad = "«Tu dois partir maintenant», dit-elle.";
+        let out = audit_dialogue_register(TargetLanguage::French, bad, Some(&formal_speaker), None);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].kind, FindingKind::Mechanical);
+        assert!(
+            out[0].message.contains("tu") && out[0].message.contains("vous"),
+            "{}",
+            out[0].message
+        );
+        let good = "«Vous devez partir maintenant», dit-elle.";
+        assert!(
+            audit_dialogue_register(TargetLanguage::French, good, Some(&formal_speaker), None)
+                .is_empty(),
+            "consistent vous address must be accepted"
+        );
+
+        let informal_speaker = Character {
+            speech_style: Some("Register: informal".to_string()),
+            ..formal_speaker.clone()
+        };
+        assert!(
+            audit_dialogue_register(TargetLanguage::French, bad, Some(&informal_speaker), None)
+                .is_empty(),
+            "consistent tu address must be accepted"
+        );
+        let formal_in_tu = "«Vous devez partir maintenant», dit-il.";
+        let out = audit_dialogue_register(
+            TargetLanguage::French,
+            formal_in_tu,
+            Some(&informal_speaker),
+            None,
+        );
+        assert_eq!(out.len(), 1, "vous in a tu relationship must flag: {out:?}");
     }
 }
