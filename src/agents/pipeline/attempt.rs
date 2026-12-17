@@ -1,10 +1,10 @@
 //! Translator input, attempt loop helpers and retry feedback (from pipeline.rs; unchanged).
 
 use crate::agents::chunk::Chunk;
+use crate::agents::continuity;
 use crate::agents::translator::{
     TranslatorInput, TranslatorStreamError, translate_chunk_streaming_cached,
 };
-use crate::agents::{continuity, reference_scope};
 use crate::llm::Usage;
 use crate::llm::client::LlmClient;
 use crate::model::{
@@ -24,61 +24,20 @@ use super::snapshot::volume_number;
 use super::watchdog::Watchdog;
 use super::{PipelineCtx, RunControl};
 
-/// The reference bundle with the two gaps in the string test closed where a
-/// judgement is available: characters the passage only implies are added, and an
-/// overflowing term list is ordered by relevance before the cap cuts it.
-///
-/// This sits before the Translator call, so it is a round trip on the critical
-/// path — hence the guards: nothing missing and nothing overflowing means no
-/// call, and a `None` answer leaves the string test exactly in charge.
-pub(super) async fn build_scoped_reference_ctx(
+/// The reference bundle, scoped by the deterministic string test: terms and
+/// characters the chunk (or its predecessor, for pronoun carry) actually
+/// names. Policy ordering decides what survives the caps.
+pub(super) fn build_scoped_reference_ctx(
     snapshot: &ChapterContextSnapshot,
     chunk_text: &str,
     prev_chunk_text: Option<&str>,
     target_language: TargetLanguage,
-    system_one: Option<&crate::llm::decisions::SystemOneHandle>,
     tx: Option<&EventTx>,
-) -> (String, Usage) {
-    let mut scope_usage = Usage::default();
+) -> String {
     let mut terms = snapshot.glossary_matches(chunk_text);
-    let (mut named, absent) = snapshot.character_matches(chunk_text, prev_chunk_text);
+    let (mut named, _absent) = snapshot.character_matches(chunk_text, prev_chunk_text);
 
-    let room_for_more = named.len() < MAX_CHARACTERS_IN_CTX;
-    let overflowing = terms.len() > MAX_GLOSSARY_IN_CTX;
-    if let Some(out) = reference_scope::scope(
-        system_one,
-        chunk_text,
-        if room_for_more {
-            absent.as_slice()
-        } else {
-            &[]
-        },
-        if overflowing { terms.as_slice() } else { &[] },
-    )
-    .await
-    {
-        scope_usage.add(&out.usage);
-        if let Some(tx) = tx {
-            tx.send(AppEvent::Log {
-                level: LogLevel::Info,
-                msg: out.summary.clone(),
-            });
-        }
-        if overflowing && !out.term_order.is_empty() {
-            terms = out
-                .term_order
-                .iter()
-                .filter_map(|&j| terms.get(j).cloned())
-                .collect();
-        }
-        for id in &out.implied {
-            if let Some(c) = absent.iter().find(|c| &c.id == id) {
-                named.push(c.clone());
-            }
-        }
-    }
-
-    // Policy first (stable, so judgement order survives within a rank):
+    // Policy first (stable, so load order survives within a rank):
     // the 80-cap must never cut a short HardLocked/Forbidden term that the
     // audit requires behind long Preferred matches in load order.
     glossary::sort_terms_by_policy_priority(&mut terms);
@@ -95,7 +54,7 @@ pub(super) async fn build_scoped_reference_ctx(
             ),
         });
     }
-    (rendered, scope_usage)
+    rendered
 }
 
 /// Assemble the reference context bundled into every Translator/Reviewer call,
@@ -565,15 +524,13 @@ pub(super) async fn fresh_translator_input(
     next_source: Option<&str>,
     current_pov: Option<&str>,
 ) -> (TranslatorInput, Usage) {
-    let (reference_ctx, scope_usage) = build_scoped_reference_ctx(
+    let reference_ctx = build_scoped_reference_ctx(
         snapshot,
         &chunk.text,
         previous_source,
         ctx.target_language,
-        ctx.system_one().as_ref(),
         Some(&ctx.tx),
-    )
-    .await;
+    );
     let previous_translation =
         continuity::last_translated_sentences(&ctx.ws, chapter, ctx.cfg.continuity_sentences).await;
     let window = crate::agents::continuity::source_window_at(
@@ -593,7 +550,7 @@ pub(super) async fn fresh_translator_input(
             None,
             1,
         ),
-        scope_usage,
+        Usage::default(),
     )
 }
 

@@ -11,8 +11,6 @@ pub mod lexicon;
 pub mod pipeline;
 pub mod refine;
 pub mod runtime;
-#[cfg(test)]
-pub mod test_support;
 
 // Compatibility facade: every submodule stays addressable as `crate::agents::<modul>`.
 // Some are only reached through `context::`/`guard::`/`lexicon::`/`runtime::`
@@ -20,9 +18,9 @@ pub mod test_support;
 #[allow(unused_imports)]
 pub use context::{budget, chunk, coherence, continuity, excerpt, prepass, synopsis, tokenize};
 #[allow(unused_imports)]
-pub use guard::{audit, audit_judge, review_gate, reviewer};
+pub use guard::{audit, reviewer};
 #[allow(unused_imports)]
-pub use lexicon::{entity_align, entity_candidates, prompts, reference_scope, tools};
+pub use lexicon::{entity_candidates, prompts, tools};
 #[allow(unused_imports)]
 pub use runtime::{aimd, subagent, translator};
 

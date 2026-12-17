@@ -269,13 +269,11 @@ pub(super) async fn ensure_new_project_seed(ctx: &PipelineCtx, chapter: u32) {
         Ok(c) => c,
         Err(_) => return,
     };
-    let system_one = ctx.system_one();
     if let Ok(Some(seeded)) = prepass::run_prepass(
         client.as_ref(),
         &ctx.models.translator,
         &ctx.ws,
         ctx.target_language,
-        system_one.as_ref(),
     )
     .await
     {

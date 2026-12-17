@@ -1,16 +1,13 @@
 //! Tool arguments, `ToolCtx`, and `dispatch_tool`.
 
-use serde::Deserialize;
-use serde_json::json;
-
-use crate::agents::entity_align;
 use crate::agents::entity_candidates;
-use crate::llm::decisions::SystemOneHandle;
 use crate::model::{
     AppEvent, Character, ContinuityNote, EventTx, GlossaryTerm, Relationship, TermPolicy,
     ToolResult,
 };
 use crate::workspace::{Workspace, characters, glossary, translation, volume};
+use serde::Deserialize;
+use serde_json::json;
 
 use super::lookup::lookup_suffix;
 
@@ -150,24 +147,10 @@ fn slugify(name: &str) -> String {
 /// Execute one tool call, emit the matching `AppEvent`, return a `ToolResult`.
 /// Bad args or unknown tool yield `ToolResult::err` so the loop can recover.
 /// What a tool call needs from the run it belongs to.
-///
-/// The judgement handle and somewhere to bank what a judgement spends travel
-/// together because they are always wanted together: a tool that can ask a
-/// question is a tool that can run up a bill.
 #[derive(Default, Clone, Copy)]
 pub struct ToolCtx<'a> {
-    pub system_one: Option<&'a SystemOneHandle>,
-    pub usage: Option<&'a std::sync::Mutex<crate::llm::Usage>>,
     /// Shared recap-write budget (max 3 per volume run); `None` disables it.
     pub recap_budget: Option<&'a std::sync::Mutex<u8>>,
-}
-
-impl ToolCtx<'_> {
-    fn bank(&self, usage: &crate::llm::Usage) {
-        if let Some(sink) = self.usage {
-            sink.lock().unwrap_or_else(|e| e.into_inner()).add(usage);
-        }
-    }
 }
 
 /// Emit the events for one glossary upsert outcome and build its tool result.
@@ -249,7 +232,6 @@ pub async fn dispatch_tool_inner(
     args_json: &str,
     ctx: &ToolCtx<'_>,
 ) -> ToolResult {
-    let system_one = ctx.system_one;
     match name {
         "upsert_character" => {
             let a: UpsertCharacterArgs = match parse_args("upsert_character", args_json) {
@@ -272,29 +254,7 @@ pub async fn dispatch_tool_inner(
                 first_seen_chapter: a.first_seen_chapter.or(Some(chapter)),
                 ..Default::default()
             };
-            // Name matching cannot connect a nickname to the full name it
-            // belongs to; ask before letting a duplicate onto the roster.
-            let aligning = system_one
-                .is_some_and(|s1| s1.is_on(crate::model::SystemOneFeature::EntityAlignment));
-            let alignment = if aligning {
-                let roster = characters::load(ws);
-                let candidates = characters::alignment_candidates(&roster, &character);
-                match entity_align::align(system_one, &character, &candidates).await {
-                    Some(out) => {
-                        ctx.bank(&out.usage);
-                        if let Some(summary) = out.summary {
-                            tx.send(AppEvent::Log {
-                                level: crate::model::LogLevel::Info,
-                                msg: format!("ch{chapter} {summary}"),
-                            });
-                        }
-                        out.alignment
-                    }
-                    None => characters::Alignment::default(),
-                }
-            } else {
-                characters::Alignment::default()
-            };
+            let alignment = characters::Alignment::default();
             match characters::upsert_keep_translation(ws, character, &alignment) {
                 Ok(outcome) => {
                     if !matches!(

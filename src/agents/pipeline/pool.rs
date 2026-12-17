@@ -288,17 +288,13 @@ async fn translate_chunk_parallel_worker_inner(
         chapter,
         state: ChapterStatus::Translating,
     });
-    let system_one = ctx.system_one();
-    let (reference_ctx, scope_usage) = build_scoped_reference_ctx(
+    let reference_ctx = build_scoped_reference_ctx(
         &context,
         &chunk.text,
         prev_text.as_deref(),
         ctx.target_language,
-        system_one.as_ref(),
         Some(&ctx.tx),
-    )
-    .await;
-    result.usage.add(&scope_usage);
+    );
     let window = continuity::source_window_at(
         prev_text.as_deref(),
         next_text.as_deref(),

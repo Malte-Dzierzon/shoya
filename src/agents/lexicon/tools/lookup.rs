@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
-use crate::llm::decisions::SystemOneHandle;
 use crate::llm::tool_loop::ToolExecutor;
 use crate::model::EventTx;
 use crate::workspace::Workspace;
@@ -35,46 +34,19 @@ pub struct WorkspaceTools {
     vol_number: u32,
     tx: EventTx,
     chapter: u32,
-    system_one: Option<SystemOneHandle>,
-    /// System One spend from judgements made inside a tool call.
-    ///
-    /// The executor has no accumulator of its own and `execute` takes `&self`,
-    /// so it banks the tokens here and the caller drains them with
-    /// [`Self::take_judgement_usage`] to fold in alongside the Orchestrator's
-    /// own. Before this they were only ever printed in a log line.
-    judgement_usage: std::sync::Mutex<crate::llm::Usage>,
     /// Recap writes this turn (max 3 per volume run): the recap question is
     /// asked once per turn, and a runaway model must not rewrite VOLUME.md.
     recap_calls: std::sync::Mutex<u8>,
 }
-
 impl WorkspaceTools {
-    pub fn new(
-        root: PathBuf,
-        vol_number: u32,
-        tx: EventTx,
-        chapter: u32,
-        system_one: Option<SystemOneHandle>,
-    ) -> Self {
+    pub fn new(root: PathBuf, vol_number: u32, tx: EventTx, chapter: u32) -> Self {
         Self {
             root,
             vol_number,
             tx,
             chapter,
             recap_calls: std::sync::Mutex::new(0),
-            system_one,
-            judgement_usage: std::sync::Mutex::new(crate::llm::Usage::default()),
         }
-    }
-
-    /// Take everything judgements spent during this executor's lifetime.
-    pub fn take_judgement_usage(&self) -> crate::llm::Usage {
-        std::mem::take(
-            &mut *self
-                .judgement_usage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
     }
 
     fn workspace(&self) -> Workspace {
@@ -93,8 +65,6 @@ impl ToolExecutor for WorkspaceTools {
             name,
             arguments_json,
             &ToolCtx {
-                system_one: self.system_one.as_ref(),
-                usage: Some(&self.judgement_usage),
                 recap_budget: Some(&self.recap_calls),
             },
         )
@@ -160,8 +130,6 @@ mod tests {
         let tx = EventTx(tx);
         let budget = std::sync::Mutex::new(0u8);
         let ctx = ToolCtx {
-            system_one: None,
-            usage: None,
             recap_budget: Some(&budget),
         };
         for i in 1..=3 {

@@ -127,13 +127,11 @@ pub(super) async fn maybe_run_prepass(ctx: &PipelineCtx, acc: &mut Acc) {
             return;
         }
     };
-    let system_one = ctx.system_one();
     match prepass::run_prepass(
         prepass_client.as_ref(),
         &ctx.models.translator,
         &ctx.ws,
         ctx.target_language,
-        system_one.as_ref(),
     )
     .await
     {

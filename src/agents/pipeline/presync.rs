@@ -68,7 +68,7 @@ pub(super) fn filter_glossary_terms(terms: &[GlossaryTerm], chunk_text: &str) ->
 
 /// Split an already-loaded roster into those the text names and those it does
 /// not. The second half is what a passage carrying someone by pronoun or title
-/// looks like to a string test, and is what `reference_scope` is asked about.
+/// looks like to a string test.
 pub(super) fn filter_character_roster(
     chars: &[crate::model::Character],
     chunk_text: &str,
@@ -546,7 +546,6 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
         ctx.vol_number(),
         ctx.tx.clone(),
         chapter,
-        ctx.system_one(),
     );
     // M6: presync is background — yields to in-flight chunk translation.
     let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
@@ -560,8 +559,7 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     .await;
     match capped {
         Ok(Ok(outcome)) => {
-            let mut usage = outcome.usage;
-            usage.add(&executor.take_judgement_usage());
+            let usage = outcome.usage;
             let tool_calls = outcome.tool_calls;
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Info,
@@ -672,7 +670,6 @@ pub(super) async fn run_orchestrator_metadata_turn(
         ctx.vol_number(),
         ctx.tx.clone(),
         chapter,
-        ctx.system_one(),
     );
 
     let orch_client = ctx.client_for(&ctx.models.orchestrator)?;
@@ -685,9 +682,5 @@ pub(super) async fn run_orchestrator_metadata_turn(
         .await
         .map_err(|e| anyhow::anyhow!("orchestrator tool loop failed: {e}"))?;
 
-    // A tool may have asked System One to align a character. That spend has no
-    // accumulator of its own down there, so it rides back with the turn's.
-    let mut usage = outcome.usage;
-    usage.add(&executor.take_judgement_usage());
-    Ok((usage, outcome.tool_calls))
+    Ok((outcome.usage, outcome.tool_calls))
 }

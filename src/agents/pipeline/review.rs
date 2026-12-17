@@ -13,33 +13,27 @@ use super::watchdog::Watchdog;
 use super::{Acc, ChunkOutcome, PipelineCtx, ReviewerAttemptRun, emit_usage, note_served_tier};
 use crate::agents::chunk::Chunk;
 use crate::agents::reviewer::review_chunk;
-use crate::agents::{audit, audit_judge, coherence};
+use crate::agents::{audit, coherence};
 use crate::llm::Usage;
 use crate::model::{AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut};
 use crate::workspace::{Workspace, characters, glossary, translation, volume};
 
 /// What the audit makes of one draft, before anyone acts on it.
 ///
-/// Returned rather than emitted: the caller folds the usage and writes the log
-/// line, so this can be asked "what do you make of this translation?" without a
-/// run, an accumulator or an event channel behind it.
+/// Returned rather than emitted, so this can be asked "what do you make of
+/// this translation?" without a run, an accumulator or an event channel
+/// behind it.
 pub struct DraftAssessment {
     /// Findings that force a retry.
     pub(super) blocking: Vec<String>,
     /// Non-gating signals handed to the Reviewer to verify.
     pub(super) advisory: Vec<String>,
-    /// What the judgement cost. Zero when none was asked.
-    pub(super) usage: Usage,
-    /// One-line summary for the activity log, when a judgement ran.
-    pub(super) summary: Option<String>,
 }
 
-/// Run the deterministic audit over `translated`, with System One deciding the
-/// judgement-shaped checks where it is on. The deterministic composition is
-/// the shared `super::repair::assess` core (serial flags); this wrapper only
-/// decides the semantic candidates and folds the judgement cost in.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn assess_draft(
+/// Run the deterministic audit over `translated`. The deterministic
+/// composition is the shared `super::repair::assess` core (serial flags);
+/// the semantic candidates are decided by the hand-tuned heuristics.
+pub(super) fn assess_draft(
     ctx: &PipelineCtx,
     snapshot: &ChapterContextSnapshot,
     chunk: &Chunk,
@@ -47,34 +41,14 @@ pub(super) async fn assess_draft(
     previous_translation: &[String],
     audit_characters: &[crate::model::Character],
     pov: Option<&str>,
-    wd: &Watchdog,
 ) -> DraftAssessment {
     let audit_terms = target_glossary_terms(
         snapshot.glossary_terms_for_chunk(&chunk.text, MAX_GLOSSARY_IN_CTX),
         ctx.target_language,
     );
-    // The judgement-shaped checks are decided separately: System One when it
-    // is on, otherwise the same hand-tuned predicates as before.
     let candidates =
         audit::semantic_candidates(ctx.target_language, translated, previous_translation);
-    let judged = match ctx.system_one() {
-        Some(s1) => {
-            let _wait = wd.external_wait();
-            audit_judge::judge(Some(&s1), &chunk.text, translated, &candidates).await
-        }
-        None => None,
-    };
-    let (semantic, usage, summary) = match judged {
-        Some(out) => {
-            wd.ping();
-            (out.findings, out.usage, out.summary)
-        }
-        None => (
-            audit::semantic_findings(&candidates, |_, c| c.heuristic),
-            Usage::default(),
-            None,
-        ),
-    };
+    let semantic = audit::semantic_findings(&candidates, |_, c| c.heuristic);
     let assessed = super::repair::assess(
         ctx.target_language,
         &chunk.text,
@@ -90,8 +64,6 @@ pub(super) async fn assess_draft(
     DraftAssessment {
         blocking: assessed.blocking,
         advisory: assessed.advisory,
-        usage,
-        summary,
     }
 }
 
@@ -356,16 +328,8 @@ pub(super) async fn run_coherence_sweep(
     }
     // Scope the reference bundle to the whole chapter source so every character and
     // term the chapter uses is available to the auditor.
-    let (reference_ctx, scope_usage) = build_scoped_reference_ctx(
-        snapshot,
-        raw,
-        None,
-        ctx.target_language,
-        ctx.system_one().as_ref(),
-        Some(&ctx.tx),
-    )
-    .await;
-    acc.fold(&scope_usage);
+    let reference_ctx =
+        build_scoped_reference_ctx(snapshot, raw, None, ctx.target_language, Some(&ctx.tx));
 
     let coherence_client = match ctx.client_for(&ctx.models.reviewer) {
         Ok(c) => c,

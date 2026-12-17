@@ -6,11 +6,12 @@
 //! into inter-rater consistency metrics and an error taxonomy, fed into the
 //! QA report (`app::flows::qa`). This module is never consulted at runtime:
 //! no gate, no retry, no commit decision reads it, and nothing here touches
-//! `reviewer.rs` / `review_gate.rs`.
+//! `reviewer.rs`.
 //!
-//! Fail-open, mirroring `audit_judge`: a corrupt line, a missing file, an
-//! unknown verdict string, or a `bypassed`/`None` verdict excludes that
-//! record from the affected denominator instead of inventing a judgement.
+//! Fail-open: a corrupt line, a missing file, an unknown verdict string, or
+//! a `bypassed`/`None` verdict excludes that record from the affected
+//! denominator instead of inventing a judgement.
+//!
 //! Summaries are counts only — reason texts and prose never leave the
 //! volume dir, and the only emission is one `record_log` line on the debug
 //! bus (see [`EvalSummary::record_debug`]); there is no side channel.
