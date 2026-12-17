@@ -25,9 +25,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::client::{
-    CLOUDFLARE_WORKERS_AI_BASE_URL_PREFIX, GOOGLE_INTERACTIONS_BASE_URL, OPENCODE_SESSION_HEADER,
-    OPENCODEGO_BASE_URL, OPENROUTER_BASE_URL, TOKENROUTER_BASE_URL, opencode_session_for_url,
+use super::client::wire_flags::{
+    OPENCODE_SESSION_HEADER, Wire, opencode_session_for_url, provider_spec,
 };
 use crate::model::{AgentModel, AppConfig, ModelSet, Provider};
 
@@ -102,15 +101,10 @@ pub enum ModelsError {
     Json(#[from] serde_json::Error),
 }
 
-/// Serde (kebab-case) name of a provider — also its cache-file slug.
+/// Serde (kebab-case) name of a provider — also its cache-file slug. The
+/// registry row is the source; a serde rename must move with it.
 pub fn provider_slug(provider: Provider) -> &'static str {
-    match provider {
-        Provider::OpenRouter => "open-router",
-        Provider::Tokenrouter => "tokenrouter",
-        Provider::Google => "google",
-        Provider::Cloudflare => "cloudflare",
-        Provider::OpenCodeGo => "opencode-go",
-    }
+    provider_spec(provider).slug
 }
 
 fn now_unix_secs() -> u64 {
@@ -477,12 +471,10 @@ pub async fn fetch_models(
     provider: Provider,
     cfg: &AppConfig,
 ) -> Result<Vec<ModelInfo>, ModelsError> {
-    match provider {
-        Provider::Google => fetch_google(cfg).await,
-        Provider::Cloudflare => fetch_cloudflare(cfg).await,
-        Provider::OpenRouter | Provider::Tokenrouter | Provider::OpenCodeGo => {
-            fetch_openai_compatible(provider, cfg).await
-        }
+    match provider_spec(provider).wire {
+        Wire::OpenAiCompatible(base) => fetch_openai_compatible(provider, base, cfg).await,
+        Wire::GoogleInteractions(base) => fetch_google(base, cfg).await,
+        Wire::CloudflareWorkersAi { prefix } => fetch_cloudflare(prefix, cfg).await,
     }
 }
 
@@ -542,29 +534,15 @@ fn url_encode(value: &str) -> String {
 
 async fn fetch_openai_compatible(
     provider: Provider,
+    base: &str,
     cfg: &AppConfig,
 ) -> Result<Vec<ModelInfo>, ModelsError> {
-    let base = match provider {
-        Provider::OpenRouter => OPENROUTER_BASE_URL,
-        Provider::Tokenrouter => TOKENROUTER_BASE_URL,
-        Provider::OpenCodeGo => OPENCODEGO_BASE_URL,
-        Provider::Google | Provider::Cloudflare => {
-            return Err(ModelsError::Parse {
-                provider,
-                message: "not an OpenAI-compatible provider".into(),
-            });
-        }
-    };
     let key = match provider {
         Provider::OpenRouter => crate::config::resolve_api_key(cfg),
-        Provider::Tokenrouter => Some(
-            crate::config::resolve_tokenrouter_key(cfg)
+        _ => Some(
+            crate::config::resolve_provider_key(provider, cfg)
                 .ok_or(ModelsError::MissingKey { provider })?,
         ),
-        Provider::OpenCodeGo => Some(
-            crate::config::resolve_opencode_key(cfg).ok_or(ModelsError::MissingKey { provider })?,
-        ),
-        Provider::Google | Provider::Cloudflare => None,
     };
     let mut url = format!("{}/models", base.trim_end_matches('/'));
     if provider == Provider::OpenRouter {
@@ -583,14 +561,14 @@ async fn fetch_openai_compatible(
     parse_models_response(provider, &value)
 }
 
-async fn fetch_google(cfg: &AppConfig) -> Result<Vec<ModelInfo>, ModelsError> {
+async fn fetch_google(base: &str, cfg: &AppConfig) -> Result<Vec<ModelInfo>, ModelsError> {
     let provider = Provider::Google;
     let key = crate::config::resolve_google_key(cfg).ok_or(ModelsError::MissingKey { provider })?;
     let client = http_client(provider)?;
     let mut all = Vec::new();
     let mut page_token: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let mut url = format!("{}/models?pageSize=1000", GOOGLE_INTERACTIONS_BASE_URL);
+        let mut url = format!("{base}/models?pageSize=1000");
         if let Some(t) = &page_token {
             url.push_str(&format!("&pageToken={}", url_encode(t)));
         }
@@ -609,15 +587,12 @@ async fn fetch_google(cfg: &AppConfig) -> Result<Vec<ModelInfo>, ModelsError> {
     Ok(dedup_sort(all))
 }
 
-async fn fetch_cloudflare(cfg: &AppConfig) -> Result<Vec<ModelInfo>, ModelsError> {
+async fn fetch_cloudflare(prefix: &str, cfg: &AppConfig) -> Result<Vec<ModelInfo>, ModelsError> {
     let provider = Provider::Cloudflare;
     let (account_id, token) = crate::config::resolve_cloudflare_credentials(cfg)
         .ok_or(ModelsError::MissingCloudflareCredentials)?;
     let client = http_client(provider)?;
-    let base = format!(
-        "{}/{}/ai/models/search",
-        CLOUDFLARE_WORKERS_AI_BASE_URL_PREFIX, account_id
-    );
+    let base = format!("{prefix}/{account_id}/ai/models/search");
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
         let url = format!("{base}?task=Text%20Generation&per_page=100&page={page}");

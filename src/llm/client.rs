@@ -12,7 +12,7 @@ mod rate_limit;
 mod rate_source;
 mod retry;
 mod sse;
-mod wire_flags;
+pub(crate) mod wire_flags;
 
 pub use self::rate_limit::{
     Lane, background_guard, pressure_delay_ms_capped, scheduler_for, translation_guard,
