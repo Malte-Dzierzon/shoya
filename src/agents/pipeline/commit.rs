@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use super::attempt::fresh_translator_input;
+use super::attempt::{
+    MAX_METADATA_HOLD_FAILURES, MAX_METADATA_PING_TICKS, fresh_translator_input,
+    metadata_hold_exhausted, metadata_ping_exhausted,
+};
 use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, discard_prepared_lookahead, spawn_lookahead,
 };
@@ -33,41 +36,6 @@ pub(super) use flush::PoolOutcome;
 use flush::{FlushOutcome, flush_abort_remainder, flush_ready};
 use hash::chunk_resume_hash;
 pub(super) use hash::{resume_style_fingerprint, translator_model_id};
-
-/// Metadata-turn hold budget (U16 gap 2): the orchestrator metadata turn
-/// retries infrastructure faults behind `hold_for_network`, but the retry
-/// count itself was unbounded — only a user Stop ended the loop, and the
-/// 120 ms watchdog ping kept the commit watchdog calm forever while a
-/// turn hung. The ceiling mirrors the transport's own consecutive-hold
-/// cap (`llm::client::retry::MAX_INFRA_HOLDS` = 12, ≈ up to ~8 min of
-/// 5s→60s backoff) so a metadata outage degrades like a transport outage
-/// instead of hanging the commit. Semantics on exhaustion: the approved
-/// chunk was already appended clean *before* the turn (see
-/// `commit_parallel_chunk`), so it cannot be rerouted through the
-/// needs-review sidecar without rewriting committed text (guarantees
-/// #1/#3 stay untouched). Instead the turn is abandoned best-effort —
-/// `AppEvent::Error` naming the limit, chunk stays `Committed`, lexicon
-/// sync is skipped for this chunk only. Confirmed chunks never change.
-const MAX_METADATA_HOLD_FAILURES: u32 = 12;
-
-/// Watchdog-ping budget inside one metadata turn, in 120 ms ticks:
-/// 1500 ticks ≈ 180 s, the default `loop_stall_secs` window. Pinging
-/// beyond it would keep the watchdog calm for a wedged turn forever;
-/// on exhaustion the turn is abandoned (same semantics as above).
-const MAX_METADATA_PING_TICKS: u32 = 1500;
-
-/// Whether the metadata hold budget is spent (`hold_failures` counts
-/// *after* incrementing for the latest fault, mirroring the transport's
-/// `keep_holding` boundary).
-pub(super) fn metadata_hold_exhausted(hold_failures: u32) -> bool {
-    hold_failures > MAX_METADATA_HOLD_FAILURES
-}
-
-/// Whether one metadata turn has waited through its whole ping budget
-/// (`ticks` counts the 120 ms sleeps already elapsed).
-pub(super) fn metadata_ping_exhausted(ticks: u32) -> bool {
-    ticks >= MAX_METADATA_PING_TICKS
-}
 
 // PARALLEL-5
 /// Commit one pool result in index order: approved translations flow through
@@ -788,24 +756,19 @@ pub(super) async fn commit_approved_chunk(
         }
     }
     // Metadata turns can exceed the stall window without streaming; ping
-    // while they run so the watchdog only trips on a wedged turn — but
-    // only within the ping budget (U16): a wedged turn must not ping the
-    // watchdog calm forever.
+    // while they run so the watchdog only trips on a wedged turn. (No
+    // ping budget here: this turn's rounds are capped by the
+    // orchestrator tool-loop round limit and per-request timeouts, and
+    // the infra-hold retry is bounded by the attempt loop in the caller
+    // — the unbounded pool-commit loop is the one bounded in U16.)
     let orch = {
         let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
         tokio::pin!(turn);
-        let mut ping_ticks = 0u32;
         loop {
             tokio::select! {
                 biased;
                 r = &mut turn => break r,
                 _ = tokio::time::sleep(Duration::from_millis(120)) => {
-                    ping_ticks += 1;
-                    if metadata_ping_exhausted(ping_ticks) {
-                        break Err(anyhow::anyhow!(
-                            "orchestrator metadata turn exceeded its ping budget ({MAX_METADATA_PING_TICKS} ticks); giving up the turn, committed chunk stays"
-                        ));
-                    }
                     wd.ping();
                     if (ctx.ctl.is_paused() || ctx.ctl.is_stopped())
                         && let Some(draft) = spawned_lookahead.take()
@@ -839,18 +802,7 @@ pub(super) async fn commit_approved_chunk(
         // chunk is never rolled back.
         Err(e) if error_is_infra_hold(&e) => {
             *hold_failures += 1;
-            if metadata_hold_exhausted(*hold_failures) {
-                // U16: hold budget spent — abandon the turn best-effort
-                // (the chunk was appended clean above and stays committed);
-                // fall through to `Committed` below instead of retrying.
-                ctx.tx.send(AppEvent::Error {
-                    context: format!("orchestrator ch{chapter} chunk{}", chunk.index),
-                    msg: format!(
-                        "orchestrator metadata turn gave up after {} infrastructure hold(s) (limit {MAX_METADATA_HOLD_FAILURES}); committed chunk stays, metadata sync skipped",
-                        *hold_failures
-                    ),
-                });
-            } else if !hold_for_network(
+            if !hold_for_network(
                 ctx,
                 wd,
                 "orchestrator",
@@ -868,9 +820,8 @@ pub(super) async fn commit_approved_chunk(
                         chunk.index
                     ),
                 }));
-            } else {
-                return Ok(ApprovedCommitOutcome::RetryAttempt);
             }
+            return Ok(ApprovedCommitOutcome::RetryAttempt);
         }
         // Rate-limit exhaustion aborts the run; other metadata failures
         // stay best-effort so an approved chunk is never rolled back.

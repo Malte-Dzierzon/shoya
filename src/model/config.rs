@@ -110,6 +110,12 @@ pub struct AppConfig {
     /// detected loop (no re-translate).
     #[serde(default = "default_max_chapter_retranslates")]
     pub max_chapter_retranslates: u32,
+    /// Optional global ceiling on model calls per run, counted on the
+    /// pipeline attempt path (translator attempts; see
+    /// `RunControl::count_model_call`). `None` (the default, and what
+    /// configs without the field load as) disables the ceiling entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_calls: Option<u64>,
     /// Per-request HTTP timeout in seconds. Wired into `ClientConfig` so slow
     /// providers get room without tripping the loop watchdog.
     #[serde(default = "default_request_timeout_secs")]
@@ -295,6 +301,7 @@ impl Default for AppConfig {
             retry_attempts: default_retry_attempts(),
             retry_cooldown_secs: default_retry_cooldown_secs(),
             max_chapter_retranslates: default_max_chapter_retranslates(),
+            max_model_calls: None,
             request_timeout_secs: default_request_timeout_secs(),
             first_token_timeout_secs: default_first_token_timeout_secs(),
             referer: default_referer(),

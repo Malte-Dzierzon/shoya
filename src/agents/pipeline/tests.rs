@@ -7936,6 +7936,128 @@ fn dispatcher_stall_spends_chapter_retranslate_budget_before_abort() {
 }
 
 #[test]
+fn model_call_ceiling_counts_clones_and_refuses_above_limit() {
+    let ctl = RunControl::new();
+    // Fresh control: unlimited (run start installs the configured ceiling).
+    assert_eq!(ctl.model_call_limit(), None);
+    assert_eq!(ctl.count_model_call(), Ok(1));
+    ctl.set_model_call_limit(Some(2));
+    assert_eq!(ctl.model_call_limit(), Some(2));
+    assert_eq!(ctl.count_model_call(), Ok(2));
+    // Clones aggregate into the same counter (pool workers / volumes).
+    let clone = ctl.clone();
+    assert_eq!(clone.count_model_call(), Err(2));
+    assert_eq!(ctl.model_calls(), 3);
+    // Unlimited never refuses.
+    let free = RunControl::new();
+    for _ in 0..100 {
+        assert!(free.count_model_call().is_ok());
+    }
+    assert_eq!(free.model_calls(), 100);
+}
+
+#[test]
+fn max_model_calls_missing_field_loads_as_none() {
+    // Older configs without the field load as unlimited, never fail.
+    let legacy: AppConfig = serde_json::from_str("{}").expect("empty config loads");
+    assert_eq!(legacy.max_model_calls, None);
+    let capped: AppConfig =
+        serde_json::from_str(r#"{"max_model_calls":7}"#).expect("capped config loads");
+    assert_eq!(capped.max_model_calls, Some(7));
+    assert_eq!(AppConfig::default().max_model_calls, None);
+}
+
+struct BudgetProbeClient {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for BudgetProbeClient {
+    async fn chat(
+        &self,
+        _req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(crate::llm::client::LlmError::Api {
+            status: 400,
+            message: "probe".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn translator_attempt_refuses_calls_beyond_the_global_ceiling() {
+    use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
+    let (dir, ws) = temp_ws("call_ceiling");
+    let (ctx, mut rx) = audit_only_ctx(&ws);
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+    let (input, _usage) =
+        fresh_translator_input(&ctx, &snap, 1, &chunk_of("猫が眠る。"), None, None, None).await;
+    let wd = Watchdog::new(&ctx.cfg);
+    let sink = || TranslatorEventSink::Live {
+        tx: ctx.tx.clone(),
+        chapter: 1,
+        chunk: 0,
+        attempt: 1,
+    };
+    // Ceiling 0: the attempt is refused before any client call, the run
+    // stops, and an Error event names the limit.
+    ctx.ctl.set_model_call_limit(Some(0));
+    let refused_client = BudgetProbeClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let run =
+        run_translator_attempt(&refused_client, &input, None, &wd, &ctx.ctl, sink(), None).await;
+    assert!(matches!(run, TranslatorAttemptRun::Stalled(_)));
+    assert_eq!(
+        refused_client
+            .calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no model call may be spent beyond the ceiling"
+    );
+    assert!(ctx.ctl.is_stopped(), "ceiling breach stops the run");
+    let mut saw_budget_error = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::Error { msg, .. } = &event
+            && msg.contains("max_model_calls")
+        {
+            saw_budget_error = true;
+        }
+    }
+    assert!(saw_budget_error, "Error event must name the ceiling");
+    // Control: no ceiling installed — the attempt reaches the client.
+    let (ctx2, _rx2) = audit_only_ctx(&ws);
+    let live_client = BudgetProbeClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let wd2 = Watchdog::new(&ctx2.cfg);
+    let run2 = run_translator_attempt(
+        &live_client,
+        &input,
+        None,
+        &wd2,
+        &ctx2.ctl,
+        TranslatorEventSink::Live {
+            tx: ctx2.tx.clone(),
+            chapter: 1,
+            chunk: 0,
+            attempt: 1,
+        },
+        None,
+    )
+    .await;
+    assert!(matches!(run2, TranslatorAttemptRun::Finished(_)));
+    assert_eq!(
+        live_client.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert!(!ctx2.ctl.is_stopped());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
     let lang = TargetLanguage::German;
     let key = |idx: u32| translation::ChunkResumeKey {
