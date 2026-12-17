@@ -549,4 +549,61 @@ mod tests {
         assert_eq!(mgr.stats("m/inc").expect("learned").samples, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// S5 pin: the volume-hoisted incremental fold (first trailing replay
+    /// plus appends only) must land on exactly the fresh full replay of
+    /// the finished file — same learned means, same observable chunk
+    /// targets — so hoisting to 1x/volume cannot move `propose_chunk_target`.
+    #[tokio::test]
+    async fn incremental_history_matches_fresh_replay_on_chunk_targets() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("budget-test-equiv-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("telemetry.jsonl");
+        let line = |prompt: u32, completion: u32| {
+            serde_json::json!({"schema_version": 3, "model": "m/equiv", "prompt_tokens": prompt, "completion_tokens": completion})
+                .to_string()
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                line(90_000, 58_000),
+                line(92_000, 61_000),
+                line(88_000, 59_000)
+            ),
+        )
+        .expect("fixture written");
+        let mut incr = TokenBudgetManager::new();
+        assert_eq!(incr.observe_volume_history_incremental(&path, 500).await, 3);
+        // Mid-run appends: three more valid lines around one corrupt line.
+        let mut appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("append open");
+        use std::io::Write as _;
+        writeln!(appended, "{}", line(91_000, 60_000)).expect("append");
+        writeln!(appended, "not json").expect("append corrupt");
+        writeln!(appended, "{}", line(89_500, 59_500)).expect("append");
+        writeln!(appended, "{}", line(90_500, 60_500)).expect("append");
+        drop(appended);
+        assert_eq!(incr.observe_volume_history_incremental(&path, 500).await, 3);
+        assert_eq!(incr.observe_volume_history_incremental(&path, 500).await, 0);
+
+        let mut fresh = TokenBudgetManager::new();
+        assert_eq!(fresh.observe_volume_history(&path, 500).await, 6);
+        assert_eq!(incr.stats("m/equiv"), fresh.stats("m/equiv"));
+        for (base, hard, overhead, wider) in [
+            (2500usize, 3400usize, 0usize, false),
+            (2500, 3400, 1500, true),
+        ] {
+            assert_eq!(
+                incr.propose_chunk_target("m/equiv", base, hard, overhead, wider),
+                fresh.propose_chunk_target("m/equiv", base, hard, overhead, wider),
+                "incremental and fresh replay propose the same chunk target"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
