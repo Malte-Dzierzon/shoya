@@ -4561,6 +4561,183 @@ async fn watchdog_retries_stuck_chunk_before_chapter_retranslate() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// GuardFallback partial repro (Q1 = R4 Stufe A): stops the run on the
+/// first translator call, so the pool flush gate closes and the pass
+/// returns `Partial`. Counts reviewer-schema calls separately — the
+/// pool must never issue one, on any pass.
+struct StopOnFirstTranslateClient {
+    ctl: RunControl,
+    translator_calls: AtomicU32,
+    reviewer_calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for StopOnFirstTranslateClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let n = self.translator_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.ctl.stop();
+                }
+                let body = serde_json::json!({
+                    "translated_text": "เขาเดินเข้าไปในป่าลึกอย่างเงียบเชียบ",
+                    "thought_process": "stop-test",
+                    "pov": "",
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                });
+                Ok(PoolMockClient::response(&body.to_string()))
+            }
+            Some("review_result") => {
+                self.reviewer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(PoolMockClient::response(
+                    "{\"status\":\"approve\",\"feedback\":[]}",
+                ))
+            }
+            _ => Ok(PoolMockClient::response("metadata complete")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn guard_fallback_pool_partial_stop_never_enters_serial_reviewer() {
+    // Q1 = R4 Stufe A: a Partial pool pass in GuardFallback mode must not
+    // fall through to the serial reviewer loop. Stopping the run during
+    // the first translator call closes the pool flush gate (Partial);
+    // the chapter must end Stopped with zero reviewer calls and no
+    // serial retranslation of the remainder.
+    let (base, ws) = temp_ws("pool_partial_stop");
+    let sentence = "彼は深い森の中を静かに歩いていった。";
+    let para = sentence.repeat(12);
+    translation::write_raw(&ws, 1, &format!("# 第一章\n\n{para}\n\n{para}\n\n{para}")).unwrap();
+    let ctl = RunControl::new();
+    let client = Arc::new(StopOnFirstTranslateClient {
+        ctl: ctl.clone(),
+        translator_calls: AtomicU32::new(0),
+        reviewer_calls: AtomicU32::new(0),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        review_mode: ReviewMode::GuardFallback,
+        parallel_workers: 1,
+        worker_stagger_ms: 0,
+        chunk_target_tokens: 60,
+        chunk_hard_cap_tokens: 200,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: crate::model::ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: crate::model::EventTx(tx),
+        ctl,
+        queue: ChapterQueue::new(vec![(1, 1)]),
+    };
+    let wd = Watchdog::new(&cfg);
+    let mut acc = Acc::default();
+    let mut totals = Totals::default();
+    let mut lookahead = LookaheadState::new(&cfg);
+    let halt = run_volume_chapters(&ctx, None, &wd, &mut acc, &mut totals, &mut lookahead).await;
+    assert!(
+        matches!(halt, Halt::Stopped),
+        "a stopped pool-partial chapter must halt the run as stopped"
+    );
+    assert_eq!(
+        client.reviewer_calls.load(Ordering::SeqCst),
+        0,
+        "GuardFallback partial must never call the LLM reviewer"
+    );
+    assert_eq!(totals.done, 0, "the stopped chapter must not complete");
+    let mut total_chunks = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::ChapterChunked {
+            total_chunks: t, ..
+        } = ev
+        {
+            total_chunks = t;
+        }
+    }
+    assert!(
+        total_chunks >= 2,
+        "fixture must chunk into >=2 chunks, got {total_chunks}"
+    );
+    let translator_calls = client.translator_calls.load(Ordering::SeqCst);
+    assert!(
+        translator_calls >= 1 && translator_calls as usize <= total_chunks,
+        "at most one pool pass over the chunks, no serial retranslate: {translator_calls} calls for {total_chunks} chunks"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn attempt_state_after_translator_fail_covers_all_verdicts() {
+    use super::attempt::{AttemptState, TranslatorFail, state_after_translator_fail};
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::RateLimited),
+        AttemptState::Aborted
+    );
+    // Pool semantics: an infra hold aborts (the serial worker unwraps it
+    // after its hold and never reaches this mapping with a hold).
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::InfraHold {
+            then: Box::new(TranslatorFail::SalvageNeedsReview)
+        }),
+        AttemptState::Aborted
+    );
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::Retry {
+            feedback: "fb".to_string(),
+            cause: "partial_retry",
+            store_feedback: true,
+        }),
+        AttemptState::Retry {
+            feedback: "fb".to_string(),
+            cause: "partial_retry",
+            store_feedback: true,
+        }
+    );
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::SalvageNeedsReview),
+        AttemptState::NeedsReview { salvaged: true }
+    );
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::EmptyNeedsReview),
+        AttemptState::NeedsReview { salvaged: false }
+    );
+}
+
+#[test]
+fn attempt_state_after_assessment_covers_guard_verdicts() {
+    use super::attempt::{AttemptState, state_after_assessment};
+    assert_eq!(state_after_assessment(true, true), AttemptState::Draft);
+    assert_eq!(state_after_assessment(true, false), AttemptState::Draft);
+    assert!(matches!(
+        state_after_assessment(false, true),
+        AttemptState::Retry { .. }
+    ));
+    assert_eq!(
+        state_after_assessment(false, false),
+        AttemptState::NeedsReview { salvaged: true }
+    );
+}
+
 #[tokio::test]
 async fn project_pipeline_runs_every_volume() {
     let base = std::env::temp_dir().join(format!("shoya_proj_run_{}", std::process::id()));

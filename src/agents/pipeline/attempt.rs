@@ -369,6 +369,78 @@ pub(super) fn classify_translator_fail(
     }
 }
 
+/// One chunk attempt's failure-handling state (R4 Stufe A): the single
+/// state machine shared by the serial worker and the parallel pool. Both
+/// paths already classify through the unified [`classify_translator_fail`]
+/// and `repair::assess` (R3); this machine turns those verdicts into the
+/// next state, and each path executes the state with its own side effects
+/// (serial: network hold, candidate salvage, reviewer loop; pool:
+/// pressure/abort, guard repair). Tier and feedback semantics are
+/// unchanged — aligning the executors themselves (POV carry, echo strip,
+/// repair-vs-reviewer) is Stufe B/C.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AttemptState {
+    /// A usable draft exists: proceed to assessment / review / repair.
+    Draft,
+    /// Re-attempt with feedback. `store_feedback=false` is the serial
+    /// generic-error case (emit only); the pool always stores it.
+    Retry {
+        feedback: String,
+        cause: &'static str,
+        store_feedback: bool,
+    },
+    /// Commit flagged for human review. `salvaged` distinguishes a
+    /// partial-stream salvage (`SalvageNeedsReview`) from an empty result
+    /// (`EmptyNeedsReview`); the executing path picks the payload
+    /// (candidate / stripped partial / empty shell).
+    NeedsReview { salvaged: bool },
+    /// Abort without writing (rate limit; the pool also maps an infra
+    /// hold here — the serial path unwraps `InfraHold` after its hold
+    /// and re-enters this machine on the inner verdict).
+    Aborted,
+}
+
+/// Translator-failure transition shared by worker and pool. The pool
+/// executes `Aborted` for both rate limits and infra holds; the serial
+/// worker unwraps `InfraHold` (hold first) before calling, so a hold
+/// never maps to `Aborted` there.
+pub(super) fn state_after_translator_fail(fail: &TranslatorFail) -> AttemptState {
+    match fail {
+        TranslatorFail::RateLimited | TranslatorFail::InfraHold { .. } => AttemptState::Aborted,
+        TranslatorFail::Retry {
+            feedback,
+            cause,
+            store_feedback,
+        } => AttemptState::Retry {
+            feedback: feedback.clone(),
+            cause,
+            store_feedback: *store_feedback,
+        },
+        TranslatorFail::SalvageNeedsReview => AttemptState::NeedsReview { salvaged: true },
+        TranslatorFail::EmptyNeedsReview => AttemptState::NeedsReview { salvaged: false },
+    }
+}
+
+/// Assessment transition shared by worker and pool: a clean verdict is
+/// `Draft`; blocking findings retry while attempts remain (pool: the one
+/// guard repair; serial: retranslate with reviewer feedback) and land
+/// as `NeedsReview` once the budget is spent. Carries no feedback of its
+/// own for `Retry` — each path attaches its tier-specific feedback when
+/// executing the state (pool guard findings, serial reviewer text).
+pub(super) fn state_after_assessment(clean: bool, attempts_remain: bool) -> AttemptState {
+    if clean {
+        AttemptState::Draft
+    } else if attempts_remain {
+        AttemptState::Retry {
+            feedback: String::new(),
+            cause: "guard",
+            store_feedback: true,
+        }
+    } else {
+        AttemptState::NeedsReview { salvaged: true }
+    }
+}
+
 fn salvage_decision(
     e: &TranslatorStreamError,
     has_partial: bool,
