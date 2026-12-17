@@ -458,13 +458,100 @@ pub(super) fn is_cjk_ideograph(ch: char) -> bool {
     )
 }
 
-/// First mojibake run (`Ã`/`Â` from UTF-8 decoded as Latin-1) with context.
-/// Clean German never contains these letters, so any hit is corruption.
-pub(super) fn mojibake_sample(text: &str) -> Option<String> {
-    let idx = text.find(['Ã', 'Â'])?;
-    let start = floor_char_boundary_back(text, idx, 24);
-    let end = ceil_char_boundary_fwd(text, idx, 24);
-    Some(text[start..end].trim().to_string())
+fn is_kana(ch: char) -> bool {
+    matches!(ch as u32, 0x3040..=0x30FF)
+}
+
+fn is_thai_script_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0E00..=0x0E7F)
+}
+
+fn is_hangul_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FF
+    )
+}
+
+/// True when `ch` sits outside the script classes the target profile
+/// expects (U21): kana in a Latin/Thai/Hangul output, Thai script in a
+/// Latin output, the high-signal alien sets of [`is_non_cjk_alien`],
+/// plus the universal corruption markers — U+FFFD (lossy decode) and
+/// the UTF-8-as-Latin-1 mojibake leads `Ã`/`Â` (`Â` stays legal in
+/// French, where it is the capital of `â`). CJK ideographs are
+/// deliberately excluded: a stray ideograph might be a retained name,
+/// so they stay with the advisory Han/CJK tier instead of hard-gating.
+fn is_alien_glyph(script: ScriptClass, primary: &str, ch: char) -> bool {
+    if ch == '\u{FFFD}' || ch == 'Ã' {
+        return true;
+    }
+    if ch == 'Â' && primary != "fr" {
+        return true;
+    }
+    if is_cjk_ideograph(ch) {
+        return false;
+    }
+    let kana_alien = script != ScriptClass::CjkKana && is_kana(ch);
+    let thai_alien = script != ScriptClass::Thai && is_thai_script_char(ch);
+    let alien_set = is_non_cjk_alien(ch) || kana_alien || thai_alien;
+    alien_set && !(script == ScriptClass::Hangul && is_hangul_char(ch))
+}
+
+/// Profile-based mojibake/alien-glyph scan (U21; formerly the
+/// German-only block in `audit_translation_mechanical`): one
+/// `Mechanical` violation per paragraph whose glyphs fall outside
+/// the target profile's expected script classes without appearing
+/// in the source. The absent-from-source filter is the retained-name
+/// exception: a name/term kept verbatim from the source appears in
+/// the source, so it passes; hallucinated or lossy-decoded glyphs
+/// never do.
+pub fn alien_glyph_violations(
+    target_language: TargetLanguage,
+    source: &str,
+    translated: &str,
+) -> Vec<SpanViolation> {
+    use std::collections::HashSet;
+    let profile = profile_for(target_language.code());
+    let primary = profile.code.primary_subtag();
+    let source_chars: HashSet<char> = source.chars().collect();
+    let mut out = Vec::new();
+    for (p_idx, para) in split_paragraphs(translated).iter().enumerate() {
+        let mut seen: HashSet<char> = HashSet::new();
+        let mut sample: Vec<char> = Vec::new();
+        for ch in para.chars() {
+            if is_alien_glyph(profile.script, primary, ch)
+                && !source_chars.contains(&ch)
+                && seen.insert(ch)
+            {
+                sample.push(ch);
+            }
+        }
+        if sample.is_empty() {
+            continue;
+        }
+        let shown = sample
+            .iter()
+            .take(8)
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let suffix = if sample.len() > 8 { ", …" } else { "" };
+        let label = profile.label_en.as_ref();
+        let mut message = format!(
+            "translated_text contains corrupted non-{label} glyphs ({shown}{suffix}) that are not in the source; these are decoding artifacts — re-translate the chunk into clean {label} without them"
+        );
+        if sample.iter().any(|c| matches!(c, 'Ã' | 'Â' | '\u{FFFD}')) {
+            message.push_str(&format!(
+                "; mojibake/replacement corruption (UTF-8 decoded as Latin-1 or lossy-decoded) — re-emit the chunk as clean UTF-8 {label}"
+            ));
+        }
+        out.push(SpanViolation {
+            p_idx,
+            message,
+            kind: FindingKind::Mechanical,
+        });
+    }
+    out
 }
 
 /// Collect distinct glyphs matching `pred` that appear in the Thai output but are
@@ -622,13 +709,7 @@ mod tranche_one_tests {
     }
 
     #[test]
-    fn mojibake_and_glyph_filters_report_samples() {
-        let sample =
-            mojibake_sample("Sauberer Anfang und dann Ã¼ble Reste danach mit langem Schwanz")
-                .unwrap();
-        assert!(sample.contains('Ã'), "{sample}");
-        assert_eq!(mojibake_sample("Sauberer Text ohne Fehler."), None);
-
+    fn glyph_filter_reports_absent_alien_samples() {
         let sample = glyphs_absent_from_source("source", "текст Ж here", is_non_cjk_alien).unwrap();
         assert!(sample.contains('Ж'), "{sample}");
         assert_eq!(
@@ -680,5 +761,102 @@ mod tranche_one_tests {
             None,
         );
         assert_eq!(out.len(), 1, "vous in a tu relationship must flag: {out:?}");
+    }
+    #[test]
+    fn alien_glyph_violations_are_mechanical_and_profile_based() {
+        // EN: Cyrillic absent from the source is a Mechanical finding.
+        let out = alien_glyph_violations(
+            TargetLanguage::ENGLISH,
+            "彼女は静かに笑った。",
+            "She smiled softly привет and walked home.",
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].kind, FindingKind::Mechanical);
+        assert!(
+            out[0].message.contains("non-English glyphs"),
+            "{}",
+            out[0].message
+        );
+
+        // FR: kana absent from the source flags; a legal French Â does not.
+        let out = alien_glyph_violations(
+            TargetLanguage::FRENCH,
+            "彼女は笑った。",
+            "Elle sourit あ doucement dans la cour.",
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(
+            out[0].message.contains("non-French glyphs"),
+            "{}",
+            out[0].message
+        );
+        assert!(
+            alien_glyph_violations(
+                TargetLanguage::FRENCH,
+                "彼女は笑った。",
+                "Âge tendre, elle souriait doucement.",
+            )
+            .is_empty(),
+            "French Â is legitimate text, not mojibake"
+        );
+
+        // DE mojibake and lossy replacement both surface, with the
+        // mojibake clause naming the corruption shape.
+        let out = alien_glyph_violations(
+            TargetLanguage::GERMAN,
+            "彼女は笑った。",
+            "Sie lÃ¤chelte leise in der Hafenstadt.",
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].message.contains("mojibake"), "{}", out[0].message);
+        let out = alien_glyph_violations(
+            TargetLanguage::ENGLISH,
+            "彼女は笑った。",
+            "She smiled \u{FFFD} softly.",
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+
+        // Exceptions of the former German scan carry over: a glyph kept
+        // verbatim from the source (retained name) passes, and stray CJK
+        // ideographs stay advisory-tier (no hard violation here).
+        assert!(
+            alien_glyph_violations(
+                TargetLanguage::ENGLISH,
+                "あかりは笑った。",
+                "Akari あかり smiled softly.",
+            )
+            .is_empty(),
+            "retained source kana must pass"
+        );
+        assert!(
+            alien_glyph_violations(
+                TargetLanguage::ENGLISH,
+                "彼女は笑った。",
+                "She smiled 东 softly.",
+            )
+            .is_empty(),
+            "stray CJK ideographs stay advisory, not hard"
+        );
+
+        // Clean text in each profile stays quiet.
+        for (lang, text) in [
+            (
+                TargetLanguage::ENGLISH,
+                "She smiled softly and walked home.",
+            ),
+            (
+                TargetLanguage::FRENCH,
+                "Elle souriait doucement dans la cour.",
+            ),
+            (
+                TargetLanguage::GERMAN,
+                "Sie lächelte leise und ging nach Hause.",
+            ),
+        ] {
+            assert!(
+                alien_glyph_violations(lang, "彼女は笑った。", text).is_empty(),
+                "clean {lang:?} text must not flag"
+            );
+        }
     }
 }

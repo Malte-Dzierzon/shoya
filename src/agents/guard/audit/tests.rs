@@ -1304,6 +1304,66 @@ fn german_mojibake_is_a_hard_finding() {
     assert!(findings.iter().any(|f| f.contains("mojibake")));
 }
 
+/// U21: the corruption scan is profile-based — EN/FR get the same
+/// hard mechanical gate German had (Cyrillic in EN, kana and the
+/// replacement char in FR).
+#[test]
+fn english_and_french_alien_glyphs_are_hard_findings() {
+    let en = audit_translation_mechanical(
+        TargetLanguage::ENGLISH,
+        "彼女は笑った。",
+        "She smiled softly привет and walked home through the quiet town.",
+        &[],
+    );
+    assert!(
+        en.iter()
+            .any(|f| f.contains("corrupted non-English glyphs")),
+        "{en:?}"
+    );
+
+    let fr = audit_translation_mechanical(
+        TargetLanguage::FRENCH,
+        "彼女は笑った。",
+        "Elle sourit あ doucement dans la cour tranquille.",
+        &[],
+    );
+    assert!(
+        fr.iter().any(|f| f.contains("corrupted non-French glyphs")),
+        "{fr:?}"
+    );
+
+    let fr_lossy = audit_translation_mechanical(
+        TargetLanguage::FRENCH,
+        "彼女は笑った。",
+        "Elle sourit doucement\u{FFFD} dans la cour.",
+        &[],
+    );
+    assert!(
+        fr_lossy.iter().any(|f| f.contains("mojibake")),
+        "{fr_lossy:?}"
+    );
+}
+
+/// U21: clean EN/FR prose (including a legitimate French Â) must not
+/// trip the alien-glyph gate.
+#[test]
+fn clean_english_and_french_texts_have_no_alien_finding() {
+    let en = audit_translation_mechanical(
+        TargetLanguage::ENGLISH,
+        "彼女は笑った。",
+        "She smiled softly and walked home through the quiet town.",
+        &[],
+    );
+    assert!(!en.iter().any(|f| f.contains("glyphs")), "{en:?}");
+    let fr = audit_translation_mechanical(
+        TargetLanguage::FRENCH,
+        "彼女は笑った。",
+        "Âge tendre, elle souriait doucement dans la cour tranquille.",
+        &[],
+    );
+    assert!(!fr.iter().any(|f| f.contains("glyphs")), "{fr:?}");
+}
+
 #[test]
 fn german_cjk_block_is_a_hard_finding() {
     let findings = audit_translation_mechanical(

@@ -17,7 +17,7 @@ use self::rules::{
 };
 use self::span::{
     compare_count, count_scene_dividers, glyphs_absent_from_source, is_cjk_ideograph,
-    is_non_cjk_alien, japanese_char_count, mojibake_sample, target_script_char_count,
+    japanese_char_count, target_script_char_count,
 };
 
 pub use self::normalize::normalize_inner;
@@ -27,7 +27,7 @@ pub use self::rules::{
     semantic_candidates, semantic_findings, semantic_findings_decided_by,
 };
 pub use self::span::{
-    FindingCounts, FindingKind, SpanViolation, audit_dialogue_register,
+    FindingCounts, FindingKind, SpanViolation, alien_glyph_violations, audit_dialogue_register,
     strip_copied_continuity_for_language,
 };
 
@@ -182,19 +182,14 @@ pub fn audit_translation_mechanical(
         );
     }
 
-    // German has no Thai-script rules; its characteristic corruption is UTF-8
-    // read as Latin-1 (ä → Ã¤), which never occurs in clean German text.
-    if target_language == TargetLanguage::German {
-        if let Some(sample) = mojibake_sample(translated) {
-            findings.push(format!(
-                "translated_text contains mojibake `{sample}` (UTF-8 decoded as Latin-1); re-emit the chunk as clean UTF-8 German with ä/ö/ü/ß"
-            ));
-        }
-        if let Some(garbage) = glyphs_absent_from_source(source, translated, is_non_cjk_alien) {
-            findings.push(format!(
-                "translated_text contains corrupted non-German glyphs ({garbage}) that are not in the source; these are decoding artifacts — re-translate the chunk into clean German without them"
-            ));
-        }
+    // Profile-based corruption guard (U21, formerly German-only): glyphs
+    // outside the target profile's expected script classes, the
+    // UTF-8-as-Latin-1 mojibake markers, and U+FFFD are hard mechanical
+    // findings when absent from the source — retained names/terms from
+    // the source pass. CJK ideographs stay advisory-only (deliberate:
+    // a stray ideograph might be a retained name; see the advisory tier).
+    for violation in alien_glyph_violations(target_language, source, translated) {
+        findings.push(violation.message);
     }
 
     audit_terminology(target_language, &mut findings, source, translated, terms);
