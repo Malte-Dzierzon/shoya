@@ -22,9 +22,11 @@
 //!
 //! shortcut: cross-chunk in-memory learning *within* one chapter needs a
 //! shared handle across parallel workers; until then learning flows through
-//! the volume telemetry file, which the next chapter replays via
-//! [`TokenBudgetManager::observe_volume_history`]. Upgrade when per-chapter
-//! adaptation proves too slow.
+//! the volume telemetry file. The pipeline hoists one manager per volume
+//! and observes it incrementally
+//! ([`TokenBudgetManager::observe_volume_history_incremental`]), so lines
+//! written mid-run keep feeding later chapters' means without re-reading
+//! the whole file per chapter.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -49,7 +51,7 @@ const COMPLETION_MARGIN: f64 = 1.25;
 const MIN_OUTPUT_TOKENS: u32 = 1024;
 /// Reserve kept beyond the measured prompt for JSON framing + thinking spill.
 const OUTPUT_RESERVE_TOKENS: u32 = 1024;
-/// How many trailing telemetry lines a chapter replays (newest run first).
+/// How many trailing telemetry lines the initial (fresh) replay folds.
 const HISTORY_LINE_CAP: usize = 500;
 
 /// Per-model learned means (absolute tokens per chunk observation).
@@ -67,6 +69,9 @@ pub struct ModelBudget {
 #[derive(Debug, Clone, Default)]
 pub struct TokenBudgetManager {
     models: HashMap<String, ModelBudget>,
+    /// Byte offset into the volume telemetry file already folded by
+    /// [`Self::observe_volume_history_incremental`]; 0 = not yet replayed.
+    history_offset: u64,
 }
 
 impl TokenBudgetManager {
@@ -122,18 +127,9 @@ impl TokenBudgetManager {
         self.observe_counts(model, prompt, completion);
         true
     }
-    /// Best-effort replay of a volume `telemetry.jsonl` (up to `max_lines`
-    /// trailing lines, oldest first). Missing/unreadable files and corrupt
-    /// lines are skipped — telemetry must never fail a chapter. Returns the
-    /// number of lines actually learned from.
-    pub async fn observe_volume_history(
-        &mut self,
-        telemetry_path: &Path,
-        max_lines: usize,
-    ) -> usize {
-        let Ok(text) = tokio::fs::read_to_string(telemetry_path).await else {
-            return 0;
-        };
+    /// Fold the trailing `max_lines` lines of `text` (oldest first) into
+    /// the means. Corrupt lines are skipped. Returns lines learned from.
+    fn fold_trailing(&mut self, text: &str, max_lines: usize) -> usize {
         let lines: Vec<&str> = text.lines().collect();
         let start = lines
             .len()
@@ -147,6 +143,80 @@ impl TokenBudgetManager {
                 learned += 1;
             }
         }
+        learned
+    }
+
+    /// Best-effort replay of a volume `telemetry.jsonl` (up to `max_lines`
+    /// trailing lines, oldest first). Missing/unreadable files and corrupt
+    /// lines are skipped — telemetry must never fail a chapter. Returns the
+    /// number of lines actually learned from.
+    pub async fn observe_volume_history(
+        &mut self,
+        telemetry_path: &Path,
+        max_lines: usize,
+    ) -> usize {
+        let Ok(text) = tokio::fs::read_to_string(telemetry_path).await else {
+            return 0;
+        };
+        self.fold_trailing(&text, max_lines)
+    }
+
+    /// Incremental replay for the volume-hoisted manager: the first call
+    /// folds the trailing `max_lines` like [`Self::observe_volume_history`]
+    /// and records the byte offset; later calls fold only complete lines
+    /// appended since (mid-run lines keep feeding later chapters' means),
+    /// advancing the offset only past newline-terminated bytes so a torn
+    /// trailing line is retried on the next call. A file that shrank below
+    /// the offset (replaced outside the append-only writer) is re-folded
+    /// from the trailing window. Missing files learn 0, never error.
+    pub async fn observe_volume_history_incremental(
+        &mut self,
+        telemetry_path: &Path,
+        max_lines: usize,
+    ) -> usize {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let Ok(mut file) = tokio::fs::File::open(telemetry_path).await else {
+            return 0;
+        };
+        let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        if self.history_offset == 0 || len < self.history_offset {
+            self.history_offset = 0;
+            let mut text = String::new();
+            if file.read_to_string(&mut text).await.is_err() {
+                return 0;
+            }
+            let learned = self.fold_trailing(&text, max_lines);
+            self.history_offset = match text.rfind('\n') {
+                Some(idx) if idx + 1 < text.len() => (idx + 1) as u64,
+                _ => text.len() as u64,
+            };
+            return learned;
+        }
+        if file
+            .seek(std::io::SeekFrom::Start(self.history_offset))
+            .await
+            .is_err()
+        {
+            return 0;
+        }
+        let mut text = String::new();
+        if file.read_to_string(&mut text).await.is_err() {
+            return 0;
+        }
+        let complete = match text.rfind('\n') {
+            Some(idx) => idx + 1,
+            None => return 0,
+        };
+        let mut learned = 0usize;
+        for line in text[..complete].lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if self.observe_value(&v) {
+                learned += 1;
+            }
+        }
+        self.history_offset += complete as u64;
         learned
     }
 
@@ -433,6 +503,50 @@ mod tests {
                 .await,
             0
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incremental_history_folds_only_appended_complete_lines() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("budget-test-incr-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("telemetry.jsonl");
+        let line = |prompt: u32, completion: u32| {
+            serde_json::json!({"schema_version": 3, "model": "m/inc", "prompt_tokens": prompt, "completion_tokens": completion})
+                .to_string()
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                line(4000, 2500),
+                line(4100, 2600),
+                line(3900, 2400)
+            ),
+        )
+        .expect("fixture written");
+        let mut mgr = TokenBudgetManager::new();
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 3);
+        // No appends since: nothing new folds (no double-counting).
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 0);
+        // Mid-run appends feed later observations.
+        let mut appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("append open");
+        use std::io::Write as _;
+        writeln!(appended, "{}", line(4200, 2700)).expect("append");
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 1);
+        // A torn trailing line (no newline yet) is not consumed…
+        write!(appended, "{}", line(4300, 2800)).expect("append torn");
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 0);
+        // …and folds once the writer terminates it.
+        writeln!(appended).expect("terminate");
+        drop(appended);
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 1);
+        assert_eq!(mgr.stats("m/inc").expect("learned").samples, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
