@@ -225,6 +225,19 @@ fn legacy_upstream_config_parses_losslessly() {
     assert!(cfg.service_tier.is_none());
 }
 
+/// The removed `system_one` and `egress` blocks are unknown fields now:
+/// an old config carrying them must still load (serde ignores unknowns).
+#[test]
+fn legacy_system_one_and_egress_blocks_still_load() {
+    let cfg: AppConfig = serde_json::from_str(
+        r#"{"models":{"orchestrator":"a/o","translator":"a/t","reviewer":"a/r"},
+            "system_one":{"enabled":true,"review_gate":"standalone","audit":true},
+            "egress":{"proxies":["http://127.0.0.1:8080"],"strategy":"spread"}}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.models.translator, AgentModel::openrouter("a/t"));
+}
+
 #[test]
 fn app_config_defaults_missing_preferred_language_to_german() {
     let mut value = serde_json::to_value(AppConfig::default()).unwrap();
