@@ -525,3 +525,69 @@ fn ko_profile_weighs_hangul_at_corrected_weight() {
     let ja = chunk_chapter_with_profile("あ", 1000, 1000, &profile_for(&LanguageCode::JA));
     assert_eq!(ja[0].est_tokens, 2); // ceil(1.05): CJK weight unchanged
 }
+
+/// U10/S3: a German long compound word is never cut mid-word by the
+/// hard fallback, even when the word alone exceeds the cap — the whole
+/// word rides over the cap (like a protected atom) instead.
+#[test]
+fn de_long_compound_is_never_split_mid_word() {
+    let compound = "Donaudampfschifffahrtsgesellschaftskapitän";
+    let s = format!("{compound} und einige weitere Worte folgen hier ganz ohne Satzzeichen");
+    let pieces = break_plain_capped(&s, 10, &profile_for(&LanguageCode::DE));
+    assert!(
+        pieces.iter().any(|p| p.contains(compound)),
+        "compound must stay intact: {pieces:?}"
+    );
+    assert!(pieces.len() > 1, "text must still be broken up: {pieces:?}");
+    let words: Vec<&str> = s.split_whitespace().collect();
+    for piece in &pieces {
+        for tok in piece.split_whitespace() {
+            assert!(
+                words.contains(&tok),
+                "piece token is a word fragment: {tok}"
+            );
+        }
+    }
+}
+
+/// U10/S3: Thai (no inter-word spaces) splits at phrase spaces and at
+/// profile terminators only — never inside a phrase; an over-cap phrase
+/// rides whole.
+#[test]
+fn th_splits_at_phrase_spaces_and_terminators_only() {
+    let th = profile_for(&LanguageCode::TH);
+    let got: Vec<String> = split_into_sentences("สวัสดีชาวโลก. นี่คือประโยค. จบแล้ว", &th)
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+    assert_eq!(got, ["สวัสดีชาวโลก.", "นี่คือประโยค.", "จบแล้ว"]);
+
+    let s = "สวัสดีชาวโลก นี่คือประโยคทดสอบที่ยาวมาก จบแล้ว";
+    let pieces = break_plain_capped(s, 10, &th);
+    assert!(pieces.len() > 1, "must break at phrase spaces: {pieces:?}");
+    for phrase in ["สวัสดีชาวโลก", "นี่คือประโยคทดสอบที่ยาวมาก", "จบแล้ว"]
+    {
+        assert!(
+            pieces.iter().any(|p| p.contains(phrase)),
+            "phrase split mid-word: {phrase} in {pieces:?}"
+        );
+    }
+}
+
+/// U10/S3: Korean hard fallback splits at spaces between eojeol, never
+/// inside a word.
+#[test]
+fn ko_hard_split_never_cuts_a_word() {
+    let s = "안녕하세요 세상입니다 감사합니다 잘 부탁드립니다";
+    let pieces = break_plain_capped(s, 4, &profile_for(&LanguageCode::KO));
+    let words: Vec<&str> = s.split_whitespace().collect();
+    assert!(pieces.len() > 1, "must break at spaces: {pieces:?}");
+    for piece in &pieces {
+        for tok in piece.split_whitespace() {
+            assert!(
+                words.contains(&tok),
+                "piece token is a word fragment: {tok}"
+            );
+        }
+    }
+}
