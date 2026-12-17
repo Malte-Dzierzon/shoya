@@ -133,6 +133,9 @@ impl LanguageCode {
     pub const JA: Self = Self::from_static("ja");
     pub const ZH: Self = Self::from_static("zh");
     pub const KO: Self = Self::from_static("ko");
+    pub const AR: Self = Self::from_static("ar");
+    pub const HE: Self = Self::from_static("he");
+    pub const HI: Self = Self::from_static("hi");
 
     /// Parse and canonicalise a code. Legacy long forms (`thai`,
     /// `english`, …) map to their short code; input is case-insensitive,
