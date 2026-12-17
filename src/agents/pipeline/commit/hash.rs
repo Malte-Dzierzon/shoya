@@ -73,8 +73,14 @@ pub(crate) fn resume_prompt_version(
 
 /// Every non-slice resume binding of one run/chapter, built once and
 /// shared by the resume verification and every chunk commit of the
-/// chapter. Bible/glossary/continuity/POV are deliberately absent
-/// (OQ5 — see `ChunkResumeKey`).
+/// chapter. The style fingerprint is the chapter snapshot's frozen
+/// stand (U18/OQ5: chapter-sharp — a mid-chapter `STYLE.md` edit
+/// applies from the next chapter, never splitting one chapter into
+/// two hash stands). Bible/glossary/continuity/POV are deliberately
+/// absent (OQ5 — see `ChunkResumeKey`: those change constantly while
+/// a volume is learned, and binding them would invalidate every
+/// committed chunk on the next run — an invalidation flood —
+/// for context a clean chunk already absorbed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResumeBinding {
     pub translator_model: String,

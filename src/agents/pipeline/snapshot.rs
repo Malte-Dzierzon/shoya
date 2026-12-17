@@ -23,6 +23,10 @@
 //! `chapter_snapshot_loads_once_and_filters_match_fixtures` +
 //! `chapter_snapshot_shares_across_tasks_without_locks`
 //! (`cargo test --locked snapshot`).
+//! `STYLE.md` follows the same freeze (U18): the transformed style
+//! block is loaded exactly once here, workers prompt from it and
+//! resume/TM fingerprints hash it, so a mid-chapter edit applies from
+//! the next chapter's snapshot — never mid-chapter.
 
 use std::sync::Arc;
 
@@ -281,6 +285,52 @@ mod tranche_one_tests {
             snap.character_lookup(None, Some("kenji")).len(),
             1,
             "confirmed canon survives digest/bible changes"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    /// U18: a STYLE.md edit after the chapter snapshot froze (between
+    /// chunk 1 and chunk 2 of the same chapter) cannot reach the
+    /// running chapter — every chunk keeps prompting and hashing the
+    /// chapter-start stand; the next chapter's snapshot sees the edit.
+    #[test]
+    fn style_snapshot_freezes_at_chapter_start_and_next_load_sees_edit() {
+        let root = std::env::temp_dir().join(format!("shoya_snap_style_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let style_path = root.join("STYLE.md");
+        std::fs::write(&style_path, "freeze-token-one\n").unwrap();
+        let ws = Workspace::new(root.clone(), 1);
+        let chapter = ChapterContextSnapshot::load(&ws, TargetLanguage::German, 1);
+        let chunk1_fp = crate::workspace::translation::style_fingerprint(chapter.style_block());
+        assert!(chapter.style_block().contains("freeze-token-one"));
+
+        // Mid-chapter edit, after chunk 1 was translated and committed:
+        // chunk 2 must still prompt and hash the chapter-start stand.
+        std::fs::write(&style_path, "freeze-token-two\n").unwrap();
+        let chunk2_fp = crate::workspace::translation::style_fingerprint(chapter.style_block());
+        assert_eq!(
+            chunk1_fp, chunk2_fp,
+            "chunk 2 hashes the chapter-start stand"
+        );
+        assert!(chapter.style_block().contains("freeze-token-one"));
+        assert!(!chapter.style_block().contains("freeze-token-two"));
+
+        // The on-disk stand really changed; the next chapter's snapshot
+        // (loaded at its chapter start) takes the edit over in full.
+        let disk_fp = crate::workspace::translation::style_fingerprint(&style_block_for(
+            &ws,
+            TargetLanguage::German,
+        ));
+        assert_ne!(
+            chunk1_fp, disk_fp,
+            "the mid-chapter edit really changed the stand"
+        );
+        let next_chapter = ChapterContextSnapshot::load(&ws, TargetLanguage::German, 1);
+        assert!(next_chapter.style_block().contains("freeze-token-two"));
+        assert_eq!(
+            crate::workspace::translation::style_fingerprint(next_chapter.style_block()),
+            disk_fp,
+            "next chapter hashes the edited stand"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

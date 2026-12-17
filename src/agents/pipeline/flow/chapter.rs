@@ -323,7 +323,11 @@ async fn prepare_chapter(
         .collect();
     // Binding once per chapter (transformed style stand reads the
     // snapshot/TM Fassung); the pool-abort re-derivation below reuses
-    // this same binding instead of re-reading anything.
+    // this same binding instead of re-reading anything. This is the
+    // prepare-time stand (disk read before the pre-sync);
+    // `process_chapter` refreshes it from the snapshot's frozen style
+    // block once the snapshot loads (U18), superseding this value if
+    // STYLE.md changed during preparation.
     let binding = ResumeBinding::from_ctx(ctx);
     let clean_committed: BTreeSet<u32> = translation::hash_verified_clean_indices(
         &existing,
@@ -707,6 +711,67 @@ async fn finish_chapter(
     }
 }
 
+/// U18 STYLE policy (OQ5: chapter-sharp with hint): the style stand a
+/// chapter runs under is the one frozen into its snapshot at chapter
+/// start. Workers translate from `snapshot.style_block()` and every
+/// chunk commit hashes that same stand, so a mid-chapter `STYLE.md`
+/// edit can never split the chapter into two spellings — it takes
+/// effect from the next chapter's snapshot. Rebuild the resume
+/// binding from the snapshot block here (the prepare-time binding
+/// re-read the file before the pre-sync, so an edit during chapter
+/// preparation would otherwise leave verification and commits hashing
+/// different stands); on a fingerprint change, re-derive the
+/// hash-verified clean set under the snapshot stand. The freeze is
+/// recorded on the debug bus every chapter (`record_log`, the
+/// established hint channel — no dialog) plus a run-log line when the
+/// stand actually changed during preparation.
+fn refresh_resume_binding_from_snapshot(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunks: &[Chunk],
+    snapshot: &ChapterContextSnapshot,
+    resume: &mut ChapterResume,
+) {
+    let binding = ResumeBinding::from_ctx_with_style_block(ctx, snapshot.style_block());
+    let short = &binding.style_fingerprint[..binding.style_fingerprint.len().min(12)];
+    crate::debug::bus::global().record_log(
+        "info",
+        &format!(
+            "chapter {chapter}: style snapshot frozen fp={short} — STYLE.md edits apply from the next chapter"
+        ),
+    );
+    if binding.style_fingerprint == resume.binding.style_fingerprint {
+        resume.binding = binding;
+        return;
+    }
+    let sources: Vec<(u32, &str)> = chunks
+        .iter()
+        .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
+        .collect();
+    let clean_committed = translation::hash_verified_clean_indices(
+        &resume.existing,
+        &sources,
+        &binding.translator_model,
+        &binding.style_fingerprint,
+        ctx.target_language,
+        &binding.source_code,
+        binding.effort,
+        &binding.prompt_version,
+    );
+    resume.skipped = chunks
+        .iter()
+        .filter(|chunk| clean_committed.contains(&(chunk.index as u32)))
+        .count();
+    resume.clean_committed = clean_committed;
+    resume.binding = binding;
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: STYLE.md changed during chapter preparation — the chapter-start snapshot stand applies to the whole chapter (no mid-chapter switch); resume hashes re-derived from it"
+        ),
+    });
+}
+
 /// Process one chapter end to end. Image-only chapters short-circuit (the image
 /// markdown is copied straight to `translated/`); prose chapters are chunked and
 /// each chunk is translated + reviewed + committed.
@@ -746,6 +811,7 @@ pub(super) async fn process_chapter(
         ctx.target_language,
         ctx.vol_number(),
     ));
+    refresh_resume_binding_from_snapshot(ctx, chapter, &chunks, &snapshot, &mut resume);
     // OVERLAP (serial driver only): fire chapter N+1's pre-sync once, now
     // that N's own seed is in and the long pool drain starts. The concurrent
     // driver (`overlap == false`) disables this chaining — each chapter
