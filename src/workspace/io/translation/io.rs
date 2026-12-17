@@ -416,7 +416,7 @@ mod tests {
 
         // Simulate the crash: temp sibling written, rename never happened.
         let path = ws.translated(3);
-        let tmp = crate::workspace::io::data_block::temp_sibling(&path);
+        let tmp = crate::fs::temp_sibling(&path);
         std::fs::write(&tmp, "torn tail {{{").unwrap();
 
         let n = append_chunk(&ws, 3, 0, "new text").await.unwrap();

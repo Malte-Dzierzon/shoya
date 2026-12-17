@@ -145,100 +145,22 @@ pub fn write_body(path: &Path, body: &str) -> std::io::Result<()> {
     atomic_write(path, &out)
 }
 
-/// Atomic write via temp sibling + replace. Windows falls back to remove-then-rename
-/// because `fs::rename` cannot overwrite an existing destination there.
+/// Atomically write `contents` through the one implementation in
+/// [`crate::fs::atomic_write_with`] (temp sibling → flush → sync → rename →
+/// parent sync), keeping the platform default permissions.
 pub fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
-    atomic_write_with(path, |f| {
-        f.write_all(contents.as_bytes())?;
-        f.flush()
-    })
+    crate::fs::atomic_write_with(path, |f| f.write_all(contents.as_bytes()), None)
 }
 
-/// Atomic write via a closure filling the temp file: creates the parent,
-/// flushes + syncs before the rename, syncs the parent dir (best-effort,
-/// Unix) after it, and removes the temp file when the closure or the
-/// replace fails. ZIP exporters build their archive inside the closure.
+/// Closure form of [`atomic_write`] for callers that stream a file into the
+/// temp sibling (ZIP exporters): parent creation, flush + sync before the
+/// rename, best-effort parent sync after it, and temp cleanup on failure all
+/// come from [`crate::fs::atomic_write_with`].
 pub(crate) fn atomic_write_with<T>(
     path: &Path,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = temp_sibling(path);
-    let filled = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        let out = fill(&mut f)?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok::<T, std::io::Error>(out)
-    })();
-    let out = match filled {
-        Ok(out) => out,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
-    match replace_through(&tmp, path) {
-        Ok(()) => {
-            sync_parent_dir(path);
-            Ok(out)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
-/// Best-effort directory sync after a rename so the rename itself survives a
-/// power loss (Unix only; Windows has no equivalent file handle for dirs).
-fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-/// Move `tmp` onto `dst`, overwriting when the platform permits it.
-#[cfg(not(windows))]
-pub(crate) fn replace_through(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dst)
-}
-
-#[cfg(windows)]
-pub(crate) fn replace_through(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = std::fs::remove_file(dst);
-            std::fs::rename(tmp, dst)
-        }
-    }
-}
-
-/// Temp sibling next to `path` (same dir so `rename` stays on one filesystem);
-/// name uses pid + file name to avoid clobbering.
-pub(crate) fn temp_sibling(path: &Path) -> std::path::PathBuf {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "shoya-tmp".to_string());
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq);
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => std::path::PathBuf::from(tmp_name),
-    }
+    crate::fs::atomic_write_with(path, fill, None)
 }
 
 #[cfg(test)]
@@ -337,7 +259,7 @@ mod tests {
         std::fs::write(&path, "old content").unwrap();
 
         // Simulate the crash: temp sibling written, rename never happened.
-        let tmp = temp_sibling(&path);
+        let tmp = crate::fs::temp_sibling(&path);
         std::fs::write(&tmp, "new con").unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
