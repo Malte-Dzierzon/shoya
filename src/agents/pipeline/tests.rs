@@ -7837,6 +7837,227 @@ fn dispatcher_stall_guard_couples_to_stream_activity_and_off_switch() {
 }
 
 #[test]
+fn metadata_hold_budget_bounds_an_eternal_outage() {
+    // Mirrors the transport cap (`retry::MAX_INFRA_HOLDS` = 12): twelve
+    // consecutive holds are allowed, the thirteenth fault surfaces.
+    assert!(!metadata_hold_exhausted(0));
+    assert!(!metadata_hold_exhausted(12));
+    assert!(metadata_hold_exhausted(13));
+    // Simulated eternal metadata hold: every turn fails with an infra
+    // fault. The production loop decision (increment, then exhausted
+    // check) must terminate at the limit — end state asserted by
+    // counter, no sleeps involved.
+    let mut hold_failures = 0u32;
+    let mut turns = 0u32;
+    loop {
+        turns += 1;
+        assert!(
+            turns < 10_000,
+            "metadata hold loop must terminate at the limit"
+        );
+        hold_failures += 1;
+        if metadata_hold_exhausted(hold_failures) {
+            break;
+        }
+    }
+    assert_eq!(hold_failures, 13);
+    assert_eq!(turns, 13);
+}
+
+#[test]
+fn metadata_ping_budget_bounds_a_wedged_turn() {
+    assert!(!metadata_ping_exhausted(0));
+    assert!(!metadata_ping_exhausted(1499));
+    assert!(metadata_ping_exhausted(1500));
+    assert!(metadata_ping_exhausted(u32::MAX));
+    // Wedged-turn simulation: the tick counter reaches the budget and
+    // the loop stops pinging instead of holding the watchdog calm
+    // forever (1499 pings, break on tick 1500 — production order).
+    let mut ticks = 0u32;
+    let mut pings = 0u32;
+    loop {
+        ticks += 1;
+        assert!(
+            ticks < 10_000,
+            "wedged metadata turn must stop pinging at the budget"
+        );
+        if metadata_ping_exhausted(ticks) {
+            break;
+        }
+        pings += 1;
+    }
+    assert_eq!(ticks, 1500);
+    assert_eq!(pings, 1499);
+}
+
+#[test]
+fn dispatcher_stall_spends_chapter_retranslate_budget_before_abort() {
+    // Default budget (`max_chapter_retranslates` = 2): a stalled chapter
+    // gets both re-translates before the run aborts — previously the
+    // dispatcher-stall path aborted with 0 retries.
+    assert_eq!(
+        stall_retranslate_next(false, 0, 2),
+        StallRetryNext::RetryPool
+    );
+    assert_eq!(
+        stall_retranslate_next(false, 1, 2),
+        StallRetryNext::RetryPool
+    );
+    assert_eq!(
+        stall_retranslate_next(false, 2, 2),
+        StallRetryNext::AbortRun
+    );
+    // Zero budget aborts on the first stall, exactly as before.
+    assert_eq!(
+        stall_retranslate_next(false, 0, 0),
+        StallRetryNext::AbortRun
+    );
+    // Stopped wins over any remaining budget.
+    assert_eq!(stall_retranslate_next(true, 0, 2), StallRetryNext::AbortRun);
+    // Simulated stall series: attempt count reaches the budget, then aborts.
+    let mut stall_retries = 0u32;
+    let mut pool_passes = 0u32;
+    loop {
+        pool_passes += 1;
+        assert!(
+            pool_passes < 100,
+            "stall retries must terminate at the budget"
+        );
+        match stall_retranslate_next(false, stall_retries, 2) {
+            StallRetryNext::RetryPool => stall_retries += 1,
+            StallRetryNext::AbortRun => break,
+        }
+    }
+    assert_eq!(stall_retries, 2);
+    assert_eq!(
+        pool_passes, 3,
+        "initial pass + 2 budgeted re-translates, then abort"
+    );
+}
+
+#[test]
+fn model_call_ceiling_counts_clones_and_refuses_above_limit() {
+    let ctl = RunControl::new();
+    // Fresh control: unlimited (run start installs the configured ceiling).
+    assert_eq!(ctl.model_call_limit(), None);
+    assert_eq!(ctl.count_model_call(), Ok(1));
+    ctl.set_model_call_limit(Some(2));
+    assert_eq!(ctl.model_call_limit(), Some(2));
+    assert_eq!(ctl.count_model_call(), Ok(2));
+    // Clones aggregate into the same counter (pool workers / volumes).
+    let clone = ctl.clone();
+    assert_eq!(clone.count_model_call(), Err(2));
+    assert_eq!(ctl.model_calls(), 3);
+    // Unlimited never refuses.
+    let free = RunControl::new();
+    for _ in 0..100 {
+        assert!(free.count_model_call().is_ok());
+    }
+    assert_eq!(free.model_calls(), 100);
+}
+
+#[test]
+fn max_model_calls_missing_field_loads_as_none() {
+    // Older configs without the field load as unlimited, never fail.
+    let legacy: AppConfig = serde_json::from_str("{}").expect("empty config loads");
+    assert_eq!(legacy.max_model_calls, None);
+    let capped: AppConfig =
+        serde_json::from_str(r#"{"max_model_calls":7}"#).expect("capped config loads");
+    assert_eq!(capped.max_model_calls, Some(7));
+    assert_eq!(AppConfig::default().max_model_calls, None);
+}
+
+struct BudgetProbeClient {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for BudgetProbeClient {
+    async fn chat(
+        &self,
+        _req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(crate::llm::client::LlmError::Api {
+            status: 400,
+            message: "probe".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn translator_attempt_refuses_calls_beyond_the_global_ceiling() {
+    use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
+    let (dir, ws) = temp_ws("call_ceiling");
+    let (ctx, mut rx) = audit_only_ctx(&ws);
+    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
+    let (input, _usage) =
+        fresh_translator_input(&ctx, &snap, 1, &chunk_of("猫が眠る。"), None, None, None).await;
+    let wd = Watchdog::new(&ctx.cfg);
+    let sink = || TranslatorEventSink::Live {
+        tx: ctx.tx.clone(),
+        chapter: 1,
+        chunk: 0,
+        attempt: 1,
+    };
+    // Ceiling 0: the attempt is refused before any client call, the run
+    // stops, and an Error event names the limit.
+    ctx.ctl.set_model_call_limit(Some(0));
+    let refused_client = BudgetProbeClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let run =
+        run_translator_attempt(&refused_client, &input, None, &wd, &ctx.ctl, sink(), None).await;
+    assert!(matches!(run, TranslatorAttemptRun::Stalled(_)));
+    assert_eq!(
+        refused_client
+            .calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no model call may be spent beyond the ceiling"
+    );
+    assert!(ctx.ctl.is_stopped(), "ceiling breach stops the run");
+    let mut saw_budget_error = false;
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::Error { msg, .. } = &event
+            && msg.contains("max_model_calls")
+        {
+            saw_budget_error = true;
+        }
+    }
+    assert!(saw_budget_error, "Error event must name the ceiling");
+    // Control: no ceiling installed — the attempt reaches the client.
+    let (ctx2, _rx2) = audit_only_ctx(&ws);
+    let live_client = BudgetProbeClient {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let wd2 = Watchdog::new(&ctx2.cfg);
+    let run2 = run_translator_attempt(
+        &live_client,
+        &input,
+        None,
+        &wd2,
+        &ctx2.ctl,
+        TranslatorEventSink::Live {
+            tx: ctx2.tx.clone(),
+            chapter: 1,
+            chunk: 0,
+            attempt: 1,
+        },
+        None,
+    )
+    .await;
+    assert!(matches!(run2, TranslatorAttemptRun::Finished(_)));
+    assert_eq!(
+        live_client.calls.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert!(!ctx2.ctl.is_stopped());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
     let lang = TargetLanguage::German;
     let key = |idx: u32| translation::ChunkResumeKey {

@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use super::attempt::fresh_translator_input;
+use super::attempt::{
+    MAX_METADATA_HOLD_FAILURES, MAX_METADATA_PING_TICKS, fresh_translator_input,
+    metadata_hold_exhausted, metadata_ping_exhausted,
+};
 use super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, discard_prepared_lookahead, spawn_lookahead,
 };
@@ -119,11 +122,18 @@ pub(super) async fn commit_parallel_chunk(
     let orch = loop {
         let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
         tokio::pin!(turn);
+        let mut ping_ticks = 0u32;
         let one = loop {
             tokio::select! {
                 biased;
                 r = &mut turn => break r,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
+                    ping_ticks += 1;
+                    if metadata_ping_exhausted(ping_ticks) {
+                        break Err(anyhow::anyhow!(
+                            "orchestrator metadata turn exceeded its ping budget ({MAX_METADATA_PING_TICKS} ticks); giving up the turn, committed chunk stays"
+                        ));
+                    }
                     commit_wd.ping();
                     if ctx.ctl.is_stopped() {
                         break Err(anyhow::anyhow!("orchestrator metadata turn stopped"));
@@ -134,6 +144,11 @@ pub(super) async fn commit_parallel_chunk(
         match one {
             Err(e) if error_is_infra_hold(&e) => {
                 hold_failures += 1;
+                if metadata_hold_exhausted(hold_failures) {
+                    break Err(anyhow::anyhow!(
+                        "orchestrator metadata turn gave up after {hold_failures} infrastructure hold(s) (limit {MAX_METADATA_HOLD_FAILURES}); committed chunk stays, metadata sync skipped"
+                    ));
+                }
                 if !hold_for_network(
                     ctx,
                     commit_wd,
@@ -741,7 +756,11 @@ pub(super) async fn commit_approved_chunk(
         }
     }
     // Metadata turns can exceed the stall window without streaming; ping
-    // while they run so the watchdog only trips on a wedged turn.
+    // while they run so the watchdog only trips on a wedged turn. (No
+    // ping budget here: this turn's rounds are capped by the
+    // orchestrator tool-loop round limit and per-request timeouts, and
+    // the infra-hold retry is bounded by the attempt loop in the caller
+    // — the unbounded pool-commit loop is the one bounded in U16.)
     let orch = {
         let turn = run_orchestrator_metadata_turn(ctx, chapter, out, &chunk.text);
         tokio::pin!(turn);

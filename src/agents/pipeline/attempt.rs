@@ -21,8 +21,45 @@ use super::presync::{MAX_CHARACTERS_IN_CTX, MAX_GLOSSARY_IN_CTX};
 use super::snapshot::ChapterContextSnapshot;
 #[cfg(test)]
 use super::snapshot::volume_number;
-use super::watchdog::Watchdog;
+use super::watchdog::{LoopReason, Watchdog};
 use super::{PipelineCtx, RunControl};
+
+/// Metadata-turn hold budget (U16 gap 2): the orchestrator metadata turn
+/// retries infrastructure faults behind `hold_for_network`, but the retry
+/// count itself was unbounded — only a user Stop ended the loop, and the
+/// 120 ms watchdog ping kept the commit watchdog calm forever while a
+/// turn hung. The ceiling mirrors the transport's own consecutive-hold
+/// cap (`llm::client::retry::MAX_INFRA_HOLDS` = 12, ≈ up to ~8 min of
+/// 5s→60s backoff) so a metadata outage degrades like a transport outage
+/// instead of hanging the commit. Semantics on exhaustion: the approved
+/// chunk was already appended clean *before* the turn (see
+/// `commit_parallel_chunk`), so it cannot be rerouted through the
+/// needs-review sidecar without rewriting committed text (guarantees
+/// #1/#3 stay untouched). Instead the turn is abandoned best-effort —
+/// `AppEvent::Error` naming the limit, chunk stays `Committed`, lexicon
+/// sync is skipped for this chunk only. Confirmed chunks never change.
+/// (Lives here, not in `commit.rs`, to keep that module under the
+/// 700-pure-LOC cap after the U16 bounds landed.)
+pub(super) const MAX_METADATA_HOLD_FAILURES: u32 = 12;
+
+/// Watchdog-ping budget inside one metadata turn, in 120 ms ticks:
+/// 1500 ticks ≈ 180 s, the default `loop_stall_secs` window. Pinging
+/// beyond it would keep the watchdog calm for a wedged turn forever;
+/// on exhaustion the turn is abandoned (same semantics as above).
+pub(super) const MAX_METADATA_PING_TICKS: u32 = 1500;
+
+/// Whether the metadata hold budget is spent (`hold_failures` counts
+/// *after* incrementing for the latest fault, mirroring the transport's
+/// `keep_holding` boundary).
+pub(super) fn metadata_hold_exhausted(hold_failures: u32) -> bool {
+    hold_failures > MAX_METADATA_HOLD_FAILURES
+}
+
+/// Whether one metadata turn has waited through its whole ping budget
+/// (`ticks` counts the 120 ms sleeps already elapsed).
+pub(super) fn metadata_ping_exhausted(ticks: u32) -> bool {
+    ticks >= MAX_METADATA_PING_TICKS
+}
 
 /// The reference bundle, scoped by the deterministic string test: terms and
 /// characters the chunk (or its predecessor, for pronoun carry) actually
@@ -636,6 +673,28 @@ pub(super) async fn run_translator_attempt(
     sink: TranslatorEventSink,
     scope: Option<crate::debug::bus::DebugScope>,
 ) -> TranslatorAttemptRun {
+    // U16 global call ceiling: count this attempt before any model call
+    // (the shared serial/pool/lookahead entry). On exceeding the
+    // installed limit, stop the run and refuse the call — no network
+    // spend; committed chunks stay on disk. The `Stalled` return maps
+    // to each path's existing stall handling (pool: needs-review shell;
+    // serial: remaining attempts burn instantly, each refused the same
+    // way, then a shell; the stopped run halts at the next gate).
+    if let Err(limit) = ctl.count_model_call() {
+        ctl.stop();
+        if let TranslatorEventSink::Live {
+            tx, chapter, chunk, ..
+        } = &sink
+        {
+            tx.send(AppEvent::Error {
+                context: format!("translator ch{chapter} chunk{chunk}"),
+                msg: format!(
+                    "model call budget exhausted: limit {limit} call(s) per run (max_model_calls); run stopped, committed chunks stay on disk"
+                ),
+            });
+        }
+        return TranslatorAttemptRun::Stalled(LoopReason::Stall);
+    }
     wd.begin_chunk(&input.raw_chunk);
     let stream_sink = sink.clone();
     let reasoning_sink = sink.clone();

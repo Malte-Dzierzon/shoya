@@ -78,6 +78,38 @@ pub(super) fn partial_next_action(
     }
 }
 
+/// What `run_pool_phase` does after a no-progress `Partial` pool pass
+/// (dispatcher stall): spend one chapter re-translate from the same
+/// budget `process_chapter_watched` applies to watchdog stalls, or abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::agents::pipeline) enum StallRetryNext {
+    /// Budget remains: re-queue the unfinished chunks through the pool.
+    RetryPool,
+    /// Budget spent (or run stopped): abort the chapter as before.
+    AbortRun,
+}
+
+/// Stall-path re-translate decision (U16 gap 3): the pool's dispatcher
+/// stall guard returns `Partial` from inside the chapter watchdog's
+/// external-wait window, so `process_chapter_watched` never sees a
+/// `Looped` trip and its re-translate budget was bypassed entirely
+/// (0 retries, immediate run abort). The same
+/// `max_chapter_retranslates` budget therefore applies here: retry the
+/// pool pass — committed chunks stay on disk via `clean_committed`, so
+/// only unfinished chunks rerun — while budget remains, and abort only
+/// after it is spent. Stopped wins over retry.
+pub(in crate::agents::pipeline) fn stall_retranslate_next(
+    stopped: bool,
+    stall_retries: u32,
+    max_retranslates: u32,
+) -> StallRetryNext {
+    if stopped || stall_retries >= max_retranslates {
+        StallRetryNext::AbortRun
+    } else {
+        StallRetryNext::RetryPool
+    }
+}
+
 /// Chapter status a stopped/aborted chapter rests at, from what is
 /// actually on disk: untouched chapters stay `Pending`, everything else
 /// is `Partial`. Mirrors the serial loop's gate-failure resting state.
@@ -369,6 +401,9 @@ async fn run_pool_phase(
         .collect();
     let mut pool_existing = std::mem::take(&mut resume.existing);
     let mut committed_before = resume.committed.len();
+    // Stall-path re-translates spent by this pool phase (U16 gap 3);
+    // cumulative for the chapter pass — progress retries do not refund it.
+    let mut stall_retries = 0u32;
     loop {
         match process_chapter_parallel(
             ctx,
@@ -424,18 +459,52 @@ async fn run_pool_phase(
                         return Ok(Some(Outcome::Stopped));
                     }
                     PartialNext::AbortChapter => {
-                        let reason = format!(
-                            "chapter {chapter}: pool pass ended partial without progress (dispatcher stall or gate stop); aborting chapter — committed chunks stay on disk, remainder stays pending for resume"
-                        );
-                        ctx.tx.send(AppEvent::Log {
-                            level: LogLevel::Warn,
-                            msg: reason.clone(),
-                        });
-                        ctx.tx.send(AppEvent::ChapterStateChanged {
-                            chapter,
-                            state: resting_chapter_state(&on_disk),
-                        });
-                        return Ok(Some(Outcome::Aborted { reason }));
+                        // U16 gap 3: a dispatcher stall must not bypass the
+                        // chapter re-translate budget. While budget remains,
+                        // re-queue the unfinished chunks through the pool
+                        // (committed chunks stay on disk); abort only after.
+                        match stall_retranslate_next(
+                            ctx.ctl.is_stopped(),
+                            stall_retries,
+                            ctx.cfg.max_chapter_retranslates,
+                        ) {
+                            StallRetryNext::RetryPool => {
+                                stall_retries += 1;
+                                let max_retranslates = ctx.cfg.max_chapter_retranslates;
+                                ctx.tx.send(AppEvent::ChapterLooping {
+                                    chapter,
+                                    reason: "pool dispatcher stall (no progress)".to_string(),
+                                    attempt: stall_retries,
+                                    max: max_retranslates,
+                                });
+                                ctx.tx.send(AppEvent::Log {
+                                    level: LogLevel::Warn,
+                                    msg: format!(
+                                        "chapter {chapter}: pool pass stalled without progress — re-queueing unfinished chunks ({stall_retries}/{max_retranslates})"
+                                    ),
+                                });
+                                ctx.tx.send(AppEvent::ChapterStateChanged {
+                                    chapter,
+                                    state: ChapterStatus::Chunking,
+                                });
+                                committed_before = committed_after.len();
+                                pool_existing = on_disk;
+                            }
+                            StallRetryNext::AbortRun => {
+                                let reason = format!(
+                                    "chapter {chapter}: pool pass ended partial without progress after {stall_retries} stall re-translation(s) (dispatcher stall or gate stop); aborting chapter — committed chunks stay on disk, remainder stays pending for resume"
+                                );
+                                ctx.tx.send(AppEvent::Log {
+                                    level: LogLevel::Warn,
+                                    msg: reason.clone(),
+                                });
+                                ctx.tx.send(AppEvent::ChapterStateChanged {
+                                    chapter,
+                                    state: resting_chapter_state(&on_disk),
+                                });
+                                return Ok(Some(Outcome::Aborted { reason }));
+                            }
+                        }
                     }
                     PartialNext::RetryPool => {
                         ctx.tx.send(AppEvent::Log {

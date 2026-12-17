@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicU32};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 #[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
@@ -50,31 +50,76 @@ use std::collections::BTreeSet;
 
 /// Shared, cheap-to-clone run control toggled by the UI (p pause / s stop) and
 /// polled by the pipeline between chunks. 0 = running, 1 = paused, 2 = stopped.
+///
+/// Also carries the run-wide model-call counter + ceiling (U16 gap 1):
+/// every clone shares the same atomics, so parallel pool workers, serial
+/// chapters and later volumes of a project run aggregate into one total.
+/// The ceiling itself is installed from `AppConfig::max_model_calls` when
+/// a run starts; `None` there means unlimited (the fresh-control default).
 #[derive(Clone)]
-pub struct RunControl(Arc<AtomicU8>);
+pub struct RunControl {
+    state: Arc<AtomicU8>,
+    model_calls: Arc<AtomicU64>,
+    /// Ceiling stored as limit+1 so 0 can mean "unlimited" (`None`).
+    model_call_limit: Arc<AtomicU64>,
+}
 
 impl RunControl {
     pub fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(0)))
+        Self {
+            state: Arc::new(AtomicU8::new(0)),
+            model_calls: Arc::new(AtomicU64::new(0)),
+            model_call_limit: Arc::new(AtomicU64::new(0)),
+        }
     }
     pub fn stop(&self) {
-        self.0.store(2, Ordering::Relaxed);
+        self.state.store(2, Ordering::Relaxed);
     }
     /// Pause↔resume toggle (no effect once stopped).
     pub fn toggle_pause(&self) {
         let _ = self
-            .0
+            .state
             .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
             .or_else(|_| {
-                self.0
+                self.state
                     .compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed)
             });
     }
     pub fn is_paused(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == 1
+        self.state.load(Ordering::Relaxed) == 1
     }
     pub fn is_stopped(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == 2
+        self.state.load(Ordering::Relaxed) == 2
+    }
+    /// Install the per-run model-call ceiling (`None` = unlimited).
+    /// Called once when a pipeline/project run starts, from
+    /// `AppConfig::max_model_calls`.
+    pub fn set_model_call_limit(&self, limit: Option<u64>) {
+        let stored = limit.map_or(0, |n| n.saturating_add(1));
+        self.model_call_limit.store(stored, Ordering::Relaxed);
+    }
+    /// The installed per-run model-call ceiling (`None` = unlimited).
+    pub fn model_call_limit(&self) -> Option<u64> {
+        match self.model_call_limit.load(Ordering::Relaxed) {
+            0 => None,
+            stored => Some(stored - 1),
+        }
+    }
+    /// Model calls counted so far this run (all clones aggregate here).
+    pub fn model_calls(&self) -> u64 {
+        self.model_calls.load(Ordering::Relaxed)
+    }
+    /// Count one model call about to be made on the attempt path.
+    /// Returns the new total, or `Err(limit)` when the call would exceed
+    /// the installed ceiling — the caller must then refuse the call
+    /// (no network spend) and stop the run; already-committed chunks
+    /// stay on disk untouched.
+    pub fn count_model_call(&self) -> Result<u64, u64> {
+        let count = self.model_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.model_call_limit() {
+            Some(limit) if count > limit => Err(limit),
+            _ => Ok(count),
+        }
     }
 }
 
@@ -344,6 +389,7 @@ fn bible_for(ctx: &PipelineCtx) -> String {
 /// `ChapterFailed` but does NOT abort the run; `PipelineFinished` always fires at
 /// the end.
 pub async fn run_pipeline(ctx: PipelineCtx, chapters: Vec<u32>) -> anyhow::Result<()> {
+    ctx.ctl.set_model_call_limit(ctx.cfg.max_model_calls);
     let project = ctx
         .ws
         .root
@@ -380,6 +426,7 @@ pub async fn run_pipeline(ctx: PipelineCtx, chapters: Vec<u32>) -> anyhow::Resul
 /// the UI re-points its running volume (chapter numbers repeat across volumes).
 /// Stop and a loop-abort halt the whole project, not just the current volume.
 pub async fn run_project_pipeline(ctx: PipelineCtx, plan: Vec<VolumePlan>) -> anyhow::Result<()> {
+    ctx.ctl.set_model_call_limit(ctx.cfg.max_model_calls);
     let project = ctx
         .ws
         .root
@@ -581,7 +628,8 @@ use self::attempt::to_tokens;
 use self::attempt::{
     LENGTH_RETRY_FEEDBACK, REPETITION_RETRY_FEEDBACK, build_reference_ctx,
     build_reference_ctx_for_language, build_scoped_reference_ctx, contains_thai_script,
-    fresh_translator_input, reviewer_rejected_without_actionable_feedback, target_characters,
+    fresh_translator_input, metadata_hold_exhausted, metadata_ping_exhausted,
+    reviewer_rejected_without_actionable_feedback, run_translator_attempt, target_characters,
     target_glossary_terms,
 };
 #[cfg(test)]
@@ -591,7 +639,7 @@ use self::commit::{
     predecessor_continuity, process_chapter_parallel,
 };
 #[cfg(test)]
-use self::flow::clean_committed_after_pool_abort;
+use self::flow::{StallRetryNext, clean_committed_after_pool_abort, stall_retranslate_next};
 use self::lookahead::LookaheadState;
 #[cfg(test)]
 use self::lookahead::{LookaheadOwner, abort_owned_lookahead, discard_prepared_lookahead};
