@@ -17,7 +17,7 @@ use super::repair::{
 use super::snapshot::ChapterContextSnapshot;
 use super::telemetry::{ChunkSpan, TelemetryHandle};
 use super::watchdog::Watchdog;
-use crate::agents::audit::strip_copied_continuity_for_language;
+use crate::agents::audit::{FindingKind, strip_copied_continuity_for_language};
 use crate::agents::chunk::Chunk;
 use crate::agents::continuity;
 use crate::agents::translator::TranslatorStreamError;
@@ -431,6 +431,10 @@ async fn translate_chunk_parallel_worker_inner(
                     let errors = verdict.errors;
                     let advisory = verdict.advisory;
                     span.add_guard_ms(g0.elapsed().as_millis() as u64);
+                    span.add_findings(
+                        FindingKind::Mechanical,
+                        (errors.len() + advisory.len()) as u32,
+                    );
                     let dialogue_span = if verdict.dialogue_violations.is_empty() {
                         None
                     } else {

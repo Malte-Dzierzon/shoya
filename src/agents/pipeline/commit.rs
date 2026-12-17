@@ -18,12 +18,14 @@ use super::pool::{
 };
 use super::presync::{run_orchestrator_metadata_turn, sync_lexicon_for_needs_review};
 use super::review::{
-    abort_on_rate_limit, anyhow_retry_after_secs, commit_chunk_needs_review, error_is_infra_hold,
-    error_is_rate_limited, hold_for_network,
+    abort_on_rate_limit, anyhow_retry_after_secs, commit_chunk_needs_review,
+    commit_chunk_needs_review_with_kind, error_is_infra_hold, error_is_rate_limited,
+    hold_for_network,
 };
 use super::snapshot::ChapterContextSnapshot;
 use super::watchdog::Watchdog;
 use super::{Acc, ChunkOutcome, PipelineCtx, emit_chunk_committed, emit_usage, note_served_tier};
+use crate::agents::audit::FindingKind;
 use crate::agents::chunk::Chunk;
 use crate::agents::{aimd::AimdLimiter, continuity};
 use crate::model::{AppEvent, ChapterStatus, ChunkState, LogLevel, TranslatorOut};
@@ -60,19 +62,28 @@ pub(super) async fn commit_parallel_chunk(
     // Nothing usable came back (stall or transport failure without partial
     // text): commit an empty review shell so the gap is visible and re-runnable.
     let Some(out) = res.out.as_ref() else {
-        return commit_chunk_needs_review(
-            ctx,
-            chapter,
-            chunk,
-            "",
-            1,
-            if res.guard_errors.is_empty() {
-                "no usable translation".to_string()
-            } else {
-                res.guard_errors.join("\n")
-            },
-        )
-        .await;
+        return if res.guard_errors.is_empty() {
+            commit_chunk_needs_review(
+                ctx,
+                chapter,
+                chunk,
+                "",
+                1,
+                "no usable translation".to_string(),
+            )
+            .await
+        } else {
+            commit_chunk_needs_review_with_kind(
+                ctx,
+                chapter,
+                chunk,
+                "",
+                1,
+                res.guard_errors.join("\n"),
+                FindingKind::Mechanical,
+            )
+            .await
+        };
     };
     if !res.guard_errors.is_empty() {
         ctx.tx.send(AppEvent::Log {
@@ -86,13 +97,14 @@ pub(super) async fn commit_parallel_chunk(
         // usable text still contributes its translator discoveries.
         sync_lexicon_for_needs_review(ctx, acc, chapter, out, &chunk.text, &out.translated_text)
             .await;
-        return commit_chunk_needs_review(
+        return commit_chunk_needs_review_with_kind(
             ctx,
             chapter,
             chunk,
             &out.translated_text,
             2,
             res.guard_errors.join("\n"),
+            FindingKind::Mechanical,
         )
         .await;
     }

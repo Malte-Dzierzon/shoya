@@ -13,9 +13,10 @@ pub use self::body::{
 };
 #[allow(unused_imports)] // test-only names also resolve here
 pub use self::io::{
-    append_chunk, append_chunk_needs_review, append_chunk_with_hash, delete_chapter,
-    max_chapter_number, read_review_reason, read_translated, read_translated_blocking,
-    record_total_chunks, reset_chapter, write_image_only, write_raw, write_review_reason,
+    append_chunk, append_chunk_needs_review, append_chunk_needs_review_with_kind,
+    append_chunk_with_hash, delete_chapter, max_chapter_number, read_review_reason,
+    read_translated, read_translated_blocking, record_total_chunks, reset_chapter,
+    write_image_only, write_raw, write_review_reason,
 };
 #[allow(unused_imports)] // test-only names also resolve here
 pub use self::markers::{
@@ -253,6 +254,45 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    /// U15: the kinded needs-review block stamps the deciding QA layer as a
+    /// machine-readable marker; the legacy unkinded block carries none.
+    #[tokio::test]
+    async fn needs_review_banner_carries_qa_kind_marker() {
+        let (base, ws) = temp_ws("needs_review_kind");
+        append_chunk_needs_review_with_kind(
+            &ws,
+            2,
+            5,
+            "draft text",
+            2,
+            TargetLanguage::German,
+            crate::agents::audit::FindingKind::Mechanical,
+        )
+        .await
+        .unwrap();
+        let body = read_translated(&ws, 2).await;
+        assert!(
+            body.contains("<!-- honya:qa-kind:mechanical -->"),
+            "kind marker present: {body:?}"
+        );
+        assert!(
+            body.contains(REVIEW_NEEDED_MARKER),
+            "review marker still present: {body:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+
+        let (base, ws) = temp_ws("needs_review_kind_legacy");
+        append_chunk_needs_review(&ws, 2, 5, "draft text", 2, TargetLanguage::German)
+            .await
+            .unwrap();
+        let body = read_translated(&ws, 2).await;
+        assert!(
+            !body.contains("honya:qa-kind"),
+            "unkinded legacy block carries no guessed marker: {body:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A review-needed chunk committed with no usable translation counts as *skipped*

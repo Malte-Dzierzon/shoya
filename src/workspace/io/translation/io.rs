@@ -6,6 +6,7 @@ use super::markers::{
     chunk_marker, chunk_source_hashes_in, parse_total_marker, source_hash_marker, total_chunks_in,
     total_marker,
 };
+use crate::agents::audit::FindingKind;
 use crate::model::TargetLanguage;
 use crate::workspace::Workspace;
 use crate::workspace::io::data_block::atomic_write;
@@ -252,6 +253,57 @@ pub async fn append_chunk_needs_review(
     attempts: u32,
     target_language: TargetLanguage,
 ) -> std::io::Result<usize> {
+    append_chunk_needs_review_inner(
+        ws,
+        chapter,
+        chunk_index,
+        translated_text,
+        attempts,
+        target_language,
+        None,
+    )
+    .await
+}
+
+/// As [`append_chunk_needs_review`], plus a machine-readable
+/// `<!-- honya:qa-kind:<label> -->` marker naming the QA layer that owned
+/// the needs-review decision (U15). The marker distinguishes a mechanical
+/// guard failure from an LLM-semantic rejection without changing the
+/// visible banner prose. Callers that cannot name a deciding layer (infra
+/// failures, legacy/test paths) use the unkinded [`append_chunk_needs_review`]
+/// and the block carries no marker rather than a guessed one.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_chunk_needs_review_with_kind(
+    ws: &Workspace,
+    chapter: u32,
+    chunk_index: u32,
+    translated_text: &str,
+    attempts: u32,
+    target_language: TargetLanguage,
+    kind: FindingKind,
+) -> std::io::Result<usize> {
+    append_chunk_needs_review_inner(
+        ws,
+        chapter,
+        chunk_index,
+        translated_text,
+        attempts,
+        target_language,
+        Some(kind),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_chunk_needs_review_inner(
+    ws: &Workspace,
+    chapter: u32,
+    chunk_index: u32,
+    translated_text: &str,
+    attempts: u32,
+    target_language: TargetLanguage,
+    kind: Option<FindingKind>,
+) -> std::io::Result<usize> {
     let marker = chunk_marker(chunk_index);
 
     let tag = crate::agents::language::review_needed_tag(target_language);
@@ -262,6 +314,9 @@ pub async fn append_chunk_needs_review(
     block.push('\n');
     block.push_str(REVIEW_NEEDED_MARKER);
     block.push('\n');
+    if let Some(kind) = kind {
+        block.push_str(&format!("<!-- honya:qa-kind:{} -->\n", kind.as_str()));
+    }
     block.push_str(&format!(
         "> ⚠️ **[{tag}]** chunk {n} — {detail}\n",
         n = chunk_index + 1,

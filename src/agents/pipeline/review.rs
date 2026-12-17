@@ -12,7 +12,7 @@ use super::telemetry::ChunkSpan;
 use super::watchdog::Watchdog;
 use super::{Acc, ChunkOutcome, PipelineCtx, ReviewerAttemptRun, emit_usage, note_served_tier};
 use crate::agents::chunk::Chunk;
-use crate::agents::reviewer::review_chunk;
+use crate::agents::reviewer::{review_chunk, reviewer_findings};
 use crate::agents::{audit, coherence};
 use crate::llm::Usage;
 use crate::model::{AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut};
@@ -28,6 +28,10 @@ pub struct DraftAssessment {
     pub(super) blocking: Vec<String>,
     /// Non-gating signals handed to the Reviewer to verify.
     pub(super) advisory: Vec<String>,
+    /// Findings by QA layer (U15): mechanical guard findings vs. the
+    /// heuristic-decided semantic findings in this assessment. LLM-review
+    /// findings are not known here; the reviewer loop counts them itself.
+    pub(super) finding_counts: audit::FindingCounts,
 }
 
 /// Run the deterministic audit over `translated`. The deterministic
@@ -61,9 +65,19 @@ pub(super) fn assess_draft(
         &semantic,
     );
 
+    let heuristic_semantic = semantic.len() as u32;
+    let total_findings = (assessed.blocking.len() + assessed.advisory.len()) as u32;
+    let mut finding_counts = audit::FindingCounts::default();
+    finding_counts.add(audit::FindingKind::HeuristicSemantic, heuristic_semantic);
+    finding_counts.add(
+        audit::FindingKind::Mechanical,
+        total_findings.saturating_sub(heuristic_semantic),
+    );
+
     DraftAssessment {
         blocking: assessed.blocking,
         advisory: assessed.advisory,
+        finding_counts,
     }
 }
 
@@ -265,16 +279,72 @@ pub(super) async fn commit_chunk_needs_review(
     attempts: u32,
     reason: String,
 ) -> anyhow::Result<ChunkOutcome> {
-    let bytes = translation::append_chunk_needs_review(
-        &ctx.ws,
+    commit_chunk_needs_review_inner(ctx, chapter, chunk, translated, attempts, reason, None).await
+}
+
+/// Needs-review commit that stamps the deciding QA layer into the banner
+/// block (U15 `honya:qa-kind` marker). `kind` names the layer that owned
+/// the needs-review decision — not a claim that layer produced a finding
+/// (a reviewer stall, for instance, stays on the unkinded path above).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn commit_chunk_needs_review_with_kind(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunk: &Chunk,
+    translated: &str,
+    attempts: u32,
+    reason: String,
+    kind: audit::FindingKind,
+) -> anyhow::Result<ChunkOutcome> {
+    commit_chunk_needs_review_inner(
+        ctx,
         chapter,
-        chunk.index as u32,
+        chunk,
         translated,
         attempts,
-        ctx.target_language,
+        reason,
+        Some(kind),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("append needs-review chunk {} failed: {e}", chunk.index))?;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_chunk_needs_review_inner(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunk: &Chunk,
+    translated: &str,
+    attempts: u32,
+    reason: String,
+    kind: Option<audit::FindingKind>,
+) -> anyhow::Result<ChunkOutcome> {
+    let appended = match kind {
+        Some(kind) => {
+            translation::append_chunk_needs_review_with_kind(
+                &ctx.ws,
+                chapter,
+                chunk.index as u32,
+                translated,
+                attempts,
+                ctx.target_language,
+                kind,
+            )
+            .await
+        }
+        None => {
+            translation::append_chunk_needs_review(
+                &ctx.ws,
+                chapter,
+                chunk.index as u32,
+                translated,
+                attempts,
+                ctx.target_language,
+            )
+            .await
+        }
+    };
+    let bytes = appended
+        .map_err(|e| anyhow::anyhow!("append needs-review chunk {} failed: {e}", chunk.index))?;
 
     // The banner in the chapter file stays reason-free; the detail goes to the
     // sidecar (QA/Reader) and the Activity Log (ChunkNeedsReview below).
@@ -569,6 +639,12 @@ pub(super) async fn run_reviewer_attempts(
         };
         match result {
             ReviewerAttemptRun::Finished(Ok(r)) => {
+                // U15: a rejecting verdict's feedback items are LLM-semantic
+                // findings; an approval contributes none.
+                let llm_findings = reviewer_findings(&r.0);
+                if !llm_findings.is_empty() {
+                    span.add_findings(audit::FindingKind::LlmSemantic, llm_findings.len() as u32);
+                }
                 if reviewer_rejected_without_actionable_feedback(&r.0, audit_findings) {
                     if review_attempt < max {
                         ctx.tx.send(AppEvent::ChunkRetry {
@@ -584,7 +660,7 @@ pub(super) async fn run_reviewer_attempts(
                         continue;
                     }
                     return Ok(ReviewerLoopOutcome::Done(
-                        commit_chunk_needs_review(
+                        commit_chunk_needs_review_with_kind(
                             ctx,
                             chapter,
                             chunk,
@@ -593,6 +669,7 @@ pub(super) async fn run_reviewer_attempts(
                             format!(
                                 "reviewer rejected without feedback after {review_attempt} attempts; committed without review"
                             ),
+                            audit::FindingKind::LlmSemantic,
                         )
                         .await?,
                     ));

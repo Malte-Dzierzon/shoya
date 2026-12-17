@@ -335,12 +335,17 @@ impl PipelineCtx {
         }
     }
 
-    /// Flush the TM and leave one stats line in the debug log. No-op when
-    /// no cache was opened during this run (never creates the file).
+    /// Flush the TM, leave one stats line in the debug log, and append one
+    /// structured per-run stats line to `tm-stats.jsonl` at the project root
+    /// (U8). The JSONL append is not debug-gated (Q5 measurement must work
+    /// with `SHOYA_DEBUG=0`; it carries counts only, no text). Counters are
+    /// taken (reset) per line so aggregation over the file sums runs
+    /// without double-counting a long-lived process. No-op when no cache
+    /// was opened during this run (never creates the TM file).
     fn flush_translation_memory(&self) {
         if let Some(tm) = crate::llm::translation_memory::existing_for_project(&self.ws.root) {
             tm.flush();
-            let s = tm.stats();
+            let s = tm.take_run_stats();
             crate::debug::wire::append(&format!(
                 "tm stats hits={} misses={} saved_tokens_est={} entries={} fuzzy_queries={} fuzzy_candidates={}",
                 s.hits,
@@ -350,6 +355,26 @@ impl PipelineCtx {
                 s.fuzzy_queries,
                 s.fuzzy_candidates
             ));
+            let effective_source = self.source_language.effective();
+            let source_code = effective_source
+                .known_code()
+                .map(|c| c.as_str())
+                .unwrap_or("");
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let line = crate::llm::translation_memory::TmRunStats::new(
+                &s,
+                source_code,
+                self.target_language.code().as_str(),
+                ts,
+            );
+            if let Err(e) =
+                crate::llm::translation_memory::append_tm_run_stats(&self.ws.root, &line)
+            {
+                crate::debug::wire::append(&format!("tm stats append failed: {e}"));
+            }
         }
     }
 

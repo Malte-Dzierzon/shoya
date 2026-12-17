@@ -80,6 +80,26 @@ pub async fn review_chunk(
     Ok((out, usage))
 }
 
+/// A rejecting reviewer's feedback items as typed LLM-semantic findings
+/// (U15). An approval produces no findings — `PASS` is a verdict, not a
+/// finding. Empty items are dropped, matching the pipeline's actionable-
+/// feedback contract (whitespace-only feedback counts as none).
+pub fn reviewer_findings(out: &ReviewerOut) -> Vec<super::audit::SemanticFinding> {
+    if out.approved() {
+        return Vec::new();
+    }
+    out.feedback
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(|item| super::audit::SemanticFinding {
+            advisory: false,
+            message: item.to_string(),
+            kind: super::audit::FindingKind::LlmSemantic,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tranche_one_tests {
     use super::*;
@@ -148,6 +168,30 @@ mod tranche_one_tests {
         .unwrap();
         assert!(out.approved());
         assert_eq!(out.feedback, vec!["PASS".to_string()]);
+    }
+
+    /// U15: rejecting feedback items become LLM-semantic findings; an
+    /// approval yields none (PASS is a verdict, not a finding).
+    #[test]
+    fn reviewer_feedback_items_are_llm_semantic_findings() {
+        let rejected = ReviewerOut {
+            status: ReviewVerdict::Reject,
+            feedback: vec![" meaning drift ".to_string(), "  ".to_string()],
+        };
+        let findings = reviewer_findings(&rejected);
+        assert_eq!(findings.len(), 1, "blank items drop: {findings:?}");
+        assert_eq!(
+            findings[0].kind,
+            super::super::audit::FindingKind::LlmSemantic
+        );
+        assert_eq!(findings[0].message, "meaning drift");
+        assert!(!findings[0].advisory);
+
+        let approved = ReviewerOut {
+            status: ReviewVerdict::Approve,
+            feedback: vec!["PASS".to_string()],
+        };
+        assert!(reviewer_findings(&approved).is_empty());
     }
 
     #[tokio::test]

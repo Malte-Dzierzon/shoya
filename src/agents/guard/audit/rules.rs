@@ -1,8 +1,8 @@
 //! Terminologie-/Register-/Glyphen-Regeln des Audit-Gates (aus `audit.rs` ausgelagert; Verhalten unveraendert).
 
 use super::span::{
-    contains_word_case_sensitive, contains_word_lowercased, context_around, copied_continuity,
-    extract_dialogue_spans, japanese_char_count,
+    FindingKind, contains_word_case_sensitive, contains_word_lowercased, context_around,
+    copied_continuity, extract_dialogue_spans, japanese_char_count,
 };
 
 use crate::model::{Character, GlossaryTerm, TargetLanguage, TermPolicy};
@@ -670,6 +670,10 @@ pub struct SemanticCandidate {
     /// What the hand-tuned predicate says. Used verbatim whenever the judgement
     /// is off, unavailable, or too close to call.
     pub heuristic: bool,
+    /// Layer that produced this candidate. The scan is local code, so every
+    /// candidate is `HeuristicSemantic` by construction; the decider kind
+    /// lands on [`SemanticFinding::kind`] when the candidate is decided.
+    pub kind: FindingKind,
 }
 
 /// A decided semantic check, ready for the pipeline to file.
@@ -678,6 +682,9 @@ pub struct SemanticFinding {
     /// Advisory findings go to the Reviewer as context; the rest force a retry.
     pub advisory: bool,
     pub message: String,
+    /// Layer that decided this finding: `HeuristicSemantic` for the local
+    /// predicate, `LlmSemantic` when an LLM judge confirmed the candidate.
+    pub kind: FindingKind,
 }
 
 impl SemanticCheck {
@@ -691,6 +698,7 @@ impl SemanticCandidate {
         let span = &self.span;
         SemanticFinding {
             advisory: self.check.advisory(),
+            kind: self.kind,
             message: match self.check {
                 SemanticCheck::Gloss => format!(
                     "remove reading/original gloss `{span}` from translated_text; choose the natural {} wording only unless the original sound/spelling is plot-critical",
@@ -725,6 +733,7 @@ pub fn semantic_candidates(
     if !previous.is_empty() {
         out.push(SemanticCandidate {
             check: SemanticCheck::ContinuityEcho,
+            kind: FindingKind::HeuristicSemantic,
             target_label: target_language.label().to_owned(),
             span: String::new(),
             context: excerpt(&previous.join("\n"), CONTINUITY_CONTEXT_CHARS),
@@ -741,9 +750,21 @@ pub fn semantic_candidates(
 const CONTINUITY_CONTEXT_CHARS: usize = 1_200;
 
 /// Turn decided candidates into findings, at most one per check — the same
-/// volume the single-shot predicates produced.
+/// volume the single-shot predicates produced. The decider is the local
+/// heuristic, so findings are stamped `HeuristicSemantic`; an LLM judge
+/// must go through [`semantic_findings_decided_by`] instead.
 pub fn semantic_findings(
     candidates: &[SemanticCandidate],
+    confirmed: impl Fn(usize, &SemanticCandidate) -> bool,
+) -> Vec<SemanticFinding> {
+    semantic_findings_decided_by(candidates, FindingKind::HeuristicSemantic, confirmed)
+}
+
+/// As [`semantic_findings`], but stamps every finding with the decider's
+/// layer (`kind`) instead of the candidate's heuristic layer.
+pub fn semantic_findings_decided_by(
+    candidates: &[SemanticCandidate],
+    kind: FindingKind,
     confirmed: impl Fn(usize, &SemanticCandidate) -> bool,
 ) -> Vec<SemanticFinding> {
     let mut seen: Vec<SemanticCheck> = Vec::new();
@@ -757,7 +778,10 @@ pub fn semantic_findings(
             continue;
         }
         seen.push(c.check);
-        out.push(c.finding());
+        out.push(SemanticFinding {
+            kind,
+            ..c.finding()
+        });
     }
     out
 }
@@ -798,6 +822,7 @@ fn collect_gloss_candidates(
         }
         out.push(SemanticCandidate {
             check: SemanticCheck::Gloss,
+            kind: FindingKind::HeuristicSemantic,
             target_label: target_language.label().to_owned(),
             span: format!("{open}{content}{close}"),
             context: context_around(translated, open_idx, end + close.len_utf8()),

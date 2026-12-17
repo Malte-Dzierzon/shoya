@@ -277,6 +277,41 @@ async fn a_draft_can_be_assessed_without_a_run() {
         !residue.blocking.is_empty(),
         "markup left in the target text must force a retry"
     );
+    assert_eq!(
+        clean.finding_counts,
+        crate::agents::audit::FindingCounts::default(),
+        "clean draft: no findings on any layer"
+    );
+    assert_eq!(
+        residue.finding_counts.heuristic_semantic, 0,
+        "markup residue is not semantic"
+    );
+    assert_eq!(
+        residue.finding_counts.mechanical as usize,
+        residue.blocking.len() + residue.advisory.len(),
+        "with no semantic findings every finding is mechanical"
+    );
+
+    // A Japanese-script gloss is decided by the local heuristic (U15):
+    // exactly one heuristic-semantic finding, the rest mechanical.
+    let gloss = assess_draft(
+        &ctx,
+        &snap,
+        &chunk_of("猫が眠っている。"),
+        "แมว (ねこ) กำลังนอนอยู่ริมหน้าต่าง",
+        &[],
+        &[],
+        None,
+    );
+    assert_eq!(
+        gloss.finding_counts.heuristic_semantic, 1,
+        "gloss decided heuristically: {:?}",
+        gloss.blocking
+    );
+    assert_eq!(
+        gloss.finding_counts.mechanical as usize + 1,
+        gloss.blocking.len() + gloss.advisory.len()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6836,6 +6871,7 @@ fn dialogue_span_plan_builds_source_neighbour_window() {
     let violations = vec![audit::SpanViolation {
         p_idx: 1,
         message: "speaker uses Sie where du was established".to_string(),
+        kind: audit::FindingKind::Mechanical,
     }];
     let plan = dialogue_span_plan(src, dst, &violations).unwrap();
     assert_eq!(plan.p_idx, 1);
@@ -6856,6 +6892,7 @@ fn dialogue_span_plan_builds_source_neighbour_window() {
         &[audit::SpanViolation {
             p_idx: 0,
             message: "x".to_string(),
+            kind: audit::FindingKind::Mechanical,
         }],
     )
     .unwrap();
@@ -6869,10 +6906,12 @@ fn dialogue_span_plan_builds_source_neighbour_window() {
             audit::SpanViolation {
                 p_idx: 0,
                 message: "a".to_string(),
+                kind: audit::FindingKind::Mechanical,
             },
             audit::SpanViolation {
                 p_idx: 2,
                 message: "b".to_string(),
+                kind: audit::FindingKind::Mechanical,
             },
         ],
     );
@@ -6884,6 +6923,7 @@ fn dialogue_span_plan_builds_source_neighbour_window() {
         &[audit::SpanViolation {
             p_idx: 9,
             message: "c".to_string(),
+            kind: audit::FindingKind::Mechanical,
         }],
     );
     assert!(oob.is_none());

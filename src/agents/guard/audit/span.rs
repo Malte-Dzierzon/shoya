@@ -16,6 +16,76 @@ static BLANK_RUN: Lazy<Regex> =
 /// frame is what decides `กู`, so a bare span would not be answerable.
 const CANDIDATE_CONTEXT_CHARS: usize = 60;
 
+/// QA layer that produced a finding (U15). A guard PASS is only ever a
+/// `Mechanical` result — it is not a semantic judgement. Plain-string
+/// findings from the mechanical audits (`audit_translation_mechanical`,
+/// the advisory tiers, the terminology/register helpers) are `Mechanical`
+/// by definition of those functions; the typed findings carry the field
+/// explicitly because their producing function serves more than one layer.
+/// `Default` is `Mechanical`: the large majority of findings are local
+/// deterministic checks, so an unclassified typed finding must never be
+/// silently upgraded to a semantic claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FindingKind {
+    /// Deterministic local check: counts, markers, scripts, word lists.
+    #[default]
+    Mechanical,
+    /// Local heuristic scan decided by its hand-tuned predicate; no LLM ran.
+    HeuristicSemantic,
+    /// An LLM reviewer/judge produced the finding.
+    LlmSemantic,
+}
+
+impl FindingKind {
+    /// Stable machine-readable label (telemetry fields, banner markers).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FindingKind::Mechanical => "mechanical",
+            FindingKind::HeuristicSemantic => "heuristic_semantic",
+            FindingKind::LlmSemantic => "llm_semantic",
+        }
+    }
+
+    /// Every kind, in stable report order.
+    pub const ALL: [FindingKind; 3] = [
+        FindingKind::Mechanical,
+        FindingKind::HeuristicSemantic,
+        FindingKind::LlmSemantic,
+    ];
+}
+
+/// Per-kind finding tally for one assessment (telemetry input, U15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FindingCounts {
+    pub mechanical: u32,
+    pub heuristic_semantic: u32,
+    pub llm_semantic: u32,
+}
+
+impl FindingCounts {
+    pub fn add(&mut self, kind: FindingKind, n: u32) {
+        match kind {
+            FindingKind::Mechanical => self.mechanical = self.mechanical.saturating_add(n),
+            FindingKind::HeuristicSemantic => {
+                self.heuristic_semantic = self.heuristic_semantic.saturating_add(n)
+            }
+            FindingKind::LlmSemantic => self.llm_semantic = self.llm_semantic.saturating_add(n),
+        }
+    }
+
+    pub fn add_finding(&mut self, kind: FindingKind) {
+        self.add(kind, 1);
+    }
+
+    pub fn count(&self, kind: FindingKind) -> u32 {
+        match kind {
+            FindingKind::Mechanical => self.mechanical,
+            FindingKind::HeuristicSemantic => self.heuristic_semantic,
+            FindingKind::LlmSemantic => self.llm_semantic,
+        }
+    }
+}
+
 /// Paragraph-scoped audit finding (TEIL 2 contract for the reconciler lane).
 /// Findings that refer to a specific paragraph MUST be this type and carry
 /// the offending paragraph index in [`SpanViolation::p_idx`]: full path
@@ -27,6 +97,9 @@ pub struct SpanViolation {
     /// there is no unknown case.
     pub p_idx: usize,
     pub message: String,
+    /// QA layer that produced this finding. The dialogue-register scan is a
+    /// deterministic word scan, so its findings are `Mechanical`.
+    pub kind: FindingKind,
 }
 
 /// Split into blank-line-separated paragraphs, dropping empty runs.
@@ -92,6 +165,7 @@ pub fn audit_dialogue_register(
                     "register mismatch in dialogue paragraph {p_idx}: speaker rule expects {want} ({} register), found {have_label} — switch to {switch_to}",
                     expected.as_str()
                 ),
+                kind: FindingKind::Mechanical,
             });
         }
     }
