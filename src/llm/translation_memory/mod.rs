@@ -55,6 +55,10 @@
 //! (`s`/`c` plus the v3 binding fields, omitted for metadata-less
 //! entries) so periodic flushes replay identically. Source text is
 //! never written to any log — telemetry carries counts and scores only.
+//! At run end the pipeline appends one structured [`TmRunStats`] line to
+//! `tm-stats.jsonl` at the project root (0600, counts only, not
+//! debug-gated) so fuzzy yield can be aggregated over runs with
+//! [`aggregate_tm_stats`] (U8/Q5 measurement).
 //!
 //! Default: ON — exact hits make resume/retry after a stall or crash
 //! nearly free in background runs, and the feedback bypass keeps repairs
@@ -64,6 +68,7 @@
 mod fuzzy;
 mod keys;
 mod persist;
+mod stats;
 mod store;
 mod types;
 
@@ -74,6 +79,10 @@ pub use fuzzy::{
 pub use keys::{context_version, fuzzy_binding, normalize_source, prompt_version, tm_key};
 pub(crate) use keys::{hash_fields, source_code};
 pub use persist::{TM_FILE, enabled, existing_for_project, for_project, tm_path};
+pub use stats::{
+    TM_STATS_FILE, TmRunStats, TmStatsAggregate, TmStatsAggregation, aggregate_tm_stats,
+    append_tm_run_stats, tm_stats_path,
+};
 pub use types::{TmFuzzyBinding, TmSourceMeta, TmStats, TmSuggestion, TranslationMemory};
 
 #[cfg(test)]
