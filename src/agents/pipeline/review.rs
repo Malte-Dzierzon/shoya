@@ -7,19 +7,15 @@ use super::attempt::{
     reviewer_rejected_without_actionable_feedback, target_glossary_terms,
 };
 use super::presync::MAX_GLOSSARY_IN_CTX;
-use super::repair::german_missing_stem_errors;
 use super::snapshot::ChapterContextSnapshot;
 use super::telemetry::ChunkSpan;
 use super::watchdog::Watchdog;
 use super::{Acc, ChunkOutcome, PipelineCtx, ReviewerAttemptRun, emit_usage, note_served_tier};
-use crate::agents::audit::audit_character_pronoun_rules;
 use crate::agents::chunk::Chunk;
 use crate::agents::reviewer::review_chunk;
 use crate::agents::{audit, audit_judge, coherence};
 use crate::llm::Usage;
-use crate::model::{
-    AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut, TargetLanguage,
-};
+use crate::model::{AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut};
 use crate::workspace::{Workspace, characters, glossary, translation, volume};
 
 /// What the audit makes of one draft, before anyone acts on it.
@@ -39,12 +35,9 @@ pub struct DraftAssessment {
 }
 
 /// Run the deterministic audit over `translated`, with System One deciding the
-/// judgement-shaped checks where it is on.
-///
-/// The three tiers are all here — mechanical checks, the character pronoun
-/// rules, and the semantic candidates that `audit_judge` decides or the
-/// hand-tuned predicates settle — because they answer one question together and
-/// separating them would only mean a caller reassembling the answer.
+/// judgement-shaped checks where it is on. The deterministic composition is
+/// the shared `super::repair::assess` core (serial flags); this wrapper only
+/// decides the semantic candidates and folds the judgement cost in.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn assess_draft(
     ctx: &PipelineCtx,
@@ -60,47 +53,6 @@ pub(super) async fn assess_draft(
         snapshot.glossary_terms_for_chunk(&chunk.text, MAX_GLOSSARY_IN_CTX),
         ctx.target_language,
     );
-    let mut blocking = audit::audit_translation_mechanical(
-        ctx.target_language,
-        &chunk.text,
-        translated,
-        &audit_terms,
-    );
-    blocking.extend(audit_character_pronoun_rules(
-        &chunk.text,
-        translated,
-        pov,
-        audit_characters,
-    ));
-    // Canonical character surfaces are a hard tier like HardLocked: the
-    // roster pins the exact jp_name to one rendering, so a miss blocks and
-    // reaches the translator through the existing feedback history
-    // (`effective_feedback_text` → `combine_review_feedback`, worker retry).
-    blocking.extend(audit::hard_character_name_findings(
-        &chunk.text,
-        translated,
-        audit_characters,
-    ));
-    // DE stem parity with the parallel guard: the pool path has no
-    // Reviewer, yet a missing DE stem already hard-fails there — the
-    // same deterministic fact (morphology-aware stem absence) must not
-    // pass serially on advisory judgement alone. The stem verdict also
-    // supersedes the audit's exact-substring HardLocked/CD-branch
-    // complaints, so correctly inflected renderings never false-block.
-    // Non-DE Preferred/CD terms stay advisory (below): variation there
-    // has no morphology-certain absence signal to reject on.
-    if ctx.target_language == TargetLanguage::German {
-        blocking.retain(|e| {
-            !e.starts_with("hard-locked glossary term")
-                && !e.starts_with("context-dependent glossary term")
-        });
-        blocking.extend(german_missing_stem_errors(
-            &chunk.text,
-            translated,
-            &audit_terms,
-        ));
-    }
-
     // The judgement-shaped checks are decided separately: System One when it
     // is on, otherwise the same hand-tuned predicates as before.
     let candidates =
@@ -123,50 +75,21 @@ pub(super) async fn assess_draft(
             None,
         ),
     };
-    blocking.extend(
-        semantic
-            .iter()
-            .filter(|f| !f.advisory)
-            .map(|f| f.message.clone()),
-    );
-
-    // Non-gating signals for the Reviewer to verify. Preferred/
-    // ContextDependent term misses join here (never `blocking` outside
-    // the DE stem parity above): both policies allow context-sensitive
-    // variation, so the deterministic absence is flagged for the
-    // Reviewer's judgement instead of forcing a retry — if it rejects,
-    // that verdict enters the same feedback history. For German the
-    // stem guard above is the hard superset, so the advisory copy would
-    // only duplicate it (same suppression as the parallel guard).
-    let advisory = audit::advisory_findings_with_references_mechanical(
+    let assessed = super::repair::assess(
         ctx.target_language,
         &chunk.text,
         translated,
+        &audit_terms,
         audit_characters,
-        {
-            let mut base =
-                audit::advisory_findings_mechanical(ctx.target_language, &chunk.text, translated);
-            if ctx.target_language != TargetLanguage::German {
-                base.extend(audit::preferred_term_findings(
-                    ctx.target_language,
-                    &chunk.text,
-                    translated,
-                    &audit_terms,
-                ));
-            }
-            base.extend(
-                semantic
-                    .iter()
-                    .filter(|f| f.advisory)
-                    .map(|f| f.message.clone()),
-            );
-            base
-        },
+        pov,
+        None,
+        super::repair::AssessOptions::SERIAL,
+        &semantic,
     );
 
     DraftAssessment {
-        blocking,
-        advisory,
+        blocking: assessed.blocking,
+        advisory: assessed.advisory,
         usage,
         summary,
     }

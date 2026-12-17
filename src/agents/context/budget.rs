@@ -18,35 +18,20 @@
 //! The output cap measures the real prompt (system + user + retry reminder,
 //! which already contains the M4 snapshot overhead — style/bible/reference ctx
 //! — plus the `continuity_sentences` tail), so snapshot overhead is accounted
-//! instead of guessed. Roadmap 5.1 adds [`HierarchyBudget`]: per-level
-//! (Project/Volume/Chapter/Scene/Chunk) token caps derived from the same model
-//! window and learned output mean, plus char-safe clipping helpers used by the
-//! snapshot and synopsis context renderers.
+//! instead of guessed.
 //!
 //! shortcut: cross-chunk in-memory learning *within* one chapter needs a
 //! shared handle across parallel workers; until then learning flows through
-//! the volume telemetry file, which the next chapter replays via
-//! [`TokenBudgetManager::observe_volume_history`]. Upgrade when per-chapter
-//! adaptation proves too slow.
-//!
-//! A1-6.4 calibration: telemetry lines that carry the source estimate and
-//! script-class counts (schema v4 `source_est_tokens`/`source_class_chars`,
-//! with `prompt_kind`; plain v3 lines lack them and only feed the means)
-//! are fit per (model, prompt kind, dominant script class) with a single
-//! multiplicative factor `actual / estimate`. Even-indexed samples train,
-//! odd-indexed are the holdout: a factor is adopted only when its holdout
-//! MAPE beats the uncalibrated estimate, and only adopted factors feed
-//! `predicted_prompt_for`/`predicted_completion_for`. Without calibration
-//! those fall back to the legacy means (`predicted_*`) byte-for-byte.
+//! the volume telemetry file. The pipeline hoists one manager per volume
+//! and observes it incrementally
+//! ([`TokenBudgetManager::observe_volume_history_incremental`]), so lines
+//! written mid-run keep feeding later chapters' means without re-reading
+//! the whole file per chapter.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::agents::pipeline::snapshot::HierarchyLevel;
 use crate::agents::refine::model_max_context;
-use crate::agents::tokenize::{
-    ScriptClass, dominant_class, dominant_class_from_counts, estimate_tokens,
-};
 use crate::llm::Usage;
 use crate::llm::client::translator_max_tokens;
 
@@ -66,184 +51,8 @@ const COMPLETION_MARGIN: f64 = 1.25;
 const MIN_OUTPUT_TOKENS: u32 = 1024;
 /// Reserve kept beyond the measured prompt for JSON framing + thinking spill.
 const OUTPUT_RESERVE_TOKENS: u32 = 1024;
-/// How many trailing telemetry lines a chapter replays (newest run first).
+/// How many trailing telemetry lines the initial (fresh) replay folds.
 const HISTORY_LINE_CAP: usize = 500;
-/// Prompt kind assumed for telemetry lines without `prompt_kind` (v3).
-const DEFAULT_PROMPT_KIND: &str = "translate_chunk";
-/// Calibration needs at least this many samples per group (train + holdout).
-const MIN_CALIBRATION_SAMPLES: usize = 4;
-/// Adopted factors outside this band are treated as pathological fits.
-const MIN_FACTOR: f64 = 0.05;
-const MAX_FACTOR: f64 = 20.0;
-/// Share of the available context tokens granted to each hierarchy level
-/// (Project, Volume, Chapter, Scene, Chunk; sums to 1.0). Roadmap 5.1: coarse
-/// project/volume material gets the bulk, while chunk-local terminology keeps
-/// a quarter of the block for the chunk under translation.
-const HIERARCHY_LEVEL_SHARES: [f64; 5] = [0.20, 0.30, 0.15, 0.10, 0.25];
-
-/// Per-level token caps for the roadmap 5.1 context hierarchy. The caps are
-/// advisory prompt-assembly bounds: they never add a store or an LLM call and
-/// always stay within the model's context window (85 % safety fraction minus
-/// reserved prompt/output tokens).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct HierarchyBudget {
-    caps: [usize; 5],
-}
-
-impl HierarchyBudget {
-    /// Split `available_tokens` across Project/Volume/Chapter/Scene/Chunk.
-    /// Flooring each share keeps the sum at or below `available_tokens`.
-    pub fn for_available(available_tokens: usize) -> Self {
-        let caps =
-            HIERARCHY_LEVEL_SHARES.map(|share| (available_tokens as f64 * share).floor() as usize);
-        Self { caps }
-    }
-
-    /// Derive the hierarchy budget from `model`'s context window, reserving
-    /// `reserved_tokens` for the source chunk and the fixed output reserve.
-    pub fn for_model(model: &str, reserved_tokens: usize) -> Self {
-        let usable = (model_max_context(model) as f64 * SAFETY_FRACTION).floor() as usize;
-        let available =
-            usable.saturating_sub(reserved_tokens.saturating_add(OUTPUT_RESERVE_TOKENS as usize));
-        Self::for_available(available)
-    }
-
-    /// Token cap for one hierarchy level.
-    pub fn cap(&self, level: HierarchyLevel) -> usize {
-        self.caps[level.index()]
-    }
-
-    /// Total tokens the hierarchy may spend across all five levels.
-    pub fn total(&self) -> usize {
-        self.caps.iter().sum()
-    }
-
-    /// True when `tokens` fits the cap of `level`.
-    pub fn fits(&self, level: HierarchyLevel, tokens: usize) -> bool {
-        tokens <= self.cap(level)
-    }
-}
-
-/// Longest char-boundary prefix of `text` whose estimated token cost fits
-/// `max_tokens`. Uses the shared script-class estimator so budgeting never
-/// disagrees with [`estimate_tokens`] / telemetry estimates.
-pub fn truncate_to_token_budget(text: &str, max_tokens: usize) -> &str {
-    if max_tokens == 0 || text.is_empty() {
-        return "";
-    }
-    if estimate_tokens(text) <= max_tokens {
-        return text;
-    }
-    let mut lo = 0usize;
-    let mut hi = text.len();
-    while lo < hi {
-        let mut mid = lo + (hi - lo).div_ceil(2);
-        while mid > lo && !text.is_char_boundary(mid) {
-            mid -= 1;
-        }
-        if mid == lo {
-            // The candidate midpoint fell inside the char starting at `lo`.
-            let next = text[lo..]
-                .chars()
-                .next()
-                .map(|ch| lo + ch.len_utf8())
-                .unwrap_or(text.len());
-            if next > hi || estimate_tokens(&text[..next]) > max_tokens {
-                break;
-            }
-            lo = next;
-            continue;
-        }
-        if estimate_tokens(&text[..mid]) <= max_tokens {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    &text[..lo]
-}
-
-/// Render hierarchy-tagged text blocks in iteration order within `budget`'s
-/// per-level caps. Text is clipped at char boundaries; separators count
-/// against the owning level's cap, so the estimated output never exceeds
-/// `budget.total()`.
-pub fn render_budgeted<'a>(
-    blocks: impl IntoIterator<Item = (HierarchyLevel, &'a str)>,
-    budget: &HierarchyBudget,
-) -> String {
-    let mut out = String::new();
-    let mut used = [0usize; 5];
-    for (level, raw) in blocks {
-        let mut remaining = budget.cap(level).saturating_sub(used[level.index()]);
-        if remaining == 0 {
-            continue;
-        }
-        let gap = if out.is_empty() { "" } else { "\n\n" };
-        let gap_tokens = estimate_tokens(gap);
-        if gap_tokens >= remaining {
-            continue;
-        }
-        remaining -= gap_tokens;
-        let text = truncate_to_token_budget(raw.trim(), remaining);
-        if text.is_empty() {
-            continue;
-        }
-        out.push_str(gap);
-        out.push_str(text);
-        used[level.index()] =
-            used[level.index()].saturating_add(gap_tokens + estimate_tokens(text));
-    }
-    out
-}
-
-/// One calibration observation: real usage against the source estimate.
-#[derive(Debug, Clone, Copy)]
-struct CalibSample {
-    est: f64,
-    prompt: f64,
-    completion: f64,
-}
-
-/// Calibration outcome for one (model, prompt kind, dominant script class).
-/// `*_factor` is `Some` only when adopted (holdout MAPE beat the raw
-/// estimate); MAPEs are fractions (`0.10` = 10%), `None` when unfittable.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CalibrationGroup {
-    pub model: String,
-    pub prompt_kind: String,
-    pub script_class: ScriptClass,
-    pub samples: u32,
-    pub train_samples: u32,
-    pub holdout_samples: u32,
-    pub prompt_factor: Option<f64>,
-    pub completion_factor: Option<f64>,
-    pub prompt_mape_baseline: Option<f64>,
-    pub prompt_mape_calibrated: Option<f64>,
-    pub completion_mape_baseline: Option<f64>,
-    pub completion_mape_calibrated: Option<f64>,
-}
-
-/// Offline calibration report over all replayed telemetry (A1-6.4).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct CalibrationReport {
-    pub groups: Vec<CalibrationGroup>,
-    /// Learned lines carrying no `source_est_tokens` (plain v3): counted,
-    /// they feed the means but cannot fit a factor.
-    pub skipped_no_estimate: u32,
-    /// Lines without a model id (pre-v3): skipped entirely.
-    pub skipped_no_model: u32,
-}
-
-fn mape(pairs: &[(f64, f64)]) -> Option<f64> {
-    if pairs.is_empty() {
-        return None;
-    }
-    let sum: f64 = pairs
-        .iter()
-        .map(|(pred, act)| (pred - act).abs() / act)
-        .sum();
-    Some(sum / pairs.len() as f64)
-}
 
 /// Per-model learned means (absolute tokens per chunk observation).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -260,10 +69,9 @@ pub struct ModelBudget {
 #[derive(Debug, Clone, Default)]
 pub struct TokenBudgetManager {
     models: HashMap<String, ModelBudget>,
-    calib_samples: HashMap<(String, String, ScriptClass), Vec<CalibSample>>,
-    calibration: Vec<CalibrationGroup>,
-    skipped_no_estimate: u32,
-    skipped_no_model: u32,
+    /// Byte offset into the volume telemetry file already folded by
+    /// [`Self::observe_volume_history_incremental`]; 0 = not yet replayed.
+    history_offset: u64,
 }
 
 impl TokenBudgetManager {
@@ -305,8 +113,7 @@ impl TokenBudgetManager {
     }
 
     /// Replay one decoded telemetry line (`model`/`prompt_tokens`/
-    /// `completion_tokens`, plus schema-v4 calibration fields when present).
-    /// Lines without a model (pre-v3 schema) are skipped and counted.
+    /// `completion_tokens`). Lines without a model (pre-v3 schema) are skipped.
     fn observe_value(&mut self, v: &serde_json::Value) -> bool {
         let model = v.get("model").and_then(|m| m.as_str()).unwrap_or("");
         let prompt = v.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
@@ -314,153 +121,29 @@ impl TokenBudgetManager {
             .get("completion_tokens")
             .and_then(|n| n.as_u64())
             .unwrap_or(0) as u32;
-        if model.trim().is_empty() {
-            self.skipped_no_model = self.skipped_no_model.saturating_add(1);
-            return false;
-        }
-        if prompt == 0 && completion == 0 {
+        if model.trim().is_empty() || (prompt == 0 && completion == 0) {
             return false;
         }
         self.observe_counts(model, prompt, completion);
-        self.observe_calibration(v, model, prompt, completion);
         true
     }
-
-    /// Fold the v4 source-estimate fields (when present) into a calibration
-    /// sample. Plain v3 lines are counted as `skipped_no_estimate`.
-    fn observe_calibration(
-        &mut self,
-        v: &serde_json::Value,
-        model: &str,
-        prompt: u32,
-        completion: u32,
-    ) {
-        let est = v
-            .get("source_est_tokens")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        if est == 0 {
-            self.skipped_no_estimate = self.skipped_no_estimate.saturating_add(1);
-            return;
-        }
-        let counts = v
-            .get("source_class_chars")
-            .and_then(|c| c.as_array())
-            .map(|a| {
-                [
-                    a.first().and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    a.get(1).and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                    a.get(2).and_then(|n| n.as_u64()).unwrap_or(0) as u32,
-                ]
-            })
-            .unwrap_or_default();
-        let kind = v
-            .get("prompt_kind")
-            .and_then(|k| k.as_str())
-            .filter(|k| !k.trim().is_empty())
-            .unwrap_or(DEFAULT_PROMPT_KIND)
-            .to_string();
-        let key = (model.to_string(), kind, dominant_class_from_counts(counts));
-        self.calib_samples
-            .entry(key)
-            .or_default()
-            .push(CalibSample {
-                est: est as f64,
-                prompt: prompt as f64,
-                completion: completion as f64,
-            });
-    }
-
-    /// Refit all calibration groups from the accumulated samples: even
-    /// indices train, odd indices are the holdout; a factor is adopted only
-    /// when its holdout MAPE beats the raw estimate (and stays in band).
-    fn refresh_calibration(&mut self) {
-        let mut groups: Vec<CalibrationGroup> = Vec::new();
-        for ((model, kind, class), samples) in &self.calib_samples {
-            let train: Vec<&CalibSample> = samples
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| i % 2 == 0)
-                .map(|(_, s)| s)
-                .collect();
-            let holdout: Vec<&CalibSample> = samples
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| i % 2 == 1)
-                .map(|(_, s)| s)
-                .collect();
-            let mut g = CalibrationGroup {
-                model: model.clone(),
-                prompt_kind: kind.clone(),
-                script_class: *class,
-                samples: samples.len() as u32,
-                train_samples: train.len() as u32,
-                holdout_samples: holdout.len() as u32,
-                prompt_factor: None,
-                completion_factor: None,
-                prompt_mape_baseline: None,
-                prompt_mape_calibrated: None,
-                completion_mape_baseline: None,
-                completion_mape_calibrated: None,
+    /// Fold the trailing `max_lines` lines of `text` (oldest first) into
+    /// the means. Corrupt lines are skipped. Returns lines learned from.
+    fn fold_trailing(&mut self, text: &str, max_lines: usize) -> usize {
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .len()
+            .saturating_sub(max_lines.clamp(1, HISTORY_LINE_CAP));
+        let mut learned = 0usize;
+        for line in &lines[start..] {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
             };
-            if samples.len() >= MIN_CALIBRATION_SAMPLES && !train.is_empty() && !holdout.is_empty()
-            {
-                let fit = |idx: fn(&CalibSample) -> f64| -> Option<f64> {
-                    let est_sum: f64 = train.iter().map(|s| s.est).sum();
-                    if est_sum <= 0.0 {
-                        return None;
-                    }
-                    let act_sum: f64 = train.iter().map(|s| idx(s)).sum();
-                    Some(act_sum / est_sum)
-                };
-                let adopt = |factor: Option<f64>,
-                             idx: fn(&CalibSample) -> f64,
-                             baseline: &mut Option<f64>,
-                             calibrated: &mut Option<f64>|
-                 -> Option<f64> {
-                    let base_pairs: Vec<(f64, f64)> = holdout
-                        .iter()
-                        .filter(|s| idx(s) > 0.0)
-                        .map(|s| (s.est, idx(s)))
-                        .collect();
-                    *baseline = mape(&base_pairs);
-                    let f = factor?;
-                    let cal_pairs: Vec<(f64, f64)> = holdout
-                        .iter()
-                        .filter(|s| idx(s) > 0.0)
-                        .map(|s| (f * s.est, idx(s)))
-                        .collect();
-                    *calibrated = mape(&cal_pairs);
-                    match (*baseline, *calibrated) {
-                        (Some(b), Some(c)) if c < b && (MIN_FACTOR..=MAX_FACTOR).contains(&f) => {
-                            Some(f)
-                        }
-                        _ => None,
-                    }
-                };
-                g.prompt_factor = adopt(
-                    fit(|s| s.prompt),
-                    |s| s.prompt,
-                    &mut g.prompt_mape_baseline,
-                    &mut g.prompt_mape_calibrated,
-                );
-                g.completion_factor = adopt(
-                    fit(|s| s.completion),
-                    |s| s.completion,
-                    &mut g.completion_mape_baseline,
-                    &mut g.completion_mape_calibrated,
-                );
+            if self.observe_value(&v) {
+                learned += 1;
             }
-            groups.push(g);
         }
-        groups.sort_by(|a, b| {
-            (&a.model, &a.prompt_kind, a.script_class).cmp(&(
-                &b.model,
-                &b.prompt_kind,
-                b.script_class,
-            ))
-        });
-        self.calibration = groups;
+        learned
     }
 
     /// Best-effort replay of a volume `telemetry.jsonl` (up to `max_lines`
@@ -475,12 +158,57 @@ impl TokenBudgetManager {
         let Ok(text) = tokio::fs::read_to_string(telemetry_path).await else {
             return 0;
         };
-        let lines: Vec<&str> = text.lines().collect();
-        let start = lines
-            .len()
-            .saturating_sub(max_lines.clamp(1, HISTORY_LINE_CAP));
+        self.fold_trailing(&text, max_lines)
+    }
+
+    /// Incremental replay for the volume-hoisted manager: the first call
+    /// folds the trailing `max_lines` like [`Self::observe_volume_history`]
+    /// and records the byte offset; later calls fold only complete lines
+    /// appended since (mid-run lines keep feeding later chapters' means),
+    /// advancing the offset only past newline-terminated bytes so a torn
+    /// trailing line is retried on the next call. A file that shrank below
+    /// the offset (replaced outside the append-only writer) is re-folded
+    /// from the trailing window. Missing files learn 0, never error.
+    pub async fn observe_volume_history_incremental(
+        &mut self,
+        telemetry_path: &Path,
+        max_lines: usize,
+    ) -> usize {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let Ok(mut file) = tokio::fs::File::open(telemetry_path).await else {
+            return 0;
+        };
+        let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        if self.history_offset == 0 || len < self.history_offset {
+            self.history_offset = 0;
+            let mut text = String::new();
+            if file.read_to_string(&mut text).await.is_err() {
+                return 0;
+            }
+            let learned = self.fold_trailing(&text, max_lines);
+            self.history_offset = match text.rfind('\n') {
+                Some(idx) if idx + 1 < text.len() => (idx + 1) as u64,
+                _ => text.len() as u64,
+            };
+            return learned;
+        }
+        if file
+            .seek(std::io::SeekFrom::Start(self.history_offset))
+            .await
+            .is_err()
+        {
+            return 0;
+        }
+        let mut text = String::new();
+        if file.read_to_string(&mut text).await.is_err() {
+            return 0;
+        }
+        let complete = match text.rfind('\n') {
+            Some(idx) => idx + 1,
+            None => return 0,
+        };
         let mut learned = 0usize;
-        for line in &lines[start..] {
+        for line in text[..complete].lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -488,7 +216,7 @@ impl TokenBudgetManager {
                 learned += 1;
             }
         }
-        self.refresh_calibration();
+        self.history_offset += complete as u64;
         learned
     }
 
@@ -505,101 +233,6 @@ impl TokenBudgetManager {
     /// Predicted completion tokens for `model` (learned mean), if advised.
     pub fn predicted_completion(&self, model: &str) -> Option<u32> {
         self.advised(model).map(|s| s.completion_mean.ceil() as u32)
-    }
-
-    fn adopted_factor(
-        &self,
-        model: &str,
-        kind: &str,
-        class: ScriptClass,
-        prompt: bool,
-    ) -> Option<f64> {
-        let g = self
-            .calibration
-            .iter()
-            .find(|g| g.model == model && g.prompt_kind == kind && g.script_class == class)?;
-        if prompt {
-            g.prompt_factor
-        } else {
-            g.completion_factor
-        }
-    }
-
-    /// Size-aware prompt prediction: adopted calibration factor × the
-    /// caller's source estimate, else the legacy mean ([`Self::predicted_prompt`])
-    /// byte-for-byte. Empty `kind` means `translate_chunk`.
-    pub fn predicted_prompt_for(
-        &self,
-        model: &str,
-        kind: &str,
-        class: ScriptClass,
-        source_est_tokens: usize,
-    ) -> Option<u32> {
-        let kind = if kind.trim().is_empty() {
-            DEFAULT_PROMPT_KIND
-        } else {
-            kind
-        };
-        match self.adopted_factor(model, kind, class, true) {
-            Some(f) => Some((source_est_tokens as f64 * f).ceil() as u32),
-            None => self.predicted_prompt(model),
-        }
-    }
-
-    /// Size-aware completion prediction; see [`Self::predicted_prompt_for`].
-    pub fn predicted_completion_for(
-        &self,
-        model: &str,
-        kind: &str,
-        class: ScriptClass,
-        source_est_tokens: usize,
-    ) -> Option<u32> {
-        let kind = if kind.trim().is_empty() {
-            DEFAULT_PROMPT_KIND
-        } else {
-            kind
-        };
-        match self.adopted_factor(model, kind, class, false) {
-            Some(f) => Some((source_est_tokens as f64 * f).ceil() as u32),
-            None => self.predicted_completion(model),
-        }
-    }
-
-    /// Size-aware prompt prediction from raw source text (estimate +
-    /// dominant script class derived via `tokenize`).
-    pub fn predicted_prompt_for_text(&self, model: &str, kind: &str, text: &str) -> Option<u32> {
-        self.predicted_prompt_for(
-            model,
-            kind,
-            dominant_class(text),
-            crate::agents::tokenize::estimate_tokens(text),
-        )
-    }
-
-    /// Size-aware completion prediction from raw source text.
-    pub fn predicted_completion_for_text(
-        &self,
-        model: &str,
-        kind: &str,
-        text: &str,
-    ) -> Option<u32> {
-        self.predicted_completion_for(
-            model,
-            kind,
-            dominant_class(text),
-            crate::agents::tokenize::estimate_tokens(text),
-        )
-    }
-
-    /// Offline calibration report over replayed telemetry (A1-6.4):
-    /// per (model, prompt kind, dominant script class) adopted factors and
-    /// holdout MAPEs vs. the raw-estimate baseline, plus skip counters.
-    pub fn calibration_report(&self) -> CalibrationReport {
-        CalibrationReport {
-            groups: self.calibration.clone(),
-            skipped_no_estimate: self.skipped_no_estimate,
-            skipped_no_model: self.skipped_no_model,
-        }
     }
 
     /// Stats worth advising on: present and past the sample floor.
@@ -640,27 +273,6 @@ impl TokenBudgetManager {
         }
         let shrunk = (base as f64 * budget / expected).floor() as usize;
         shrunk.clamp(MIN_CHUNK_TOKENS.min(base), base)
-    }
-
-    /// Per-level hierarchy token caps for `model`, reserving
-    /// `reserved_prompt_tokens` for the source chunk and any fixed prompt
-    /// blocks not managed by the hierarchy. Uses the learned completion mean
-    /// (+ margin) once enough observations exist, otherwise the fixed output
-    /// reserve; the learned value only ever tightens the caps.
-    pub fn propose_hierarchy_budget(
-        &self,
-        model: &str,
-        reserved_prompt_tokens: usize,
-    ) -> HierarchyBudget {
-        let usable = (model_max_context(model) as f64 * SAFETY_FRACTION).floor() as usize;
-        let output_reserve = self
-            .advised(model)
-            .map(|s| (s.completion_mean * COMPLETION_MARGIN).ceil() as usize)
-            .unwrap_or(OUTPUT_RESERVE_TOKENS as usize)
-            .max(MIN_OUTPUT_TOKENS as usize);
-        let available =
-            usable.saturating_sub(reserved_prompt_tokens.saturating_add(output_reserve));
-        HierarchyBudget::for_available(available)
     }
 }
 
@@ -894,266 +506,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Repro (A1-6.4): on telemetry whose prompt size scales with the source
-    /// estimate, the legacy size-blind mean prediction is badly miscalibrated
-    /// (MAPE > 40% on the holdout half). The calibration tests below must
-    /// beat this baseline; before the fix there is no size-aware prediction.
     #[tokio::test]
-    async fn repro_legacy_prediction_is_size_blind_and_miscalibrated() {
+    async fn incremental_history_folds_only_appended_complete_lines() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join(format!("budget-test-repro-{}", std::process::id()));
+            .join(format!("budget-test-incr-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("telemetry.jsonl");
-        // est = 500,1000,...,5000 (even index = train, odd = holdout);
-        // prompt = 3.8*est, completion = 2.2*est (source + system overhead).
-        let mut lines = Vec::new();
-        for i in 0..10u32 {
-            let est = 500 * (i + 1);
-            lines.push(serde_json::json!({
-                "schema_version": 3, "model": "m/thai",
-                "prompt_tokens": (est as f64 * 3.8) as u32,
-                "completion_tokens": (est as f64 * 2.2) as u32,
-                "prompt_kind": "translate_chunk",
-                "source_est_tokens": est,
-                "source_class_chars": [0, est * 10 / 3, 0],
-            }));
-        }
-        let text = lines
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&path, text).expect("fixture written");
+        let line = |prompt: u32, completion: u32| {
+            serde_json::json!({"schema_version": 3, "model": "m/inc", "prompt_tokens": prompt, "completion_tokens": completion})
+                .to_string()
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                line(4000, 2500),
+                line(4100, 2600),
+                line(3900, 2400)
+            ),
+        )
+        .expect("fixture written");
         let mut mgr = TokenBudgetManager::new();
-        assert_eq!(mgr.observe_volume_history(&path, 500).await, 10);
-        let pred = mgr.predicted_prompt("m/thai").expect("advised mean") as f64;
-        let mut mape = 0.0;
-        let mut n = 0u32;
-        for i in (1..10u32).step_by(2) {
-            let actual = (500 * (i + 1)) as f64 * 3.8;
-            mape += (pred - actual).abs() / actual;
-            n += 1;
-        }
-        mape /= n as f64;
-        assert!(
-            mape > 0.40,
-            "repro: size-blind mean MAPE {mape:.2} must expose the miscalibration"
-        );
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 3);
+        // No appends since: nothing new folds (no double-counting).
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 0);
+        // Mid-run appends feed later observations.
+        let mut appended = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("append open");
+        use std::io::Write as _;
+        writeln!(appended, "{}", line(4200, 2700)).expect("append");
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 1);
+        // A torn trailing line (no newline yet) is not consumed…
+        write!(appended, "{}", line(4300, 2800)).expect("append torn");
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 0);
+        // …and folds once the writer terminates it.
+        writeln!(appended).expect("terminate");
+        drop(appended);
+        assert_eq!(mgr.observe_volume_history_incremental(&path, 500).await, 1);
+        assert_eq!(mgr.stats("m/inc").expect("learned").samples, 5);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn write_fixture(
-        tag: &str,
-        lines: &[serde_json::Value],
-    ) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("budget-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("telemetry.jsonl");
-        let text = lines
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&path, text).expect("fixture written");
-        (dir, path)
-    }
-
-    fn scaled_lines(schema: u32, pf: f64, cf: f64) -> Vec<serde_json::Value> {
-        (0..10u32)
-            .map(|i| {
-                let est = 500 * (i + 1);
-                serde_json::json!({
-                    "schema_version": schema, "model": "m/thai",
-                    "prompt_tokens": (est as f64 * pf) as u32,
-                    "completion_tokens": (est as f64 * cf) as u32,
-                    "prompt_kind": "translate_chunk",
-                    "source_est_tokens": est,
-                    "source_class_chars": [0, est * 10 / 3, 0],
-                })
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn calibration_improves_holdout_mape_and_feeds_predicted_for() {
-        let (dir, path) = write_fixture("calib", &scaled_lines(4, 3.8, 2.2));
-        let mut mgr = TokenBudgetManager::new();
-        assert_eq!(mgr.observe_volume_history(&path, 500).await, 10);
-        let report = mgr.calibration_report();
-        assert_eq!(report.skipped_no_estimate, 0);
-        assert_eq!(report.groups.len(), 1);
-        let g = &report.groups[0];
-        assert_eq!(g.script_class, ScriptClass::Thai);
-        assert_eq!((g.samples, g.train_samples, g.holdout_samples), (10, 5, 5));
-        let pf = g.prompt_factor.expect("prompt factor adopted");
-        let cf = g.completion_factor.expect("completion factor adopted");
-        assert!((pf - 3.8).abs() < 0.05, "prompt factor {pf}");
-        assert!((cf - 2.2).abs() < 0.05, "completion factor {cf}");
-        let base = g.prompt_mape_baseline.expect("baseline mape");
-        let cal = g.prompt_mape_calibrated.expect("calibrated mape");
-        assert!(base > 0.70, "raw estimate MAPE {base}");
-        assert!(
-            cal < 0.02 && cal < base / 10.0,
-            "holdout MAPE {cal} vs {base}"
-        );
-        // Factored predictions scale with the estimate (legacy mean does not).
-        let pred_p = mgr
-            .predicted_prompt_for("m/thai", "translate_chunk", ScriptClass::Thai, 4000)
-            .expect("calibrated");
-        assert!((pred_p as i64 - 15200).abs() <= 2, "prompt pred {pred_p}");
-        let pred_c = mgr
-            .predicted_completion_for("m/thai", "", ScriptClass::Thai, 4000)
-            .expect("calibrated");
-        assert!(
-            (pred_c as i64 - 8800).abs() <= 2,
-            "completion pred {pred_c}"
-        );
-        // Text path: 3000 Thai chars -> est 900 -> 3420 prompt tokens.
-        let text = "\u{0e01}".repeat(3000);
-        assert_eq!(
-            mgr.predicted_prompt_for_text("m/thai", "translate_chunk", &text),
-            Some(3420)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn calibration_fallback_is_byte_identical_without_estimate_history() {
-        let empty = TokenBudgetManager::new();
-        assert_eq!(empty.predicted_prompt("m/x"), None);
-        assert_eq!(
-            empty.predicted_prompt_for("m/x", "translate_chunk", ScriptClass::Thai, 4000),
-            empty.predicted_prompt("m/x")
-        );
-        // Plain v3 lines (no estimate fields): means learn, calibration skips.
-        let lines = vec![
-            serde_json::json!({"schema_version": 3, "model": "m/v3", "prompt_tokens": 4000, "completion_tokens": 2500}),
-            serde_json::json!({"schema_version": 3, "model": "m/v3", "prompt_tokens": 4100, "completion_tokens": 2600}),
-            serde_json::json!({"schema_version": 3, "model": "m/v3", "prompt_tokens": 3900, "completion_tokens": 2400}),
-            serde_json::json!({"schema_version": 2, "prompt_tokens": 9999, "completion_tokens": 9999}),
-        ];
-        let (dir, path) = write_fixture("fallback", &lines);
-        let mut mgr = TokenBudgetManager::new();
-        assert_eq!(mgr.observe_volume_history(&path, 500).await, 3);
-        assert_eq!(
-            mgr.predicted_prompt_for("m/v3", "translate_chunk", ScriptClass::Thai, 4000),
-            mgr.predicted_prompt("m/v3"),
-            "no adopted factor -> legacy mean, byte-identical"
-        );
-        let report = mgr.calibration_report();
-        assert!(report.groups.is_empty());
-        assert_eq!(report.skipped_no_estimate, 3);
-        assert_eq!(report.skipped_no_model, 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn calibration_not_adopted_when_holdout_does_not_improve() {
-        // Train (even) factor 1.0, holdout (odd) factor 10.0: fitted factor
-        // cannot beat the raw estimate on holdout, so nothing is adopted.
-        let lines: Vec<serde_json::Value> = (0..8u32)
-            .map(|i| {
-                let est = 500 * (i + 1);
-                let f = if i % 2 == 0 { 1.0 } else { 10.0 };
-                serde_json::json!({
-                    "schema_version": 4, "model": "m/flip",
-                    "prompt_tokens": (est as f64 * f) as u32,
-                    "completion_tokens": (est as f64 * f) as u32,
-                    "prompt_kind": "translate_chunk",
-                    "source_est_tokens": est,
-                    "source_class_chars": [est * 10 / 3, 0, 0],
-                })
-            })
-            .collect();
-        let (dir, path) = write_fixture("noadopt", &lines);
-        let mut mgr = TokenBudgetManager::new();
-        assert_eq!(mgr.observe_volume_history(&path, 500).await, 8);
-        let report = mgr.calibration_report();
-        assert_eq!(report.groups.len(), 1);
-        let g = &report.groups[0];
-        assert_eq!(g.script_class, ScriptClass::Cjk);
-        assert_eq!(g.prompt_factor, None);
-        assert_eq!(g.completion_factor, None);
-        let base = g.prompt_mape_baseline.expect("baseline mape");
-        let cal = g.prompt_mape_calibrated.expect("calibrated mape");
-        assert!(
-            (base - cal).abs() < 1e-9,
-            "factor 1.0 == baseline ({base} vs {cal})"
-        );
-        assert_eq!(
-            mgr.predicted_prompt_for("m/flip", "translate_chunk", ScriptClass::Cjk, 1000),
-            mgr.predicted_prompt("m/flip")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn hierarchy_budget_splits_available_tokens_and_respects_model_window() {
-        let budget = HierarchyBudget::for_available(1000);
-        assert_eq!(budget.cap(HierarchyLevel::Project), 200);
-        assert_eq!(budget.cap(HierarchyLevel::Volume), 300);
-        assert_eq!(budget.cap(HierarchyLevel::Chapter), 150);
-        assert_eq!(budget.cap(HierarchyLevel::Scene), 100);
-        assert_eq!(budget.cap(HierarchyLevel::Chunk), 250);
-        assert!(budget.total() <= 1000);
-        assert!(budget.fits(HierarchyLevel::Project, 200));
-        assert!(!budget.fits(HierarchyLevel::Project, 201));
-
-        for available in [0usize, 1, 7, 333] {
-            let small = HierarchyBudget::for_available(available);
-            assert!(
-                small.total() <= available,
-                "available {available}: {}",
-                small.total()
-            );
-        }
-
-        let model_budget = HierarchyBudget::for_model("some/unknown-model", 1000);
-        let usable = (128_000f64 * SAFETY_FRACTION).floor() as usize;
-        assert!(
-            model_budget.total() <= usable.saturating_sub(1000 + OUTPUT_RESERVE_TOKENS as usize)
-        );
-    }
-
-    #[test]
-    fn propose_hierarchy_budget_tightens_with_learned_completion_mean() {
-        let mut mgr = TokenBudgetManager::new();
-        let empty = mgr.propose_hierarchy_budget("m/heavy", 2000);
-        observe_many(&mut mgr, "m/heavy", 9000, 60_000, 6);
-        let learned = mgr.propose_hierarchy_budget("m/heavy", 2000);
-        assert!(
-            learned.total() < empty.total(),
-            "learned completion mean tightens hierarchy caps ({} vs {})",
-            learned.total(),
-            empty.total()
-        );
-    }
-
-    #[test]
-    fn truncate_to_token_budget_stays_on_char_boundaries_and_within_estimate() {
-        let text = "世界のルール".repeat(20);
-        for max in [0usize, 1, 2, 3, 10, 50, 10_000] {
-            let cut = truncate_to_token_budget(&text, max);
-            assert!(text.starts_with(cut));
-            assert!(
-                estimate_tokens(cut) <= max,
-                "max {max}: {} tokens",
-                estimate_tokens(cut)
-            );
-            if cut.len() < text.len() {
-                let next_char = text[cut.len()..].chars().next().expect("next char");
-                let next_end = cut.len() + next_char.len_utf8();
-                assert!(
-                    estimate_tokens(&text[..next_end]) > max,
-                    "max {max} must be the longest fitting prefix"
-                );
-            }
-        }
-        let short = "hello world";
-        assert_eq!(truncate_to_token_budget(short, 100), short);
-        assert_eq!(truncate_to_token_budget(short, 0), "");
     }
 }

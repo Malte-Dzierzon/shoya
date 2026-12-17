@@ -423,48 +423,43 @@ async fn the_policy_drives_the_send_and_declines_to_replay_when_told() {
     );
 }
 
-    /// An upstream-shared-pool 429 never holds or burns retry budget at
-    /// transport level: the lane is dry, so the driver surfaces it after one
-    /// send and the caller fails over (`ClientSet::try_next_lane` plus the
-    /// fallback models). A free-tier 429 keeps the backoff path.
-    #[tokio::test]
-    async fn upstream_429_uses_fallback_path_without_holding() {
-        use std::sync::atomic::AtomicU32;
+/// An upstream-shared-pool 429 never holds or burns retry budget at
+/// transport level: the lane is dry, so the driver surfaces it after one
+/// send and the caller fails over (next lane plus the fallback models).
+/// A free-tier 429 keeps the backoff path.
+#[tokio::test]
+async fn upstream_429_uses_fallback_path_without_holding() {
+    use std::sync::atomic::AtomicU32;
 
-        let policy = RetryPolicy {
-            max_attempts: 10,
-            ..RetryPolicy::default()
-        };
-        let fault = || {
-            LlmError::rate_limited_with_source(
-                60,
-                "pool dry",
-                LimitSource::UpstreamSharedPool,
-                None,
-            )
-        };
-        assert!(fault().is_failover_route());
-        assert!(!LlmError::rate_limited(1, "x").is_failover_route());
+    let policy = RetryPolicy {
+        max_attempts: 10,
+        ..RetryPolicy::default()
+    };
+    let fault = || {
+        LlmError::rate_limited_with_source(60, "pool dry", LimitSource::UpstreamSharedPool, None)
+    };
+    assert!(fault().is_failover_route());
+    assert!(!LlmError::rate_limited(1, "x").is_failover_route());
 
-        let sent = AtomicU32::new(0);
-        let out: Result<()> = policy
-            .drive_while(
-                || {
-                    Box::pin(async {
-                        sent.fetch_add(1, Ordering::Relaxed);
-                        Err(fault())
-                    })
-                },
-                || true,
-            )
-            .await;
-        assert!(out.is_err());
-        assert_eq!(
-            sent.load(Ordering::Relaxed),
-            1,
-            "a failover 429 surfaces after one send: no hold, no retry"
-        );
-    }
+    let sent = AtomicU32::new(0);
+    let out: Result<()> = policy
+        .drive_while(
+            || {
+                Box::pin(async {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                    Err(fault())
+                })
+            },
+            || true,
+        )
+        .await;
+    assert!(out.is_err());
+    assert_eq!(
+        sent.load(Ordering::Relaxed),
+        1,
+        "a failover 429 surfaces after one send: no hold, no retry"
+    );
+}
 
 #[test]
 fn flex_tier_gets_a_deeper_retry_budget() {

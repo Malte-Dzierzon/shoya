@@ -15,7 +15,8 @@ use super::lookahead::{
 };
 use super::pool::SharedChapterPool;
 use super::presync::{
-    PresyncOutcome, fold_presync_outcome, run_chapter_presync, spawn_next_chapter_presync,
+    PresyncOutcome, chunk_proper_nouns_covered, fold_presync_outcome, run_chapter_presync,
+    spawn_next_chapter_presync,
 };
 use super::review::run_coherence_sweep;
 use super::snapshot::ChapterContextSnapshot;
@@ -32,6 +33,18 @@ use crate::agents::prepass;
 use crate::cleanse;
 use crate::model::{AppEvent, ChapterStatus, LogLevel, TargetLanguage, UsageStats};
 use crate::workspace::{translation, volume, volume_bible};
+
+/// Volume-hoisted token-budget manager (R9.1): one per volume, observed
+/// incrementally per chapter instead of a fresh full telemetry replay
+/// per chapter.
+pub(super) type SharedBudgetManager =
+    std::sync::Arc<tokio::sync::Mutex<crate::agents::context::budget::TokenBudgetManager>>;
+
+fn new_shared_budget_manager() -> SharedBudgetManager {
+    std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::agents::context::budget::TokenBudgetManager::new(),
+    ))
+}
 
 /// TEIL 1 hook: build `Vol_NN/volume_bible.md` once per volume before its
 /// chapters run (LLM-written, orchestrator-driven). Best-effort — on any
@@ -205,6 +218,9 @@ pub(super) async fn run_volume_chapters(
     // shrunk for the next instead of resetting to max per chapter.
     let shared_pool =
         std::sync::Arc::new(SharedChapterPool::new(ctx.cfg.parallel_workers_clamped()));
+    // One token-budget manager for the whole volume (R9.1), observed
+    // incrementally at each chapter's chunking step.
+    let budget = new_shared_budget_manager();
     loop {
         if ctx.ctl.is_stopped() {
             ctx.tx.send(AppEvent::Log {
@@ -304,6 +320,7 @@ pub(super) async fn run_volume_chapters(
             &mut next_presync,
             &mut next_curator,
             Some(shared_pool.clone()),
+            &budget,
             true,
         )
         .await;
@@ -522,6 +539,9 @@ async fn run_volume_chapters_parallel(
     let window = ctx.cfg.parallel_chapters_clamped();
     let shared_pool =
         std::sync::Arc::new(SharedChapterPool::new(ctx.cfg.parallel_workers_clamped()));
+    // One token-budget manager for the whole volume (R9.1), shared by the
+    // concurrent chapter tasks and observed incrementally at chunking.
+    let budget = new_shared_budget_manager();
     let mut inflight: BTreeMap<usize, (u32, tokio::task::JoinHandle<ChapterTaskResult>)> =
         BTreeMap::new();
     let mut buffered: BTreeMap<usize, ChapterTaskResult> = BTreeMap::new();
@@ -571,6 +591,7 @@ async fn run_volume_chapters_parallel(
             let task_ctx = ctx.clone();
             let task_wd = wd.new_like();
             let task_pool = shared_pool.clone();
+            let task_budget = budget.clone();
             let handle = tokio::spawn(async move {
                 let mut task_acc = Acc::default();
                 let mut task_presync: Option<tokio::task::JoinHandle<PresyncOutcome>> = None;
@@ -585,6 +606,7 @@ async fn run_volume_chapters_parallel(
                     &mut task_presync,
                     &mut task_curator,
                     Some(task_pool),
+                    &task_budget,
                     false,
                 )
                 .await;
@@ -789,6 +811,7 @@ pub(super) async fn process_chapter_watched(
     next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
     next_curator: &mut Option<CuratorHandle>,
     shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
+    budget: &SharedBudgetManager,
     overlap: bool,
 ) -> anyhow::Result<Outcome> {
     let max_retranslates = ctx.cfg.max_chapter_retranslates;
@@ -798,7 +821,7 @@ pub(super) async fn process_chapter_watched(
         let owner = LookaheadOwner::default();
         let run = tokio::select! {
             biased;
-            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync, next_curator, shared_pool.clone(), overlap) => ChapterRun::Finished(res),
+            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync, next_curator, shared_pool.clone(), budget, overlap) => ChapterRun::Finished(res),
             reason = wd.watch(&ctx.ctl) => ChapterRun::Looped(reason),
         };
 
@@ -872,6 +895,7 @@ pub(super) async fn process_chapter(
     next_presync: &mut Option<tokio::task::JoinHandle<PresyncOutcome>>,
     next_curator: &mut Option<CuratorHandle>,
     shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
+    budget: &SharedBudgetManager,
     overlap: bool,
 ) -> anyhow::Result<Outcome> {
     let raw_path = ctx.ws.raw(chapter);
@@ -899,10 +923,12 @@ pub(super) async fn process_chapter(
         // context budget (growth past the target needs an explicit opt-in, and
         // the hard cap is never exceeded). Snapshot prompt overhead is not
         // known yet here — it is accounted at output-cap time from the
-        // measured prompt instead.
-        let mut budget = crate::agents::context::budget::TokenBudgetManager::new();
+        // measured prompt instead. R9.1: the manager is hoisted to the volume
+        // driver and observed incrementally, so mid-run lines still feed later
+        // chapters' means without a full file replay per chapter.
+        let mut budget = budget.lock().await;
         budget
-            .observe_volume_history(&ctx.ws.vol_dir.join("telemetry.jsonl"), 500)
+            .observe_volume_history_incremental(&ctx.ws.vol_dir.join("telemetry.jsonl"), 500)
             .await;
         let model_id = ctx.models.translator.model.as_str();
         if let (Some(prompt), Some(completion)) = (
@@ -923,6 +949,7 @@ pub(super) async fn process_chapter(
             0,
             false,
         );
+        drop(budget);
         chunk_chapter(&raw, target, ctx.cfg.chunk_hard_cap_tokens)
     };
     if chunks.is_empty() {
@@ -1197,7 +1224,22 @@ pub(super) async fn process_chapter(
     maybe_refine_style(ctx, acc, chapter).await;
     // Spawn this chapter's lore curator beside the next chapter's chunks;
     // it is joined at the end of N+1 before that chapter returns.
-    *next_curator = spawn_curator(ctx, chapter, &snapshot, &raw);
+    // R8 prefilter (single-chunk chapters only): when every proper noun in
+    // the chapter is already indexed, spawning the curator would only
+    // restate the roster, so skip the call. Multi-chunk chapters keep the
+    // curator unconditionally: beyond seeding names it also files implicit
+    // register/relationship updates for already-known characters, which
+    // the name prefilter cannot see.
+    if total == 1 && chunk_proper_nouns_covered(&ctx.ws, &raw) {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: lore curator skipped: all names already indexed - 0 calls"
+            ),
+        });
+    } else {
+        *next_curator = spawn_curator(ctx, chapter, &snapshot, &raw);
+    }
 
     let any_needs_review = translation::read_translated(&ctx.ws, chapter)
         .await

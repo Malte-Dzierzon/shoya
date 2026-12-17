@@ -39,18 +39,10 @@ pub struct EgressConfig {
     /// Per-endpoint cooldown after a failure, in seconds (clamped to 1..=60).
     #[serde(default = "default_cooldown_secs")]
     pub cooldown_secs: u64,
-    /// Advisory in-flight cap the pool reports. Queue-drain itself stays with
-    /// the existing Semaphore+AIMD; the pool never adds a second sleep path.
-    #[serde(default = "default_max_inflight")]
-    pub max_inflight: usize,
 }
 
 fn default_cooldown_secs() -> u64 {
     30
-}
-
-fn default_max_inflight() -> usize {
-    4
 }
 
 impl Default for EgressConfig {
@@ -59,7 +51,6 @@ impl Default for EgressConfig {
             proxies: Vec::new(),
             strategy: EgressStrategy::default(),
             cooldown_secs: default_cooldown_secs(),
-            max_inflight: default_max_inflight(),
         }
     }
 }
@@ -104,7 +95,6 @@ mod tests {
         let cfg: EgressConfig = serde_json::from_str("{}").expect("empty loads");
         assert!(!cfg.is_enabled());
         assert_eq!(cfg.cooldown_secs, 30);
-        assert_eq!(cfg.max_inflight, 4);
     }
 
     #[test]

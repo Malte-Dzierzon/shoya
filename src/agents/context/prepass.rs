@@ -10,8 +10,7 @@
 
 use serde::Deserialize;
 
-use crate::agents::context::excerpt::{StratifiedExcerpt, stratified_excerpt_at};
-use crate::agents::pipeline::snapshot::HierarchyLevel;
+use crate::agents::context::excerpt::{StratifiedExcerpt, stratified_excerpt};
 use crate::agents::prompts::{prepass_system_for_source, with_style_bible_block};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, prepass_schema};
@@ -352,10 +351,9 @@ fn sample_volume_raw(ws: &Workspace) -> String {
     out
 }
 
-/// One chapter-level raw sample for the volume prepass (roadmap 5.1 tagging;
-/// sampling semantics match [`stratified_excerpt_at`]).
+/// One chapter-level raw sample for the volume prepass.
 fn sample_chapter(raw: &str, budget_chars: usize) -> StratifiedExcerpt {
-    stratified_excerpt_at(raw, budget_chars, HierarchyLevel::Chapter)
+    stratified_excerpt(raw, budget_chars)
 }
 
 /// Chapter numbers with a `raw/ch_NNN.md` source on disk.
@@ -577,12 +575,5 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn chapter_sample_is_tagged_at_the_chapter_level() {
-        let sample = sample_chapter("有月勇は聖剣を抜いた。", 1_500);
-        assert_eq!(sample.level, HierarchyLevel::Chapter);
-        assert!(!sample.truncated);
     }
 }
