@@ -3,7 +3,7 @@
 use super::{Acc, PipelineCtx};
 use crate::agents::continuity;
 use crate::llm::{ChatRequest, Message};
-use crate::model::{AppEvent, LogLevel, TargetLanguage};
+use crate::model::{AppEvent, LogLevel, TargetLanguage, profile_for};
 use crate::workspace::{Workspace, io::data_block, translation};
 
 /// Complete STYLE.md for the SYSTEM prompt: rules plus the whole style guide
@@ -54,9 +54,10 @@ pub(super) async fn maybe_refine_style(ctx: &PipelineCtx, acc: &mut Acc, chapter
     if body.lines().count() >= 45 {
         return;
     }
-    let recent = continuity::last_translated_sentences_from_text(
+    let recent = continuity::last_translated_sentences_from_text_with_profile(
         &translation::read_translated_blocking(&ctx.ws, chapter),
         6,
+        &profile_for(ctx.target_language.code()),
     );
     if recent.is_empty() {
         return;

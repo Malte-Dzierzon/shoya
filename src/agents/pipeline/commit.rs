@@ -28,7 +28,9 @@ use super::{Acc, ChunkOutcome, PipelineCtx, emit_chunk_committed, emit_usage, no
 use crate::agents::audit::FindingKind;
 use crate::agents::chunk::Chunk;
 use crate::agents::{aimd::AimdLimiter, continuity};
-use crate::model::{AppEvent, ChapterStatus, ChunkState, LogLevel, TranslatorOut};
+use crate::model::{
+    AppEvent, ChapterStatus, ChunkState, LogLevel, TargetLanguage, TranslatorOut, profile_for,
+};
 use crate::workspace::translation;
 
 mod flush;
@@ -241,13 +243,18 @@ pub(super) fn pop_contiguous_ready<T>(
 pub(super) fn approved_predecessor_tail(
     res: &ParallelChunkResult,
     continuity_sentences: usize,
+    target_language: TargetLanguage,
 ) -> Option<Vec<String>> {
     if !res.guard_errors.is_empty() {
         return None;
     }
     let out = res.out.as_ref()?;
-    let tail =
-        continuity::last_translated_sentences_from_text(&out.translated_text, continuity_sentences);
+    let profile = profile_for(target_language.code());
+    let tail = continuity::last_translated_sentences_from_text_with_profile(
+        &out.translated_text,
+        continuity_sentences,
+        &profile,
+    );
     if tail.is_empty() { None } else { Some(tail) }
 }
 
@@ -412,9 +419,10 @@ pub(super) async fn process_chapter_parallel(
     // tick so a later serial phase starts from fresh progress.
     let _pool_chapter_wait = wd.external_wait();
     let snapshot = std::sync::Arc::new(tokio::sync::RwLock::new(ParallelSnapshot {
-        previous_translation: continuity::last_translated_sentences_from_text(
+        previous_translation: continuity::last_translated_sentences_from_text_with_profile(
             existing_translation,
             ctx.cfg.continuity_sentences,
+            &profile_for(ctx.target_language.code()),
         ),
         // M1: workers read the run's telemetry handle from the shared snapshot
         // (no signature churn; the chapter watchdog owns the handle).
@@ -602,7 +610,7 @@ pub(super) async fn process_chapter_parallel(
                 let tail = if aborted {
                     None
                 } else {
-                    approved_predecessor_tail(&r, ctx.cfg.continuity_sentences)
+                    approved_predecessor_tail(&r, ctx.cfg.continuity_sentences, ctx.target_language)
                 };
                 let idx = r.chunk.index;
                 done.insert(idx, r);

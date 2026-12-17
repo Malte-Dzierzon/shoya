@@ -31,7 +31,9 @@ use crate::agents::audit::{
 use crate::agents::chunk::Chunk;
 use crate::agents::continuity;
 use crate::llm::Usage;
-use crate::model::{AppEvent, ChapterStatus, ChunkState, LogLevel, ReviewVerdict, TranslatorOut};
+use crate::model::{
+    AppEvent, ChapterStatus, ChunkState, LogLevel, ReviewVerdict, TranslatorOut, profile_for,
+};
 
 /// Translate and review one chunk. Approved output is appended deterministically;
 /// exhausted attempts commit the best/empty NeedsReview block. Only a Translator
@@ -179,10 +181,12 @@ async fn process_chunk_with_lookahead_inner(
             attempt,
         });
 
-        let window = crate::agents::continuity::source_window_at(
+        let profile = profile_for(&ctx.source_language.resolve_for_text(&chunk.text));
+        let window = crate::agents::continuity::source_window_at_with_profile(
             prev_chunk_text,
             next_chunk.map(|next| next.text.as_str()),
             chunk.start.is_break(),
+            &profile,
         );
         let canonical = translator_input(
             ctx,

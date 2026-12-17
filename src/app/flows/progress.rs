@@ -106,10 +106,13 @@ pub(crate) fn chapter_complete_on_disk(ws: &Workspace, chapter: u32, cfg: &AppCo
     if crate::cleanse::is_image_only(&raw) {
         return !translated.trim().is_empty();
     }
-    let chunks = crate::agents::chunk::chunk_chapter(
+    let source = crate::workspace::scaffold::read_source_language(&ws.root);
+    let profile = crate::model::profile_for(&source.resolve_for_text(&raw));
+    let chunks = crate::agents::chunk::chunk_chapter_with_profile(
         &raw,
         cfg.chunk_target_tokens,
         cfg.chunk_hard_cap_tokens,
+        &profile,
     );
     if chunks.is_empty() {
         return !translated.trim().is_empty();

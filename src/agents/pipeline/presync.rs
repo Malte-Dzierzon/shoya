@@ -238,6 +238,7 @@ pub(super) fn profile_for_source(source: SourceLanguage) -> &'static PresyncProf
 /// Used to skip an Orchestrator metadata turn when the chunk surfaced
 /// nothing new; profile-aware callers use
 /// [`proper_noun_candidates_for_source`].
+#[allow(dead_code)]
 pub fn proper_noun_candidates(text: &str) -> Vec<String> {
     candidates_with_profile(text, &GENERIC_PROFILE)
 }
@@ -447,6 +448,7 @@ fn is_speech_for(token: &str, profile: &PresyncProfile) -> bool {
 /// Orchestrator turn would only restate the index. Generic-profile entry
 /// point kept for existing callers; source-aware callers use
 /// [`chunk_proper_nouns_covered_for_source`].
+#[allow(dead_code)]
 pub fn chunk_proper_nouns_covered(ws: &Workspace, text: &str) -> bool {
     covered_candidates(ws, proper_noun_candidates(text))
 }

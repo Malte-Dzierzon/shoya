@@ -159,7 +159,10 @@ pub async fn run_refine_agent(ctx: RefineCtx, mut rx: UnboundedReceiver<RefineCo
     let tools = RefineTools::for_ctx(&ctx, registry.clone());
     let mut req = ChatRequest::new(
         ctx.model.model.clone(),
-        vec![Message::system(refine_system_prompt(ctx.target_language))],
+        vec![Message::system(refine_system_prompt(
+            ctx.target_language,
+            crate::workspace::scaffold::read_source_language(&ctx.root),
+        ))],
     );
     req.tools = Some(refine_tools_vec());
     // Keep configured effort; otherwise ask reasoning models to stream thinking.

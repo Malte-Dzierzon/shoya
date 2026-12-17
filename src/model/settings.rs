@@ -707,21 +707,18 @@ mod tranche_one_tests {
         // Auto with undecidable text: generic undetermined code plus a
         // visible warning record on the debug bus.
         let marker = "generic undetermined code `und`";
-        let before = crate::debug::bus::global()
-            .feed_lines()
-            .iter()
-            .filter(|line| line.contains(marker))
-            .count();
         assert_eq!(
             SourceLanguage::Auto.resolve_for_text("12345 … —"),
             LanguageCode::UND
         );
-        let after = crate::debug::bus::global()
-            .feed_lines()
-            .iter()
-            .filter(|line| line.contains(marker))
-            .count();
-        assert!(after > before, "unresolved Auto must warn visibly");
+        // The bus feed is a capped ring (256) shared across parallel
+        // tests, so a before/after count can saturate under churn;
+        // assert the just-emitted warning is visible near the tail.
+        let feed = crate::debug::bus::global().feed_lines();
+        assert!(
+            feed.iter().rev().take(64).any(|line| line.contains(marker)),
+            "unresolved Auto must warn visibly"
+        );
         // Textless resolution never silently becomes Japanese.
         assert_eq!(
             SourceLanguage::Auto.code_or_undetermined(),

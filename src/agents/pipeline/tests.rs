@@ -3554,16 +3554,27 @@ async fn known_source_chapter_binds_configured_code_not_detected() {
     let raw = format!(
         "# 第一章\n\n{}",
         (1..=8)
-            .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+            .map(|i| format!("第{i}文目。つづきです。"))
             .collect::<Vec<_>>()
             .join("\n\n")
     );
     let cfg = crate::model::AppConfig {
         chunk_target_tokens: 4,
         chunk_hard_cap_tokens: 8,
+        // One attempt: this test pins resume-skip via the binding, not
+        // audit retries on the mock's fixed short output.
+        max_attempts: 1,
         ..crate::model::AppConfig::default()
     };
-    let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+    // The pipeline chunks with the configured source's profile (U10
+    // wiring), so the fixture must pre-commit with the same DE-profile
+    // chunking — legacy detect-based chunking would pick `ja` here.
+    let chunks = crate::agents::chunk::chunk_chapter_with_profile(
+        &raw,
+        cfg.chunk_target_tokens,
+        cfg.chunk_hard_cap_tokens,
+        &crate::model::profile_for(&crate::model::LanguageCode::DE),
+    );
     assert!(chunks.len() >= 3, "test raw should create multiple chunks");
     translation::write_raw(&ws, 1, &raw).unwrap();
     let h0 = translation::source_chunk_hash(
@@ -3589,7 +3600,7 @@ async fn known_source_chapter_binds_configured_code_not_detected() {
         .await
         .unwrap();
     let client = std::sync::Arc::new(CountingClient::default());
-    let (ctx, _rx) = chapter_resume_ctx(
+    let (ctx, mut rx) = chapter_resume_ctx(
         &ws,
         cfg,
         client.clone(),
@@ -3597,9 +3608,22 @@ async fn known_source_chapter_binds_configured_code_not_detected() {
         TargetLanguage::Thai,
     );
     run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+    // Expected calls derive from the pipeline's own chunking (its
+    // DE-profile packing of this Japanese text differs from the
+    // fixture's chunk count); chunk 0 is the pre-committed one.
+    let mut total_chunks = 0usize;
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::ChapterChunked {
+            total_chunks: n, ..
+        } = event
+        {
+            total_chunks = n;
+        }
+    }
+    assert!(total_chunks >= 2, "pipeline should chunk the chapter");
     assert_eq!(
         client.schema_calls("translation_result"),
-        chunks.len() - 1,
+        total_chunks - 1,
         "known de binding resumes the pre-committed chunk despite Japanese text"
     );
     let translated = translation::read_translated(&ws, 1).await;
@@ -3909,7 +3933,7 @@ fn approved_predecessor_tail_only_chains_finished_approved_results() {
     let text = "Eins. Zwei. Drei. Vier. Fünf.";
     let approved = predecessor_result(Some(text), Vec::new());
     assert_eq!(
-        approved_predecessor_tail(&approved, 3),
+        approved_predecessor_tail(&approved, 3, TargetLanguage::German),
         Some(vec![
             "Drei.".to_string(),
             "Vier.".to_string(),
@@ -3919,14 +3943,26 @@ fn approved_predecessor_tail_only_chains_finished_approved_results() {
     );
     // Guard-failed drafts land as needs-review, never chapter text: no chain.
     let failed = predecessor_result(Some(text), vec!["paragraphs mismatch".to_string()]);
-    assert_eq!(approved_predecessor_tail(&failed, 3), None);
+    assert_eq!(
+        approved_predecessor_tail(&failed, 3, TargetLanguage::German),
+        None
+    );
     // Nothing usable came back: no chain.
     let empty = predecessor_result(None, Vec::new());
-    assert_eq!(approved_predecessor_tail(&empty, 3), None);
+    assert_eq!(
+        approved_predecessor_tail(&empty, 3, TargetLanguage::German),
+        None
+    );
     // Continuity off or empty text: no chain (snapshot fallback stays empty too).
-    assert_eq!(approved_predecessor_tail(&approved, 0), None);
+    assert_eq!(
+        approved_predecessor_tail(&approved, 0, TargetLanguage::German),
+        None
+    );
     let blank = predecessor_result(Some(""), Vec::new());
-    assert_eq!(approved_predecessor_tail(&blank, 3), None);
+    assert_eq!(
+        approved_predecessor_tail(&blank, 3, TargetLanguage::German),
+        None
+    );
 }
 
 #[test]
@@ -7126,6 +7162,56 @@ fn u9_german_single_bare_name_needs_speech_verb() {
         bound.is_empty(),
         "article-bound nouns never count: {bound:?}"
     );
+}
+
+/// U9 wiring: the Curator-R8 prefilter (`flow::chapter::finish_chapter`)
+/// runs under the chapter's source profile — a German single-chunk chapter
+/// whose only name candidates are already indexed skips the curator call,
+/// while the generic legacy profile floods and would force it.
+#[test]
+fn u9_r8_prefilter_german_chapter_covered_by_source_profile() {
+    use super::presync::chunk_proper_nouns_covered_for_source;
+    let text = "Der Mann öffnete die Tür und sah den Garten. Die Frau kam in das Zimmer und stellte die Lampe auf den Tisch. Der Mann setzte sich an den Tisch und las das Buch. Die Frau brachte dem Kind das Brot und die Milch. Klein sagte, dass der Mann kommen solle. Er traf Klein gestern im Hof. Der Hund lag unter dem Baum und die Katze schlief in der Küche.";
+    let (base, ws) = temp_ws("u9_r8_de");
+    characters::upsert(&ws, character("klein", "Klein", "Klein")).unwrap();
+    assert!(
+        chunk_proper_nouns_covered_for_source(&ws, text, SourceLanguage::German),
+        "DE profile: only the indexed Klein remains a candidate"
+    );
+    assert!(
+        !chunk_proper_nouns_covered(&ws, text),
+        "generic profile floods with article-bound nouns and stays uncovered"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// U10 wiring: callers that know the source (`chunk_chapter_with_profile`
+/// under `profile_for(resolve_for_text(..))`, as in `flow::chapter` and
+/// the app callers) must not change chunks or budgets versus script
+/// detection for JP/EN/DE known sources.
+#[test]
+fn u10_explicit_profile_chunking_matches_detection_jp_en_de() {
+    use crate::agents::chunk::{chunk_chapter, chunk_chapter_with_profile};
+    use crate::model::SourceLanguage;
+    let ja = "古い家は通りの終わりに立っていた。雨が一晩中窓を叩いた。マルタは台所にランプを持ち込み、テーブルに置いた。\n\n\
+              彼は椅子に座って本を読んだ。外では犬が吠え、風が木々を揺らした。彼女はパンを切り、熱いお茶を注いだ。";
+    let en = "The old house stood at the end of the lane. Rain tapped against the windows all night. Marta carried a lamp into the kitchen and set it on the table.\n\n\
+              He sat down in a chair and read a book. Outside a dog barked and the wind shook the trees. She cut the bread and poured hot tea.";
+    let de = "Das alte Haus stand am Ende der Gasse. Regen trommelte die ganze Nacht gegen die Fenster. Marta trug eine Lampe in die Küche und stellte sie auf den Tisch.\n\n\
+              Er setzte sich auf einen Stuhl und las ein Buch. Draußen bellte ein Hund und der Wind schüttelte die Bäume. Sie schnitt das Brot und schenkte heißen Tee ein.";
+    for (label, text) in [("ja", ja), ("en", en), ("de", de)] {
+        let detected = chunk_chapter(text, 25, 35);
+        let code = SourceLanguage::Auto.resolve_for_text(text);
+        let explicit = chunk_chapter_with_profile(text, 25, 35, &crate::model::profile_for(&code));
+        assert!(
+            detected.len() > 1,
+            "{label}: fixture must split (code={code})"
+        );
+        assert_eq!(
+            explicit, detected,
+            "{label}: explicit profile (code={code}) must keep chunks and budgets identical to detection"
+        );
+    }
 }
 
 /// U9: EN and JP (incl. legacy Auto) expectations are unchanged.

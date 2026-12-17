@@ -12,7 +12,8 @@ use super::super::lookahead::{
 };
 use super::super::pool::SharedChapterPool;
 use super::super::presync::{
-    PresyncOutcome, chunk_proper_nouns_covered, run_chapter_presync, spawn_next_chapter_presync,
+    PresyncOutcome, chunk_proper_nouns_covered_for_source, run_chapter_presync,
+    spawn_next_chapter_presync,
 };
 use super::super::review::run_coherence_sweep;
 use super::super::snapshot::ChapterContextSnapshot;
@@ -20,9 +21,9 @@ use super::super::style_refine::maybe_refine_style;
 use super::super::watchdog::{LoopReason, Watchdog};
 use super::super::worker::process_chunk_with_lookahead;
 use super::super::{Acc, ChunkOutcome, Outcome, PipelineCtx};
-use crate::agents::chunk::{Chunk, chunk_chapter};
+use crate::agents::chunk::{Chunk, chunk_chapter_with_profile};
 use crate::cleanse;
-use crate::model::{AppEvent, ChapterStatus, LanguageCode, LogLevel, TargetLanguage};
+use crate::model::{AppEvent, ChapterStatus, LanguageCode, LogLevel, TargetLanguage, profile_for};
 use crate::workspace::translation;
 
 use super::volume::SharedBudgetManager;
@@ -281,7 +282,9 @@ async fn prepare_chapter(
             false,
         );
         drop(budget);
-        chunk_chapter(&raw, target, ctx.cfg.chunk_hard_cap_tokens)
+        let source_code = ctx.source_language.resolve_for_text(&raw);
+        let profile = profile_for(&source_code);
+        chunk_chapter_with_profile(&raw, target, ctx.cfg.chunk_hard_cap_tokens, &profile)
     };
     if chunks.is_empty() {
         // No translatable prose after chunking — treat as image-only passthrough.
@@ -689,7 +692,7 @@ async fn finish_chapter(
     // curator unconditionally: beyond seeding names it also files implicit
     // register/relationship updates for already-known characters, which
     // the name prefilter cannot see.
-    if total == 1 && chunk_proper_nouns_covered(&ctx.ws, raw) {
+    if total == 1 && chunk_proper_nouns_covered_for_source(&ctx.ws, raw, ctx.source_language) {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
             msg: format!(
