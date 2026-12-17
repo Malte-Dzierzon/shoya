@@ -348,10 +348,14 @@ impl SourceLanguage {
         }
     }
 
-    /// Effective source for prompt/audit branching: Auto is legacy data and
-    /// behaves like Japanese (all legacy projects are JP imports). This
-    /// silent fallback is legacy behaviour kept for now — U5 (wave 2)
-    /// replaces it with honest auto semantics.
+    /// Legacy compatibility only: Auto resolves to Japanese here. This
+    /// is kept so old stored/serialized data keeps its historical
+    /// meaning, but it must NOT be used on live paths — pipeline,
+    /// prompt, audit, TM and resume code resolves through
+    /// [`Self::resolve_for_text`] (or [`Self::code_or_undetermined`]
+    /// where no text is at hand) so an unresolved project never runs
+    /// silently as Japanese (U5, OQ1 a+c: concrete `ja` data in legacy
+    /// JP projects is unaffected).
     pub fn effective(&self) -> Self {
         match self {
             Self::Auto => Self::Japanese,
@@ -359,34 +363,97 @@ impl SourceLanguage {
         }
     }
 
-    /// True for Japanese (by primary subtag) and for unresolved Auto
-    /// (legacy default).
+    /// True only for a concrete Japanese source. Unresolved Auto is
+    /// not Japanese: callers must not apply Japanese-only handling to
+    /// it (U5).
     pub fn is_japanese(&self) -> bool {
         match self {
-            Self::Auto => true,
+            Self::Auto => false,
             Self::Known(code) => code.primary_subtag() == "ja",
         }
     }
 
+    /// Honest runtime resolution against a concrete source text:
+    /// `Known(c)` stays `c`; `Auto` runs [`Self::detect`] over the text
+    /// and takes its concrete result when detection decides. When
+    /// nothing in the text decides (kanji-only Han, signal-free Latin,
+    /// empty), the generic undetermined code ([`LanguageCode::UND`])
+    /// is returned and a warning is recorded on the debug bus — never
+    /// a silent Japanese (or Chinese/English) assumption.
+    pub fn resolve_for_text(&self, text: &str) -> LanguageCode {
+        match self {
+            Self::Known(code) => *code,
+            Self::Auto => match Self::detect(text).known_code() {
+                Some(code) => *code,
+                None => {
+                    crate::debug::bus::global().record_log(
+                        "warn",
+                        "Auto source language unresolved for this text \
+                         (detect: no decisive script/word signal); binding as \
+                         generic undetermined code `und` instead of assuming a language",
+                    );
+                    LanguageCode::UND
+                }
+            },
+        }
+    }
+
+    /// Textless resolution for bindings that carry no source text
+    /// (project-level TM/resume discriminators): `Known(c)` stays `c`;
+    /// `Auto` binds the generic undetermined code instead of silently
+    /// becoming Japanese via [`Self::effective`].
+    pub fn code_or_undetermined(&self) -> LanguageCode {
+        match self {
+            Self::Known(code) => *code,
+            Self::Auto => LanguageCode::UND,
+        }
+    }
+
     /// Local script-distribution heuristic over the raw text — no LLM.
-    /// Hiragana/Katakana decide Japanese, Hangul decides Korean, a Han
-    /// majority decides Chinese; otherwise a German/English word/umlaut
-    /// heuristic, falling back to Auto when there is nothing to hold on to.
+    /// Script-decisive ranges first: kana decides Japanese, Hangul
+    /// Korean, and — unless Han text outnumbers them (a Chinese chapter
+    /// quoting a few Thai characters stays Chinese) — Thai/Arabic/
+    /// Hebrew/Devanagari decide `th`/`ar`/`he`/`hi` (U19). A Han
+    /// majority decides Chinese only with a simplified/traditional-
+    /// exclusive glyph ([`HAN_ZH_DISTINCTIVE`]): Han script alone cannot
+    /// separate kanji-only Japanese from Chinese, so glyph-ambiguous
+    /// Han-only text stays Auto instead of taking a ZH default (U5).
+    /// Latin text needs a German/English function-word signal (umlauts
+    /// decide German); bare Latin (French, Spanish, names, a lone word)
+    /// stays Auto rather than defaulting to English — the pre-U19
+    /// fallback returned English for every signal-free Latin text.
     pub fn detect(text: &str) -> Self {
         let mut hiragana_katakana = 0u32;
         let mut han = 0u32;
+        let mut han_zh_distinctive = 0u32;
         let mut hangul = 0u32;
+        let mut thai = 0u32;
+        let mut arabic = 0u32;
+        let mut hebrew = 0u32;
+        let mut devanagari = 0u32;
         let mut latin = 0u32;
         let mut umlaut = 0u32;
         for ch in text.chars() {
             match ch {
                 '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => hiragana_katakana += 1,
                 '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' => hangul += 1,
-                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => han += 1,
+                '\u{0E00}'..='\u{0E7F}' => thai += 1,
+                '\u{0600}'..='\u{06FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}' => {
+                    arabic += 1
+                }
+                '\u{0590}'..='\u{05FF}' => hebrew += 1,
+                '\u{0900}'..='\u{097F}' => devanagari += 1,
+                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' => {
+                    han += 1;
+                    if HAN_ZH_DISTINCTIVE.contains(&ch) {
+                        han_zh_distinctive += 1;
+                    }
+                }
                 'ä' | 'ö' | 'ü' | 'Ä' | 'Ö' | 'Ü' | 'ß' => {
                     umlaut += 1;
                     latin += 1;
                 }
+                '\u{00C0}'..='\u{024F}' if ch.is_alphabetic() => latin += 1,
                 _ if ch.is_ascii_alphabetic() => latin += 1,
                 _ => {}
             }
@@ -397,9 +464,25 @@ impl SourceLanguage {
         if hangul > 0 {
             return Self::Korean;
         }
-        let script = hiragana_katakana + hangul + han + latin;
+        if thai > 0 && thai >= han {
+            return Self::Known(LanguageCode::TH);
+        }
+        if arabic > 0 && arabic >= han {
+            return Self::Known(LanguageCode::AR);
+        }
+        if hebrew > 0 && hebrew >= han {
+            return Self::Known(LanguageCode::HE);
+        }
+        if devanagari > 0 && devanagari >= han {
+            return Self::Known(LanguageCode::HI);
+        }
+        let script = hiragana_katakana + hangul + han + thai + arabic + hebrew + devanagari + latin;
         if han > 0 && u64::from(han) * 2 >= u64::from(script) {
-            return Self::Chinese;
+            return if han_zh_distinctive > 0 {
+                Self::Chinese
+            } else {
+                Self::Auto
+            };
         }
         if latin == 0 {
             return Self::Auto;
@@ -407,16 +490,55 @@ impl SourceLanguage {
         if umlaut > 0 {
             return Self::German;
         }
-        // Common German function words disambiguate umlaut-free prose.
-        let lower = text.to_lowercase();
-        const GERMAN_MARKERS: [&str; 8] = [
-            " der ", " die ", " das ", " und ", " ist ", " ein ", " nicht ", " mit ",
-        ];
-        if GERMAN_MARKERS.iter().any(|m| lower.contains(m)) {
+        let (de_score, en_score) = latin_function_word_scores(text);
+        if de_score > 0 && de_score > en_score {
             return Self::German;
         }
-        Self::English
+        if en_score >= 2 && en_score > de_score {
+            return Self::English;
+        }
+        Self::Auto
     }
+}
+
+/// Han glyphs occurring only in Chinese orthography (simplified-only
+/// forms first, then the traditional-only forms that never appear as
+/// Japanese kanji). Glyphs shared with Japanese shinjitai (学/国/書) or
+/// identical in Japanese (門/開/問) are deliberately absent: they cannot
+/// separate kanji-only Japanese from Chinese, so their presence alone
+/// keeps a Han-majority text at Auto (U5).
+const HAN_ZH_DISTINCTIVE: &[char] = &[
+    '这', '些', '吗', '们', '说', '话', '谢', '时', '间', '现', '汉', '语', '长', '发', '开', '关',
+    '门', '问', '进', '远', '边', '达', '迟', '运', '声', '还', '的', '呢', '吧', '个', '为', '么',
+    '测', '试', '這', '說', '麼', '們', '邊', '聲', '裡', '遲',
+];
+
+/// Whole-word German/English function-word occurrences in Latin text.
+/// German markers are the pre-U19 substring set as whole tokens; English
+/// needs at least two occurrences to win in [`SourceLanguage::detect`]
+/// because single words like `a`/`in` occur across Latin languages.
+fn latin_function_word_scores(text: &str) -> (u32, u32) {
+    const GERMAN_MARKERS: [&str; 8] = ["der", "die", "das", "und", "ist", "ein", "nicht", "mit"];
+    const ENGLISH_MARKERS: [&str; 29] = [
+        "the", "a", "an", "and", "is", "was", "were", "are", "has", "have", "had", "will", "would",
+        "can", "could", "should", "not", "of", "to", "in", "on", "at", "for", "with", "by", "from",
+        "it", "this", "that",
+    ];
+    let lower = text.to_lowercase();
+    let mut de_score = 0u32;
+    let mut en_score = 0u32;
+    for token in lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|token| !token.is_empty())
+    {
+        if GERMAN_MARKERS.contains(&token) {
+            de_score += 1;
+        }
+        if ENGLISH_MARKERS.contains(&token) {
+            en_score += 1;
+        }
+    }
+    (de_score, en_score)
 }
 
 impl Serialize for SourceLanguage {
@@ -512,9 +634,103 @@ mod tranche_one_tests {
         );
         assert_eq!(SourceLanguage::detect("123 !@#"), SourceLanguage::Auto);
         assert_eq!(SourceLanguage::Auto.effective(), SourceLanguage::Japanese);
-        assert!(SourceLanguage::Auto.is_japanese());
+        assert!(!SourceLanguage::Auto.is_japanese());
         assert!(!SourceLanguage::English.is_japanese());
         assert_eq!(SourceLanguage::German.raw_label(), "German (Source)");
+    }
+
+    #[test]
+    fn detect_covers_u19_scripts_and_honest_fallbacks() {
+        // U19 script-decisive ranges.
+        assert_eq!(
+            SourceLanguage::detect("นี่คือเรื่องราวของเด็กชายคนหนึ่ง"),
+            SourceLanguage::Known(LanguageCode::TH)
+        );
+        assert_eq!(
+            SourceLanguage::detect("هذا هو النص العربي للاختبار هنا"),
+            SourceLanguage::Known(LanguageCode::AR)
+        );
+        assert_eq!(
+            SourceLanguage::detect("זהו טקסט בעברית לבדיקה"),
+            SourceLanguage::Known(LanguageCode::HE)
+        );
+        assert_eq!(
+            SourceLanguage::detect("यह हिंदी पाठ का परीक्षण है"),
+            SourceLanguage::Known(LanguageCode::HI)
+        );
+        // A few quoted Thai characters do not flip a Chinese chapter.
+        assert_eq!(
+            SourceLanguage::detect("这是中文测试内容这是中文测试内容 นี่คือ"),
+            SourceLanguage::Chinese
+        );
+        // Kanji-only text: no kana and no Chinese-exclusive glyph, so
+        // Japanese cannot be separated from Chinese — Auto, no ZH default.
+        assert_eq!(
+            SourceLanguage::detect("学生学校先生図書館"),
+            SourceLanguage::Auto
+        );
+        // Latin without a German/English function-word signal stays Auto
+        // instead of defaulting to English.
+        assert_eq!(
+            SourceLanguage::detect("Bonjour le monde ceci est un texte"),
+            SourceLanguage::Auto
+        );
+        assert_eq!(SourceLanguage::detect("Hello"), SourceLanguage::Auto);
+        // Established regressions: umlaut-free German and English prose.
+        assert_eq!(
+            SourceLanguage::detect("Der Wind heulte und der Regen fiel."),
+            SourceLanguage::German
+        );
+        assert_eq!(
+            SourceLanguage::detect("The bright light fell across the quiet platform."),
+            SourceLanguage::English
+        );
+    }
+
+    #[test]
+    fn resolve_for_text_detects_auto_and_warns_when_undecided() {
+        // Known sources pass through untouched, whatever the text says.
+        assert_eq!(
+            SourceLanguage::German.resolve_for_text("彼女は笑った"),
+            LanguageCode::DE
+        );
+        // Auto with Japanese text resolves by detection — recognized,
+        // not guessed via the legacy effective() fallback.
+        assert_eq!(
+            SourceLanguage::Auto.resolve_for_text("彼女は笑った。強い光が差した。"),
+            LanguageCode::JA
+        );
+        assert_eq!(
+            SourceLanguage::Auto.resolve_for_text("นี่คือเรื่องราวของเด็กชายคนหนึ่ง"),
+            LanguageCode::TH
+        );
+        // Auto with undecidable text: generic undetermined code plus a
+        // visible warning record on the debug bus.
+        let marker = "generic undetermined code `und`";
+        let before = crate::debug::bus::global()
+            .feed_lines()
+            .iter()
+            .filter(|line| line.contains(marker))
+            .count();
+        assert_eq!(
+            SourceLanguage::Auto.resolve_for_text("12345 … —"),
+            LanguageCode::UND
+        );
+        let after = crate::debug::bus::global()
+            .feed_lines()
+            .iter()
+            .filter(|line| line.contains(marker))
+            .count();
+        assert!(after > before, "unresolved Auto must warn visibly");
+        // Textless resolution never silently becomes Japanese.
+        assert_eq!(
+            SourceLanguage::Auto.code_or_undetermined(),
+            LanguageCode::UND
+        );
+        assert_eq!(
+            SourceLanguage::Japanese.code_or_undetermined(),
+            LanguageCode::JA
+        );
     }
 
     #[test]

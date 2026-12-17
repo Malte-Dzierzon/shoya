@@ -132,8 +132,9 @@ pub fn curator_system_for_source(target: TargetLanguage, source: SourceLanguage)
     with_source_note(&curator_system(target), source)
 }
 
-/// Appended to agent prompts when the raw chapters are not Japanese
-/// (Auto behaves like Japanese: all legacy projects are JP imports).
+/// Appended to agent prompts when the source is not concrete Japanese.
+/// Unresolved Auto also gets the note (U5): it is never assumed
+/// Japanese, and the note names it as unresolved instead of guessing.
 pub(crate) fn with_source_note(base: &str, source: SourceLanguage) -> String {
     match source_note(source) {
         None => base.to_string(),
@@ -150,7 +151,10 @@ pub(crate) fn source_note(source: SourceLanguage) -> Option<String> {
          Ignore every Japanese-specific rule above (honorific mapping, san/kun/titles, \
          ruby/furigana readings, giongo/gitaigo, kana or kanji residue, Japanese punctuation, \
          politeness registers). Judge fidelity, names, and style against the actual {label} source instead.",
-        label = source.label()
+        label = match source {
+            SourceLanguage::Auto => "unresolved (Auto)",
+            _ => source.label(),
+        }
     ))
 }
 

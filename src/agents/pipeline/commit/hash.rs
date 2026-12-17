@@ -35,8 +35,17 @@ pub(crate) fn style_block_fingerprint(style_block: &str) -> String {
     translation::style_fingerprint(style_block)
 }
 
-/// Effective source-language code bound into resume hashes — the TM
-/// `source_code` mapping (`Auto` resolves through `effective()`).
+/// Source-language code bound into resume hashes — the TM textless
+/// `source_code` mapping: a known source contributes its code, `Auto`
+/// binds the generic undetermined code `und` (U5), never the legacy
+/// `effective()` Japanese. The binding is built once per chapter from
+/// `PipelineCtx`, which carries no chapter/chunk text, and the same
+/// value must serve both the chapter-start verification and every
+/// chunk commit — so it stays textless rather than resolving per
+/// chunk (per-chunk detection would split verify vs. commit for
+/// chapters whose chunks differ in detectability). Resolving from the
+/// chapter's first chunk at chapter start needs the resolved code
+/// threaded through the chapter snapshot; tracked as an open point.
 pub(crate) fn resume_source_code(source: SourceLanguage) -> String {
     crate::llm::translation_memory::source_code(source)
 }

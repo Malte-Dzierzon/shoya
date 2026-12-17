@@ -532,6 +532,33 @@ mod status_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn import_detection_persists_concrete_source_language() {
+        use crate::model::{LanguageCode, SourceLanguage};
+        let root = temp_root("importlang");
+        let _ = std::fs::remove_dir_all(&root);
+        create_project(&root, "Test", &ModelSet::default(), 1).unwrap();
+        // The import flows stamp `detect(sample)` via set_source_language:
+        // a detected script persists as its concrete code, not as Auto.
+        let th_sample = "นี่คือเรื่องราวของเด็กชายคนหนึ่ง";
+        set_source_language(&root, SourceLanguage::detect(th_sample)).unwrap();
+        assert_eq!(
+            read_source_language(&root),
+            SourceLanguage::Known(LanguageCode::TH)
+        );
+        // Legacy concrete Japanese data stays exactly as stored (OQ1 c).
+        set_source_language(&root, SourceLanguage::Japanese).unwrap();
+        assert_eq!(read_source_language(&root), SourceLanguage::Japanese);
+        // Undecidable text honestly persists as Auto (never a guessed ja).
+        set_source_language(
+            &root,
+            SourceLanguage::detect("Bonjour le monde ceci est un texte"),
+        )
+        .unwrap();
+        assert_eq!(read_source_language(&root), SourceLanguage::Auto);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn temp_root(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("shoya_status_{}_{}", tag, std::process::id()))
     }
