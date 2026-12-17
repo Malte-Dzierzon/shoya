@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use super::PipelineCtx;
 use super::attempt::{
-    TranslatorFail, build_scoped_reference_ctx, classify_translator_fail, run_translator_attempt,
-    target_characters, target_glossary_terms, translator_input,
+    AttemptState, build_scoped_reference_ctx, classify_translator_fail, run_translator_attempt,
+    state_after_assessment, state_after_translator_fail, target_characters, target_glossary_terms,
+    translator_input,
 };
 use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
 use super::presync::{MAX_CHARACTERS_IN_CTX, MAX_GLOSSARY_IN_CTX};
@@ -439,7 +440,7 @@ async fn translate_chunk_parallel_worker_inner(
                             &verdict.dialogue_violations,
                         )
                     };
-                    if errors.is_empty() {
+                    if let AttemptState::Draft = state_after_assessment(errors.is_empty(), true) {
                         if !advisory.is_empty() {
                             ctx.tx.send(AppEvent::Log {
                                 level: LogLevel::Warn,
@@ -584,7 +585,13 @@ async fn translate_chunk_parallel_worker_inner(
                                             .errors;
                                             let mut fixed = repaired;
                                             fixed.translated_text = spliced;
-                                            result.guard_errors = repair_errors;
+                                            result.guard_errors = match state_after_assessment(
+                                                repair_errors.is_empty(),
+                                                false,
+                                            ) {
+                                                AttemptState::Draft => Vec::new(),
+                                                _ => repair_errors,
+                                            };
                                             result.out = Some(fixed);
                                         }
                                         None => {
@@ -601,7 +608,13 @@ async fn translate_chunk_parallel_worker_inner(
                                         &repaired.translated_text,
                                     )
                                     .errors;
-                                    result.guard_errors = repair_errors;
+                                    result.guard_errors = match state_after_assessment(
+                                        repair_errors.is_empty(),
+                                        false,
+                                    ) {
+                                        AttemptState::Draft => Vec::new(),
+                                        _ => repair_errors,
+                                    };
                                     result.out = Some(repaired);
                                 }
                             }
@@ -658,14 +671,19 @@ async fn translate_chunk_parallel_worker_inner(
                     // until the endpoint answers), so speculation stands down
                     // instead of burning budget.
                     let has_partial = !e.partial_translated_text().trim().is_empty();
-                    match classify_translator_fail(&e, has_partial, attempt_no, max) {
-                        TranslatorFail::RateLimited | TranslatorFail::InfraHold { .. } => {
+                    match state_after_translator_fail(&classify_translator_fail(
+                        &e,
+                        has_partial,
+                        attempt_no,
+                        max,
+                    )) {
+                        AttemptState::Aborted | AttemptState::Draft => {
                             note_translator_error(span, &e, false);
                             result.pressure = Some(pressure_of(&e));
                             result.aborted = Some(format!("translator rate-limited: {e}"));
                             return result;
                         }
-                        TranslatorFail::Retry { feedback: fb, .. } => {
+                        AttemptState::Retry { feedback: fb, .. } => {
                             note_translator_error(span, &e, true);
                             ctx.tx.send(AppEvent::ChunkRetry {
                                 chapter,
@@ -677,7 +695,7 @@ async fn translate_chunk_parallel_worker_inner(
                             feedback = Some(fb);
                             continue;
                         }
-                        TranslatorFail::SalvageNeedsReview | TranslatorFail::EmptyNeedsReview => {
+                        AttemptState::NeedsReview { .. } => {
                             if e.is_provider_pressure() {
                                 note_translator_error(span, &e, false);
                                 result.pressure = Some(pressure_of(&e));

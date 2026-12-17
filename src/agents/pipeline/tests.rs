@@ -4686,6 +4686,58 @@ async fn guard_fallback_pool_partial_stop_never_enters_serial_reviewer() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn attempt_state_after_translator_fail_covers_all_verdicts() {
+    use super::attempt::{AttemptState, TranslatorFail, state_after_translator_fail};
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::RateLimited),
+        AttemptState::Aborted
+    );
+    // Pool semantics: an infra hold aborts (the serial worker unwraps it
+    // after its hold and never reaches this mapping with a hold).
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::InfraHold {
+            then: Box::new(TranslatorFail::SalvageNeedsReview)
+        }),
+        AttemptState::Aborted
+    );
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::Retry {
+            feedback: "fb".to_string(),
+            cause: "partial_retry",
+            store_feedback: true,
+        }),
+        AttemptState::Retry {
+            feedback: "fb".to_string(),
+            cause: "partial_retry",
+            store_feedback: true,
+        }
+    );
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::SalvageNeedsReview),
+        AttemptState::NeedsReview { salvaged: true }
+    );
+    assert_eq!(
+        state_after_translator_fail(&TranslatorFail::EmptyNeedsReview),
+        AttemptState::NeedsReview { salvaged: false }
+    );
+}
+
+#[test]
+fn attempt_state_after_assessment_covers_guard_verdicts() {
+    use super::attempt::{AttemptState, state_after_assessment};
+    assert_eq!(state_after_assessment(true, true), AttemptState::Draft);
+    assert_eq!(state_after_assessment(true, false), AttemptState::Draft);
+    assert!(matches!(
+        state_after_assessment(false, true),
+        AttemptState::Retry { .. }
+    ));
+    assert_eq!(
+        state_after_assessment(false, false),
+        AttemptState::NeedsReview { salvaged: true }
+    );
+}
+
 #[tokio::test]
 async fn project_pipeline_runs_every_volume() {
     let base = std::env::temp_dir().join(format!("shoya_proj_run_{}", std::process::id()));

@@ -3,9 +3,10 @@
 use std::time::Instant;
 
 use super::attempt::{
-    REPETITION_RETRY_FEEDBACK, STALL_RETRY_FEEDBACK, TranslatorFail, build_scoped_reference_ctx,
-    classify_translator_fail, effective_feedback_text, length_reason, refusal_retry_feedback,
-    run_translator_attempt, target_characters, to_tokens, translator_input,
+    AttemptState, REPETITION_RETRY_FEEDBACK, STALL_RETRY_FEEDBACK, TranslatorFail,
+    build_scoped_reference_ctx, classify_translator_fail, effective_feedback_text, length_reason,
+    refusal_retry_feedback, run_translator_attempt, state_after_assessment,
+    state_after_translator_fail, target_characters, to_tokens, translator_input,
 };
 use super::commit::{ApprovedCommitOutcome, commit_approved_chunk};
 use super::lookahead::{
@@ -295,8 +296,8 @@ async fn process_chunk_with_lookahead_inner(
                         }
                         other => other,
                     };
-                    match fail {
-                        TranslatorFail::Retry {
+                    match state_after_translator_fail(&fail) {
+                        AttemptState::Retry {
                             feedback: fb,
                             cause,
                             store_feedback,
@@ -309,7 +310,7 @@ async fn process_chunk_with_lookahead_inner(
                             span.add_retry_cause(cause);
                             continue;
                         }
-                        TranslatorFail::SalvageNeedsReview => {
+                        AttemptState::NeedsReview { salvaged: true } => {
                             // Prefer an earlier complete translation; otherwise salvage
                             // the partial stream and flag the chunk for human review.
                             let (translated, reason) = match candidate {
@@ -350,7 +351,7 @@ async fn process_chunk_with_lookahead_inner(
                             )
                             .await;
                         }
-                        TranslatorFail::EmptyNeedsReview => match candidate {
+                        AttemptState::NeedsReview { salvaged: false } => match candidate {
                             Some(translated) => {
                                 return commit_chunk_needs_review(
                                     ctx,
@@ -383,7 +384,7 @@ async fn process_chunk_with_lookahead_inner(
                                 .await;
                             }
                         },
-                        TranslatorFail::RateLimited | TranslatorFail::InfraHold { .. } => {
+                        AttemptState::Aborted | AttemptState::Draft => {
                             return Ok(ChunkOutcome::Aborted {
                                 reason: format!(
                                     "translator ch{chapter} chunk{}: unhandled translator failure",
@@ -687,46 +688,59 @@ async fn process_chunk_with_lookahead_inner(
             },
         });
 
-        if approved {
-            match commit_approved_chunk(
-                ctx,
-                acc,
-                snapshot,
-                wd,
-                chapter,
-                chunk,
-                &translated,
-                &out,
-                pov.as_deref(),
-                next_chunk,
-                next_next_text,
-                lookahead,
-                next_prepared,
-                owner,
-                &mut hold_failures,
-            )
-            .await?
-            {
-                ApprovedCommitOutcome::Committed => return Ok(ChunkOutcome::Committed),
-                ApprovedCommitOutcome::RetryAttempt => continue 'attempts,
-                ApprovedCommitOutcome::Aborted(outcome) => return Ok(outcome),
+        // Assessment transition (shared AttemptState machine): approved is
+        // Draft, a rejection retries with reviewer feedback while attempts
+        // remain and lands as NeedsReview when the budget is spent.
+        match state_after_assessment(approved, attempt < max) {
+            AttemptState::Draft => {
+                match commit_approved_chunk(
+                    ctx,
+                    acc,
+                    snapshot,
+                    wd,
+                    chapter,
+                    chunk,
+                    &translated,
+                    &out,
+                    pov.as_deref(),
+                    next_chunk,
+                    next_next_text,
+                    lookahead,
+                    next_prepared,
+                    owner,
+                    &mut hold_failures,
+                )
+                .await?
+                {
+                    ApprovedCommitOutcome::Committed => return Ok(ChunkOutcome::Committed),
+                    ApprovedCommitOutcome::RetryAttempt => continue 'attempts,
+                    ApprovedCommitOutcome::Aborted(outcome) => return Ok(outcome),
+                }
             }
-        }
-
-        if attempt < max {
-            emit_attempt_failed_retry(ctx, chapter, chunk, attempt, max, &fb_text);
-            feedback = Some(combine_review_feedback(&past_reviews, &fb_text));
-            past_reviews.push(fb_text);
-        } else {
-            let reason = if fb_text.is_empty() {
-                "reviewer rejected after max attempts".to_string()
-            } else {
-                fb_text
-            };
-            // Register-hint rejections still carry translator discoveries:
-            // persist them instead of dropping the chunk's new names.
-            sync_lexicon_for_needs_review(ctx, acc, chapter, &out, &chunk.text, &translated).await;
-            return commit_chunk_needs_review(ctx, chapter, chunk, &translated, max, reason).await;
+            AttemptState::Retry { .. } => {
+                emit_attempt_failed_retry(ctx, chapter, chunk, attempt, max, &fb_text);
+                feedback = Some(combine_review_feedback(&past_reviews, &fb_text));
+                past_reviews.push(fb_text);
+            }
+            AttemptState::NeedsReview { .. } => {
+                let reason = if fb_text.is_empty() {
+                    "reviewer rejected after max attempts".to_string()
+                } else {
+                    fb_text
+                };
+                // Register-hint rejections still carry translator discoveries:
+                // persist them instead of dropping the chunk's new names.
+                sync_lexicon_for_needs_review(ctx, acc, chapter, &out, &chunk.text, &translated)
+                    .await;
+                return commit_chunk_needs_review(ctx, chapter, chunk, &translated, max, reason)
+                    .await;
+            }
+            AttemptState::Aborted => {
+                anyhow::bail!(
+                    "chunk {} reached an unhandled assessment state",
+                    chunk.index
+                );
+            }
         }
     }
 
