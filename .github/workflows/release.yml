@@ -97,4 +97,3 @@ jobs:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHOYA_GITHUB_CLIENT_ID: ${{ vars.SHOYA_GITHUB_CLIENT_ID }}
