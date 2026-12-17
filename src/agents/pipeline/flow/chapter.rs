@@ -12,7 +12,8 @@ use super::super::lookahead::{
 };
 use super::super::pool::SharedChapterPool;
 use super::super::presync::{
-    PresyncOutcome, chunk_proper_nouns_covered, run_chapter_presync, spawn_next_chapter_presync,
+    PresyncOutcome, chunk_proper_nouns_covered_for_source, run_chapter_presync,
+    spawn_next_chapter_presync,
 };
 use super::super::review::run_coherence_sweep;
 use super::super::snapshot::ChapterContextSnapshot;
@@ -679,7 +680,7 @@ async fn finish_chapter(
     // curator unconditionally: beyond seeding names it also files implicit
     // register/relationship updates for already-known characters, which
     // the name prefilter cannot see.
-    if total == 1 && chunk_proper_nouns_covered(&ctx.ws, raw) {
+    if total == 1 && chunk_proper_nouns_covered_for_source(&ctx.ws, raw, ctx.source_language) {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
             msg: format!(

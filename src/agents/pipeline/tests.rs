@@ -6865,6 +6865,27 @@ fn u9_german_single_bare_name_needs_speech_verb() {
     );
 }
 
+/// U9 wiring: the Curator-R8 prefilter (`flow::chapter::finish_chapter`)
+/// runs under the chapter's source profile — a German single-chunk chapter
+/// whose only name candidates are already indexed skips the curator call,
+/// while the generic legacy profile floods and would force it.
+#[test]
+fn u9_r8_prefilter_german_chapter_covered_by_source_profile() {
+    use super::presync::chunk_proper_nouns_covered_for_source;
+    let text = "Der Mann öffnete die Tür und sah den Garten. Die Frau kam in das Zimmer und stellte die Lampe auf den Tisch. Der Mann setzte sich an den Tisch und las das Buch. Die Frau brachte dem Kind das Brot und die Milch. Klein sagte, dass der Mann kommen solle. Er traf Klein gestern im Hof. Der Hund lag unter dem Baum und die Katze schlief in der Küche.";
+    let (base, ws) = temp_ws("u9_r8_de");
+    characters::upsert(&ws, character("klein", "Klein", "Klein")).unwrap();
+    assert!(
+        chunk_proper_nouns_covered_for_source(&ws, text, SourceLanguage::German),
+        "DE profile: only the indexed Klein remains a candidate"
+    );
+    assert!(
+        !chunk_proper_nouns_covered(&ws, text),
+        "generic profile floods with article-bound nouns and stays uncovered"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// U9: EN and JP (incl. legacy Auto) expectations are unchanged.
 #[test]
 fn u9_english_japanese_and_french_profile_expectations() {
