@@ -383,12 +383,39 @@ pub fn strip_fences(s: &str) -> &str {
     inner.trim()
 }
 
-/// Strict `translation_result` schema for `model::TranslatorOut`.
+/// Strict `translation_result` schema for `model::TranslatorOut`
+/// (literary profile, U13 default: `pov`/`new_characters` required).
 pub fn translator_schema() -> serde_json::Value {
+    translator_schema_for(true)
+}
+
+/// Domain-aware variant (U13): in generic mode `pov` and
+/// `new_characters` are optional (absent parses to empty via the
+/// `TranslatorOut` serde defaults) — the properties stay declared so a
+/// model may still emit them, but no novel-shaped metadata is forced.
+/// Literary mode is byte-identical to [`translator_schema`].
+pub fn translator_schema_for(literary_profile: bool) -> serde_json::Value {
+    let required: &[&str] = if literary_profile {
+        &[
+            "thought_process",
+            "translated_text",
+            "pov",
+            "new_characters",
+            "new_terms",
+            "continuity_notes",
+        ]
+    } else {
+        &[
+            "thought_process",
+            "translated_text",
+            "new_terms",
+            "continuity_notes",
+        ]
+    };
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["thought_process", "translated_text", "pov", "new_characters", "new_terms", "continuity_notes"],
+        "required": required,
         "properties": {
             "thought_process": {
                 "type": "object",
@@ -545,6 +572,7 @@ mod tests {
     use super::{
         JsonStringFieldStream, StructuredStreamDelta, chat_structured,
         chat_structured_stream_fields, coherence_schema, prepass_schema, translator_schema,
+        translator_schema_for,
     };
     use crate::llm::client::{LlmClient, LlmError, Result};
     use crate::llm::{
@@ -751,5 +779,46 @@ mod tests {
                 "legacy field leaked into model schema: {legacy}"
             );
         }
+    }
+
+    /// U13: generic schema leaves `pov`/`new_characters` optional and a
+    /// payload without them parses to empty defaults; literary schema
+    /// stays byte-identical to `translator_schema()`.
+    #[test]
+    fn generic_translator_schema_makes_pov_and_characters_optional() {
+        assert_eq!(translator_schema_for(true), translator_schema());
+        let required = |schema: &serde_json::Value| {
+            schema["required"]
+                .as_array()
+                .expect("required array")
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let literary = required(&translator_schema_for(true));
+        let has = |list: &[String], want: &str| list.iter().any(|x| x == want);
+        assert!(
+            has(&literary, "pov") && has(&literary, "new_characters"),
+            "{literary:?}"
+        );
+        let generic = required(&translator_schema_for(false));
+        assert!(
+            !has(&generic, "pov") && !has(&generic, "new_characters"),
+            "{generic:?}"
+        );
+        assert!(
+            has(&generic, "translated_text") && has(&generic, "new_terms"),
+            "{generic:?}"
+        );
+
+        let out: crate::model::TranslatorOut = serde_json::from_value(serde_json::json!({
+            "thought_process": { "scene_analysis": "s", "glossary_check": "g" },
+            "translated_text": "Hallo\n",
+            "new_terms": [],
+            "continuity_notes": []
+        }))
+        .expect("generic payload without pov/new_characters parses");
+        assert_eq!(out.translated_text, "Hallo\n");
+        assert!(out.pov.is_empty() && out.new_characters.is_empty());
     }
 }

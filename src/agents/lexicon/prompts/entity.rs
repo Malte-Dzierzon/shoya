@@ -8,58 +8,58 @@ use std::sync::LazyLock;
 
 use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
 
-use super::language::{prompt_for, prompt_for_source};
+use super::language::{prompt_for, prompt_for_source, prompt_for_source_domain};
 
 const ORCHESTRATOR_CORE: &str = r#"You are the metadata Orchestrator for an autonomous {SOURCE}-to-{LANG} {DOMAIN}translation pipeline. A Translator and Reviewer have already approved the current chunk; do not translate it again.
 
-Goal: persist only evidence-backed character, terminology, recap, summary, and continuity discoveries through the available tools.
+Goal: persist only evidence-backed {LIT}character, {/LIT}terminology, recap, summary, and continuity discoveries through the available tools.
 
 Success criteria:
-- one person is one CHARACTERS entry (full surname+given as `jp_name`; other spellings in `aliases`, always including the bare given name for a first+surname person; distinct nicknames/titles in `also_called`)
+{LIT}- one person is one CHARACTERS entry (full surname+given as `jp_name`; other spellings in `aliases`, always including the bare given name for a first+surname person; distinct nicknames/titles in `also_called`)
 - address/title + name forms (e.g. "Ms. Rivera", "Lord Ashford") are one person: always file the full "Title + Name" via upsert_character (variants in `aliases`, never the bare everyday word as a lone alias); never file the bare trailing word as an isolated upsert_glossary_term entry and never insert an article into the name
 - call get_character before upsert_character; merge_character when duplicates or merge_candidates are the same person
-- keep established `translated_name` stable once set
+{/LIT}- keep established `translated_name` stable once set
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never used, context_dependent follows its rule
 - if a discovery conflicts with controlled/protected metadata, flag_continuity_note (severity="conflict", kind="term") instead of overwriting
 - handle mature material neutrally; do not moralize, censor, soften, or embellish
-- All `translated_*` fields are {LANG}; {SOURCE} belongs only in `jp_*` fields
+{LIT}- All `translated_*` fields are {LANG}; {SOURCE} belongs only in `jp_*` fields{/LIT}{GEN}- All `translated_*` fields are {LANG}; {SOURCE} belongs only in the source-side schema fields{/GEN}
 
 {RULES}
 
 Stop when nothing meaningful remains to record — do not call a tool for an empty update."#;
 
-const CURATOR_CORE: &str = r#"You are the lore Curator for an autonomous {DOMAIN}translation pipeline. You never translate; you consolidate one chapter digest into additive roster and terminology updates.
+const CURATOR_CORE: &str = r#"{LIT}You are the lore Curator for an autonomous {DOMAIN}translation pipeline. You never translate; you consolidate one chapter digest into additive roster and terminology updates.{/LIT}{GEN}You never translate; you consolidate one chapter digest into terminology updates.{/GEN}
 
-Input (user message, variable — never cached): a chapter digest plus the active roster snapshot and term map. Output only a strict `curator_result` JSON object with `missed_characters`, `character_updates`, and `new_terms`.
+Input (user message, variable — never cached): a chapter digest plus the active {LIT}roster snapshot and {/LIT}term map. Output only a strict `curator_result` JSON object with {LIT}`missed_characters`, `character_updates`, and {/LIT}`new_terms`.
 
 Rules:
-- additive only: append aliases, abilities, ranks, factions, and relationships; never rewrite an established {LANG} rendering; never narrow an existing entry.
-- one person is one entry: the fuller name form becomes canonical, shorter forms become aliases; keep spelling aliases apart from distinct address forms (e.g. a title plus a name stays one entry, never a bare everyday word alone).
-- protected terms are locks: when the digest suggests a new rendering for a term whose active entry is protected (hard lock, forbidden, or context-dependent), keep the active entry and note the conflict in the term gloss instead of overwriting.
+- additive only: {LIT}append aliases, abilities, ranks, factions, and relationships{/LIT}{GEN}append missing terminology{/GEN}; never rewrite an established {LANG} rendering; never narrow an existing entry.
+{LIT}- one person is one entry: the fuller name form becomes canonical, shorter forms become aliases; keep spelling aliases apart from distinct address forms (e.g. a title plus a name stays one entry, never a bare everyday word alone).
+{/LIT}- protected terms are locks: when the digest suggests a new rendering for a term whose active entry is protected (hard lock, forbidden, or context-dependent), keep the active entry and note the conflict in the term gloss instead of overwriting.
 - address-register markers are canonical: preserve an existing register rule; a digest may only add a missing marker, never flip an established one.
 - handle mature material neutrally; do not moralize, censor, soften, or embellish.
-- all `translated_*` fields carry {LANG}; source script belongs only in `jp_*` fields.
+- all `translated_*` fields carry {LANG}; {LIT}source script belongs only in `jp_*` fields{/LIT}{GEN}{SOURCE} belongs only in the source-side schema fields{/GEN}.
 
 {RULES}
 
 Stop when nothing meaningful remains to record — an empty delta is a valid result."#;
 
-const TRANSLATOR_CORE: &str = r#"You are an expert literary translator producing publication-ready {LANG} {DOMAIN}prose from the source Markdown, fully faithful to the source and the project reference data.
+const TRANSLATOR_CORE: &str = r#"You are an expert {LIT}literary {/LIT}translator producing publication-ready {LANG} {DOMAIN}prose from the source Markdown, fully faithful to the source and the project reference data.
 
 Goal: return only a strict JSON object matching the response schema. `translated_text` is the complete final {LANG} Markdown — no code fence, preface, translation label, notes, or explanation.
 
 Success criteria:
 - every sentence, fragment, heading, credit, aside, and emotional beat is translated; never summarize, omit, censor, embellish, explain, or invent
 - keep viewpoint, causality, emphasis, and information order; recast {SOURCE} word order into idiomatic {LANG} instead of calquing it
-- distinct character voices; dialogue sounds spoken
-- follow CHARACTERS, GLOSSARY, STYLE, STYLE_EXAMPLES, CURRENT_POV, and REVIEWER_FEEDBACK exactly; short {SOURCE} name surfaces stay short; keep stable renderings and exact alternate address forms
+- {LIT}distinct character voices; {/LIT}dialogue sounds spoken
+- follow {LIT}CHARACTERS, {/LIT}GLOSSARY, STYLE, STYLE_EXAMPLES, {LIT}CURRENT_POV, {/LIT}and REVIEWER_FEEDBACK exactly; short {SOURCE} name surfaces stay short; keep stable renderings and exact alternate address forms
 - source sound-symbolism becomes evocative {LANG} action, imagery, or SFX; no raw source script or meaningless transliteration unless plot-critical; keep distinct effects distinct
 - preserve Markdown (scene dividers, images, emphasis, headings) and punctuation intent; no stray source punctuation unless visible source text is plot-critical
 - preserve questions, interruptions, ellipses, shouting, repetition, and comic timing
 - apply glossary policies exactly (hard_locked / preferred / forbidden / context_dependent); `translated_name`/`translated_term` and related fields hold {LANG} target renderings
 - mature material: translate faithfully — no censorship, softening, or added graphic/erotic detail beyond the source
 - keep `thought_process` extremely brief; never draft translation prose there
-- report new characters/terms/continuity in schema fields; one canonical {LANG} rendering ready for story use ({SOURCE} in `jp_*`, explanation in `notes`/`gloss`)
+- report new {LIT}characters/{/LIT}terms/continuity in schema fields; one canonical {LANG} rendering ready for {LIT}story use ({SOURCE} in `jp_*`, explanation in `notes`/`gloss`){/LIT}{GEN}use ({SOURCE} in the source-side fields, explanation in `notes`/`gloss`){/GEN}
 
 {RULES}
 
@@ -116,6 +116,24 @@ pub fn orchestrator_system_for_source(target: TargetLanguage, source: SourceLang
     prompt_for_source(ORCHESTRATOR_CORE, target.code(), &code, |p| p.orchestrator)
 }
 
+/// Domain-aware variant (U13): generic mode drops the `{DOMAIN}` framing
+/// and every `{LIT}` character/roster clause; literary mode is
+/// byte-identical to [`orchestrator_system_for_source`].
+pub fn orchestrator_system_for_source_domain(
+    target: TargetLanguage,
+    source: SourceLanguage,
+    literary_profile: bool,
+) -> String {
+    let code = effective_source_code(source);
+    prompt_for_source_domain(
+        ORCHESTRATOR_CORE,
+        target.code(),
+        &code,
+        literary_profile,
+        |p| p.orchestrator,
+    )
+}
+
 pub fn curator_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
         TargetLanguage::Thai => Cow::Borrowed(CURATOR_SYSTEM.as_str()),
@@ -130,6 +148,20 @@ pub fn curator_system(target: TargetLanguage) -> Cow<'static, str> {
 pub fn curator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
     let code = effective_source_code(source);
     prompt_for_source(CURATOR_CORE, target.code(), &code, |p| p.curator)
+}
+
+/// Domain-aware variant (U13): mirrors [`orchestrator_system_for_source_domain`]
+/// (generic runs never spawn the curator — see flow gating — but the
+/// prompt composes generically if called).
+pub fn curator_system_for_source_domain(
+    target: TargetLanguage,
+    source: SourceLanguage,
+    literary_profile: bool,
+) -> String {
+    let code = effective_source_code(source);
+    prompt_for_source_domain(CURATOR_CORE, target.code(), &code, literary_profile, |p| {
+        p.curator
+    })
 }
 
 /// Effective source code for prompt composition (U4+U5): concrete
@@ -175,6 +207,24 @@ pub fn translator_system(target: TargetLanguage) -> Cow<'static, str> {
 pub fn translator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
     let code = effective_source_code(source);
     prompt_for_source(TRANSLATOR_CORE, target.code(), &code, |p| p.translator)
+}
+
+/// Domain-aware variant (U13): generic mode drops "literary", the
+/// `{DOMAIN}` adjective, character voices, CHARACTERS/CURRENT_POV
+/// references and `jp_*` wording (see `{LIT}`/`{GEN}` segments in the core).
+pub fn translator_system_for_source_domain(
+    target: TargetLanguage,
+    source: SourceLanguage,
+    literary_profile: bool,
+) -> String {
+    let code = effective_source_code(source);
+    prompt_for_source_domain(
+        TRANSLATOR_CORE,
+        target.code(),
+        &code,
+        literary_profile,
+        |p| p.translator,
+    )
 }
 
 /// Targeted GuardFallback repair instruction: the repair model receives the
@@ -489,6 +539,74 @@ mod tests {
         assert!(
             CURATOR_SYSTEM_GERMAN.as_str().starts_with(&noted),
             "EN-source curator prompt differs from the JP static only by the JP block"
+        );
+    }
+
+    /// U13: generic mode drops every literary clause (domain adjective,
+    /// character voices, roster/POV references, `jp_*` wording) while
+    /// literary mode stays byte-identical to the pre-U13 prompts (JP→DE
+    /// regression: `*_for_source` statics above still assert contents).
+    #[test]
+    fn generic_prompts_carry_no_literary_framing() {
+        let de = TargetLanguage::German;
+        let ja = SourceLanguage::Japanese;
+        // Literary byte-identity against the legacy entry points.
+        assert_eq!(
+            translator_system_for_source_domain(de, ja, true),
+            translator_system_for_source(de, ja)
+        );
+        assert_eq!(
+            orchestrator_system_for_source_domain(de, ja, true),
+            orchestrator_system_for_source(de, ja)
+        );
+        assert_eq!(
+            curator_system_for_source_domain(de, ja, true),
+            curator_system_for_source(de, ja)
+        );
+
+        let translator = translator_system_for_source_domain(de, ja, false);
+        for banned in [
+            "light-novel",
+            "literary translator",
+            "character voices",
+            "CURRENT_POV",
+            "jp_*",
+            "new characters",
+        ] {
+            assert!(
+                !translator.contains(banned),
+                "generic translator prompt leaks {banned}: {translator:.160}"
+            );
+        }
+        assert!(
+            translator.contains("expert translator"),
+            "{translator:.160}"
+        );
+        assert!(
+            translator.contains("publication-ready German prose"),
+            "{translator:.160}"
+        );
+        assert!(
+            translator.contains("dialogue sounds spoken"),
+            "{translator:.160}"
+        );
+
+        let orchestrator = orchestrator_system_for_source_domain(de, ja, false);
+        for banned in [
+            "light-novel",
+            "CHARACTERS entry",
+            "jp_name",
+            "upsert_character",
+            "jp_*",
+        ] {
+            assert!(
+                !orchestrator.contains(banned),
+                "generic orchestrator prompt leaks {banned}: {orchestrator:.160}"
+            );
+        }
+        assert!(
+            orchestrator.contains("source-side schema fields"),
+            "{orchestrator:.160}"
         );
     }
 }

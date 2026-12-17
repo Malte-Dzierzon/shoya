@@ -582,11 +582,16 @@ pub(super) fn translator_input(
         target_language: ctx.target_language,
         source_language: ctx.source_language,
         source_code: snapshot.source_code(),
+        literary_profile: ctx.literary_profile(),
         style_md: snapshot.style_block_arc(),
         bible_md: snapshot.volume_bible_arc(),
         reference_ctx: std::sync::Arc::from(reference_ctx),
         previous_translation: previous_translation.to_vec(),
-        current_pov: current_pov.map(str::to_string),
+        current_pov: if ctx.literary_profile() {
+            current_pov.map(str::to_string)
+        } else {
+            None
+        },
         prev_source_tail: window.prev_tail.clone(),
         next_source_head: window.next_head.clone(),
         raw_chunk: std::sync::Arc::from(raw_chunk),

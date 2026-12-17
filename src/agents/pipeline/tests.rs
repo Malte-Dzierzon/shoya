@@ -3278,6 +3278,7 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
                 SourceLanguage::Auto,
+                true,
             ),
         },
     );
@@ -3382,7 +3383,7 @@ fn hash_verified_with_code(
         .iter()
         .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
         .collect();
-    let prompt_version = super::commit::resume_prompt_version(target, source_for_prompt);
+    let prompt_version = super::commit::resume_prompt_version(target, source_for_prompt, true);
     translation::hash_verified_clean_indices(
         on_disk,
         &sources,
@@ -3593,6 +3594,7 @@ async fn known_source_chapter_binds_configured_code_not_detected() {
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
                 SourceLanguage::German,
+                true,
             ),
         },
     );
@@ -9549,6 +9551,7 @@ mod resume_audit {
         let prompt_version = super::super::commit::resume_prompt_version(
             TargetLanguage::German,
             SourceLanguage::Auto,
+            true,
         );
         translation::hash_verified_clean_indices(
             on_disk,

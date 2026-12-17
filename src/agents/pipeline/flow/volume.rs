@@ -38,6 +38,11 @@ fn new_shared_budget_manager() -> SharedBudgetManager {
 /// before; volumes with <2 chapters or a pre-existing bible are no-ops
 /// inside `ensure_volume_bible`.
 pub(in crate::agents::pipeline) async fn ensure_bible_before_volume(ctx: &PipelineCtx) {
+    // Generic profile (U13): the volume bible is a literary-profile
+    // feature — generic volumes run without bible generation.
+    if !ctx.literary_profile() {
+        return;
+    }
     let vol = ctx.vol_number();
     let client = match ctx.client_for(&ctx.models.orchestrator) {
         Ok(client) => client,
@@ -91,7 +96,7 @@ fn invalidate_stale_memory(ctx: &PipelineCtx, vol: u32) {
 /// failure logs and the run proceeds). Its spend folds into the run total only — it
 /// is not a chapter's cost.
 pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, acc: &mut Acc) {
-    if !ctx.cfg.prepass_extract || ctx.ctl.is_stopped() {
+    if !ctx.cfg.prepass_extract || !ctx.literary_profile() || ctx.ctl.is_stopped() {
         return;
     }
     if volume::load(&ctx.ws).prepass_done {

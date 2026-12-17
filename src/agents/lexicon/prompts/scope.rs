@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
 
 use super::entity::effective_source_code;
-use super::language::{prompt_for, prompt_for_source};
+use super::language::{prompt_for, prompt_for_source, prompt_for_source_domain};
 
 const REVIEWER_CORE: &str = r#"You are the QA Reviewer for {SOURCE}→{LANG} {DOMAIN}chunks. Compare SOURCE with the Translator's {LANG} Markdown and return only a strict `review_result` JSON object.
 
@@ -33,9 +33,9 @@ const PREPASS_CORE: &str = r#"You are the pre-flight analyst for a {SOURCE}-to-{
 Goal: from an optional volume synopsis plus sampled {SOURCE} passages, seed evidence-backed reference data before translation — do not translate the passages wholesale. Return strict `prepass_result` JSON.
 
 Success criteria:
-- Use VOLUME_SYNOPSIS_SOURCE as plot evidence and VOLUME_SYNOPSIS_TRANSLATED as established {LANG} naming/terminology; a character/term may be supported by either; preserve an established rendering unless it conflicts with {SOURCE} evidence
-- characters: every named person; fullest known source name as `jp_name`; other surfaces in `aliases`; natural {LANG} `translated_name`, gender when inferable, and concise voice notes
-- terms: recurring proper nouns and setting terminology only (not ordinary vocabulary), with one {LANG} rendering, category, and one-line gloss
+- Use VOLUME_SYNOPSIS_SOURCE as plot evidence and VOLUME_SYNOPSIS_TRANSLATED as established {LANG} naming/terminology; {LIT}a character/term{/LIT}{GEN}a term{/GEN} may be supported by either; preserve an established rendering unless it conflicts with {SOURCE} evidence
+{LIT}- characters: every named person; fullest known source name as `jp_name`; other surfaces in `aliases`; natural {LANG} `translated_name`, gender when inferable, and concise voice notes
+{/LIT}- terms: recurring proper nouns and setting terminology only (not ordinary vocabulary), with one {LANG} rendering, category, and one-line gloss
 - style_examples: 2–4 short {SOURCE}→{LANG} sentence pairs demonstrating target register; one sentence each side
 - empty arrays are valid; invent nothing unsupported; handle mature material neutrally
 
@@ -48,8 +48,8 @@ const COHERENCE_CORE: &str = r#"You are a continuity auditor for one fully assem
 Goal: find only CROSS-CHUNK inconsistencies a per-chunk reviewer could not catch. Return strict `coherence_result` JSON.
 
 Look for:
-- unjustified POV/voice shifts
-- a name, honorific, or term rendered multiple ways
+{LIT}- unjustified POV/voice shifts
+{/LIT}- a name, honorific, or term rendered multiple ways
 - glossary drift between occurrences
 - contradictory relationship/register choices
 - abrupt style seams that reveal chunk boundaries
@@ -58,7 +58,7 @@ Success criteria:
 - each issue has severity ("info"|"warning"|"conflict") and a concise note quoting the differing {LANG} forms
 - "conflict" only for clear contradictions; "warning" for likely drift; "info" for minor style; empty list when consistent — do not invent issues
 - do not re-translate or critique isolated sentence quality
-- when a NAME/TERM drift has one clearly correct {LANG} form supported by REFERENCE, set `resolve_kind` ("character"|"term"), `resolve_jp`, and `resolve_canonical_translation`; leave all three empty for POV/register issues or uncertainty — never guess
+- when a NAME/TERM drift has one clearly correct {LANG} form supported by REFERENCE, set `resolve_kind` ({LIT}"character"|{/LIT}"term"), `resolve_jp`, and `resolve_canonical_translation`; leave all three empty for POV/register issues or uncertainty — never guess
 
 {RULES}
 
@@ -139,6 +139,24 @@ pub fn reviewer_system_for_source(target: TargetLanguage, source: SourceLanguage
     )
 }
 
+/// Domain-aware variant (U13): the reviewer core carries no `{LIT}`
+/// clauses, so generic mode only drops the `{DOMAIN}` adjective.
+/// Literary mode is byte-identical to [`reviewer_system_for_source`].
+pub fn reviewer_system_for_source_domain(
+    target: TargetLanguage,
+    source: SourceLanguage,
+    literary_profile: bool,
+) -> String {
+    let code = effective_source_code(source);
+    let base =
+        prompt_for_source_domain(REVIEWER_CORE, target.code(), &code, literary_profile, |p| {
+            p.reviewer
+        });
+    format!(
+        "{base}\n\nVerdict contract: approve means feedback is exactly [\"PASS\"]; a rejection carries at most two short bullets."
+    )
+}
+
 /// Build the Curator user message. KV-cache contract: the system prompt
 /// (static STYLE.md + volume bible first, via [`with_style_bible_block`])
 /// never varies inside a volume, so only this message is dynamic. Order is
@@ -184,6 +202,19 @@ pub fn prepass_system_for_source(target: TargetLanguage, source: SourceLanguage)
     prompt_for_source(PREPASS_CORE, target.code(), &code, |p| p.prepass)
 }
 
+/// Domain-aware variant (U13): generic mode drops the characters
+/// seeding bullet and `{DOMAIN}` framing.
+pub fn prepass_system_for_source_domain(
+    target: TargetLanguage,
+    source: SourceLanguage,
+    literary_profile: bool,
+) -> String {
+    let code = effective_source_code(source);
+    prompt_for_source_domain(PREPASS_CORE, target.code(), &code, literary_profile, |p| {
+        p.prepass
+    })
+}
+
 pub fn coherence_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
         TargetLanguage::Thai => Cow::Borrowed(COHERENCE_SYSTEM.as_str()),
@@ -192,6 +223,24 @@ pub fn coherence_system(target: TargetLanguage) -> Cow<'static, str> {
         TargetLanguage::French => Cow::Borrowed(COHERENCE_SYSTEM_FRENCH.as_str()),
         _ => Cow::Owned(prompt_for(COHERENCE_CORE, target.code(), |p| p.coherence)),
     }
+}
+
+/// Domain-aware coherence prompt (U13): generic mode drops the POV
+/// bullet and the character `resolve_kind`; generic runs skip the
+/// coherence sweep in flow, so this serves direct callers.
+pub fn coherence_system_for_source_domain(
+    target: TargetLanguage,
+    source: SourceLanguage,
+    literary_profile: bool,
+) -> String {
+    let code = effective_source_code(source);
+    prompt_for_source_domain(
+        COHERENCE_CORE,
+        target.code(),
+        &code,
+        literary_profile,
+        |p| p.coherence,
+    )
 }
 
 #[cfg(test)]
@@ -425,5 +474,44 @@ mod tests {
         let bare = build_curator_user_msg("r", "t", "   ", "d");
         assert!(bare.find("<<CONTINUITY>>").is_none(), "{bare}");
         assert!(bare.contains("<<CHAPTER_DIGEST>>"), "{bare}");
+    }
+
+    /// U13: generic reviewer/prepass/coherence prompts carry no literary
+    /// framing; literary composition is byte-identical to `*_for_source`.
+    #[test]
+    fn generic_scope_prompts_carry_no_literary_framing() {
+        let de = TargetLanguage::German;
+        let ja = SourceLanguage::Japanese;
+        assert_eq!(
+            reviewer_system_for_source_domain(de, ja, true),
+            reviewer_system_for_source(de, ja)
+        );
+        assert_eq!(
+            prepass_system_for_source_domain(de, ja, true),
+            prepass_system_for_source(de, ja)
+        );
+
+        let reviewer = reviewer_system_for_source_domain(de, ja, false);
+        assert!(!reviewer.contains("light-novel"), "{reviewer:.160}");
+        assert!(
+            reviewer.contains("QA Reviewer for Japanese→German chunks"),
+            "{reviewer:.160}"
+        );
+
+        let prepass = prepass_system_for_source_domain(de, ja, false);
+        for banned in ["light-novel", "jp_name", "voice notes"] {
+            assert!(
+                !prepass.contains(banned),
+                "generic prepass prompt leaks {banned}: {prepass:.160}"
+            );
+        }
+
+        let coherence = coherence_system_for_source_domain(de, ja, false);
+        for banned in ["light-novel", "POV/voice", "\"character\""] {
+            assert!(
+                !coherence.contains(banned),
+                "generic coherence prompt leaks {banned}: {coherence:.160}"
+            );
+        }
     }
 }

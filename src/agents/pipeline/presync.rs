@@ -6,7 +6,7 @@ use super::style_refine::style_block_for;
 use super::{Acc, PipelineCtx, bible_for, emit_usage, note_served_tier, stats_from_usage};
 use crate::agents::entity_candidates;
 use crate::agents::prompts::{
-    build_orchestrator_metadata_msg, orchestrator_system_for_source, with_style_bible_block,
+    build_orchestrator_metadata_msg, orchestrator_system_for_source_domain, with_style_bible_block,
 };
 use crate::agents::tools::{WorkspaceTools, orchestrator_tools};
 use crate::cleanse;
@@ -657,7 +657,11 @@ pub(super) async fn run_orchestrator_metadata_turn(
         model: ctx.models.orchestrator.model.clone(),
         messages: vec![
             Message::system(with_style_bible_block(
-                &orchestrator_system_for_source(ctx.target_language, ctx.source_language),
+                &orchestrator_system_for_source_domain(
+                    ctx.target_language,
+                    ctx.source_language,
+                    ctx.literary_profile(),
+                ),
                 &style_block_for(&ctx.ws, ctx.target_language),
                 &bible_for(ctx),
             )),

@@ -15,6 +15,12 @@ fn legacy_thai_language() -> TargetLanguage {
     TargetLanguage::Thai
 }
 
+/// Projects without the `literary_profile` field predate U13 and are
+/// literary; keeps old PROJECT.md files scanning exactly as before.
+fn default_literary_profile() -> bool {
+    true
+}
+
 /// One imported light-novel project = one directory under the working root.
 /// Mirrors: project/{PROJECT.md,CHARACTERS.md,GLOSSARY.md,STYLE.md,/images,/Vol_NN/...}
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +40,11 @@ pub struct Project {
     /// Language the raw chapters are written in. Older projects default to Japanese.
     #[serde(default)]
     pub source_language: SourceLanguage,
+    /// Domain profile (U13): `true` keeps the literary framing (roster,
+    /// POV carry, curator); `false` is generic text (no schema forcing,
+    /// no roster files). Legacy projects default to literary.
+    #[serde(default = "default_literary_profile")]
+    pub literary_profile: bool,
     #[serde(default)]
     pub created: Option<DateTime<Utc>>,
     #[serde(default)]

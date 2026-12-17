@@ -65,10 +65,15 @@ pub(crate) fn resume_effort(model: &AgentModel) -> &'static str {
 pub(crate) fn resume_prompt_version(
     target_language: TargetLanguage,
     source_language: SourceLanguage,
+    literary_profile: bool,
 ) -> String {
     crate::llm::translation_memory::prompt_version(
-        &crate::agents::prompts::translator_system_for_source(target_language, source_language),
-        &crate::llm::structured::translator_schema().to_string(),
+        &crate::agents::prompts::translator_system_for_source_domain(
+            target_language,
+            source_language,
+            literary_profile,
+        ),
+        &crate::llm::structured::translator_schema_for(literary_profile).to_string(),
     )
 }
 
@@ -127,7 +132,11 @@ impl ResumeBinding {
             style_fingerprint,
             source_code,
             effort: resume_effort(&ctx.models.translator),
-            prompt_version: resume_prompt_version(ctx.target_language, ctx.source_language),
+            prompt_version: resume_prompt_version(
+                ctx.target_language,
+                ctx.source_language,
+                ctx.literary_profile(),
+            ),
         }
     }
 

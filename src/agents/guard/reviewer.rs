@@ -2,7 +2,7 @@
 //! diff Japanese source against target-language output for a verdict and feedback.
 
 use crate::agents::prompts::with_style_bible_block;
-use crate::agents::prompts::{build_reviewer_user_for_source, reviewer_system_for_source};
+use crate::agents::prompts::{build_reviewer_user_for_source, reviewer_system_for_source_domain};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, reviewer_schema};
 use crate::llm::{ChatRequest, Message, Usage};
@@ -16,6 +16,7 @@ pub async fn review_chunk(
     model: &AgentModel,
     target_language: TargetLanguage,
     source_language: SourceLanguage,
+    literary_profile: bool,
     style_md: &str,
     bible_md: &str,
     source_jp: &str,
@@ -40,7 +41,7 @@ pub async fn review_chunk(
 
     let mut messages = vec![
         Message::system(with_style_bible_block(
-            &reviewer_system_for_source(target_language, source_language),
+            &reviewer_system_for_source_domain(target_language, source_language, literary_profile),
             style_md,
             bible_md,
         )),
@@ -153,6 +154,7 @@ mod tranche_one_tests {
             &model,
             target,
             source,
+            true,
             "style",
             "bible",
             "源",
@@ -203,6 +205,7 @@ mod tranche_one_tests {
             &model,
             target,
             source,
+            true,
             "style",
             "bible",
             "源",

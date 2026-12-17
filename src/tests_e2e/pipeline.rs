@@ -433,6 +433,7 @@ fn pipeline_events_route_to_the_running_volume() {
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
+        literary_profile: true,
         created: None,
         touched: None,
         volumes: vec![
@@ -565,6 +566,7 @@ fn whole_volume_translate_requeues_legacy_partial_chapter() {
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
+            literary_profile: true,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -608,4 +610,90 @@ fn whole_volume_translate_requeues_legacy_partial_chapter() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// U13 Generic-E2E (PLAN Fertigkriterium): a generic project runs
+/// end-to-end against a mock LLM whose `translation_result` payload
+/// carries neither `pov` nor `new_characters` — the chapter commits, no
+/// roster/bible files are created, and no fake characters appear.
+#[tokio::test]
+async fn generic_e2e_without_literary_schema_fields_commits_without_roster() {
+    use crate::agents::pipeline::{ChapterQueue, PipelineCtx, RunControl, run_pipeline};
+    use crate::llm::mock::MockClient;
+    use crate::workspace::Workspace;
+
+    let base = std::env::temp_dir().join(format!("shoya_generic_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let project_root = base.join("generic-doc");
+
+    let mut mock = MockClient::new("Der Bericht wurde geprüft und freigegeben.");
+    mock.omit_literary_fields = true;
+
+    crate::workspace::scaffold::create_project_for_language_domain(
+        &project_root,
+        "Bericht",
+        &ModelSet::default(),
+        1,
+        TargetLanguage::German,
+        false,
+    )
+    .expect("generic scaffold");
+    assert!(
+        !project_root.join("CHARACTERS.md").exists(),
+        "generic scaffold must not create a roster"
+    );
+
+    let ws = Workspace::new(project_root.clone(), 1);
+    crate::workspace::translation::write_raw(
+        &ws,
+        1,
+        "# Bericht\n\nDie Brücke wurde im Jahr 2024 geprüft. Der Ausschuss stimmte zu.\n",
+    )
+    .unwrap();
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: crate::llm::ClientSet::single(
+            Arc::new(mock) as Arc<dyn crate::llm::client::LlmClient>
+        ),
+        ws,
+        models: ModelSet::default(),
+        cfg: AppConfig::default(),
+        target_language: TargetLanguage::German,
+        source_language: crate::model::SourceLanguage::German,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![]),
+    };
+    run_pipeline(ctx, vec![1])
+        .await
+        .expect("generic run_pipeline");
+
+    let translated = project_root.join("Vol_01/translated/ch_001.md");
+    let out = std::fs::read_to_string(&translated).expect("generic chapter committed");
+    assert!(out.contains("honya:chunk"), "chunk marker present: {out}");
+    assert!(
+        out.contains("Der Bericht wurde geprüft und freigegeben."),
+        "mock generic translation committed: {out}"
+    );
+    assert!(
+        !project_root.join("CHARACTERS.md").exists(),
+        "no roster file after the generic run (no fake characters)"
+    );
+    assert!(
+        !project_root.join("Vol_01/VOLUME_BIBLE.md").exists(),
+        "no volume bible in generic mode"
+    );
+
+    let projects = crate::workspace::scan::scan_projects(&base);
+    let project = projects
+        .iter()
+        .find(|p| p.dir == project_root)
+        .expect("generic project re-scanned");
+    assert!(
+        !project.literary_profile,
+        "scan carries the generic profile"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

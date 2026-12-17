@@ -2,11 +2,11 @@
 
 use crate::agents::context::budget::adaptive_max_tokens;
 use crate::agents::continuity::{SourceWindow, build_translator_user_msg_for_source};
-use crate::agents::prompts::{translator_system_for_source, with_style_bible_block};
+use crate::agents::prompts::{translator_system_for_source_domain, with_style_bible_block};
 use crate::agents::tokenize::estimate_tokens;
 use crate::llm::client::{LlmClient, LlmError};
 use crate::llm::structured::{
-    StructuredStreamDelta, chat_structured_stream_fields, translator_schema,
+    StructuredStreamDelta, chat_structured_stream_fields, translator_schema_for,
 };
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::{
@@ -26,6 +26,9 @@ pub struct TranslatorInput {
     /// the TM fuzzy key; prompts still compose from
     /// `source_language` above.
     pub source_code: LanguageCode,
+    /// Domain profile (U13): selects prompt framing + strict schema
+    /// (`pov`/`new_characters` optional in generic mode).
+    pub literary_profile: bool,
     /// Complete project STYLE.md for the system prompt (KV-Ordnung).
     pub style_md: std::sync::Arc<str>,
     /// Volume bible text for the volume (`Vol_NN/volume_bible.md`, may be
@@ -122,6 +125,7 @@ where
         &input.model,
         input.target_language,
         input.source_language,
+        input.literary_profile,
         &input.style_md,
         &input.bible_md,
         &input.reference_ctx,
@@ -162,7 +166,7 @@ where
             client,
             req,
             "translation_result",
-            translator_schema(),
+            translator_schema_for(input.literary_profile),
             0,
             &["scene_analysis", "glossary_check", "translated_text"],
             &mut relay_delta,
@@ -222,8 +226,12 @@ fn tm_versions_for_input(input: &TranslatorInput) -> (String, String) {
         input.current_pov.as_deref(),
     );
     let prompt_version = crate::llm::translation_memory::prompt_version(
-        &translator_system_for_source(input.target_language, input.source_language),
-        &translator_schema().to_string(),
+        &translator_system_for_source_domain(
+            input.target_language,
+            input.source_language,
+            input.literary_profile,
+        ),
+        &translator_schema_for(input.literary_profile).to_string(),
     );
     (version, prompt_version)
 }
@@ -307,11 +315,17 @@ fn tm_key_for_input(input: &TranslatorInput) -> String {
 pub fn input_cache_tags(
     input: &TranslatorInput,
 ) -> (crate::llm::metering::PrefixFingerprint, String) {
-    let base = translator_system_for_source(input.target_language, input.source_language);
+    let base = translator_system_for_source_domain(
+        input.target_language,
+        input.source_language,
+        input.literary_profile,
+    );
     let system = with_style_bible_block(&base, &input.style_md, &input.bible_md);
     let fingerprint = crate::llm::metering::prefix_fingerprint(&[Message::system(system)]);
-    let version =
-        crate::llm::translation_memory::prompt_version(&base, &translator_schema().to_string());
+    let version = crate::llm::translation_memory::prompt_version(
+        &base,
+        &translator_schema_for(input.literary_profile).to_string(),
+    );
     (fingerprint, version)
 }
 
@@ -531,6 +545,7 @@ fn translator_request(
         model,
         TargetLanguage::Thai,
         SourceLanguage::Auto,
+        true,
         "",
         "",
         reference_ctx,
@@ -548,6 +563,7 @@ fn translator_request_for_language(
     model: &AgentModel,
     target_language: TargetLanguage,
     source_language: SourceLanguage,
+    literary_profile: bool,
     style_md: &str,
     bible_md: &str,
     reference_ctx: &str,
@@ -580,7 +596,11 @@ fn translator_request_for_language(
 
     let mut messages = vec![
         Message::system(with_style_bible_block(
-            &translator_system_for_source(target_language, source_language),
+            &translator_system_for_source_domain(
+                target_language,
+                source_language,
+                literary_profile,
+            ),
             style_md,
             bible_md,
         )),
@@ -755,6 +775,7 @@ mod tests {
             &AgentModel::openrouter("test/model"),
             TargetLanguage::English,
             SourceLanguage::Japanese,
+            true,
             "",
             "",
             "",
@@ -781,6 +802,7 @@ mod tests {
             &AgentModel::openrouter("test/model"),
             TargetLanguage::German,
             SourceLanguage::Japanese,
+            true,
             "STYLE-MARKER",
             "BIBLE-MARKER",
             "",
@@ -805,6 +827,7 @@ mod tests {
             target_language: TargetLanguage::Thai,
             source_language: SourceLanguage::Auto,
             source_code: LanguageCode::UND,
+            literary_profile: true,
             style_md: std::sync::Arc::from(""),
             bible_md: std::sync::Arc::from(""),
             reference_ctx: "reference".into(),
@@ -830,6 +853,10 @@ mod tests {
             },
             TranslatorInput {
                 target_language: TargetLanguage::English,
+                ..base.clone()
+            },
+            TranslatorInput {
+                literary_profile: false,
                 ..base.clone()
             },
             TranslatorInput {
