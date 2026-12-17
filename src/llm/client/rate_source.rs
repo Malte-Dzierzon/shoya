@@ -8,7 +8,7 @@
 //! - `upstream_provider_shared_pool` — the upstream provider's shared pool is
 //!   dry, usually with no reset hint at all. Waiting on our side changes
 //!   nothing, so this branch must **never block**: the error surfaces at
-//!   once so the caller fails over (`try_next_lane` / fallback model).
+//!   once so the caller fails over (next lane / fallback model).
 //!
 //! [`parse_limit_source`] reads that marker, [`parse_reset`] recovers the
 //! reset hint (delay-seconds, unix epoch, or HTTP-date), and [`route_for`]

@@ -204,7 +204,7 @@ impl RetryPolicy {
                 // longer replayable) still surfaces the error immediately.
                 // Upstream-shared-pool 429s never hold or burn retry budget at
                 // transport level: the lane is dry, so surface at once and let
-                // the caller fail over (ClientSet::try_next_lane). Waiting
+                // the caller fail over to the next lane / fallback model. Waiting
                 // here would stall the run without moving the upstream quota.
                 Err(e) if e.is_failover_route() => return Err(e),
                 Err(e) if e.is_infra_hold() && may_replay() => {

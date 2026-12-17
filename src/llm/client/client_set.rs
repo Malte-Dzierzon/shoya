@@ -340,28 +340,6 @@ impl ClientSet {
         Ok(lanes)
     }
 
-    /// Extra lanes from the config, in config order (empty when none are
-    /// configured).
-    pub fn lanes(&self) -> &[LaneClient] {
-        &self.lanes
-    }
-
-    /// Fallback model ids, tried in order after an upstream failover.
-    pub fn fallback_models(&self) -> &[String] {
-        &self.fallback_models
-    }
-
-    /// First lane on a different endpoint than `failed_key` — the failover
-    /// target after an upstream-shared-pool 429 surfaces at once instead of
-    /// waiting. `None` when no lane is configured or every lane shares the
-    /// failed endpoint.
-    pub fn try_next_lane(&self, failed_key: &str) -> Option<Arc<dyn LlmClient>> {
-        self.lanes
-            .iter()
-            .find(|lane| lane.client.scheduler_key() != failed_key)
-            .map(|lane| Arc::clone(&lane.client))
-    }
-
     /// The client for a provider, or `None` when that provider has no usable key
     /// or auth configured.
     pub fn for_provider(&self, provider: Provider) -> Option<Arc<dyn LlmClient>> {
@@ -494,32 +472,25 @@ mod tests {
     }
 
     #[test]
-    fn extra_lanes_provide_fallback_targets_with_distinct_keys() {
+    fn extra_lanes_build_with_distinct_keys() {
         let set = ClientSet::build(&cfg_with_lanes()).expect("lanes build");
-        assert_eq!(set.lanes().len(), 2);
+        assert_eq!(set.lanes.len(), 2);
         // New lanes are new scheduler keys: a 429 gate on one never blocks
         // the other. The trailing slash normalizes away.
-        let first = set.lanes()[0].client.scheduler_key();
-        let second = set.lanes()[1].client.scheduler_key();
+        let first = set.lanes[0].client.scheduler_key();
+        let second = set.lanes[1].client.scheduler_key();
         assert_ne!(first, second);
         assert_eq!(first, "https://lane-one.example/v1");
         assert_eq!(second, "https://lane-two.example/v1");
-        assert_eq!(set.lanes()[1].models, vec!["special".to_string()]);
-        // Failover skips the failed endpoint and keeps the rest.
-        let next = set.try_next_lane(&first).expect("another lane");
-        assert_eq!(next.scheduler_key(), second);
-        let next = set.try_next_lane("unknown-endpoint").expect("first lane");
-        assert_eq!(next.scheduler_key(), first);
-        // Fallback models ride along for the model-level failover.
-        assert_eq!(set.fallback_models(), ["fallback-a", "fallback-b"]);
+        assert_eq!(set.lanes[1].models, vec!["special".to_string()]);
+        assert_eq!(set.fallback_models, ["fallback-a", "fallback-b"]);
     }
 
     #[test]
     fn no_lanes_means_no_failover_target() {
         let set = ClientSet::build(&AppConfig::default()).expect("builds without keys");
-        assert!(set.lanes().is_empty());
-        assert!(set.fallback_models().is_empty());
-        assert!(set.try_next_lane("https://x.example/v1").is_none());
+        assert!(set.lanes.is_empty());
+        assert!(set.fallback_models.is_empty());
     }
     struct StubClient {
         key: String,
