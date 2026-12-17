@@ -1,6 +1,6 @@
 //! Tiny filesystem helpers shared across modules (config, export, epub,
 //! workspace). Kept here — instead of inside `workspace` — so low-level
-//! modules like `config` and `llm::debug_log` can use them without pulling
+//! modules like `config` and `debug::wire` can use them without pulling
 //! in the workspace→llm dependency edge.
 
 use std::io::Write;

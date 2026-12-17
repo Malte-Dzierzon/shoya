@@ -1,31 +1,17 @@
 //! Persistent HTTP wire-debug log for LLM transports.
 //!
 //! Append-only log at `<config dir>/debug.log` (Unix mode `0600`), rotated to
-//! `debug.log.1` once it passes 5 MiB. Enabled by default so a failing run
-//! already carries its diagnosis; `SHOYA_DEBUG=0` disables it entirely
-//! (`HONYA_DEBUG=0` is the deprecated fallback).
+//! `debug.log.1` once it passes 5 MiB by the shared [`super::sink`]. Enabled by
+//! default so a failing run already carries its diagnosis; `SHOYA_DEBUG=0`
+//! disables it entirely (`HONYA_DEBUG=0` is the deprecated fallback), gated by
+//! [`crate::debug::enabled`].
 //! Under `cargo test` the config dir points at a sandbox, so the suite never
 //! touches the real log.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// Rotate once the log passes this size (5 MiB).
-pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Raw body bytes kept per failure entry.
 pub const SNIPPET_BYTES: usize = 2048;
-
-/// False only when `SHOYA_DEBUG=0` (or the deprecated `HONYA_DEBUG=0`) is set.
-/// Cached after the first read: the switch is a process-launch decision, and
-/// callers format log lines only after this check, so a per-line environment
-/// lookup would be pure cost.
-pub fn enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        crate::config::env_var("HONYA_DEBUG")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    });
-    *ON
-}
 
 pub fn log_path() -> PathBuf {
     crate::config::config_dir().join("debug.log")
@@ -76,47 +62,14 @@ pub fn headers_summary(headers: &reqwest::header::HeaderMap) -> String {
     pairs.join("; ")
 }
 
-fn rotate_if_needed(path: &Path) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    if meta.len() <= MAX_BYTES {
-        return;
-    }
-    let backup = path.with_extension("log.1");
-    let _ = std::fs::remove_file(&backup);
-    let _ = std::fs::rename(path, &backup);
-}
-
-fn append_to(path: &Path, line: &str) {
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    rotate_if_needed(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    let Ok(mut file) = opts.open(path) else {
-        return;
-    };
-    use std::io::Write as _;
-    let _ = writeln!(file, "{line}");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-}
-
 /// Append one line (timestamped here) to the wire-debug log. Best-effort and
 /// silent: logging must never break or slow a translation run.
 pub fn append(line: &str) {
-    if !enabled() {
+    if !crate::debug::enabled() {
         return;
     }
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    append_to(&log_path(), &format!("[{stamp}] {line}"));
+    crate::debug::sink::append_line(&log_path(), &format!("[{stamp}] {line}"));
 }
 
 /// Request head: method, URL, model, message roles and headers with the
@@ -128,7 +81,7 @@ pub fn log_request(
     roles: &str,
     headers: &reqwest::header::HeaderMap,
 ) {
-    if !enabled() {
+    if !crate::debug::enabled() {
         return;
     }
     append(&format!(
@@ -144,7 +97,7 @@ pub fn log_head(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
 ) {
-    if !enabled() {
+    if !crate::debug::enabled() {
         return;
     }
     append(&format!(
@@ -165,7 +118,7 @@ pub fn log_body_fault(
     total: usize,
     cause: &dyn std::fmt::Display,
 ) {
-    if !enabled() {
+    if !crate::debug::enabled() {
         return;
     }
     append(&format!(
@@ -184,7 +137,7 @@ pub fn log_stream_stall(
     total: usize,
     idle_secs: u64,
 ) {
-    if !enabled() {
+    if !crate::debug::enabled() {
         return;
     }
     append(&format!(
@@ -196,19 +149,6 @@ pub fn log_stream_stall(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rotation_kicks_in_above_five_mib() {
-        let dir = std::env::temp_dir().join(format!("shoya-debuglog-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("debug.log");
-        std::fs::write(&path, vec![b'x'; (MAX_BYTES + 1) as usize]).unwrap();
-        rotate_if_needed(&path);
-        assert!(path.with_extension("log.1").exists());
-        assert!(!path.exists() || std::fs::metadata(&path).unwrap().len() <= MAX_BYTES);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn authorization_is_masked_but_scheme_kept() {

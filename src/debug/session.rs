@@ -403,7 +403,12 @@ mod tests {
         rec.start_session(&dir, "test run".to_string());
         rec.record_log("info", "chapter 21 started");
         let req = ChatRequest::new("m", vec![Message::user("hi")]);
-        let call = rec.start_llm("openrouter", &req, false);
+        let call = rec.start_llm(
+            "openrouter",
+            &req.model,
+            &crate::debug::calls::CallMeta::default(),
+            false,
+        );
         call.finish(None, None);
         rec.end_session();
 

@@ -199,7 +199,7 @@ async fn any_400_retries_once_with_minimal_payload() {
     }
     assert_eq!(obj["model"], serde_json::json!("m"));
     assert_eq!(obj["max_tokens"], serde_json::json!(4096));
-    let log = std::fs::read_to_string(crate::llm::debug_log::log_path()).expect("debug.log");
+    let log = std::fs::read_to_string(crate::debug::wire::log_path()).expect("debug.log");
     assert!(
         log.contains("retrying once with a minimal payload"),
         "fallback must hit the debug log"
@@ -361,7 +361,7 @@ async fn sse_stream_logs_ttft_and_think() {
     })
     .expect("mock sse");
     assert_eq!(texts, "ok");
-    let log = std::fs::read_to_string(crate::llm::debug_log::log_path()).expect("debug.log");
+    let log = std::fs::read_to_string(crate::debug::wire::log_path()).expect("debug.log");
     assert!(log.contains("ttft="), "stream timings missing: {log}");
     assert!(log.contains("think="), "think timing missing: {log}");
 }

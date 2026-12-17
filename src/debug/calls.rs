@@ -11,9 +11,40 @@ use std::sync::{
 
 use async_trait::async_trait;
 
-use crate::debug::bus::{CallLive, Recorder, global};
+use crate::debug::bus::{CallLive, DebugScope, Recorder, global};
 use crate::llm::client::{LlmClient, Result as LlmResult};
 use crate::llm::{ChatRequest, StreamDelta, Usage};
+
+/// Per-call debug attribution. It travels beside the request (a task-local
+/// set by [`with_scope`]) instead of on [`ChatRequest`], so the wire type
+/// stays independent of the debug bus.
+#[derive(Debug, Clone, Default)]
+pub struct CallMeta {
+    pub scope: DebugScope,
+}
+
+tokio::task_local! {
+    static CALL_META: CallMeta;
+}
+
+impl CallMeta {
+    /// The metadata of the enclosing [`with_scope`] call, or the default.
+    pub fn current() -> Self {
+        CALL_META.try_with(Clone::clone).unwrap_or_default()
+    }
+}
+
+/// Run `f` with `scope` attached to every LLM call it awaits.
+pub async fn with_scope<F: Future>(scope: Option<DebugScope>, f: F) -> F::Output {
+    CALL_META
+        .scope(
+            CallMeta {
+                scope: scope.unwrap_or_default(),
+            },
+            f,
+        )
+        .await
+}
 
 /// RAII guard for one LLM call. [`Drop`] closes an unfinished call as
 /// abandoned so a cancelled task can never leak a row into the snapshot.
@@ -153,7 +184,9 @@ impl DebugClient {
 #[async_trait]
 impl LlmClient for DebugClient {
     async fn chat(&self, req: &ChatRequest) -> LlmResult<crate::llm::ChatResponse> {
-        let call = self.recorder.start_llm(self.provider, req, false);
+        let call = self
+            .recorder
+            .start_llm(self.provider, &req.model, &CallMeta::current(), false);
         match self.inner.chat(req).await {
             Ok(resp) => {
                 let usage = resp.usage;
@@ -177,7 +210,9 @@ impl LlmClient for DebugClient {
         req: &ChatRequest,
         on_delta: &mut (dyn for<'a> FnMut(StreamDelta<'a>) + Send),
     ) -> LlmResult<crate::llm::ChatResponse> {
-        let call = self.recorder.start_llm(self.provider, req, true);
+        let call = self
+            .recorder
+            .start_llm(self.provider, &req.model, &CallMeta::current(), true);
         let mut track = |delta: StreamDelta<'_>| {
             call.delta(&delta);
             on_delta(delta);
@@ -215,15 +250,19 @@ mod tests {
         let recorder = test_recorder("client");
         let inner = Arc::new(MockClient::default()) as Arc<dyn LlmClient>;
         let client = DebugClient::wrap_with(inner, "openrouter", recorder.clone());
-        let mut req = ChatRequest::new("test/model", vec![crate::llm::Message::user("hi")]);
-        req.debug_scope = Some(crate::debug::bus::DebugScope::new("translator").with_chapter(3));
+        let req = ChatRequest::new("test/model", vec![crate::llm::Message::user("hi")]);
         let mut seen = String::new();
         let mut push = |d: StreamDelta<'_>| {
             if let StreamDelta::Content(t) = d {
                 seen.push_str(t);
             }
         };
-        let resp = client.chat_stream(&req, &mut push).await.unwrap();
+        let resp = with_scope(
+            Some(DebugScope::new("translator").with_chapter(3)),
+            client.chat_stream(&req, &mut push),
+        )
+        .await
+        .unwrap();
         assert!(!seen.is_empty(), "mock streams content through the wrapper");
         assert!(resp.usage.is_some());
 

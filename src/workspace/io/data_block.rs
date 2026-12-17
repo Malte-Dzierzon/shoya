@@ -28,7 +28,7 @@ pub fn read_data_block<T: DeserializeOwned + Default>(path: &Path) -> T {
 /// is returned either way, but a corrupt `GLOSSARY.md` must not be
 /// indistinguishable from a missing one in the debug log.
 fn warn_corrupt(path: &Path, err: &serde_json::Error) {
-    crate::llm::debug_log::append(&format!(
+    crate::debug::wire::append(&format!(
         "data_block: corrupt JSON in {} ({err}); returning default",
         path.display()
     ));
@@ -292,7 +292,7 @@ mod tests {
         std::fs::write(&bad_json, "{not json").unwrap();
         assert_eq!(read_json_or_default::<Block>(&bad_json), Block::default());
 
-        let log = std::fs::read_to_string(crate::llm::debug_log::log_path()).unwrap_or_default();
+        let log = std::fs::read_to_string(crate::debug::wire::log_path()).unwrap_or_default();
         assert!(
             log.contains(&name),
             "corrupt data block must be logged by name; log tail: {:?}",

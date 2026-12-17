@@ -458,7 +458,7 @@ impl TranslationMemory {
                 let hits = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
                 let misses = self.misses.load(Ordering::Relaxed);
                 self.saved_tokens_est.fetch_add(saved, Ordering::Relaxed);
-                super::debug_log::append(&format!(
+                crate::debug::wire::append(&format!(
                     "tm hit key={} saved_tokens_est={saved} hits={hits} misses={misses}",
                     &key[..key.len().min(12)]
                 ));
@@ -573,7 +573,7 @@ impl TranslationMemory {
             self.fuzzy_candidates
                 .fetch_add(suggestions.len() as u64, Ordering::Relaxed);
             let best = suggestions.first().map_or(0, |s| s.score_permille);
-            super::debug_log::append(&format!(
+            crate::debug::wire::append(&format!(
                 "tm fuzzy-suggest candidates={} best_permille={best}",
                 suggestions.len()
             ));
@@ -650,7 +650,7 @@ impl TranslationMemory {
             return;
         }
         if let Err(e) = self.append_journal(&batch) {
-            super::debug_log::append(&format!("tm journal append failed: {e}"));
+            crate::debug::wire::append(&format!("tm journal append failed: {e}"));
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.splice(0..0, batch);
             return;
@@ -721,7 +721,7 @@ impl TranslationMemory {
                 self.dirty_new.store(0, Ordering::Relaxed);
             }
             None => {
-                super::debug_log::append("tm flush failed: snapshot write failed");
+                crate::debug::wire::append("tm flush failed: snapshot write failed");
                 if batch.is_empty() {
                     return;
                 }
@@ -731,7 +731,7 @@ impl TranslationMemory {
                         self.dirty_new.store(0, Ordering::Relaxed);
                     }
                     Err(e) => {
-                        super::debug_log::append(&format!("tm journal append failed: {e}"));
+                        crate::debug::wire::append(&format!("tm journal append failed: {e}"));
                         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                         pending.splice(0..0, batch);
                     }

@@ -153,7 +153,7 @@ pub fn record_response(req: &ChatRequest, usage: Option<&Usage>) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         meter.record(&fingerprint, usage);
     }
-    crate::llm::debug_log::append(&format!(
+    crate::debug::wire::append(&format!(
         "cache-meter prefix={} system_msgs={} system_chars={} prompt_tokens={} cached_tokens={}",
         fingerprint.hex(),
         fingerprint.system_messages,
