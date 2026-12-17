@@ -1,6 +1,6 @@
 //! Tiny filesystem helpers shared across modules (config, export, epub,
 //! workspace). Kept here — instead of inside `workspace` — so low-level
-//! modules like `config` and `llm::debug_log` can use them without pulling
+//! modules like `config` and `debug::wire` can use them without pulling
 //! in the workspace→llm dependency edge.
 
 use std::path::Path;
@@ -48,7 +48,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()>
         {
             let _ = mode;
         }
-        std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
         std::fs::rename(&tmp, path)?;
         #[cfg(unix)]
         {

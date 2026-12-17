@@ -52,7 +52,7 @@ impl FailoverClient {
     }
 
     fn log_switch(&self, what: &str) {
-        crate::llm::debug_log::append(&format!(
+        crate::debug::wire::append(&format!(
             "◉ failover: upstream pool dry, switching to {what}"
         ));
     }
@@ -250,7 +250,7 @@ impl ClientSet {
                 key.clone(),
             )) {
                 Ok(client) => {
-                    crate::llm::debug_log::append(&format!(
+                    crate::debug::wire::append(&format!(
                         "◉ extra {} ready ({} models)",
                         super::wire_flags::lane_label(&base_url, index),
                         lane.models.len(),
@@ -264,9 +264,7 @@ impl ClientSet {
                     });
                 }
                 Err(e) => {
-                    crate::llm::debug_log::append(&format!(
-                        "◉ extra lane skipped ({e}): {base_url}"
-                    ));
+                    crate::debug::wire::append(&format!("◉ extra lane skipped ({e}): {base_url}"));
                 }
             }
         }

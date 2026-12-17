@@ -452,7 +452,7 @@ where
             // A cache-write failure must not lose a list we already hold;
             // surface it in the debug log and return the fresh models.
             if let Err(e) = write_cache(provider, dir, &models, now) {
-                crate::llm::debug_log::append(&format!(
+                crate::debug::wire::append(&format!(
                     "model cache write failed for {:?}: {e}",
                     provider
                 ));

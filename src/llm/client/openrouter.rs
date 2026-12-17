@@ -160,7 +160,7 @@ impl OpenRouterClient {
             RateRoute::Hold { wait_secs } => wait_secs,
             RateRoute::Failover => retry_after,
         };
-        crate::llm::debug_log::append(&format!(
+        crate::debug::wire::append(&format!(
             "◉ {provider} {url} 429 (retry_after={retry_after}s, source={}, applied_wait={wait_secs}s)",
             source.as_str(),
         ));
@@ -168,7 +168,7 @@ impl OpenRouterClient {
     }
 
     fn transport_error(&self, ctx: &WireCtx, source: reqwest::Error) -> LlmError {
-        crate::llm::debug_log::append(&format!(
+        crate::debug::wire::append(&format!(
             "✕ {} {} send failed: {source}",
             ctx.provider, ctx.url
         ));
@@ -198,7 +198,7 @@ impl OpenRouterClient {
                 Ok((s, _, bytes)) => api_message(s.as_u16(), &bytes),
                 Err(fault) => fault.describe(),
             };
-            crate::llm::debug_log::append(&format!(
+            crate::debug::wire::append(&format!(
                 "↩ {} {} HTTP 400 ({message}), retrying once with a minimal payload",
                 ctx.provider, ctx.url
             ));
@@ -307,7 +307,7 @@ impl OpenRouterClient {
 
         // Total latency plus whether the response carried reasoning fields
         // (bool only — never body bytes beyond the existing 2KB error cap).
-        crate::llm::debug_log::append(&format!(
+        crate::debug::wire::append(&format!(
             "✓ {} {url} model={} latency={:.1}s reasoning_fields={}",
             ctx.provider,
             ctx.model,
@@ -331,7 +331,7 @@ impl OpenRouterClient {
     {
         let status = resp.status();
         let headers = resp.headers().clone();
-        crate::llm::debug_log::log_head(ctx.provider, &ctx.url, status, &headers);
+        crate::debug::wire::log_head(ctx.provider, &ctx.url, status, &headers);
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -375,7 +375,7 @@ impl OpenRouterClient {
         let status = resp.status();
 
         let headers = resp.headers().clone();
-        crate::llm::debug_log::log_head(ctx.provider, &ctx.url, status, &headers);
+        crate::debug::wire::log_head(ctx.provider, &ctx.url, status, &headers);
         let mut bytes = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut total = 0usize;
@@ -415,7 +415,7 @@ impl OpenRouterClient {
             };
             let chunk = match tokio::time::timeout(wait, bytes.next()).await {
                 Err(_) => {
-                    crate::llm::debug_log::log_stream_stall(
+                    crate::debug::wire::log_stream_stall(
                         ctx.provider,
                         &ctx.url,
                         status,
@@ -425,7 +425,7 @@ impl OpenRouterClient {
                     );
                     return Err(LlmError::StreamStall {
                         status: status.as_u16(),
-                        headers: crate::llm::debug_log::headers_summary(&headers),
+                        headers: crate::debug::wire::headers_summary(&headers),
                         total_bytes: total,
                         idle_secs: wait.as_secs(),
                     });
@@ -470,7 +470,7 @@ impl OpenRouterClient {
             (Some(r), None) => r.elapsed(),
             (None, _) => std::time::Duration::ZERO,
         };
-        crate::llm::debug_log::append(&format!(
+        crate::debug::wire::append(&format!(
             "✓ {} {url} model={} ttft={} think={:.1}s",
             ctx.provider,
             ctx.model,
@@ -616,7 +616,7 @@ impl WireCtx {
     }
 
     fn log_request(&self, cfg: &ClientConfig) {
-        if !crate::llm::debug_log::enabled() {
+        if !crate::debug::wire::enabled() {
             return;
         }
         let mut headers = reqwest::header::HeaderMap::new();
@@ -653,7 +653,7 @@ impl WireCtx {
         if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tail}")) {
             headers.insert(reqwest::header::AUTHORIZATION, v);
         }
-        crate::llm::debug_log::log_request(
+        crate::debug::wire::log_request(
             self.provider,
             &self.url,
             &self.model,
@@ -676,7 +676,7 @@ struct BodyFault {
 
 impl BodyFault {
     fn log(&self, ctx: &WireCtx) {
-        crate::llm::debug_log::log_body_fault(
+        crate::debug::wire::log_body_fault(
             ctx.provider,
             &ctx.url,
             self.status,
@@ -696,16 +696,16 @@ impl BodyFault {
             self.status.as_u16(),
             self.source,
             self.total,
-            crate::llm::debug_log::headers_summary(&self.headers),
-            crate::llm::debug_log::snippet(&self.partial),
+            crate::debug::wire::headers_summary(&self.headers),
+            crate::debug::wire::snippet(&self.partial),
         )
     }
 
     fn into_decode_error(self) -> LlmError {
         LlmError::BodyDecode {
             status: self.status.as_u16(),
-            headers: crate::llm::debug_log::headers_summary(&self.headers),
-            raw: crate::llm::debug_log::snippet(&self.partial),
+            headers: crate::debug::wire::headers_summary(&self.headers),
+            raw: crate::debug::wire::snippet(&self.partial),
             raw_len: self.partial.len(),
             total: self.total,
             source: self.source,

@@ -296,7 +296,7 @@ impl PipelineCtx {
         if let Some(tm) = crate::llm::translation_memory::existing_for_project(&self.ws.root) {
             tm.flush();
             let s = tm.stats();
-            crate::llm::debug_log::append(&format!(
+            crate::debug::wire::append(&format!(
                 "tm stats hits={} misses={} saved_tokens_est={} entries={} fuzzy_queries={} fuzzy_candidates={}",
                 s.hits,
                 s.misses,
