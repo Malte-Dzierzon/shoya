@@ -71,17 +71,25 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
 
 ### 2.2 Module size (≤ 700 pure LOC)
 
-- **When:** new `.rs` files or touching `[MONOLITH]`
-  (`app/mod.rs`, `app/overlay/*`, `tests_e2e.rs` (test-only, accepted);
-  known oversize, split pending: `app/screens/{translate,reader,lexicon,
-  project}.rs`, `agents/pipeline/flow.rs`, `agents/guard/audit/rules.rs`,
-  `ui/markdown.rs`, `agents/pipeline/worker.rs` —
-  `agents/pipeline.rs`, `agents/refine.rs`, `app/refine.rs`, `model.rs`,
+- **When:** new `.rs` files or touching an oversize file. Real
+  >700-pure-LOC list (item-62 area audits, 2026-12-17; counts taken per
+  file from `docs/plan/*.md`):
+  `[MONOLITH]` `app/mod.rs` 3.163, `app/overlay/{mod,state,render}.rs`
+  1.731/1.573/1.443, `app/screens/{translate,reader,lexicon,project}.rs`
+  1.489/1.485/1.398/1.224, `ui/markdown.rs` 834; `agents/pipeline/flow.rs`
+  1.049, `agents/pipeline/worker.rs` 717; `llm/translation_memory.rs` 738,
+  `llm/client/openrouter.rs` 728. Test-only, accepted: `tests_e2e.rs`
+  2.702, `app/refine/tests.rs` 1.199. `llm/models.rs` sits exactly at the
+  limit (≈700, measurement ±5): verify before growing, otherwise split.
+- **Corrections to earlier editions:** `agents/pipeline.rs` is 497 pure
+  with real logic (`RunControl`, `ChapterQueue`, `PipelineCtx`), not a
+  thin facade; `agents/guard/audit/rules.rs` is 655 and therefore below
+  the limit (watchlist: growth stops).
+- **Thin facades:** `agents/refine.rs`, `app/refine.rs`, `model.rs`,
   `llm/client.rs` (+`client/tests_wire.rs`), `agents/lexicon/{prompts,
   tools}.rs`, `export/epub/mod.rs`, `epub/parse/segment/mod.rs`,
   `epub/transform/patch/mod.rs`, `ingest/cleanse/mod.rs`,
-  `workspace/io/translation/mod.rs` and `workspace/domain/characters.rs`
-  are thin facades since the 2026-12 modular refactoring).
+  `workspace/io/translation/mod.rs` and `workspace/domain/characters.rs`.
 - **Do:** new files ≤700 pure lines (no comments/blanks/tests);
   extract submodules first (e.g. `agents/pipeline/{presync,worker,
   commit,repair,style_refine}.rs`).
