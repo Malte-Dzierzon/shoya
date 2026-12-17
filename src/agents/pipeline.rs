@@ -303,8 +303,13 @@ impl PipelineCtx {
             tm.flush();
             let s = tm.stats();
             crate::llm::debug_log::append(&format!(
-                "tm stats hits={} misses={} saved_tokens_est={} entries={}",
-                s.hits, s.misses, s.saved_tokens_est, s.entries
+                "tm stats hits={} misses={} saved_tokens_est={} entries={} fuzzy_queries={} fuzzy_candidates={}",
+                s.hits,
+                s.misses,
+                s.saved_tokens_est,
+                s.entries,
+                s.fuzzy_queries,
+                s.fuzzy_candidates
             ));
         }
     }
