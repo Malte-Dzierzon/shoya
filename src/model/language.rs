@@ -234,11 +234,15 @@ pub enum ScriptClass {
 }
 
 impl ScriptClass {
-    /// Estimated tokens per character (today's global estimator: CJK
-    /// ≈1.05 tok/char, everything else 0.30 — see `tokenize`).
+    /// Estimated tokens per char by script class (U10): CJK ≈1.05 and
+    /// Latin 0.30 keep the former estimator values; Hangul syllables
+    /// (0.65) and Thai chars (0.60) are denser under byte-level BPE than
+    /// Latin and were systematically underestimated at 0.30.
     pub const fn token_weight(self) -> f32 {
         match self {
             Self::CjkKana | Self::CjkHan => 1.05,
+            Self::Hangul => 0.65,
+            Self::Thai => 0.60,
             _ => 0.30,
         }
     }
@@ -264,14 +268,108 @@ const DE_REGISTER_TERMS: RegisterTerms = RegisterTerms {
     ],
 };
 
-/// Sentence terminators before the profiles existed: one global set
-/// (chunk splitting + continuity tails), shared by every profile for now.
+/// Generic-fallback sentence data (U10): codes without a dedicated
+/// profile keep the former global superset so unknown scripts still
+/// split on the common terminators/closers/quotes.
 const GLOBAL_TERMINATORS: &[char] = &['.', '!', '?', '。', '！', '？', '．', '…'];
-/// Trailing closers allowed after a terminator (today's global set).
+/// Trailing closers allowed after a terminator (generic fallback set).
 const GLOBAL_CLOSERS: &[char] = &['」', '』', '）', '】', ')', ']', '”', '’'];
-/// Dialogue quote pairs (today's dialogue-span extraction plus the
-/// German nested pair), shared by every profile for now.
-const GLOBAL_QUOTES: &[(&str, &str)] = &[("„", "“"), ("\"", "\""), ("“", "”"), ("‚", "‘")];
+/// Dialogue quote pairs for the generic fallback (neutral superset).
+const GLOBAL_QUOTES: &[(&str, &str)] =
+    &[("„", "“"), ("\"", "\""), ("“", "”"), ("‚", "‘"), ("«", "»")];
+
+/// Per-profile sentence terminators (U10): each dedicated profile carries
+/// only its own script's terminators instead of the shared global set.
+const JA_TERMINATORS: &[char] = &['。', '！', '？', '．', '.', '!', '?', '…'];
+const JA_CLOSERS: &[char] = &['」', '』', '）', '】', ')', ']', '”', '’'];
+const JA_QUOTES: &[(&str, &str)] = &[("「", "」"), ("『", "』"), ("“", "”"), ("\"", "\"")];
+const ZH_TERMINATORS: &[char] = &['。', '！', '？', '．', '.', '!', '?', '…'];
+const ZH_QUOTES: &[(&str, &str)] = &[("「", "」"), ("『", "』"), ("“", "”"), ("\"", "\"")];
+const KO_TERMINATORS: &[char] = &['.', '!', '?', '…', '。'];
+const KO_CLOSERS: &[char] = &[')', ']', '”', '’'];
+const KO_QUOTES: &[(&str, &str)] = &[("“", "”"), ("\"", "\""), ("「", "」"), ("«", "»")];
+const TH_TERMINATORS: &[char] = &['.', '!', '?', '…'];
+const TH_CLOSERS: &[char] = &[')', ']', '”', '’'];
+const TH_QUOTES: &[(&str, &str)] = &[("\"", "\""), ("“", "”")];
+const EN_TERMINATORS: &[char] = &['.', '!', '?', '…'];
+const EN_CLOSERS: &[char] = &[')', ']', '”', '’', '"'];
+const EN_QUOTES: &[(&str, &str)] = &[("\"", "\""), ("“", "”"), ("‘", "’")];
+const DE_TERMINATORS: &[char] = &['.', '!', '?', '…'];
+const DE_CLOSERS: &[char] = &[')', ']', '”', '’', '“', '»', '‘'];
+const DE_QUOTES: &[(&str, &str)] = &[("„", "“"), ("‚", "‘"), ("«", "»"), ("“", "”"), ("\"", "\"")];
+const FR_CLOSERS: &[char] = &[')', ']', '”', '’', '»'];
+const FR_QUOTES: &[(&str, &str)] = &[("«", "»"), ("“", "”"), ("\"", "\"")];
+
+/// Abbreviations whose trailing '.' does not end a sentence (chunk
+/// splitting, U10): formerly a hardcoded English list in `chunk.rs`.
+const EN_ABBREVIATIONS: &[&str] = &[
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "approx", "fig", "figs", "no",
+    "nos", "inc", "ltd", "corp", "dept", "est", "al", "jan", "feb", "mar", "apr", "jun", "jul",
+    "aug", "sep", "sept", "oct", "nov", "dec",
+];
+const DE_ABBREVIATIONS: &[&str] = &[
+    "dr", "prof", "nr", "ca", "bzw", "usw", "inkl", "ggf", "evtl",
+];
+
+/// Narrative-signal pattern lists (chunking, U10/S4): formerly hardcoded
+/// JP/EN sets in `chunk/signals.rs`. Profiles without lexical signals
+/// (TH/DE/FR/ZH/KO and the generic fallback) carry empty lists, so their
+/// chunking sees only language-neutral signals (quote pairs from
+/// `quotes`, paragraph/structural breaks).
+const JA_POV_MARKERS: &[&str] = &["俺", "私", "僕", "あたし", "わたし", "おれ", "ぼく"];
+const JA_SPEECH_VERBS: &[&str] = &[
+    "言った",
+    "答えた",
+    "述べた",
+    "続けた",
+    "叫んだ",
+    "尋ねた",
+    "つぶやいた",
+    "ささやいた",
+    "返した",
+];
+const JA_TRANSITIONS: &[&str] = &[
+    "その頃",
+    "一方",
+    "数日後",
+    "数時間後",
+    "数週間後",
+    "翌日",
+    "その夜",
+    "その翌日",
+    "後日",
+    "場所を移し",
+    "場面は変わ",
+];
+const EN_POV_MARKERS: &[&str] = &["I"];
+const EN_SPEECH_VERBS: &[&str] = &[
+    "said",
+    "replied",
+    "asked",
+    "whispered",
+    "shouted",
+    "answered",
+    "muttered",
+    "continued",
+    "added",
+];
+const EN_TRANSITIONS: &[&str] = &[
+    "meanwhile",
+    "elsewhere",
+    "later that ",
+    "later,",
+    "the next morning",
+    "the next day",
+    "the next afternoon",
+    "the next evening",
+    "a few days later",
+    "a few hours later",
+    "a few weeks later",
+    "hours later",
+    "that evening",
+    "that morning",
+    "that night",
+];
 
 /// Language-neutral translator rules for the generic profile: the English
 /// pack's shape with every English-specific assumption removed.
@@ -316,6 +414,19 @@ pub struct LanguageProfile {
     pub sentence_terminators: &'static [char],
     pub closers: &'static [char],
     pub quotes: &'static [(&'static str, &'static str)],
+    /// Lowercase abbreviations whose trailing '.' does not end a sentence
+    /// (chunk splitting); empty for profiles without such a rule.
+    pub abbreviations: &'static [&'static str],
+    /// First-person narrator markers for POV-change signals (chunking);
+    /// empty when the profile carries no lexical POV signal.
+    pub pov_markers: &'static [&'static str],
+    /// Speech-attribution verbs for speaker-change signals (chunking);
+    /// empty when the profile carries no lexical speech signal.
+    pub speech_verbs: &'static [&'static str],
+    /// Paragraph-initial time/place transition openers for
+    /// location-change signals (chunking, lowercase for spaced scripts);
+    /// empty when the profile carries no lexical transition signal.
+    pub transitions: &'static [&'static str],
     /// Estimated tokens per character, from [`ScriptClass::token_weight`].
     pub token_weight: f32,
     /// Source→target character-ratio corridor `(min, max)`: the audit's
@@ -379,9 +490,13 @@ Thai finishing check: ก่อนตอบ เทียบ SOURCE กับ tra
     prepass_rules: "- when a female character uses `僕/ぼく/ボク`, record `เรา` as her Thai self-pronoun in speech_style — never `ผม` or `โบคุ`; do not infer gender from `僕` alone",
     coherence_rules: "- first-person self-pronoun (สรรพนามตัวเอง) changing mid-chapter without a justifying POV/scene switch\n- a known female `僕/ぼく/ボク` speaker drifting away from `เรา` to `ผม` or `โบคุ`",
     script: ScriptClass::Thai,
-    sentence_terminators: GLOBAL_TERMINATORS,
-    closers: GLOBAL_CLOSERS,
-    quotes: GLOBAL_QUOTES,
+    sentence_terminators: TH_TERMINATORS,
+    closers: TH_CLOSERS,
+    quotes: TH_QUOTES,
+    abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Thai.token_weight(),
     len_ratio: (0.75, f32::INFINITY),
     register: None,
@@ -409,9 +524,13 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: "- `translated_name`, `translated_term`, and style `translated_text` MUST contain English target renderings; Japanese only in `jp_*`; no duplicate romaji/source readings in parentheses after English",
     coherence_rules: "",
     script: ScriptClass::Latin,
-    sentence_terminators: GLOBAL_TERMINATORS,
-    closers: GLOBAL_CLOSERS,
-    quotes: GLOBAL_QUOTES,
+    sentence_terminators: EN_TERMINATORS,
+    closers: EN_CLOSERS,
+    quotes: EN_QUOTES,
+    abbreviations: EN_ABBREVIATIONS,
+    pov_markers: EN_POV_MARKERS,
+    speech_verbs: EN_SPEECH_VERBS,
+    transitions: EN_TRANSITIONS,
     token_weight: ScriptClass::Latin.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -441,9 +560,13 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: "- `translated_name`, `translated_term`, and style `translated_text` MUST contain German target renderings; Japanese only in `jp_*`; no duplicate romaji/source readings in parentheses after German\n- Sie/Du address forms follow CHARACTERS; lock canonical established names as Protected:yes from the start where the evidence supports it\n- style examples: 2–4 short Japanese→German sentence pairs of fluent, commercially published light-novel prose (direct speech in „…“, correct ß/ä/ö/ü)",
     coherence_rules: "- a name rendered multiple ways, Sie/Du flips with the same person, glossary drift (locked terminology and Protected:yes terms)",
     script: ScriptClass::Latin,
-    sentence_terminators: GLOBAL_TERMINATORS,
-    closers: GLOBAL_CLOSERS,
-    quotes: GLOBAL_QUOTES,
+    sentence_terminators: DE_TERMINATORS,
+    closers: DE_CLOSERS,
+    quotes: DE_QUOTES,
+    abbreviations: DE_ABBREVIATIONS,
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Latin.token_weight(),
     len_ratio: (0.4, f32::INFINITY),
     register: Some(DE_REGISTER_TERMS),
@@ -470,9 +593,13 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: "- `translated_name`, `translated_term`, and style `translated_text` MUST contain French target renderings; source text only in the source (`jp_*`) fields; no duplicate source readings in parentheses after French",
     coherence_rules: "",
     script: ScriptClass::Latin,
-    sentence_terminators: GLOBAL_TERMINATORS,
-    closers: GLOBAL_CLOSERS,
-    quotes: GLOBAL_QUOTES,
+    sentence_terminators: EN_TERMINATORS,
+    closers: FR_CLOSERS,
+    quotes: FR_QUOTES,
+    abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Latin.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -491,9 +618,13 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: GENERIC_PREPASS_RULES,
     coherence_rules: "",
     script: ScriptClass::CjkKana,
-    sentence_terminators: GLOBAL_TERMINATORS,
-    closers: GLOBAL_CLOSERS,
-    quotes: GLOBAL_QUOTES,
+    sentence_terminators: JA_TERMINATORS,
+    closers: JA_CLOSERS,
+    quotes: JA_QUOTES,
+    abbreviations: &[],
+    pov_markers: JA_POV_MARKERS,
+    speech_verbs: JA_SPEECH_VERBS,
+    transitions: JA_TRANSITIONS,
     token_weight: ScriptClass::CjkKana.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -512,9 +643,13 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: GENERIC_PREPASS_RULES,
     coherence_rules: "",
     script: ScriptClass::CjkHan,
-    sentence_terminators: GLOBAL_TERMINATORS,
+    sentence_terminators: ZH_TERMINATORS,
     closers: GLOBAL_CLOSERS,
-    quotes: GLOBAL_QUOTES,
+    quotes: ZH_QUOTES,
+    abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::CjkHan.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -533,9 +668,13 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: GENERIC_PREPASS_RULES,
     coherence_rules: "",
     script: ScriptClass::Hangul,
-    sentence_terminators: GLOBAL_TERMINATORS,
-    closers: GLOBAL_CLOSERS,
-    quotes: GLOBAL_QUOTES,
+    sentence_terminators: KO_TERMINATORS,
+    closers: KO_CLOSERS,
+    quotes: KO_QUOTES,
+    abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Hangul.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -587,6 +726,10 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         sentence_terminators: GLOBAL_TERMINATORS,
         closers: GLOBAL_CLOSERS,
         quotes: GLOBAL_QUOTES,
+        abbreviations: &[],
+        pov_markers: &[],
+        speech_verbs: &[],
+        transitions: &[],
         token_weight: ScriptClass::Other.token_weight(),
         len_ratio: (0.5, f32::INFINITY),
         register: None,
@@ -806,16 +949,24 @@ mod tests {
 
         let th = profile_for(&LanguageCode::TH);
         assert_eq!(th.len_ratio.0, 0.75);
+        assert_eq!(th.token_weight, 0.60);
         assert_eq!(th.script, ScriptClass::Thai);
         assert_eq!(profile_for(&LanguageCode::EN).len_ratio.0, 0.5);
         assert_eq!(profile_for(&LanguageCode::JA).script, ScriptClass::CjkKana);
         assert_eq!(profile_for(&LanguageCode::JA).token_weight, 1.05);
         assert_eq!(profile_for(&LanguageCode::ZH).script, ScriptClass::CjkHan);
         assert_eq!(profile_for(&LanguageCode::KO).script, ScriptClass::Hangul);
-        assert_eq!(profile_for(&LanguageCode::KO).token_weight, 0.30);
-        assert!(th.sentence_terminators.contains(&'。'));
-        assert!(th.closers.contains(&'」'));
-        assert!(th.quotes.contains(&("„", "“")));
+        assert_eq!(profile_for(&LanguageCode::KO).token_weight, 0.65);
+        assert!(th.sentence_terminators.contains(&'.'));
+        assert!(!th.sentence_terminators.contains(&'。'));
+        assert!(de.quotes.contains(&("„", "“")));
+        assert!(de.quotes.contains(&("«", "»")));
+        assert!(
+            profile_for(&LanguageCode::JA)
+                .sentence_terminators
+                .contains(&'。')
+        );
+        assert!(profile_for(&LanguageCode::EN).abbreviations.contains(&"dr"));
         assert!(profile_for(&LanguageCode::EN).register.is_none());
     }
 }

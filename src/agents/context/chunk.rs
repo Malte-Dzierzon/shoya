@@ -9,7 +9,8 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::agents::tokenize::{estimate_tokens, is_cjk};
+use crate::agents::tokenize::{detect_script_profile, estimate_tokens_for};
+use crate::model::LanguageProfile;
 
 /// How a chunk starts relative to its predecessor: plain continuation, at a
 /// structural break (scene divider / standalone illustration heads the
@@ -73,21 +74,29 @@ pub struct Chunk {
 /// An atom is either free-flowing plain text (splittable) or a protected span
 /// that must travel as one indivisible unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Atom {
+pub(super) enum Atom {
     Plain(String),
     Protected(String),
 }
 
-// Sentence terminator: JP 。！？．… or western full stop, plus trailing closing brackets/quotes.
-// ASCII '.' matches are filtered by `is_sentence_boundary` (decimals and
-// abbreviations do not end a sentence).
-static SENTENCE_END: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"[。！？．\.…]+[」』）】\)\]”’]*").expect("sentence-end regex is valid")
-});
-
 /// Split chapter markdown into chunks. `target` is the soft budget; `hard_cap`
 /// forces oversized paragraphs through sentence/plain-text fallback splitting.
 pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
+    let profile = detect_script_profile(md);
+    chunk_chapter_with_profile(md, target, hard_cap, &profile)
+}
+
+/// [`chunk_chapter`] under an explicit source-language profile (U10):
+/// sentence terminators, closers, quotes, narrative-signal patterns and
+/// token weights all come from `profile`. Callers that know the source
+/// code pass `profile_for(source_code)`; [`chunk_chapter`] detects the
+/// dominant script instead.
+pub fn chunk_chapter_with_profile(
+    md: &str,
+    target: usize,
+    hard_cap: usize,
+    profile: &LanguageProfile,
+) -> Vec<Chunk> {
     // A soft target above the cap would pack chunks past it (and the
     // shape rule below could return one whole), so the cap wins. Callers
     // that pass target <= hard_cap — the norm — are unaffected.
@@ -101,14 +110,14 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     // Break over-cap paragraphs before packing.
     let mut units: Vec<String> = Vec::new();
     for para in paragraphs {
-        if estimate_tokens(&para) > hard_cap {
-            for piece in split_sentences_capped(&para, target, hard_cap) {
+        if estimate_tokens_for(&para, profile) > hard_cap {
+            for piece in split_sentences_capped(&para, target, hard_cap, profile) {
                 if piece.trim().is_empty() {
                     continue;
                 }
                 // No sentence break: force under the cap.
-                if estimate_tokens(&piece) > hard_cap {
-                    units.extend(hard_split_unit(&piece, hard_cap));
+                if estimate_tokens_for(&piece, profile) > hard_cap {
+                    units.extend(hard_split::hard_split_unit(&piece, hard_cap, profile));
                 } else {
                     units.push(piece);
                 }
@@ -129,8 +138,11 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     // Deterministic narrative signals (5.7) between consecutive prose units:
     // computed once over the packed units, consulted by the shape rule and
     // the packing loop below. Pure text functions — see `chunk::signals`.
-    let signals = signals::signals_before_units(&units);
-    let counts: Vec<usize> = units.iter().map(|u| estimate_tokens(u)).collect();
+    let signals = signals::signals_before_units(&units, profile);
+    let counts: Vec<usize> = units
+        .iter()
+        .map(|u| estimate_tokens_for(u, profile))
+        .collect();
     let total: usize = counts.iter().sum();
     if total <= 2200.min(hard_cap)
         || (paragraph_count <= 6 && total <= hard_cap)
@@ -140,7 +152,12 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
             && !signals.iter().any(Option::is_some))
     {
         let mut chunks: Vec<Chunk> = Vec::new();
-        push_chunk(&mut chunks, units.join("\n\n"), ChunkStart::Continuation);
+        push_chunk(
+            &mut chunks,
+            units.join("\n\n"),
+            ChunkStart::Continuation,
+            profile,
+        );
         return chunks;
     }
 
@@ -173,7 +190,12 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
         // with the previous one. The marker(s) ride at the head of the next chunk.
         if is_structural_break(&unit) {
             if has_prose {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
             }
@@ -200,7 +222,12 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
             append(&mut current, &mut current_tokens, &unit, unit_tokens);
             has_prose = true;
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
                 current_start = ChunkStart::Continuation;
@@ -212,12 +239,22 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
         // without an explicit divider): it opens a fresh chunk exactly like a
         // structural break, but the paragraph itself heads the new chunk.
         if let Some(signal) = signals[i] {
-            push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+            push_chunk(
+                &mut chunks,
+                std::mem::take(&mut current),
+                current_start,
+                profile,
+            );
             current = unit;
             current_tokens = unit_tokens;
             current_start = ChunkStart::NarrativeBreak(signal);
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
                 current_start = ChunkStart::Continuation;
@@ -226,12 +263,22 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
         }
 
         if current_tokens + unit_tokens > target {
-            push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+            push_chunk(
+                &mut chunks,
+                std::mem::take(&mut current),
+                current_start,
+                profile,
+            );
             current = unit;
             current_tokens = unit_tokens;
             current_start = ChunkStart::Continuation;
             if current_tokens >= target {
-                push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+                push_chunk(
+                    &mut chunks,
+                    std::mem::take(&mut current),
+                    current_start,
+                    profile,
+                );
                 current_tokens = 0;
                 has_prose = false;
             }
@@ -241,7 +288,12 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     }
 
     if has_prose {
-        push_chunk(&mut chunks, std::mem::take(&mut current), current_start);
+        push_chunk(
+            &mut chunks,
+            std::mem::take(&mut current),
+            current_start,
+            profile,
+        );
     } else if !current.trim().is_empty() {
         // Trailing break-only markers (a chapter ending on `---`): attach to the last
         // chunk to keep their position instead of emitting a prose-less chunk.
@@ -249,9 +301,9 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
             Some(last) => {
                 last.text.push_str("\n\n");
                 last.text.push_str(current.trim());
-                last.est_tokens = estimate_tokens(&last.text);
+                last.est_tokens = estimate_tokens_for(&last.text, profile);
             }
-            None => push_chunk(&mut chunks, current, current_start),
+            None => push_chunk(&mut chunks, current, current_start, profile),
         }
     }
 
@@ -297,14 +349,14 @@ fn is_scene_divider(unit: &str) -> bool {
     has_symbol || glyphs.chars().count() >= 3
 }
 
-fn push_chunk(chunks: &mut Vec<Chunk>, text: String, start: ChunkStart) {
+fn push_chunk(chunks: &mut Vec<Chunk>, text: String, start: ChunkStart, profile: &LanguageProfile) {
     let text = text.trim().to_string();
     if text.is_empty() {
         return;
     }
     let index = chunks.len();
     // Recompute tokens from the trimmed text so the figure matches the payload.
-    let est_tokens = estimate_tokens(&text);
+    let est_tokens = estimate_tokens_for(&text, profile);
     chunks.push(Chunk {
         index,
         text,
@@ -314,7 +366,7 @@ fn push_chunk(chunks: &mut Vec<Chunk>, text: String, start: ChunkStart) {
 }
 
 /// Split markdown into protected/plain atoms in priority order.
-fn atomize(md: &str) -> Vec<Atom> {
+pub(super) fn atomize(md: &str) -> Vec<Atom> {
     let bytes = md.as_bytes();
     let len = bytes.len();
     let mut atoms: Vec<Atom> = Vec::new();
@@ -610,15 +662,20 @@ fn find_blank_line(s: &str) -> Option<(usize, usize)> {
 }
 
 /// Split an oversized paragraph on sentence boundaries before hard fallback.
-fn split_sentences_capped(para: &str, target: usize, hard_cap: usize) -> Vec<String> {
-    let sentences = split_into_sentences(para);
+fn split_sentences_capped(
+    para: &str,
+    target: usize,
+    hard_cap: usize,
+    profile: &LanguageProfile,
+) -> Vec<String> {
+    let sentences = split_into_sentences(para, profile);
 
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut current_tokens = 0usize;
 
     for sentence in sentences {
-        let s_tokens = estimate_tokens(&sentence);
+        let s_tokens = estimate_tokens_for(&sentence, profile);
 
         if current.is_empty() {
             current = sentence;
@@ -650,115 +707,31 @@ fn split_sentences_capped(para: &str, target: usize, hard_cap: usize) -> Vec<Str
     out
 }
 
-/// Last-resort split: keep protected atoms whole and cap plain-text runs.
-fn hard_split_unit(text: &str, hard_cap: usize) -> Vec<String> {
-    let cap = hard_cap.max(1);
-    let mut out: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut current_tokens = 0usize;
-
-    let flush = |current: &mut String, current_tokens: &mut usize, out: &mut Vec<String>| {
-        let trimmed = current.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
-        }
-        current.clear();
-        *current_tokens = 0;
-    };
-
-    for atom in atomize(text) {
-        let fragments = match atom {
-            Atom::Protected(s) => vec![s],
-            Atom::Plain(s) if estimate_tokens(&s) <= cap => vec![s],
-            Atom::Plain(s) => break_plain_capped(&s, cap),
-        };
-        for frag in fragments {
-            let t = estimate_tokens(&frag);
-            if !current.is_empty() && current_tokens + t > cap {
-                flush(&mut current, &mut current_tokens, &mut out);
-            }
-            current.push_str(&frag);
-            current_tokens += t;
-            if current_tokens >= cap {
-                flush(&mut current, &mut current_tokens, &mut out);
-            }
-        }
-    }
-    flush(&mut current, &mut current_tokens, &mut out);
-    out
-}
-
-/// Break plain text under `cap`, preferring whitespace before char boundaries.
-fn break_plain_capped(s: &str, cap: usize) -> Vec<String> {
-    let cap = cap.max(1) as f64;
-    let mut out: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut weight = 0.0_f64;
-    // Byte offset in `current` just past the most recent whitespace char.
-    let mut last_ws: Option<usize> = None;
-    // `weight` over `current[..last_ws]`, so a split recovers the tail weight
-    // in O(1) instead of re-summing.
-    let mut ws_weight = 0.0_f64;
-
-    let char_weight = |c: char| if is_cjk(c) { 1.05 } else { 0.30 };
-
-    for ch in s.chars() {
-        let w = char_weight(ch);
-        if weight + w > cap && !current.is_empty() {
-            match last_ws.filter(|&i| i > 0 && i < current.len()) {
-                Some(idx) => {
-                    // Carry the tail after the last whitespace into the next run.
-                    let tail = current.split_off(idx);
-                    out.push(std::mem::take(&mut current));
-                    current = tail;
-                    weight -= ws_weight;
-                }
-                None => {
-                    out.push(std::mem::take(&mut current));
-                    weight = 0.0;
-                }
-            }
-            last_ws = None;
-            ws_weight = 0.0;
-        }
-        current.push(ch);
-        weight += w;
-        if ch.is_whitespace() {
-            last_ws = Some(current.len());
-            ws_weight = weight;
-        }
-    }
-    if !current.trim().is_empty() {
-        out.push(current);
-    }
-    out
-}
-
-/// Whether a `SENTENCE_END` match really ends a sentence. JP terminators
-/// and ellipses always do; a single ASCII '.' does not when it is glued
-/// to the next char (decimals `3.5`, `example.com`, inner dots of
-/// `e.g.`) or closes a known abbreviation / initial (`Mr. Smith`,
-/// `J. Smith`). Pure function of the surrounding text — chunking stays
-/// deterministic. A glued abbreviation at a true sentence end simply
-/// stays packed with the next sentence; the hard cap still bounds it.
-fn is_sentence_boundary(s: &str, m: regex::Match<'_>) -> bool {
-    let text = m.as_str();
-    if !text.starts_with('.') || text == "..." {
+/// Whether the terminator run in `s[start..term_end]` (plus trailing
+/// closers up to `end`) really ends a sentence. Every terminator run
+/// except a single ASCII '.' always does; a single '.' does not when it
+/// is glued to the next char (decimals `3.5`, `example.com`, inner dots
+/// of `e.g.`) or closes a profile abbreviation / initial (`Mr. Smith`,
+/// `J. Smith`, `Dr. Weber`). Pure function of the surrounding text —
+/// chunking stays deterministic. A glued abbreviation at a true
+/// sentence end simply stays packed with the next sentence; the hard
+/// cap still bounds it.
+fn is_sentence_boundary(
+    s: &str,
+    start: usize,
+    term_end: usize,
+    end: usize,
+    profile: &LanguageProfile,
+) -> bool {
+    if &s[start..term_end] != "." {
         return true;
     }
-    if text
-        .trim_end_matches(['」', '』', '）', '】', ')', ']', '”', '’'])
-        .len()
-        != 1
-    {
-        return true;
-    }
-    if let Some(next) = s[m.end()..].chars().next()
+    if let Some(next) = s[end..].chars().next()
         && !next.is_whitespace()
     {
         return false;
     }
-    let token: String = s[..m.start()]
+    let token: String = s[..start]
         .chars()
         .rev()
         .take_while(|c| c.is_alphabetic())
@@ -769,45 +742,15 @@ fn is_sentence_boundary(s: &str, m: regex::Match<'_>) -> bool {
     if token.chars().count() == 1 {
         return false;
     }
-    !matches!(
-        token.to_ascii_lowercase().as_str(),
-        "mr" | "mrs"
-            | "ms"
-            | "dr"
-            | "prof"
-            | "sr"
-            | "jr"
-            | "st"
-            | "vs"
-            | "etc"
-            | "approx"
-            | "fig"
-            | "figs"
-            | "no"
-            | "nos"
-            | "inc"
-            | "ltd"
-            | "corp"
-            | "dept"
-            | "est"
-            | "al"
-            | "jan"
-            | "feb"
-            | "mar"
-            | "apr"
-            | "jun"
-            | "jul"
-            | "aug"
-            | "sep"
-            | "sept"
-            | "oct"
-            | "nov"
-            | "dec"
-    )
+    !profile
+        .abbreviations
+        .contains(&token.to_ascii_lowercase().as_str())
 }
 
-/// Split on terminal punctuation without cutting inside protected atoms.
-fn split_into_sentences(para: &str) -> Vec<String> {
+/// Split on the profile's terminal punctuation without cutting inside
+/// protected atoms: a sentence end is a run of profile terminators
+/// followed by a run of profile closers.
+fn split_into_sentences(para: &str, profile: &LanguageProfile) -> Vec<String> {
     let atoms = atomize(para);
     let mut sentences: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -817,13 +760,32 @@ fn split_into_sentences(para: &str) -> Vec<String> {
             Atom::Protected(s) => current.push_str(s),
             Atom::Plain(s) => {
                 let mut last = 0usize;
-                for m in SENTENCE_END.find_iter(s) {
-                    if !is_sentence_boundary(s, m) {
+                let mut it = s.char_indices().peekable();
+                while let Some((idx, c)) = it.next() {
+                    if !profile.sentence_terminators.contains(&c) {
                         continue;
                     }
-                    current.push_str(&s[last..m.end()]);
-                    sentences.push(std::mem::take(&mut current));
-                    last = m.end();
+                    let mut end = idx + c.len_utf8();
+                    while let Some(&(_, p)) = it.peek() {
+                        if !profile.sentence_terminators.contains(&p) {
+                            break;
+                        }
+                        end += p.len_utf8();
+                        it.next();
+                    }
+                    let term_end = end;
+                    while let Some(&(_, p)) = it.peek() {
+                        if !profile.closers.contains(&p) {
+                            break;
+                        }
+                        end += p.len_utf8();
+                        it.next();
+                    }
+                    if is_sentence_boundary(s, idx, term_end, end, profile) {
+                        current.push_str(&s[last..end]);
+                        sentences.push(std::mem::take(&mut current));
+                        last = end;
+                    }
                 }
                 current.push_str(&s[last..]);
             }
@@ -835,7 +797,11 @@ fn split_into_sentences(para: &str) -> Vec<String> {
     sentences
 }
 
+mod hard_split;
 mod signals;
+
+#[cfg(test)]
+use hard_split::break_plain_capped;
 
 #[cfg(test)]
 mod tests;

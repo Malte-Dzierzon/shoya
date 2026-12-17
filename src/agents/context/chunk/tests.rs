@@ -1,6 +1,7 @@
 //! Chunking unit tests (moved verbatim from `chunk.rs`; behavior unchanged).
 
 use super::*;
+use crate::model::{LanguageCode, profile_for};
 
 /// A paragraph with no terminal punctuation must still be broken so no chunk exceeds the hard cap.
 #[test]
@@ -431,9 +432,228 @@ fn giant_paragraphs_over_cap_pack_under_cap() {
 /// a real sentence-final '.' still does.
 #[test]
 fn decimal_and_abbreviation_dots_do_not_split_sentences() {
-    let got: Vec<String> = split_into_sentences("Mr. Smith paid 3.5 dollars. He left.")
+    let got: Vec<String> = split_into_sentences(
+        "Mr. Smith paid 3.5 dollars. He left.",
+        &profile_for(&LanguageCode::EN),
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+    assert_eq!(got, ["Mr. Smith paid 3.5 dollars.", "He left."]);
+}
+
+/// U10/S1: German profile terminators/closers split German prose and keep
+/// „…“ dialogue (with nested ‚…‘) intact as sentence spans.
+#[test]
+fn de_profile_splits_on_german_ends_and_keeps_quotes() {
+    let de = profile_for(&LanguageCode::DE);
+    let got: Vec<String> = split_into_sentences(
+        "Er sagte: „Komm her!“ Sie lächelte. ‚Genau so.‘ nickte er.",
+        &de,
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+    assert_eq!(
+        got,
+        [
+            "Er sagte: „Komm her!“",
+            "Sie lächelte.",
+            "‚Genau so.‘",
+            "nickte er."
+        ]
+    );
+}
+
+/// U10/S1: EN abbreviations come from the EN profile data (`dr`), so a
+/// `Dr.` title never ends a sentence under the English profile.
+#[test]
+fn en_profile_dr_abbreviation_does_not_split() {
+    let got: Vec<String> = split_into_sentences(
+        "Dr. Weber paid 3.5 dollars. He left.",
+        &profile_for(&LanguageCode::EN),
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+    assert_eq!(got, ["Dr. Weber paid 3.5 dollars.", "He left."]);
+}
+
+/// U10/S1: the Japanese profile keeps the former global JP terminator
+/// behaviour (。！？… all end sentences).
+#[test]
+fn ja_profile_splits_on_japanese_terminators() {
+    let got: Vec<String> = split_into_sentences(
+        "これは文です。次の文です！大丈夫？はい…",
+        &profile_for(&LanguageCode::JA),
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+    assert_eq!(got, ["これは文です。", "次の文です！", "大丈夫？", "はい…"]);
+}
+
+/// U10/S1: chunking a German chapter under the DE profile keeps quoted
+/// dialogue whole inside a chunk while packing to the cap.
+#[test]
+fn de_profile_chunk_keeps_dialogue_intact() {
+    let para = "Er sagte: „Komm her, schnell!“ und sie lächelte freundlich. ".repeat(30);
+    let md = [para.as_str(); 7].join("\n\n");
+    let chunks = chunk_chapter_with_profile(&md, 100, 120, &profile_for(&LanguageCode::DE));
+    assert!(chunks.len() > 1, "must pack into several chunks");
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c.text.contains("„Komm her, schnell!“")),
+        "dialogue span must stay intact: {chunks:?}"
+    );
+    assert!(
+        chunks.iter().all(|c| c.est_tokens <= 120),
+        "hard cap stays binding: {chunks:?}"
+    );
+}
+
+/// U10/S2: a Korean chapter under the KO profile weighs Hangul at the
+/// corrected 0.65 tok/char (100 syllables = 65 tokens, not the former
+/// flat 0.30 = 31), while JP/EN/DE budgets stay unchanged.
+#[test]
+fn ko_profile_weighs_hangul_at_corrected_weight() {
+    let text = "가".repeat(100);
+    let chunks = chunk_chapter_with_profile(&text, 1000, 1000, &profile_for(&LanguageCode::KO));
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].est_tokens, 65);
+    let ja = chunk_chapter_with_profile("あ", 1000, 1000, &profile_for(&LanguageCode::JA));
+    assert_eq!(ja[0].est_tokens, 2); // ceil(1.05): CJK weight unchanged
+}
+
+/// U10/S3: a German long compound word is never cut mid-word by the
+/// hard fallback, even when the word alone exceeds the cap — the whole
+/// word rides over the cap (like a protected atom) instead.
+#[test]
+fn de_long_compound_is_never_split_mid_word() {
+    let compound = "Donaudampfschifffahrtsgesellschaftskapitän";
+    let s = format!("{compound} und einige weitere Worte folgen hier ganz ohne Satzzeichen");
+    let pieces = break_plain_capped(&s, 10, &profile_for(&LanguageCode::DE));
+    assert!(
+        pieces.iter().any(|p| p.contains(compound)),
+        "compound must stay intact: {pieces:?}"
+    );
+    assert!(pieces.len() > 1, "text must still be broken up: {pieces:?}");
+    let words: Vec<&str> = s.split_whitespace().collect();
+    for piece in &pieces {
+        for tok in piece.split_whitespace() {
+            assert!(
+                words.contains(&tok),
+                "piece token is a word fragment: {tok}"
+            );
+        }
+    }
+}
+
+/// U10/S3: Thai (no inter-word spaces) splits at phrase spaces and at
+/// profile terminators only — never inside a phrase; an over-cap phrase
+/// rides whole.
+#[test]
+fn th_splits_at_phrase_spaces_and_terminators_only() {
+    let th = profile_for(&LanguageCode::TH);
+    let got: Vec<String> = split_into_sentences("สวัสดีชาวโลก. นี่คือประโยค. จบแล้ว", &th)
         .iter()
         .map(|s| s.trim().to_string())
         .collect();
-    assert_eq!(got, ["Mr. Smith paid 3.5 dollars.", "He left."]);
+    assert_eq!(got, ["สวัสดีชาวโลก.", "นี่คือประโยค.", "จบแล้ว"]);
+
+    let s = "สวัสดีชาวโลก นี่คือประโยคทดสอบที่ยาวมาก จบแล้ว";
+    let pieces = break_plain_capped(s, 10, &th);
+    assert!(pieces.len() > 1, "must break at phrase spaces: {pieces:?}");
+    for phrase in ["สวัสดีชาวโลก", "นี่คือประโยคทดสอบที่ยาวมาก", "จบแล้ว"]
+    {
+        assert!(
+            pieces.iter().any(|p| p.contains(phrase)),
+            "phrase split mid-word: {phrase} in {pieces:?}"
+        );
+    }
+}
+
+/// U10/S3: Korean hard fallback splits at spaces between eojeol, never
+/// inside a word.
+#[test]
+fn ko_hard_split_never_cuts_a_word() {
+    let s = "안녕하세요 세상입니다 감사합니다 잘 부탁드립니다";
+    let pieces = break_plain_capped(s, 4, &profile_for(&LanguageCode::KO));
+    let words: Vec<&str> = s.split_whitespace().collect();
+    assert!(pieces.len() > 1, "must break at spaces: {pieces:?}");
+    for piece in &pieces {
+        for tok in piece.split_whitespace() {
+            assert!(
+                words.contains(&tok),
+                "piece token is a word fragment: {tok}"
+            );
+        }
+    }
+}
+
+/// U10/S4: a paragraph-initial transition opener from the EN profile
+/// (`Meanwhile,`) opens a fresh chunk under the English profile.
+#[test]
+fn en_profile_transition_starts_a_new_chunk() {
+    let a = "The courtyard flowers were blooming in the sun. ".repeat(30);
+    let b = "Meanwhile, the library opened its doors for the day. ".repeat(30);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &profile_for(&LanguageCode::EN));
+    assert!(
+        chunks.iter().any(|c| c.start
+            == ChunkStart::NarrativeBreak(NarrativeSignal::LocationChange)
+            && c.text.starts_with("Meanwhile")),
+        "transition opener must head a new chunk: {chunks:?}"
+    );
+}
+
+/// U10/S4: EN speech attribution (`X said`) from the profile's verb list
+/// opens a fresh chunk when the subject changes.
+#[test]
+fn en_profile_speaker_change_starts_a_new_chunk() {
+    let a = "Mara said the gate was open. Birds sang outside. ".repeat(20);
+    let b = "The gate closed loudly. Jonas said nothing at first. ".repeat(20);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &profile_for(&LanguageCode::EN));
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c.start == ChunkStart::NarrativeBreak(NarrativeSignal::SpeakerChange)),
+        "speaker change must head a new chunk: {chunks:?}"
+    );
+}
+
+/// U10/S4: the generic (Arabic) profile carries no lexical signal lists,
+/// so even transition-style openers and quote-led turns stay plain
+/// continuations — neutral behaviour, no crash.
+#[test]
+fn generic_ar_profile_has_no_lexical_signals() {
+    let ar = profile_for(&LanguageCode::new("ar").unwrap());
+    assert!(!ar.has_dedicated);
+    let a = "كانت الحديقة هادئة في ضوء الصباح. ".repeat(30);
+    let b = "«وفي تلك الأثناء» فتحت المكتبة أبوابها لليوم. ".repeat(30);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &ar);
+    assert!(chunks.len() > 1, "must pack by size: {chunks:?}");
+    assert!(
+        chunks.iter().all(|c| c.start == ChunkStart::Continuation),
+        "generic profile must not fire lexical signals: {chunks:?}"
+    );
+}
+
+/// U10/S4: the DE profile's lexical signal lists are empty, so German
+/// transition-style openers and quoted first person stay continuations
+/// (JP/EN pattern behaviour is unchanged — see the JP/EN tests above).
+#[test]
+fn de_profile_has_no_lexical_signals() {
+    let a = "Er lächelte. „Ich komme gleich nach Hause“, sagte er. ".repeat(25);
+    let b = "Am nächsten Morgen öffnete der Laden seine Türen. ".repeat(25);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &profile_for(&LanguageCode::DE));
+    assert!(chunks.len() > 1, "must pack by size: {chunks:?}");
+    assert!(
+        chunks.iter().all(|c| c.start == ChunkStart::Continuation),
+        "DE profile must not fire lexical signals: {chunks:?}"
+    );
 }
