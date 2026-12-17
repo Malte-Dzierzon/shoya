@@ -27,11 +27,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Marked follow-up marker, surfaced in [`EvalSummary::one_line`] so a
-/// calibration consumer can never mistake step-1 agreement for accuracy
-/// against ground truth.
-pub const GOLDEN_FOLLOW_UP: &str = "golden-corpus binding is 5.3 step 2 (not yet wired)";
-
 /// One persisted telemetry line, leniently projected. Fields that are
 /// absent or mistyped in v-lagging lines degrade to "unknown", never to a
 /// guessed verdict.
@@ -102,7 +97,7 @@ impl EvalSummary {
         format!(
             "chunks={} attempts={} skipped_lines={} skipped_files={} correlated={} \
              orphans={} approve={} reject={} bypassed={} bypass_needs_review={} \
-             paired={} agreement={:?} kappa={:?} taxonomy={:?} ({})",
+             paired={} agreement={:?} kappa={:?} taxonomy={:?}",
             self.chunks,
             self.attempt_records,
             self.skipped_lines,
@@ -117,7 +112,6 @@ impl EvalSummary {
             agreement,
             kappa,
             self.taxonomy,
-            GOLDEN_FOLLOW_UP,
         )
     }
 
@@ -492,7 +486,7 @@ mod tests {
         let s = collect(Path::new("/nonexistent/shoya-eval-missing-volume"));
         assert!(s.is_empty());
         assert_eq!(s.agreement, None);
-        assert!(s.one_line().contains(GOLDEN_FOLLOW_UP));
+        assert!(s.one_line().contains("chunks=0"));
     }
 
     #[test]
