@@ -1,0 +1,345 @@
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+
+use super::keys::normalize_source;
+use super::types::{TmSuggestion, TranslationMemory};
+
+/// Minimum normalized source length (chars) for fuzzy suggestions.
+/// Below this, one differing word flips meaning while trigram overlap
+/// stays high, so no threshold separates true near-duplicates safely.
+pub const FUZZY_MIN_SOURCE_CHARS: usize = 24;
+/// Minimum char-trigram Dice score (permille). 850 rejects texts that
+/// merely share vocabulary; a one-char typo in a sentence scores >950.
+pub const FUZZY_MIN_TRIGRAM_PERMILLE: u32 = 850;
+/// Minimum normalized Levenshtein similarity (permille): at most ~10% of chars
+/// may differ, so extra-sentence insertions fail even when all original
+/// trigrams survive as a subset.
+pub const FUZZY_MIN_EDIT_PERMILLE: u32 = 900;
+/// Minimum length ratio (permille) between query and candidate.
+pub const FUZZY_MIN_LENGTH_RATIO_PERMILLE: u32 = 750;
+/// Cap on returned suggestions; more would bloat the prompt reference.
+pub const FUZZY_MAX_CANDIDATES: usize = 3;
+/// Char-trigram set over `chars` (empty when fewer than 3 chars).
+fn char_trigrams(chars: &[char]) -> BTreeSet<[char; 3]> {
+    chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+}
+/// Dice coefficient over two trigram sets, permille (0–1000).
+fn trigram_dice_permille(a: &BTreeSet<[char; 3]>, b: &BTreeSet<[char; 3]>) -> u32 {
+    let total = a.len() + b.len();
+    if total == 0 {
+        return 1000;
+    }
+    let shared = a.intersection(b).count();
+    ((2 * shared * 1000) / total) as u32
+}
+/// Normalized Levenshtein similarity permille: `1 - dist/max_len`.
+/// Two-row DP over chars; callers gate on trigram Dice first, so this
+/// O(n·m) pass only runs for plausible candidates.
+fn edit_similarity_permille(a: &[char], b: &[char]) -> u32 {
+    let max_len = a.len().max(b.len());
+    if max_len == 0 {
+        return 1000;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let dist = prev[b.len()];
+    ((max_len - dist) * 1000 / max_len) as u32
+}
+impl TranslationMemory {
+    /// Lexical fuzzy search over stored sources — suggestions only.
+    ///
+    /// Returns up to [`FUZZY_MAX_CANDIDATES`] entries whose normalized
+    /// source clears *both* gates (char-trigram Dice and normalized
+    /// Levenshtein similarity, see the `FUZZY_MIN_*` constants) **and**
+    /// whose stored context version equals `context_version`. A
+    /// suggestion is reference material for the caller, never a replay:
+    /// this method does not touch the hit/miss counters of [`Self::get`],
+    /// does not promote anything, and the same near-duplicate source
+    /// still misses via `get()` afterwards. Legacy (v1/metadata-less)
+    /// entries are invisible here. No source or payload text is logged.
+    pub fn suggest(&self, source: &str, context_version: &str) -> Vec<TmSuggestion> {
+        self.fuzzy_queries.fetch_add(1, Ordering::Relaxed);
+        let query_chars: Vec<char> = normalize_source(source).chars().collect();
+        if query_chars.len() < FUZZY_MIN_SOURCE_CHARS {
+            return Vec::new();
+        }
+        let query_trigrams = char_trigrams(&query_chars);
+        // Snapshot only (key, source) pairs for the matching context
+        // under the sources lock — no payloads are cloned here. Scoring
+        // runs lock-free over the snapshot, and payloads are fetched
+        // afterwards for the surviving winners only (≤
+        // [`FUZZY_MAX_CANDIDATES`] clones instead of one per entry).
+        // This keeps the async translator path from cloning the whole
+        // same-context corpus and scoring under any lock.
+        let candidates: Vec<(String, String)> = {
+            let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+            sources
+                .iter()
+                .filter(|(_, meta)| meta.context_version == context_version)
+                .map(|(key, meta)| (key.clone(), meta.source.clone()))
+                .collect()
+        };
+        // (score, key, trigram, edit, source) — payload deliberately absent.
+        let mut scored: Vec<(u32, String, u32, u32, String)> = Vec::new();
+        for (key, cand_source) in candidates {
+            let cand_chars: Vec<char> = cand_source.chars().collect();
+            if cand_chars.len() < FUZZY_MIN_SOURCE_CHARS {
+                continue;
+            }
+            let (min_len, max_len) = (
+                query_chars.len().min(cand_chars.len()),
+                query_chars.len().max(cand_chars.len()),
+            );
+            if ((min_len * 1000 / max_len.max(1)) as u32) < FUZZY_MIN_LENGTH_RATIO_PERMILLE {
+                continue;
+            }
+            let trigram = trigram_dice_permille(&query_trigrams, &char_trigrams(&cand_chars));
+            if trigram < FUZZY_MIN_TRIGRAM_PERMILLE {
+                continue;
+            }
+            let edit = edit_similarity_permille(&query_chars, &cand_chars);
+            if edit < FUZZY_MIN_EDIT_PERMILLE {
+                continue;
+            }
+            scored.push((trigram.min(edit), key, trigram, edit, cand_source));
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut winners: Vec<(u32, u32, u32, String, String)> = Vec::new();
+        let mut seen_sources: BTreeSet<String> = BTreeSet::new();
+        for (score, key, trigram, edit, cand_source) in scored {
+            if !seen_sources.insert(cand_source.clone()) {
+                continue;
+            }
+            // Winner's payload, fetched last: re-validate that the
+            // snapshot's source/context pairing is still the stored
+            // one, so a concurrent replace can never pair a stale
+            // source score with a newer payload (or vice versa).
+            let payload = {
+                let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+                match sources.get(&key) {
+                    Some(meta)
+                        if meta.source == cand_source
+                            && meta.context_version == context_version =>
+                    {
+                        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                        entries.get(&key).cloned()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(payload) = payload {
+                winners.push((score, trigram, edit, cand_source, payload));
+            }
+            if winners.len() >= FUZZY_MAX_CANDIDATES {
+                break;
+            }
+        }
+        let suggestions: Vec<TmSuggestion> = winners
+            .into_iter()
+            .map(|(score, trigram, edit, source, payload)| TmSuggestion {
+                score_permille: score,
+                trigram_permille: trigram,
+                edit_permille: edit,
+                source,
+                payload,
+            })
+            .collect();
+        if !suggestions.is_empty() {
+            self.fuzzy_candidates
+                .fetch_add(suggestions.len() as u64, Ordering::Relaxed);
+            let best = suggestions.first().map_or(0, |s| s.score_permille);
+            crate::debug::wire::append(&format!(
+                "tm fuzzy-suggest candidates={} best_permille={best}",
+                suggestions.len()
+            ));
+        }
+        suggestions
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::translation_memory::TranslationMemory;
+    use crate::llm::translation_memory::persist::{FILE_VERSION, FLUSH_EVERY_NEW, journal_path};
+    use crate::llm::translation_memory::test_support::{key_with, temp_tm_path};
+    use crate::llm::translation_memory::types::TmFile;
+
+    const FUZZY_BASE: &str =
+        "Der alte Mann öffnete langsam die Tür des verlassenen Hauses und trat ein.";
+    const FUZZY_TYPO: &str =
+        "Der alte Mann öffnete langsam die Tür des verlassenen Hauses und trat ein!";
+
+    #[test]
+    fn fuzzy_suggests_typo_but_get_never_replays_it() {
+        let (dir, path) = temp_tm_path("fuzzy-typo");
+        let tm = TranslationMemory::open(path);
+        let base_key = key_with(FUZZY_BASE, "v1");
+        let typo_key = key_with(FUZZY_TYPO, "v1");
+        tm.store_with_source(
+            base_key,
+            "{\"translated_text\":\"alt\"}".into(),
+            FUZZY_BASE,
+            "v1",
+        );
+        // The exact path stays the only replay path: the typo's own key
+        // misses even though a near-identical source is stored.
+        assert!(
+            tm.get(&typo_key, FUZZY_TYPO).is_none(),
+            "fuzzy similarity must never turn get() into a replay"
+        );
+        let suggestions = tm.suggest(FUZZY_TYPO, "v1");
+        assert_eq!(suggestions.len(), 1, "one-char typo must be suggested");
+        let s = &suggestions[0];
+        assert_eq!(s.source, FUZZY_BASE);
+        assert!(s.payload.contains("alt"));
+        assert!(
+            s.trigram_permille >= FUZZY_MIN_TRIGRAM_PERMILLE,
+            "trigram dice {} below threshold",
+            s.trigram_permille
+        );
+        assert!(
+            s.edit_permille >= FUZZY_MIN_EDIT_PERMILLE,
+            "edit similarity {} below threshold",
+            s.edit_permille
+        );
+        assert_eq!(s.score_permille, s.trigram_permille.min(s.edit_permille));
+        // Suggesting must not promote the entry: get() still misses.
+        assert!(tm.get(&typo_key, FUZZY_TYPO).is_none());
+        let stats = tm.stats();
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.fuzzy_queries, 1);
+        assert_eq!(stats.fuzzy_candidates, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_rejects_other_context_distant_short_and_length_mismatch() {
+        let (dir, path) = temp_tm_path("fuzzy-reject");
+        let tm = TranslationMemory::open(path);
+        tm.store_with_source(
+            key_with(FUZZY_BASE, "v1"),
+            "payload".into(),
+            FUZZY_BASE,
+            "v1",
+        );
+        tm.store_with_source(
+            key_with("Anna geht nach Hause.", "v1"),
+            "short".into(),
+            "Anna geht nach Hause.",
+            "v1",
+        );
+        // Same text, different context version: never a candidate —
+        // a renamed glossary term invalidates references as well as keys.
+        assert!(
+            tm.suggest(FUZZY_TYPO, "v2").is_empty(),
+            "context-version mismatch must exclude candidates"
+        );
+        // Topically related but lexically distant prose stays below both
+        // thresholds (edit similarity well under 900 permille).
+        assert!(
+            tm.suggest(
+                "Die junge Frau schloss eilig das Tor des belebten Hofes und ging fort.",
+                "v1"
+            )
+            .is_empty(),
+            "distant text must not be suggested"
+        );
+        // Short strings are excluded by the minimum-length gate: at this
+        // size a single differing word flips meaning while trigram dice
+        // still looks high, so no threshold could separate them safely.
+        assert!(
+            tm.suggest("Anna geht nach Haus.", "v1").is_empty(),
+            "sources under the minimum length must never be suggested"
+        );
+        // A near-doubling of length fails the length-ratio/edit gates even
+        // though every original trigram survives as a subset.
+        let doubled = format!("{FUZZY_BASE} Er sah sich um und lächelte bitter.");
+        assert!(
+            tm.suggest(&doubled, "v1").is_empty(),
+            "length-mismatched text must not be suggested"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_metadata_persists_v2_and_v1_files_still_load_exact_only() {
+        let (dir, path) = temp_tm_path("fuzzy-persist");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let v1_key = key_with("legacy source text here", "v1");
+        std::fs::write(
+            &path,
+            format!("{{\"version\":1,\"entries\":{{\"{v1_key}\":\"legacy-payload\"}}}}"),
+        )
+        .expect("write v1 fixture");
+        let tm = TranslationMemory::open(path.clone());
+        assert_eq!(
+            tm.get(&v1_key, "legacy source text here").as_deref(),
+            Some("legacy-payload"),
+            "v1 exact entries must keep hitting after the format bump"
+        );
+        assert!(
+            tm.suggest("legacy source text here!", "v1").is_empty(),
+            "v1 entries carry no source metadata and stay fuzzy-invisible"
+        );
+        tm.store_with_source(
+            key_with(FUZZY_BASE, "v1"),
+            "{\"translated_text\":\"neu\"}".into(),
+            FUZZY_BASE,
+            "v1",
+        );
+        tm.flush();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("snapshot metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "TM snapshot must stay 0600");
+        }
+        let parsed: TmFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("snapshot")).expect("v2");
+        assert_eq!(parsed.version, FILE_VERSION);
+        assert!(
+            parsed.sources.contains_key(&key_with(FUZZY_BASE, "v1")),
+            "v2 snapshot must persist the source metadata"
+        );
+        drop(tm);
+        let reopened = TranslationMemory::open(path);
+        assert_eq!(reopened.suggest(FUZZY_TYPO, "v1").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_metadata_survives_journal_replay() {
+        let (dir, path) = temp_tm_path("fuzzy-journal");
+        {
+            let tm = TranslationMemory::open(path.clone());
+            for i in 0..FLUSH_EVERY_NEW {
+                let src = if i == 3 {
+                    format!("{FUZZY_BASE} Er nickte kurz und wartete.")
+                } else {
+                    format!(
+                        "Ganz anderer Abschnitt Nummer {i} mit eigenem Inhalt, eigenen Namen und einer eigenen Laenge."
+                    )
+                };
+                tm.store_with_source(format!("filler-{i}"), "x".into(), &src, "v1");
+            }
+            assert!(journal_path(&path).exists(), "periodic flush must journal");
+        }
+        let reopened = TranslationMemory::open(path);
+        let near = "Der alte Mann öffnete langsam die Tür des verlassenen Hauses und trat ein! Er nickte kurz und wartete.";
+        let suggestions = reopened.suggest(near, "v1");
+        assert_eq!(suggestions.len(), 1, "journaled metadata must replay");
+        assert!(suggestions[0].source.contains("Er nickte kurz"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
