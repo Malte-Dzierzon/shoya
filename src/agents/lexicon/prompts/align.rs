@@ -4,7 +4,7 @@ use super::language::{derived_tag, fill, noted_profile_for};
 use crate::model::{GlossaryTerm, SourceLanguage, TargetLanguage, TermPolicy, TranslatorOut};
 use crate::workspace::glossary;
 
-use super::entity::source_note;
+use super::entity::source_profile_line;
 
 /// Build the Reviewer user message: the raw source paired with the
 /// Translator's target-language output, clearly delimited so the model can diff them.
@@ -72,7 +72,7 @@ pub fn build_reviewer_user_for_language(
 }
 
 /// Source-aware Reviewer user message: the target-language builder plus the
-/// source note for non-Japanese sources (see `orchestrator_system_for_source`).
+/// source-profile line for non-Japanese sources (see `orchestrator_system_for_source`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_reviewer_user_for_source(
     target: TargetLanguage,
@@ -93,7 +93,7 @@ pub fn build_reviewer_user_for_source(
         advisory_findings,
         previous,
     );
-    if let Some(note) = source_note(source) {
+    if let Some(note) = source_profile_line(source) {
         s.push('\n');
         s.push_str(&note);
     }

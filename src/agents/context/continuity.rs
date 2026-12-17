@@ -531,9 +531,9 @@ pub fn render_translator_user_msg(
     s.push_str("<<END_SOURCE_JP>>");
     if source_label != "Japanese" {
         s.push_str(&format!(
-            "\nSOURCE LANGUAGE NOTE: the raw passage under <<SOURCE_JP>> is {source_label}, not Japanese. \
-             Ignore Japanese-specific checklist items (furigana, honorifics, kana); \
-             judge against the actual {source_label} source."
+            "\nSOURCE PROFILE: the raw passage under <<SOURCE_JP>> is {source_label} source text — \
+             judge fidelity against the actual {source_label} source; Japanese-only conventions \
+             (furigana, honorifics, kana residue) apply only if the source itself uses them."
         ));
     }
     s

@@ -34,9 +34,31 @@ pub struct LanguagePack<'a> {
 
 const LANG_SLOT: &str = "{LANG}";
 const RULES_SLOT: &str = "{RULES}";
+const SOURCE_SLOT: &str = "{SOURCE}";
+const DOMAIN_SLOT: &str = "{DOMAIN}";
+
+/// Literary domain framing for the `{DOMAIN}` slot (U4): the adjective
+/// slot sits directly before its noun in the cores (`{DOMAIN}prose`), so
+/// the value carries its trailing space and an empty domain (the generic
+/// mode U13 will wire) composes cleanly. Until U13 builds the domain
+/// profile, literary is the only wired domain — existing projects keep
+/// their light-novel framing byte-identically (modulo the `{SOURCE}`
+/// substitution), while the cores themselves no longer hardcode it.
+pub const LITERARY_DOMAIN: &str = "light-novel ";
 
 /// Fill the `{LANG}` and `{RULES}` slots of a core prompt in one pass.
 pub fn compose(core: &str, pack: &LanguagePack<'_>, rules: &str) -> String {
+    compose_with_source(core, pack, rules, "", "")
+}
+
+/// Fill `{LANG}`, `{RULES}`, `{SOURCE}`, and `{DOMAIN}` slots in one pass.
+pub fn compose_with_source(
+    core: &str,
+    pack: &LanguagePack<'_>,
+    rules: &str,
+    source_label: &str,
+    domain: &str,
+) -> String {
     let mut out = String::with_capacity(core.len() + rules.len() + pack.name.len());
     let mut rest = core;
     while let Some(open) = rest.find('{') {
@@ -47,6 +69,12 @@ pub fn compose(core: &str, pack: &LanguagePack<'_>, rules: &str) -> String {
             rest = after;
         } else if let Some(after) = tail.strip_prefix(RULES_SLOT) {
             out.push_str(rules);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix(SOURCE_SLOT) {
+            out.push_str(source_label);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix(DOMAIN_SLOT) {
+            out.push_str(domain);
             rest = after;
         } else {
             out.push('{');
@@ -89,16 +117,51 @@ pub fn pack_for(code: &LanguageCode) -> LanguagePack<'_> {
     }
 }
 
-/// Compose `core` with the pack for `code`, selecting one rules slot.
-/// Shared by the per-agent system-prompt builders in `entity.rs`/`scope.rs`
-/// so dedicated languages stay on cached statics and generic codes compose
-/// (and warn) through the same path.
+/// Compose `core` for target `code` with the legacy Japanese source
+/// default, selecting one rules slot. Shared by the per-agent
+/// system-prompt statics in `entity.rs`/`scope.rs` so dedicated
+/// languages stay on cached statics and generic codes compose (and
+/// warn) through the same path. Source-aware callers should use
+/// [`prompt_for_source`] instead.
 pub fn prompt_for<F>(core: &str, code: &LanguageCode, rules: F) -> String
 where
     F: FnOnce(&LanguagePack<'_>) -> &'static str,
 {
-    let pack = pack_for(code);
-    compose(core, &pack, rules(&pack))
+    prompt_for_source(core, code, &LanguageCode::JA, rules)
+}
+
+/// Compose `core` for a source→target pair (U4): `{SOURCE}` is the
+/// source profile's label, `{DOMAIN}` the literary framing, and the
+/// source profile's `source_rules` (if any) are appended at the end —
+/// the single place source-specific conventions (Japanese honorifics,
+/// ruby, giongo, kana residue) live, instead of a cancel-note patching
+/// a Japanese-hardcoded core. A `{SOURCE}` placeholder inside the
+/// target rules text is filled in a post-pass (the EN reviewer pack
+/// uses it; JP sources render byte-identically to the old wording).
+/// Both labels are per-project constants, so the composed prompt stays
+/// static within a project (KV-cache order unchanged: the variable
+/// per-chunk data still travels in the user message only).
+pub fn prompt_for_source<F>(
+    core: &str,
+    target_code: &LanguageCode,
+    source_code: &LanguageCode,
+    rules: F,
+) -> String
+where
+    F: FnOnce(&LanguagePack<'_>) -> &'static str,
+{
+    let pack = pack_for(target_code);
+    let source_profile = profile_for(source_code);
+    let source_label = profile_label_en(source_code);
+    let mut out = compose_with_source(core, &pack, rules(&pack), source_label, LITERARY_DOMAIN);
+    if out.contains(SOURCE_SLOT) {
+        out = out.replace(SOURCE_SLOT, source_label);
+    }
+    if !source_profile.source_rules.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(source_profile.source_rules);
+    }
+    out
 }
 
 /// Fill `{KEY}` placeholders in a profile template (U2 renderer helper).

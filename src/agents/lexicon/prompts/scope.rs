@@ -1,17 +1,17 @@
 //! Reviewer + prepass + coherence system prompts and the style/bible block.
 //!
-//! Each agent has ONE English core prompt with `{LANG}`/`{RULES}` slots; the
-//! per-language rules come from [`super::language`] packs.
+//! Each agent has ONE English core prompt with `{LANG}`/`{RULES}`/`{SOURCE}`/`{DOMAIN}`
+//! slots (U4); the per-language rules come from [`super::language`] packs.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
 
-use super::entity::with_source_note;
-use super::language::prompt_for;
+use super::entity::effective_source_code;
+use super::language::{prompt_for, prompt_for_source};
 
-const REVIEWER_CORE: &str = r#"You are the QA Reviewer for Japanese→{LANG} light-novel chunks. Compare SOURCE with the Translator's {LANG} Markdown and return only a strict `review_result` JSON object.
+const REVIEWER_CORE: &str = r#"You are the QA Reviewer for {SOURCE}→{LANG} {DOMAIN}chunks. Compare SOURCE with the Translator's {LANG} Markdown and return only a strict `review_result` JSON object.
 
 Goal: approve only complete, faithful, natural {LANG} that passes every check below; otherwise reject with concise actionable feedback. `feedback` MUST be exactly ["PASS"] on approve and non-empty on reject (at most two short bullets).
 
@@ -28,22 +28,22 @@ Approve when all succeed:
 
 If deterministic audit findings remain true, status MUST be `reject` with concise actionable corrections. `feedback` must be exactly ["PASS"] on approval."#;
 
-const PREPASS_CORE: &str = r#"You are the pre-flight analyst for a Japanese-to-{LANG} light-novel translation pipeline.
+const PREPASS_CORE: &str = r#"You are the pre-flight analyst for a {SOURCE}-to-{LANG} {DOMAIN}translation pipeline.
 
-Goal: from an optional volume synopsis plus sampled Japanese passages, seed evidence-backed reference data before translation — do not translate the passages wholesale. Return strict `prepass_result` JSON.
+Goal: from an optional volume synopsis plus sampled {SOURCE} passages, seed evidence-backed reference data before translation — do not translate the passages wholesale. Return strict `prepass_result` JSON.
 
 Success criteria:
-- Use VOLUME_SYNOPSIS_SOURCE as plot evidence and VOLUME_SYNOPSIS_TRANSLATED as established {LANG} naming/terminology; a character/term may be supported by either; preserve an established rendering unless it conflicts with Japanese evidence
-- characters: every named person; fullest known JP name as `jp_name`; other surfaces in `aliases`; natural {LANG} `translated_name`, gender when inferable, and concise voice notes
+- Use VOLUME_SYNOPSIS_SOURCE as plot evidence and VOLUME_SYNOPSIS_TRANSLATED as established {LANG} naming/terminology; a character/term may be supported by either; preserve an established rendering unless it conflicts with {SOURCE} evidence
+- characters: every named person; fullest known source name as `jp_name`; other surfaces in `aliases`; natural {LANG} `translated_name`, gender when inferable, and concise voice notes
 - terms: recurring proper nouns and setting terminology only (not ordinary vocabulary), with one {LANG} rendering, category, and one-line gloss
-- style_examples: 2–4 short Japanese→{LANG} sentence pairs demonstrating target register; one sentence each side
+- style_examples: 2–4 short {SOURCE}→{LANG} sentence pairs demonstrating target register; one sentence each side
 - empty arrays are valid; invent nothing unsupported; handle mature material neutrally
 
 {RULES}
 
 Stop once only supported entities are recorded."#;
 
-const COHERENCE_CORE: &str = r#"You are a continuity auditor for one fully assembled {LANG} light-novel chapter translated from Japanese.
+const COHERENCE_CORE: &str = r#"You are a continuity auditor for one fully assembled {LANG} {DOMAIN}chapter translated from {SOURCE}.
 
 Goal: find only CROSS-CHUNK inconsistencies a per-chunk reviewer could not catch. Return strict `coherence_result` JSON.
 
@@ -131,7 +131,8 @@ pub fn with_style_bible_block(system: &str, style_md: &str, bible_md: &str) -> S
 }
 
 pub fn reviewer_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    let base = with_source_note(&reviewer_system(target), source);
+    let code = effective_source_code(source);
+    let base = prompt_for_source(REVIEWER_CORE, target.code(), &code, |p| p.reviewer);
     // Slim verdict contract, same for every source language.
     format!(
         "{base}\n\nVerdict contract: approve means feedback is exactly [\"PASS\"]; a rejection carries at most two short bullets."
@@ -179,7 +180,8 @@ pub fn prepass_system(target: TargetLanguage) -> Cow<'static, str> {
 
 /// Source-aware prepass system prompt (see `orchestrator_system_for_source`).
 pub fn prepass_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(&prepass_system(target), source)
+    let code = effective_source_code(source);
+    prompt_for_source(PREPASS_CORE, target.code(), &code, |p| p.prepass)
 }
 
 pub fn coherence_system(target: TargetLanguage) -> Cow<'static, str> {
@@ -242,10 +244,24 @@ mod tests {
                 SourceLanguage::Korean,
             ] {
                 let prompt = reviewer_system_for_source(target, source);
-                assert!(
-                    prompt.contains(&*reviewer_system(target)),
-                    "target base intact ({target:?}/{source:?})",
-                );
+                if source.is_japanese() {
+                    // JP/Auto: the JP-default static is the prompt prefix.
+                    assert!(
+                        prompt.starts_with(&*reviewer_system(target)),
+                        "JP target base intact ({target:?}/{source:?})",
+                    );
+                } else {
+                    // Non-JP: the core names the actual source (U4) instead
+                    // of carrying the JP-default static plus a cancel note.
+                    assert!(
+                        prompt.contains(source.effective().label()),
+                        "reviewer prompt must name the actual source ({target:?}/{source:?}): {prompt:.120}",
+                    );
+                    assert!(
+                        !prompt.contains("SOURCE PROFILE — Japanese"),
+                        "non-JP reviewer prompt must not carry the JP source block ({source:?})",
+                    );
+                }
                 assert!(
                     prompt.contains("[\"PASS\"]"),
                     "verdict contract present ({target:?}/{source:?})",
@@ -270,7 +286,9 @@ mod tests {
                 translator_system_for_source(target, SourceLanguage::Auto),
                 translator_system(target)
             );
-            // Every other source cancels the JP-specific rules explicitly.
+            // Every other source composes from its own source profile
+            // (U4): the core names the actual source and carries no
+            // JP-specific core rules or JP source block.
             for source in [
                 SourceLanguage::English,
                 SourceLanguage::German,
@@ -279,15 +297,103 @@ mod tests {
             ] {
                 let prompt = translator_system_for_source(target, source);
                 assert!(
-                    prompt.contains(source.label()) && prompt.contains("not Japanese"),
-                    "EN-path prompt must name the actual source ({source:?}): {prompt:.120}"
+                    prompt.contains(source.effective().label()),
+                    "prompt must name the actual source ({source:?}): {prompt:.120}"
                 );
                 assert!(
-                    prompt.contains("Japanese-specific rule"),
-                    "EN-path prompt must cancel JP assumptions: {prompt:.120}"
+                    !prompt.contains("recast Japanese word order")
+                        && !prompt.contains("short Japanese name surfaces")
+                        && !prompt.contains("SOURCE PROFILE — Japanese"),
+                    "non-JP prompt must not carry JP core rules/block ({source:?}): {prompt:.120}"
                 );
             }
         }
+    }
+
+    /// U4: EN→DE system prompts carry no "Japanese-to-…" core
+    /// contradiction — every core names the actual source profile.
+    #[test]
+    fn en_to_de_system_prompts_have_no_japanese_core_contradiction() {
+        let en = SourceLanguage::English;
+        let de = TargetLanguage::German;
+
+        let orchestrator = orchestrator_system_for_source(de, en);
+        assert!(
+            orchestrator.contains("English-to-German"),
+            "{orchestrator:.160}"
+        );
+        assert!(
+            !orchestrator.contains("Japanese-to-"),
+            "{orchestrator:.160}"
+        );
+        assert!(orchestrator.contains("English belongs only in `jp_*` fields"));
+
+        let translator = translator_system_for_source(de, en);
+        assert!(
+            translator.contains("recast English word order"),
+            "{translator:.200}"
+        );
+        assert!(translator.contains("short English name surfaces stay short"));
+        assert!(
+            translator.contains(
+                "no stray source punctuation unless visible source text is plot-critical"
+            )
+        );
+        assert!(!translator.contains("recast Japanese word order"));
+        assert!(!translator.contains("SOURCE PROFILE — Japanese"));
+        assert!(!translator.contains("Japanese-to-"));
+
+        let reviewer = reviewer_system_for_source(de, en);
+        assert!(reviewer.contains("English→German"), "{reviewer:.160}");
+        assert!(!reviewer.contains("Japanese→German"));
+        assert!(!reviewer.contains("SOURCE PROFILE — Japanese"));
+
+        let prepass = prepass_system_for_source(de, en);
+        assert!(prepass.contains("English-to-German"), "{prepass:.160}");
+        assert!(prepass.contains("sampled English passages"));
+        assert!(prepass.contains("English→German sentence pairs"));
+        assert!(!prepass.contains("Japanese-to-"));
+    }
+
+    /// U4 JP→DE snapshot intent: JP wording in the cores is preserved
+    /// by the `{SOURCE}` substitution, the JP-specific conventions ride
+    /// in the appended JP source-profile block, and the only genericized
+    /// core bullets are the sound-symbolism/punctuation lines.
+    #[test]
+    fn jp_to_de_system_prompts_keep_japanese_wording_and_profile_block() {
+        const JP_BLOCK: &str = "SOURCE PROFILE — Japanese source text: honorific mapping (san/kun/titles) and politeness registers follow the project mappings and are conveyed through target-language address and voice; ruby/furigana readings render as the base text without residue; giongo/gitaigo become evocative target-language action, imagery, or SFX — no raw kana or meaningless transliteration unless plot-critical; no stray Japanese punctuation or kana/kanji residue in ordinary target prose unless visible Japanese is plot-critical.";
+        let jp = SourceLanguage::Japanese;
+        let de = TargetLanguage::German;
+
+        let orchestrator = orchestrator_system_for_source(de, jp);
+        assert_eq!(orchestrator, ORCHESTRATOR_SYSTEM_GERMAN.as_str());
+        assert!(orchestrator.contains("Japanese-to-German light-novel translation pipeline"));
+        assert!(orchestrator.ends_with(JP_BLOCK));
+
+        let translator = translator_system_for_source(de, jp);
+        assert_eq!(translator, TRANSLATOR_SYSTEM_GERMAN.as_str());
+        assert!(translator.contains("publication-ready German light-novel prose"));
+        assert!(translator.contains("recast Japanese word order into idiomatic German"));
+        assert!(translator.contains("short Japanese name surfaces stay short"));
+        assert!(translator.contains("(Japanese in `jp_*`, explanation in `notes`/`gloss`)"));
+        assert!(translator.contains("source sound-symbolism becomes evocative German action"));
+        assert!(
+            translator.contains(
+                "no stray source punctuation unless visible source text is plot-critical"
+            )
+        );
+        assert!(translator.ends_with(JP_BLOCK));
+
+        let reviewer = reviewer_system_for_source(de, jp);
+        assert!(reviewer.contains("Japanese→German light-novel chunks"));
+        assert!(reviewer.contains(JP_BLOCK));
+
+        let prepass = prepass_system_for_source(de, jp);
+        assert!(prepass.contains("Japanese-to-German light-novel translation pipeline"));
+        assert!(prepass.contains("sampled Japanese passages"));
+        assert!(prepass.contains("conflicts with Japanese evidence"));
+        assert!(prepass.contains("Japanese→German sentence pairs"));
+        assert!(prepass.ends_with(JP_BLOCK));
     }
 
     #[test]

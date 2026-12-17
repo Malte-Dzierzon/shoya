@@ -424,6 +424,10 @@ const GENERIC_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     ..ENGLISH_USER_TEXTS
 };
 
+/// Japanese source-profile rules (U4): the conventions the agent cores
+/// previously hardcoded for every source, now scoped to JP sources.
+const JP_SOURCE_RULES: &str = "SOURCE PROFILE — Japanese source text: honorific mapping (san/kun/titles) and politeness registers follow the project mappings and are conveyed through target-language address and voice; ruby/furigana readings render as the base text without residue; giongo/gitaigo become evocative target-language action, imagery, or SFX — no raw kana or meaningless transliteration unless plot-critical; no stray Japanese punctuation or kana/kanji residue in ordinary target prose unless visible Japanese is plot-critical.";
+
 /// All static per-language data for one language (U3 registry entry).
 ///
 /// The pack slots mirror the per-agent rule layers the prompt composer
@@ -447,6 +451,12 @@ pub struct LanguageProfile {
     pub coherence_rules: &'static str,
     /// User-message template fragments for the data-driven renderers (U2).
     pub user_texts: &'static UserMessageTexts,
+    /// Source-side rules that apply only when this language is the
+    /// SOURCE text (U4): appended to the system prompts by the composer
+    /// for that source profile. Empty for languages whose text needs no
+    /// source-specific rules; Japanese carries the honorific/ruby/
+    /// giongo/kana conventions the cores used to assume for every source.
+    pub source_rules: &'static str,
     pub script: ScriptClass,
     pub sentence_terminators: &'static [char],
     pub closers: &'static [char],
@@ -473,6 +483,7 @@ const THAI_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Thai"),
     label_native: Cow::Borrowed("ไทย"),
     user_texts: &THAI_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"Thai target: polished, natural Thai light-novel prose for Thai readers.
 
 Thai constraints (invariants):
@@ -530,6 +541,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("English"),
     label_native: Cow::Borrowed("English"),
     user_texts: &ENGLISH_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"English target: publication-ready English light-novel prose for native English-language light-novel readers.
 - idiomatic, commercially published English over Japanese word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
 - clean narration with varied rhythm and natural contractions; avoid translationese ("as expected," "that fellow," over-explicit subjects, mechanical connectives)
@@ -538,7 +550,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     orchestrator_rules: "",
     curator_rules: "",
     reviewer_rules: r#"English-specific review checks:
-- This is a Japanese-to-English light-novel translation: approve only publication-ready work that reads like professionally published English prose for native light-novel readers.
+- This is a {SOURCE}-to-English light-novel translation: approve only publication-ready work that reads like professionally published English prose for native light-novel readers.
 - Natural English: polished prose, spoken character-specific dialogue, confident rhythm, sensible contractions, idiomatic collocations; reject literal translationese or flattened tone/subtext.
 - Cultural judgment: preserve Japanese setting, relationships, food, institutions, jokes, and forms of address without gratuitous Westernization or intrusive explanation; honorifics follow project style and exact mappings; rough Japanese voice does not auto-license stronger English profanity.
 - Reader polish: reject stiff calques, repeated explicit subjects, robotic connective prose, generic voices, stock Japanese calques in English, and unnecessary explanatory parentheses; preserve deliberate repetition, fragments, ellipses, interruptions, comic timing, and intensity.
@@ -561,6 +573,7 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("German"),
     label_native: Cow::Borrowed("Deutsch"),
     user_texts: &GERMAN_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"German target: publication-ready German light-novel prose for native German readers, in whatever genre and setting this book has.
 - register: natural, fluent literary German suited to this book's genre and setting; no modern slang where it breaks the setting, no anglicisms where a German word exists, no translationese (no word-for-word calques from Japanese, English, or Chinese intermediary readings — no calqued sentence rhythm or connectives)
 - Sie/Du strictly per CHARACTERS address forms: strangers, superiors, and formal settings take Sie; intimates, family, and subordinates take du/ihr where the period setting and relationship allow; never mix forms for one relationship without source evidence
@@ -594,6 +607,7 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("French"),
     label_native: Cow::Borrowed("Français"),
     user_texts: &FRENCH_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"French target: publication-ready French prose for native French readers.
 - idiomatic, commercially published French over source word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
 - clean narration with varied rhythm and natural contractions; avoid translationese (calqued sentence rhythm, mechanical connectives, over-explicit subjects)
@@ -624,6 +638,7 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Japanese"),
     label_native: Cow::Borrowed("日本語"),
     user_texts: &GENERIC_USER_TEXTS,
+    source_rules: JP_SOURCE_RULES,
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
     curator_rules: "",
@@ -646,6 +661,7 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Chinese"),
     label_native: Cow::Borrowed("中文"),
     user_texts: &GENERIC_USER_TEXTS,
+    source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
     curator_rules: "",
@@ -668,6 +684,7 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Korean"),
     label_native: Cow::Borrowed("한국어"),
     user_texts: &GENERIC_USER_TEXTS,
+    source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
     curator_rules: "",
@@ -720,6 +737,7 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         label_en: label.clone(),
         label_native: label,
         user_texts: &GENERIC_USER_TEXTS,
+        source_rules: "",
         pack_rules: GENERIC_PACK_RULES,
         orchestrator_rules: "",
         curator_rules: "",
@@ -874,11 +892,15 @@ mod tests {
         );
         check("en.curator", en.curator_rules, 0, 0xcbf2_9ce4_8422_2325);
         check("en.translator", en.pack_rules, 881, 0xab75_dbe3_c9d3_4a68);
+        // U4 delta: "Japanese-to-English" became "{SOURCE}-to-English"
+        // (same length); JP→EN composed prompts are byte-identical via
+        // the composer's {SOURCE} substitution, other sources now name
+        // their actual source instead of Japanese.
         check(
             "en.reviewer",
             en.reviewer_rules,
             1119,
-            0xf6c5_8c19_db00_29fe,
+            0xa00b_d36a_5953_f1ea,
         );
         check("en.prepass", en.prepass_rules, 197, 0x8347_f4bd_1111_7a59);
         check("en.coherence", en.coherence_rules, 0, 0xcbf2_9ce4_8422_2325);
