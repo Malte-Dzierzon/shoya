@@ -34,14 +34,16 @@ flowchart TD
     subgraph WK[Per chunk]
         TR[Translate<br/>TM replay or streamed call]
         GD{Guard audit<br/>deterministic}
-        RP[Repair<br/>span splice or full draft]
+        RP[Repair once<br/>pool mode only: span splice or full draft]
         RV[Reviewer loop<br/>serial modes only]
         CM[Ordered commit]
     end
     B --> PP --> RD --> CK --> RS --> PS --> SN
     SN --> TR --> GD
-    GD -->|clean| RV
-    GD -->|findings| RP --> CM
+    GD -->|clean, serial modes| RV
+    GD -->|findings, serial modes: into reviewer loop| RV
+    GD -->|findings, pool mode| RP --> CM
+    GD -->|clean, pool mode| CM
     RV -->|approved / bypassed| CM
     RV -->|rejected, attempts left| TR
     CM -->|exhausted / still failing| NR[Commit as needs-review<br/>+ sidecar]
@@ -94,17 +96,26 @@ flowchart TD
    language) count as clean and are skipped. Hash-absent legacy entries are
    never silently trusted. The expected chunk total is recorded up front so
    a stopped chapter reads back as Partial, not Done.
-5. **Presync** (`run_chapter_presync`, `src/agents/pipeline/presync.rs`;
+5. **Presync** (`run_chapter_presync`, `src/agents/pipeline/presync.rs` →
+   `run_structured_presync`, `src/agents/pipeline/presync_structured.rs`;
    only in `orchestrator_mode: chapter-pre-sync`, the default, and only
    when the resume scan left work). Purpose: file the chapter's new names
    and terms into `CHARACTERS.md` / `GLOSSARY.md` before any worker runs.
-   A local proper-noun/stopword prefilter skips the paid call entirely when
-   nothing new is found and every name-like token is already indexed.
-   Otherwise at most one bundled orchestrator turn: ≤2 tool rounds, 45 s
-   cap, then a clean abort (the per-chunk metadata turns catch up). In the
-   serial driver, the next chapter's presync may already run in the
-   background during this chapter's pool drain (overlap); the
-   concurrent-chapter driver disables that chaining.
+   A local proper-noun/stopword prefilter
+   (`chunk_proper_nouns_covered`) skips the paid call entirely when every
+   name-like token is already indexed (0 calls). Otherwise exactly one
+   bundled single-shot strict-JSON Orchestrator call
+   (`chat_structured::<PreSyncDelta>`) seeds the chapter directly — no
+   tool rounds on this path. Its window is `cfg.timeout()` (the
+   configured request timeout, default 120 s via
+   `request_timeout_secs`); there is explicitly **no** 45 s cap. A lapse,
+   parse failure, or evidence-free payload resolves to idle (no seeding
+   this chapter) and the per-chunk metadata turns catch up — presync
+   never fails the chapter. (The ≤2 tool-round cap belongs to those
+   per-chunk metadata turns, stage 10, not to presync.) In the serial
+   driver, the next chapter's presync may already run in the background
+   during this chapter's pool drain (overlap); the concurrent-chapter
+   driver disables that chaining.
 6. **Snapshot** (`ChapterContextSnapshot::load`,
    `src/agents/pipeline/snapshot.rs`), built once per chapter after the
    presync and shared as an immutable `Arc` with every chunk worker: style
@@ -141,17 +152,27 @@ flowchart TD
    prompt delimiters, glossary stems and `Protected: yes` rows, character
    persona scope, merged `Sie`/`Du` register violations, truncated output.
    Output: a findings list (empty = clean).
-9. **Repair / review.** On guard findings, the asymmetric `repair` slot
-   repairs exactly one implicated paragraph per turn when all findings
-   point at one paragraph (span repair: only that paragraph plus minimal
-   context is sent, the splice leaves the rest byte-identical; dialogue
-   register violations ship only the source span); ambiguous or wide
-   failures fall back to a full-draft repair. The parallel path repairs
-   once. The serial path then runs the reviewer loop (≤ `max_attempts`,
-   default 2): approve → commit, reject → feedback retry. In `selective`
-   mode a clean draft with empty findings is risk-scored by the pure
-   `assess_review_risk` (`src/agents/pipeline/risk.rs`); only score 0
-   bypasses the reviewer, anything uncertain fails open to it.
+9. **Repair / review — the modes diverge after the guard.** Pool mode
+   (`guard-fallback`): on guard findings, the asymmetric `repair` slot
+   repairs exactly once — exactly one implicated paragraph per turn when
+   all findings point at one paragraph (span repair: only that paragraph
+   plus minimal context is sent, the splice leaves the rest
+   byte-identical; dialogue register violations ship only the source
+   span); ambiguous or wide failures fall back to a full-draft repair. No
+   reviewer call runs on this path; a still-failing repair lands as
+   needs-review (stage 10). Serial modes (`always` / `selective`): there
+   is **no** repair-slot call — the guard's blocking findings and
+   advisory signals go into the reviewer loop
+   (`assess_draft` → `run_reviewer_attempts` in
+   `src/agents/pipeline/review.rs`, driven from `worker.rs`), and a chunk
+   commits only when the reviewer approves **and** the findings are
+   empty. Rejection (or remaining findings) retries the translator with
+   combined feedback, ≤ `max_attempts` rounds (default 2), then commits
+   as needs-review. In `selective` mode a clean draft with empty findings
+   is risk-scored by the pure `assess_review_risk`
+   (`src/agents/pipeline/risk.rs`, via `prescreen_review` in
+   `prescreen.rs`); only score 0 bypasses the reviewer, anything
+   uncertain fails open to it.
 10. **Ordered commit** (`commit.rs`, `pop_contiguous_ready`). Finished
     chunks buffer in a `BTreeMap` and flush only in contiguous pending
     order — a fast chunk 5 never lands before chunk 4. Each approved chunk
@@ -190,6 +211,19 @@ re-translates the whole chapter (≤ `max_chapter_retranslates`, default 2),
 after which the run halts; the resume scan makes the re-translation skip
 chunks already clean on disk.
 
+There is a **second, separate abort path** that consumes zero of that
+retranslate budget: a pool pass that ends `Partial` without committing
+anything new while the run is not stopped (e.g. a dispatcher stall — no
+worker completes and no progress is made) ends the chapter as `Aborted`
+(`PartialNext::AbortChapter` → `Outcome::Aborted` in `run_pool_phase`,
+`src/agents/pipeline/flow/chapter.rs`). `process_chapter_watched` sees a
+finished (not looped) chapter, so no watchdog retranslation is counted;
+the run halts with the chapter aborted. Committed chunks stay on disk and
+the remainder stays pending for resume. A pool-internal controlled abort
+(`PoolOutcome::Aborted`, e.g. rate-limit abort in `commit.rs`) likewise
+ends the chapter as `Aborted` rather than falling through to the serial
+reviewer loop.
+
 ### After the pipeline: export (not a pipeline stage)
 
 Export is an on-demand user action, not a stage `run_pipeline` executes
@@ -218,64 +252,65 @@ Path B (clean-room rebuild) — see [Usage](usage.md#export-a-volume).
 
 Enforced by tests (targeted filters chunk/bible/presync/worker/commit/epub/
 audit/snapshot/repair/review/prepass/aimd/guard plus `tests/m9_paths.rs`
-and `tests/m9_fuzz_markers.rs`; full suite green at time of writing):
+and `tests/m9_fuzz_markers.rs`):
 
 - **Order:** contiguous-only flush incl. resume middle-holes
-  (`streaming_flush_skips_clean_committed_middle_hole`); same discipline at
-  chapter level; dispatch in-flight cap `workers + 2` (`dispatch_bound`).
+  (`streaming_flush_skips_clean_committed_middle_hole`,
+  `src/agents/pipeline/tests.rs`); same discipline at chapter level;
+  dispatch in-flight cap `workers + 2` (`dispatch_bound`, pinned by
+  `parallel_m2_dispatch_bound_never_holds_n_tasks`).
 - **Atomicity:** every persistent write is temp → flush → rename; a
   kill-mid-write test pins that a crash between temp write and rename
   leaves exactly the old content, and completed appends leave no temp
-  litter (`src/workspace/io/translation/io.rs`).
+  litter (`append_leaves_old_or_new_never_torn`,
+  `src/workspace/io/translation/io.rs`).
 - **Resume honesty:** only hash-equal, model/style/language-matching,
   review-clean chunks skip (`audit_hash_verified_skips_only_hash_equal_clean_chunks`);
   edited sources or a model switch retranslate exactly the affected chunks.
-- **Chunk shape:** short chapters never split; ≤6-paragraph and
-  break-free-under-cap chapters stay whole (`src/agents/context/chunk/tests.rs`).
+- **Chunk shape:** short chapters never split (`short_chapter_never_splits`);
+  ≤6-paragraph and break-free-under-cap chapters stay whole
+  (`src/agents/context/chunk/tests.rs`).
 - **Bible freshness:** 40-line cap, stale-source rebuild of only the changed
   chapter, legacy-digest rebuild-once, failed-reduce-keeps-stale
-  (`src/workspace/domain/volume_bible.rs` tests).
-- **Presync budget:** ≤2 tool rounds hard break, prefilter stopword/
-  speech-verb exceptions (`phase3_presync_capped_at_two_rounds`,
-  `phase3_stopword_prefilter_needs_repeat_or_speech_verb`).
-- **Cache layout:** static STYLE+bible prefix tests
-  (`with_style_bible_block`, `src/agents/lexicon/prompts/scope.rs`); TM
-  feedback retries bypass exact and fuzzy lookup.
+  (`src/workspace/domain/volume_bible.rs` tests:
+  `reduce_truncates_bible_to_40_lines`,
+  `stale_source_rebuilds_only_changed_chapter_and_bible`,
+  `legacy_flat_digests_and_bible_are_rebuilt_once`,
+  `failed_reduce_keeps_bible_stale_and_rereduces_next_run`).
+- **Presync budget:** presync is a single-shot strict-JSON call under
+  `cfg.timeout()` (default 120 s, no 45 s cap) after the local prefilter,
+  and 0 calls when every name-like token is already indexed; the ≤2
+  tool-round hard break belongs to the per-chunk metadata turn
+  (`phase3_metadata_turn_capped_at_two_rounds`,
+  `phase3_metadata_tool_loop_hard_breaks_after_two_rounds`), and the
+  prefilter's stopword/speech-verb exceptions are pinned by
+  `phase3_stopword_prefilter_needs_repeat_or_speech_verb` (all in
+  `src/agents/pipeline/tests.rs`).
+- **Cache layout:** static STYLE+bible prefix in `system`, pinned by
+  `style_block_wraps_complete_style_up_front`
+  (`src/agents/lexicon/prompts/scope.rs`, testing `with_style_bible_block`);
+  TM feedback retries bypass exact and fuzzy lookup
+  (`tm_hit_skips_call_and_feedback_bypasses_cache`,
+  `src/agents/runtime/translator.rs`).
 - **Repair locality:** span splice keeps the rest of the draft
-  byte-identical; selective-review bypass requires risk score 0 with
-  empty findings.
+  byte-identical (`splice_paragraph_replaces_only_target_paragraph`);
+  selective-review bypass requires risk score 0 with empty findings.
 
 ## Known discrepancies
 
 Verified against the code on this branch; the code wins:
 
-- **Stage order.** [Architecture](architecture.md#pipeline-stages) lists
-  presync before chunking, and AGENT.md §1 lists chunking → volume memory
-  → presync. The literal runtime order is: volume bible (and optional
-  prepass) → per chapter: chunking → resume scan → presync → snapshot →
-  workers. Both documents compress the three nesting levels into one list.
-- **Resume-hash binding.** Architecture and [Usage](usage.md#resume-and-retranslate)
-  state the source-hash marker binds the chunking params
+- **Resume-hash binding in Usage.** [Usage](usage.md#resume-and-retranslate)
+  still states the source-hash marker binds the chunking params
   (`chunk_target_tokens`, `chunk_hard_cap_tokens`). The code deliberately
   does **not** bind the configured soft target: the realized slice text +
   index encode the actual boundaries, and binding the target would
   invalidate every chunk whenever the learned budget moves
   (`ChunkResumeKey` rationale, `src/workspace/io/translation/markers.rs`).
-- **"Overlap tails" in chunking.** AGENT.md §1 describes chunking with
-  overlap tails / `prev_source_tail`–`next_source_head`. `Chunk` carries
-  no such fields; the source window is built per attempt from neighbouring
-  chunks (`source_window_at`, `src/agents/context/continuity.rs`), is
-  read-only context (never translated), and the previous tail is dropped
-  at structural/narrative breaks. Continuity between chunks is the
-  previous *translated* tail (`continuity_sentences`), a separate payload.
-- **Four-stage diagram.** AGENT.md §1's four stages end at "EPUB Path-A
-  export" and omit the snapshot, TM replay, reviewer/selective gate,
-  prepass, post-chapter passes, watchdog re-translation, and the
-  concurrent-chapter driver. Export is not executed by the pipeline at
-  all (see above).
-- **Presync "exactly one turn".** The bundled turn fires only when the
-  local prefilter finds uncovered candidates and the resume scan left
-  work; fully indexed chapters spend zero presync calls.
+  Architecture now states the same binding as the code.
+- **Presync "exactly one turn".** The bundled single-shot call fires only
+  when the local prefilter finds uncovered candidates and the resume scan
+  left work; fully indexed chapters spend zero presync calls.
 
 ## Where the pipeline could get leaner
 
