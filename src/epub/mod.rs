@@ -11,7 +11,7 @@ pub mod transform;
 #[allow(unused_imports)]
 pub use parse::{extract, import, media, opf, paths, segment, toc};
 #[allow(unused_imports)]
-pub use transform::{judge, patch, relink};
+pub use transform::{patch, relink};
 
 use std::collections::HashMap;
 use std::path::PathBuf;

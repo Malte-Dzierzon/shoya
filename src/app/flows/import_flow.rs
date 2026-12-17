@@ -306,20 +306,9 @@ async fn prepare_epub_import(
         tokio::task::yield_now().await;
     }
 
-    // One classification pass over the whole spine, before any grouping: the
-    // per-publisher thresholds only guess at what this answers directly.
-    let roles = match crate::epub::judge::classify_spine(None, &docs).await {
-        Some(out) => {
-            // An import is not a run, so there is no usage accumulator to fold
-            // into here; the log line is where this spend is accounted for.
-            tx.send(AppEvent::Log {
-                level: LogLevel::Info,
-                msg: format!("{} ({} tok)", out.summary, out.usage.total_tokens),
-            });
-            out.roles
-        }
-        None => Vec::new(),
-    };
+    // No judged roles: the LLM spine judge left with the SystemOne suite
+    // (owner decision Q2, wave 2a); the segment heuristics decide the spine.
+    let roles: Vec<Option<crate::epub::segment::DocRole>> = Vec::new();
     let sample: String = docs.iter().map(|d| d.markdown.as_str()).collect();
     let source = crate::model::SourceLanguage::detect(&sample);
     let chapters = crate::epub::segment::segment_with_roles_for_source(&docs, &roles, source);
