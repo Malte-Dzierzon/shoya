@@ -157,25 +157,29 @@ async fn chapter_tail(path: &Path, need: usize) -> Vec<String> {
         match read_tail_window(path, window).await {
             TailRead::Text(text, complete) => {
                 // A write that lands between stat and read must not be cached
-                // under the old stamp; retry a few times, then keep going.
+                // under the old stamp; retry a few times, then return uncached.
+                let mut raced_out = false;
                 if tokio::fs::metadata(path).await.ok().map(|m| file_stamp(&m)) != Some(stamp) {
                     races += 1;
                     if races <= 3 {
                         window = TAIL_WINDOW_BYTES;
                         continue;
                     }
+                    raced_out = true;
                 }
                 let cleaned = MARKER_RE.replace_all(&text, " ");
                 let sentences = split_sentences(&cleaned);
-                TAIL_CACHE.lock().expect("tail cache poisoned").insert(
-                    path.to_path_buf(),
-                    CachedTail {
-                        stamp,
-                        sentences: sentences.clone(),
-                        complete,
-                        window,
-                    },
-                );
+                if !raced_out {
+                    TAIL_CACHE.lock().expect("tail cache poisoned").insert(
+                        path.to_path_buf(),
+                        CachedTail {
+                            stamp,
+                            sentences: sentences.clone(),
+                            complete,
+                            window,
+                        },
+                    );
+                }
                 if complete || sentences.len() >= need {
                     return sentences;
                 }
