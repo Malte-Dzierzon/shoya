@@ -2,6 +2,7 @@
 
 mod config;
 mod events;
+mod language;
 mod memory;
 mod models;
 mod project;
@@ -13,6 +14,7 @@ mod tests;
 
 pub use self::config::*;
 pub use self::events::*;
+pub use self::language::*;
 pub use self::memory::*;
 pub use self::models::*;
 pub use self::project::*;
