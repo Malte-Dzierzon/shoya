@@ -3,12 +3,13 @@
 //! Each agent has ONE English core prompt with `{LANG}`/`{RULES}` slots; the
 //! per-language rules come from [`super::language`] packs.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use crate::model::{SourceLanguage, TargetLanguage};
+use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
 
 use super::entity::with_source_note;
-use super::language::{ENGLISH, GERMAN, THAI, compose};
+use super::language::prompt_for;
 
 const REVIEWER_CORE: &str = r#"You are the QA Reviewer for Japanese→{LANG} light-novel chunks. Compare SOURCE with the Translator's {LANG} Markdown and return only a strict `review_result` JSON object.
 
@@ -64,32 +65,41 @@ Success criteria:
 Stop once inconsistencies (or an empty clean list) are reported."#;
 
 pub static REVIEWER_SYSTEM: LazyLock<String> =
-    LazyLock::new(|| compose(REVIEWER_CORE, &THAI, THAI.reviewer));
+    LazyLock::new(|| prompt_for(REVIEWER_CORE, &LanguageCode::TH, |p| p.reviewer));
 pub static REVIEWER_SYSTEM_ENGLISH: LazyLock<String> =
-    LazyLock::new(|| compose(REVIEWER_CORE, &ENGLISH, ENGLISH.reviewer));
+    LazyLock::new(|| prompt_for(REVIEWER_CORE, &LanguageCode::EN, |p| p.reviewer));
 pub static REVIEWER_SYSTEM_GERMAN: LazyLock<String> =
-    LazyLock::new(|| compose(REVIEWER_CORE, &GERMAN, GERMAN.reviewer));
+    LazyLock::new(|| prompt_for(REVIEWER_CORE, &LanguageCode::DE, |p| p.reviewer));
+pub static REVIEWER_SYSTEM_FRENCH: LazyLock<String> =
+    LazyLock::new(|| prompt_for(REVIEWER_CORE, &LanguageCode::FR, |p| p.reviewer));
 
 pub static PREPASS_SYSTEM: LazyLock<String> =
-    LazyLock::new(|| compose(PREPASS_CORE, &THAI, THAI.prepass));
+    LazyLock::new(|| prompt_for(PREPASS_CORE, &LanguageCode::TH, |p| p.prepass));
 pub static PREPASS_SYSTEM_ENGLISH: LazyLock<String> =
-    LazyLock::new(|| compose(PREPASS_CORE, &ENGLISH, ENGLISH.prepass));
+    LazyLock::new(|| prompt_for(PREPASS_CORE, &LanguageCode::EN, |p| p.prepass));
 pub static PREPASS_SYSTEM_GERMAN: LazyLock<String> =
-    LazyLock::new(|| compose(PREPASS_CORE, &GERMAN, GERMAN.prepass));
+    LazyLock::new(|| prompt_for(PREPASS_CORE, &LanguageCode::DE, |p| p.prepass));
+pub static PREPASS_SYSTEM_FRENCH: LazyLock<String> =
+    LazyLock::new(|| prompt_for(PREPASS_CORE, &LanguageCode::FR, |p| p.prepass));
 
 pub static COHERENCE_SYSTEM: LazyLock<String> =
-    LazyLock::new(|| compose(COHERENCE_CORE, &THAI, THAI.coherence));
+    LazyLock::new(|| prompt_for(COHERENCE_CORE, &LanguageCode::TH, |p| p.coherence));
 pub static COHERENCE_SYSTEM_ENGLISH: LazyLock<String> =
-    LazyLock::new(|| compose(COHERENCE_CORE, &ENGLISH, ENGLISH.coherence));
+    LazyLock::new(|| prompt_for(COHERENCE_CORE, &LanguageCode::EN, |p| p.coherence));
 pub static COHERENCE_SYSTEM_GERMAN: LazyLock<String> =
-    LazyLock::new(|| compose(COHERENCE_CORE, &GERMAN, GERMAN.coherence));
+    LazyLock::new(|| prompt_for(COHERENCE_CORE, &LanguageCode::DE, |p| p.coherence));
+pub static COHERENCE_SYSTEM_FRENCH: LazyLock<String> =
+    LazyLock::new(|| prompt_for(COHERENCE_CORE, &LanguageCode::FR, |p| p.coherence));
 
-pub fn reviewer_system(target: TargetLanguage) -> &'static str {
+/// Dedicated languages return their cached static prompt; any other code
+/// composes from the generic registry profile (see `pack_for`).
+pub fn reviewer_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
-        TargetLanguage::Thai => REVIEWER_SYSTEM.as_str(),
-        TargetLanguage::English => REVIEWER_SYSTEM_ENGLISH.as_str(),
-        TargetLanguage::German => REVIEWER_SYSTEM_GERMAN.as_str(),
-        _ => REVIEWER_SYSTEM_ENGLISH.as_str(),
+        TargetLanguage::Thai => Cow::Borrowed(REVIEWER_SYSTEM.as_str()),
+        TargetLanguage::English => Cow::Borrowed(REVIEWER_SYSTEM_ENGLISH.as_str()),
+        TargetLanguage::German => Cow::Borrowed(REVIEWER_SYSTEM_GERMAN.as_str()),
+        TargetLanguage::French => Cow::Borrowed(REVIEWER_SYSTEM_FRENCH.as_str()),
+        _ => Cow::Owned(prompt_for(REVIEWER_CORE, target.code(), |p| p.reviewer)),
     }
 }
 
@@ -121,7 +131,7 @@ pub fn with_style_bible_block(system: &str, style_md: &str, bible_md: &str) -> S
 }
 
 pub fn reviewer_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    let base = with_source_note(reviewer_system(target), source);
+    let base = with_source_note(&reviewer_system(target), source);
     // Slim verdict contract, same for every source language.
     format!(
         "{base}\n\nVerdict contract: approve means feedback is exactly [\"PASS\"]; a rejection carries at most two short bullets."
@@ -157,26 +167,28 @@ pub fn build_curator_user_msg(
     msg
 }
 
-pub fn prepass_system(target: TargetLanguage) -> &'static str {
+pub fn prepass_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
-        TargetLanguage::Thai => PREPASS_SYSTEM.as_str(),
-        TargetLanguage::English => PREPASS_SYSTEM_ENGLISH.as_str(),
-        TargetLanguage::German => PREPASS_SYSTEM_GERMAN.as_str(),
-        _ => PREPASS_SYSTEM_ENGLISH.as_str(),
+        TargetLanguage::Thai => Cow::Borrowed(PREPASS_SYSTEM.as_str()),
+        TargetLanguage::English => Cow::Borrowed(PREPASS_SYSTEM_ENGLISH.as_str()),
+        TargetLanguage::German => Cow::Borrowed(PREPASS_SYSTEM_GERMAN.as_str()),
+        TargetLanguage::French => Cow::Borrowed(PREPASS_SYSTEM_FRENCH.as_str()),
+        _ => Cow::Owned(prompt_for(PREPASS_CORE, target.code(), |p| p.prepass)),
     }
 }
 
 /// Source-aware prepass system prompt (see `orchestrator_system_for_source`).
 pub fn prepass_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(prepass_system(target), source)
+    with_source_note(&prepass_system(target), source)
 }
 
-pub fn coherence_system(target: TargetLanguage) -> &'static str {
+pub fn coherence_system(target: TargetLanguage) -> Cow<'static, str> {
     match target {
-        TargetLanguage::Thai => COHERENCE_SYSTEM.as_str(),
-        TargetLanguage::English => COHERENCE_SYSTEM_ENGLISH.as_str(),
-        TargetLanguage::German => COHERENCE_SYSTEM_GERMAN.as_str(),
-        _ => COHERENCE_SYSTEM_ENGLISH.as_str(),
+        TargetLanguage::Thai => Cow::Borrowed(COHERENCE_SYSTEM.as_str()),
+        TargetLanguage::English => Cow::Borrowed(COHERENCE_SYSTEM_ENGLISH.as_str()),
+        TargetLanguage::German => Cow::Borrowed(COHERENCE_SYSTEM_GERMAN.as_str()),
+        TargetLanguage::French => Cow::Borrowed(COHERENCE_SYSTEM_FRENCH.as_str()),
+        _ => Cow::Owned(prompt_for(COHERENCE_CORE, target.code(), |p| p.coherence)),
     }
 }
 
@@ -231,7 +243,7 @@ mod tests {
             ] {
                 let prompt = reviewer_system_for_source(target, source);
                 assert!(
-                    prompt.contains(reviewer_system(target)),
+                    prompt.contains(&*reviewer_system(target)),
                     "target base intact ({target:?}/{source:?})",
                 );
                 assert!(

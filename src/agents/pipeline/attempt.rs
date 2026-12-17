@@ -270,11 +270,14 @@ fn render_style_examples(
         }
         s.push_str("- JP: ");
         s.push_str(jp);
-        s.push_str(match target_language {
-            TargetLanguage::Thai => "\n  TH: ",
-            TargetLanguage::English => "\n  EN: ",
-            TargetLanguage::German => "\n  DE: ",
-            _ => "\n  EN: ",
+        s.push_str(&match target_language {
+            TargetLanguage::Thai => std::borrow::Cow::Borrowed("\n  TH: "),
+            TargetLanguage::English => std::borrow::Cow::Borrowed("\n  EN: "),
+            TargetLanguage::German => std::borrow::Cow::Borrowed("\n  DE: "),
+            _ => std::borrow::Cow::Owned(format!(
+                "\n  {}: ",
+                target_language.code().primary_subtag().to_ascii_uppercase()
+            )),
         });
         s.push_str(translated);
         if let Some(note) = ex.note.as_deref().filter(|n| !n.trim().is_empty()) {

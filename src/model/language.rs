@@ -601,7 +601,6 @@ pub fn profile_label_en(code: &LanguageCode) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::lexicon::prompts::language::{ENGLISH, GERMAN, THAI};
 
     #[test]
     fn code_canonicalizes_and_maps_legacy_forms() {
@@ -670,34 +669,102 @@ mod tests {
         assert!(serde_json::from_str::<LanguageCode>(r#""d!""#).is_err());
     }
 
+    /// Snapshot anchor for the pre-registry pack constants in
+    /// `prompts::language` (THAI/ENGLISH/GERMAN): byte length + FNV-1a
+    /// hash of every field, captured from those constants before they
+    /// were deleted in favour of this registry (U3).
     #[test]
-    fn registry_packs_match_pre_registry_constants_byte_for_byte() {
+    fn registry_packs_match_pre_registry_snapshot_hashes() {
+        fn fnv(s: &str) -> u64 {
+            let mut x: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in s.as_bytes() {
+                x ^= u64::from(*b);
+                x = x.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            x
+        }
+        fn check(field: &str, actual: &str, len: usize, hash: u64) {
+            assert_eq!(actual.len(), len, "{field} length");
+            assert_eq!(fnv(actual), hash, "{field} bytes");
+        }
         let th = profile_for(&LanguageCode::TH);
-        assert_eq!(th.pack_rules, THAI.translator);
-        assert_eq!(th.orchestrator_rules, THAI.orchestrator);
-        assert_eq!(th.curator_rules, THAI.curator);
-        assert_eq!(th.reviewer_rules, THAI.reviewer);
-        assert_eq!(th.prepass_rules, THAI.prepass);
-        assert_eq!(th.coherence_rules, THAI.coherence);
-        assert_eq!(th.label_en.as_ref(), THAI.name);
+        check("th.name", &th.label_en, 4, 0x4ffa_c3fb_33a2_ee9b);
+        check(
+            "th.orchestrator",
+            th.orchestrator_rules,
+            0,
+            0xcbf2_9ce4_8422_2325,
+        );
+        check("th.curator", th.curator_rules, 0, 0xcbf2_9ce4_8422_2325);
+        check("th.translator", th.pack_rules, 8756, 0x40ef_c229_98e0_2a1f);
+        check(
+            "th.reviewer",
+            th.reviewer_rules,
+            4027,
+            0xb203_1461_afcd_a4c1,
+        );
+        check("th.prepass", th.prepass_rules, 186, 0x94f7_3b4b_b116_3468);
+        check(
+            "th.coherence",
+            th.coherence_rules,
+            234,
+            0xe12f_1a08_d539_e052,
+        );
+        assert!(
+            th.pack_rules
+                .starts_with("Thai target: polished, natural Thai")
+        );
 
         let en = profile_for(&LanguageCode::EN);
-        assert_eq!(en.pack_rules, ENGLISH.translator);
-        assert_eq!(en.orchestrator_rules, ENGLISH.orchestrator);
-        assert_eq!(en.curator_rules, ENGLISH.curator);
-        assert_eq!(en.reviewer_rules, ENGLISH.reviewer);
-        assert_eq!(en.prepass_rules, ENGLISH.prepass);
-        assert_eq!(en.coherence_rules, ENGLISH.coherence);
-        assert_eq!(en.label_en.as_ref(), ENGLISH.name);
+        check("en.name", &en.label_en, 7, 0x4cae_d5b7_a7e5_d89b);
+        check(
+            "en.orchestrator",
+            en.orchestrator_rules,
+            0,
+            0xcbf2_9ce4_8422_2325,
+        );
+        check("en.curator", en.curator_rules, 0, 0xcbf2_9ce4_8422_2325);
+        check("en.translator", en.pack_rules, 881, 0xab75_dbe3_c9d3_4a68);
+        check(
+            "en.reviewer",
+            en.reviewer_rules,
+            1119,
+            0xf6c5_8c19_db00_29fe,
+        );
+        check("en.prepass", en.prepass_rules, 197, 0x8347_f4bd_1111_7a59);
+        check("en.coherence", en.coherence_rules, 0, 0xcbf2_9ce4_8422_2325);
+        assert!(
+            en.prepass_rules
+                .contains("MUST contain English target renderings")
+        );
 
         let de = profile_for(&LanguageCode::DE);
-        assert_eq!(de.pack_rules, GERMAN.translator);
-        assert_eq!(de.orchestrator_rules, GERMAN.orchestrator);
-        assert_eq!(de.curator_rules, GERMAN.curator);
-        assert_eq!(de.reviewer_rules, GERMAN.reviewer);
-        assert_eq!(de.prepass_rules, GERMAN.prepass);
-        assert_eq!(de.coherence_rules, GERMAN.coherence);
-        assert_eq!(de.label_en.as_ref(), GERMAN.name);
+        check("de.name", &de.label_en, 6, 0x63e7_1d20_d1ea_ca93);
+        check(
+            "de.orchestrator",
+            de.orchestrator_rules,
+            233,
+            0x89cf_9787_f7e9_b79e,
+        );
+        check("de.curator", de.curator_rules, 62, 0x6bb4_31b8_399d_4aac);
+        check("de.translator", de.pack_rules, 1047, 0x3c46_162e_95e8_c03c);
+        check(
+            "de.reviewer",
+            de.reviewer_rules,
+            1649,
+            0xe68f_1e05_0a98_3ec0,
+        );
+        check("de.prepass", de.prepass_rules, 498, 0x1b8f_2630_7d13_04bd);
+        check(
+            "de.coherence",
+            de.coherence_rules,
+            127,
+            0x1581_7fdf_57c8_1ac2,
+        );
+        assert!(
+            de.reviewer_rules
+                .starts_with("German-specific review checks:")
+        );
     }
 
     #[test]
