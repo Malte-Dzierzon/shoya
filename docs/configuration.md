@@ -8,10 +8,9 @@ shown here — only key names and where values come from.
 1. [Config file](#config-file)
 2. [Providers and keys](#providers-and-keys)
 3. [Model slots](#model-slots)
-4. [System One (Jev)](#system-one-jev)
-5. [Tuning knobs](#tuning-knobs)
-6. [Languages and modes](#languages-and-modes)
-7. [Recovery](#recovery)
+4. [Tuning knobs](#tuning-knobs)
+5. [Languages and modes](#languages-and-modes)
+6. [Recovery](#recovery)
 
 ## Config file
 
@@ -21,6 +20,10 @@ when `XDG_CONFIG_HOME` is an absolute path, otherwise
 compatibility.) A file that no longer parses is backed up to
 `config.json.bak` instead of being overwritten. Per-project `ModelSet`s
 override the global `models` block.
+
+An old `system_one` config block is now an unknown field: it still loads
+and is ignored (there is no System One transport or judgement call left in
+the pipeline; the semantic audit is decided locally/heu­ristically).
 
 ## Providers and keys
 
@@ -35,7 +38,6 @@ the provider's own env name) → deprecated `HONYA_*` env → saved
 | OpenCode Go | `SHOYA_OPENCODE_API_KEY` / `OPENCODE_API_KEY` | `opencode_api_key` |
 | Google Gemini | `SHOYA_GOOGLE_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `google_api_key` |
 | Cloudflare Workers AI | `SHOYA_CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_ACCOUNT_ID` (+ `SHOYA_CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_API_TOKEN`) | `cloudflare_account_id`, `cloudflare_api_token` |
-| TypeSafe (System One gate) | `SHOYA_TYPESAFE_API_KEY` / `TYPESAFE_API_KEY` | `typesafe_api_key` |
 
 HTTP identity headers `referer` / `title` are sent to OpenRouter for ranking.
 
@@ -69,28 +71,6 @@ configured, remembered, and provider-default ids are always listed even
 offline. The WebUI reads the same cache files and never fetches itself —
 whoever fetches first (TUI or backend) supplies both UIs.
 
-## System One (Jev)
-
-Optional typed-decision backend: a System One model never generates text — it answers state-plus-questions with calibrated probabilities, so it can never stand in for a translator. Every judgement below falls back to its deterministic code path when off, unconfident, or unreachable; a missing key is not an error. Keys and transports: `open-router` speaks `https://openrouter.ai/api/decisions` over the existing OpenRouter key, `type-safe` speaks `https://api.typesafe.ai/v1/systemone` over `SHOYA_TYPESAFE_API_KEY` / `TYPESAFE_API_KEY` (or saved `typesafe_api_key`). Calls time out after 15 s with at most one retry.
-
-| Key (`system_one.*`) | Default | Means |
-|---|---|---|
-| `enabled` | `false` | master switch — off means no decisions call is ever made |
-| `provider` | `open-router` | `open-router` · `type-safe`; switching transport resets `model` only when it was left at the old default |
-| `model` | `typesafe/jev-1.13` (`jev-latest` on TypeSafe) | decisions model id (both namespaces are not interchangeable) |
-| `min_confidence` | `0.8` | judgement must clear this to act; clamped to `0.0`–`1.0` |
-| `review_gate` | `off` | `off` (every chunk to the LLM reviewer) · `gate` (screen first, deferred chunks reach the reviewer) · `standalone` (the gate is the reviewer) |
-| `audit` `continuity` `entity_alignment` `segmentation` `reference_scope` | `true` each | per-judgement toggles, all gated by `enabled` |
-
-What each judgement does (Settings → Pipeline shows the same five rows):
-
-- **Semantic audit** — judges transliteration glosses and pronoun frames instead of matching word lists.
-- **Continuity echo** — catches a reworded echo of the continuity tail, not just a verbatim copy.
-- **Character alignment** — decides whether an incoming roster entry is someone already known: a merge needs ≥ 0.75 same-person probability, below 0.25 a confident-new answer withholds even a weak name match, and anything between (or any unusable call) leaves the name rules in charge.
-- **Chapter segmentation** — classifies EPUB spine pages at import instead of per-publisher heuristics.
-- **Reference scoping** — runs before the Translator call, only when the answer could change the bundle: unnamed references at ≥ 0.7 presence join the bundle (at most 24 candidates), overflow terms are ordered by relevance; with nothing to add or trim, no call happens.
-
-Upgrading keeps behavior: a config written before the per-judgement toggles existed keeps its gate mode and nothing more.
 
 ## Tuning knobs
 
@@ -128,8 +108,12 @@ does not touch are preserved by merge.
 ## Languages and modes
 
 - `preferred_language` (alias `target_language`): initial target for new
-  projects — `german` (default), `english`, `thai`. Source detection covers
-  English, German, Chinese, Japanese, Korean (`auto` fallback).
+  projects — `german` (default) or `english`; these are the only values
+  the UI language cycle offers (`TargetLanguage::cycled` in
+  `src/model/settings.rs` maps German ↔ English). `thai` remains
+  parseable from legacy project/config data but is no longer selectable.
+  Source detection covers English, German, Chinese, Japanese, Korean
+  (`auto` fallback).
 - `orchestrator_mode`: `chapter-pre-sync` (default, one bundled turn) or
   `per-chunk` (legacy metadata turns).
 - `review_mode`: `guard-fallback` (default, deterministic guard + one repair),
