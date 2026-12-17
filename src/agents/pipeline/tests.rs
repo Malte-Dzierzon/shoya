@@ -5800,15 +5800,15 @@ fn parallel_guard_preferred_advisory_and_german_stem_suppression() {
     );
 }
 
-/// Minimal orchestrator mock for the pre-sync overlap test: never emits a
-/// tool call, so the bundled call completes after exactly one chat round
-/// with fixed usage.
+/// Minimal orchestrator mock for the pre-sync overlap test: answers the
+/// structured `presync_delta` schema with one evidenced entry and every
+/// other request with prose, always with fixed usage.
 struct NoToolOrchestrator {
     calls: AtomicU32,
 }
 
 impl NoToolOrchestrator {
-    fn response() -> crate::llm::ChatResponse {
+    fn response(content: &str) -> crate::llm::ChatResponse {
         crate::llm::ChatResponse {
             id: Some("no-tool-orchestrator".to_string()),
             model: Some("shoya/test".to_string()),
@@ -5816,7 +5816,7 @@ impl NoToolOrchestrator {
                 index: 0,
                 message: crate::llm::ResponseMessage {
                     role: Some("assistant".to_string()),
-                    content: Some("(test orchestrator: no tools)".to_string()),
+                    content: Some(content.to_string()),
                     tool_calls: None,
                 },
                 finish_reason: Some("stop".to_string()),
@@ -5838,10 +5838,20 @@ impl NoToolOrchestrator {
 impl crate::llm::client::LlmClient for NoToolOrchestrator {
     async fn chat(
         &self,
-        _req: &crate::llm::ChatRequest,
+        req: &crate::llm::ChatRequest,
     ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Self::response())
+        let is_presync_delta = matches!(
+            &req.response_format,
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema })
+                if json_schema.name == "presync_delta"
+        );
+        let content = if is_presync_delta {
+            r#"{"new_characters":[{"name":"アリステア","aliases":[],"register":"unknown"}],"new_terms":[]}"#
+        } else {
+            "(test orchestrator: no tools)"
+        };
+        Ok(Self::response(content))
     }
 }
 
@@ -5886,8 +5896,8 @@ async fn background_presync_warms_next_chapter_without_touching_live_acc() {
 
 #[tokio::test]
 async fn background_presync_spend_folds_when_next_chapter_starts() {
-    // Uncovered names spend the structured attempt in the background; the
-    // prose mock fails JSON parsing, so the tool-loop fallback completes it.
+    // Uncovered names spend the structured call in the background; the mock
+    // answers it with an evidenced delta, so the outcome is Applied/spent.
     // Nothing folds into N's acc until N+1 starts and folds the outcome.
     let (dir, ws) = temp_ws("presync_overlap_spent");
     std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
@@ -5933,7 +5943,7 @@ async fn background_presync_spend_folds_when_next_chapter_starts() {
     let calls = client.calls.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
         (1..=4).contains(&calls),
-        "bounded background calls (empty-roster seed attempts + structured + tool fallback), got {calls}"
+        "bounded background calls (empty-roster seed attempt + structured), got {calls}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6454,16 +6464,6 @@ async fn parallel_worker_span_fallback_full_repair_parity() {
 }
 
 #[test]
-fn phase3_presync_capped_at_two_rounds() {
-    assert_eq!(presync_tool_rounds(), 2);
-    assert_eq!(PRESYNC_TIMEOUT_SECS, 45);
-    assert!(
-        presync_tool_rounds() < ORCHESTRATOR_MAX_TOOL_ROUNDS,
-        "pre-sync stays well below the orchestrator budget"
-    );
-}
-
-#[test]
 fn phase3_metadata_turn_capped_at_two_rounds() {
     assert_eq!(metadata_tool_rounds(), 2);
     assert!(
@@ -6477,9 +6477,10 @@ fn phase3_metadata_turn_capped_at_two_rounds() {
 }
 
 /// A model that never stops calling tools must hit the hard break after
-/// exactly 2 chat rounds on both capped loops (round counter on the loop).
+/// exactly 2 chat rounds on the capped metadata loop (round counter on
+/// the loop).
 #[tokio::test]
-async fn phase3_chapter_tool_loops_hard_break_after_two_rounds() {
+async fn phase3_metadata_tool_loop_hard_breaks_after_two_rounds() {
     use crate::llm::tool_loop::ToolExecutor;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6527,25 +6528,24 @@ async fn phase3_chapter_tool_loops_hard_break_after_two_rounds() {
         }
     }
 
-    for rounds in [presync_tool_rounds(), metadata_tool_rounds()] {
-        assert!(rounds <= 2, "loop budget is at most 2 rounds");
-        let client = AlwaysToolClient {
-            calls: AtomicUsize::new(0),
-        };
-        let err = match run_tool_loop(&client, ChatRequest::default(), &NoopTools, rounds).await {
-            Ok(_) => panic!("never-settling tool caller must hit the hard break"),
-            Err(e) => e,
-        };
-        assert_eq!(
-            client.calls.load(Ordering::SeqCst),
-            2,
-            "hard break after exactly 2 tool rounds"
-        );
-        assert!(
-            format!("{err:?}").contains("exceeded 2 rounds"),
-            "hard-break error names the 2-round cap: {err:?}"
-        );
-    }
+    let rounds = metadata_tool_rounds();
+    assert!(rounds <= 2, "loop budget is at most 2 rounds");
+    let client = AlwaysToolClient {
+        calls: AtomicUsize::new(0),
+    };
+    let err = match run_tool_loop(&client, ChatRequest::default(), &NoopTools, rounds).await {
+        Ok(_) => panic!("never-settling tool caller must hit the hard break"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        client.calls.load(Ordering::SeqCst),
+        2,
+        "hard break after exactly 2 tool rounds"
+    );
+    assert!(
+        format!("{err:?}").contains("exceeded 2 rounds"),
+        "hard-break error names the 2-round cap: {err:?}"
+    );
 }
 
 #[test]
@@ -7355,9 +7355,14 @@ async fn bench_parallel_chapter_pipeline() {
     let mut acc = Acc::default();
     run_chapter_presync(&ctx, &mut acc, 1, &raw).await;
     assert_eq!(
-        client.other_calls(),
+        client.schema_calls("presync_delta"),
         1,
-        "chapter pre-sync fires exactly one orchestrator call (Alistair is uncovered)"
+        "chapter pre-sync fires exactly one structured orchestrator call (Alistair is uncovered)"
+    );
+    assert_eq!(
+        client.other_calls(),
+        0,
+        "no tool-loop fallback call after the structured attempt"
     );
 
     let wd = Watchdog::new(&ctx.cfg);
@@ -7410,7 +7415,7 @@ async fn bench_parallel_chapter_pipeline() {
     );
     assert_eq!(
         client.other_calls(),
-        1,
+        0,
         "no metadata-commit turn on clean chunks"
     );
     let committed = std::fs::read_to_string(ctx.ws.translated(1)).unwrap();

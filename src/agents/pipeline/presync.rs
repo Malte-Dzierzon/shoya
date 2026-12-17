@@ -18,24 +18,11 @@ pub(super) const MAX_GLOSSARY_IN_CTX: usize = 80;
 pub(super) const MAX_CHARACTERS_IN_CTX: usize = 40;
 const MAX_PROTECTED_TERMS_FOR_ORCH: usize = 40;
 pub const ORCHESTRATOR_MAX_TOOL_ROUNDS: usize = 32;
-/// Pre-sync budget: at most 2 tool rounds within 45 s, then a clean abort
-/// (no chapter reset) so the per-chunk turns catch up. The pre-sync is a
-/// best-effort seed, never worth stalling the chapter. Round 1 batches the
-/// upsert_glossary/upsert_character calls; round 2 is the optional recap
-/// update; then the loop hard-breaks.
-const PRESYNC_MAX_TOOL_ROUNDS: usize = 2;
-pub const PRESYNC_TIMEOUT_SECS: u64 = 45;
 
-/// Per-chunk metadata budget: same 2-round shape as the pre-sync — round 1
-/// batches upsert_glossary/upsert_character calls, round 2 optionally
-/// advances the volume recap via update_volume_recap, then hard break.
+/// Per-chunk metadata budget: round 1 batches upsert_glossary/upsert_character
+/// calls, round 2 optionally advances the volume recap via
+/// update_volume_recap, then hard break.
 const CHAPTER_METADATA_MAX_TOOL_ROUNDS: usize = 2;
-
-/// Tool rounds the pre-sync may spend. Capped well below the orchestrator
-/// budget — the seed turn only files glossary/characters.
-pub fn presync_tool_rounds() -> usize {
-    PRESYNC_MAX_TOOL_ROUNDS.min(ORCHESTRATOR_MAX_TOOL_ROUNDS)
-}
 
 /// Tool rounds the per-chunk metadata turn may spend: round 1 batches the
 /// upserts, round 2 optionally advances the recap, then hard break.
@@ -486,110 +473,19 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
         return idle();
     }
     // New-project guard: an empty roster seeds from the head-sample prepass
-    // before either path runs, so chapter 1 is never translated blind.
+    // first, so chapter 1 is never translated blind.
     super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
-    // Single-shot JSON is the primary path (default on): one strict-schema
-    // call, endpoint-adapted idle window. `UseToolLoop` (client missing or
-    // unparseable payload) falls through to the legacy 2-round tool loop.
+    // Single-shot JSON is the only path (default on): one strict-schema
+    // call, endpoint-adapted idle window. Every non-applied outcome
+    // resolves to Idle — no seeding this chapter; the per-chunk metadata
+    // turns catch up.
     if super::presync_structured::structured_presync_enabled() {
         match super::presync_structured::run_structured_presync(ctx, chapter, raw).await {
             super::presync_structured::StructuredOutcome::Applied(outcome) => return outcome,
             super::presync_structured::StructuredOutcome::Idle => return idle(),
-            super::presync_structured::StructuredOutcome::UseToolLoop => {}
         }
     }
-    let orch_client = match ctx.client_for(&ctx.models.orchestrator) {
-        Ok(c) => c,
-        Err(e) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!("chapter {chapter}: pre-sync skipped: {e}"),
-            });
-            return idle();
-        }
-    };
-    const PRESYNC_SOURCE_CAP: usize = 8000;
-    let excerpt = crate::agents::context::excerpt::stratified_excerpt(raw, PRESYNC_SOURCE_CAP);
-    let user = format!(
-        "Chapter {chapter} - pre-translation seeding. Read the source below and persist any NEW characters or terminology via your tools BEFORE translation begins. Existing roster: trust GLOSSARY.md / CHARACTERS.md on disk. If everything is already indexed, stop without calling tools.{}\n<<CHAPTER_SOURCE_JP>>\n{}\n<<END_CHAPTER_SOURCE_JP>>",
-        excerpt.prompt_note(),
-        excerpt.text,
-    );
-    let tools: Vec<Tool> = match serde_json::from_value(orchestrator_tools()) {
-        Ok(t) => t,
-        Err(e) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!("chapter {chapter}: pre-sync skipped: {e}"),
-            });
-            return idle();
-        }
-    };
-    let req = ChatRequest {
-        model: ctx.models.orchestrator.model.clone(),
-        messages: vec![
-            Message::system(with_style_bible_block(
-                &orchestrator_system_for_source(ctx.target_language, ctx.source_language),
-                &style_block_for(&ctx.ws, ctx.target_language),
-                &bible_for(ctx),
-            )),
-            Message::user(user),
-        ],
-        temperature: Some(0.2),
-        tools: Some(tools),
-        reasoning: ctx.models.orchestrator.reasoning_param(),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("presync").with_chapter(chapter)),
-        ..ChatRequest::default()
-    };
-    let executor = WorkspaceTools::new(
-        ctx.ws.root.clone(),
-        ctx.vol_number(),
-        ctx.tx.clone(),
-        chapter,
-    );
-    // M6: presync is background — yields to in-flight chunk translation.
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
-    // Cap: 2 rounds / 45 s. Round 1 batches upserts, round 2 optionally
-    // advances the recap, then hard break. A capped pre-sync aborts cleanly
-    // (no chapter reset) and the per-chunk turns catch up.
-    let capped = tokio::time::timeout(
-        std::time::Duration::from_secs(PRESYNC_TIMEOUT_SECS),
-        run_tool_loop(orch_client.as_ref(), req, &executor, presync_tool_rounds()),
-    )
-    .await;
-    match capped {
-        Ok(Ok(outcome)) => {
-            let usage = outcome.usage;
-            let tool_calls = outcome.tool_calls;
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Info,
-                msg: format!(
-                    "chapter {chapter}: pre-sync: 1 bundled call, {tool_calls} tool call(s)"
-                ),
-            });
-            PresyncOutcome {
-                chapter,
-                spent: true,
-                usage,
-            }
-        }
-        Ok(Err(e)) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!("chapter {chapter}: pre-sync failed ({e}); per-chunk turns catch up"),
-            });
-            idle()
-        }
-        Err(_) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!(
-                    "chapter {chapter}: pre-sync: capped after 2 rounds/45s, continuing to translation"
-                ),
-            });
-            idle()
-        }
-    }
+    idle()
 }
 
 /// Best-effort lexicon sync for needs-review chunks. A chunk rejected over a

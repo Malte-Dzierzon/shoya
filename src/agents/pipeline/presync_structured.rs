@@ -1,17 +1,16 @@
-//! Single-shot JSON chapter pre-sync (primary path for `ChapterPreSync`).
+//! Single-shot JSON chapter pre-sync (the only path for `ChapterPreSync`).
 //!
 //! One strict `json_schema` call decoded into [`PreSyncDelta`] applies
 //! straight to `CHARACTERS.md` / `GLOSSARY.md` with no tool round-trips.
-//! The legacy 2-round tool loop in `presync.rs` stays as the fallback when
-//! this path resolves to [`StructuredOutcome::UseToolLoop`] (client missing
-//! or unparseable payload); a window lapse resolves to
-//! [`StructuredOutcome::Idle`] and the per-chunk metadata turns catch up.
-//! Disable with `SHOYA_STRUCTURED_PRESYNC=0` to run the tool loop directly.
+//! Every non-applied outcome (client missing, unparseable or evidence-free
+//! payload, window lapse) resolves to [`StructuredOutcome::Idle`]: the
+//! chapter is not seeded here and the per-chunk metadata turns catch up.
+//! Disable with `SHOYA_STRUCTURED_PRESYNC=0` to skip pre-sync seeding.
 //!
 //! Timeout discipline: the call window is endpoint-adapted from
 //! `AppConfig::timeout()` (the configured request timeout), not a hard
 //! 45 s cap — slow/free endpoints get their configured window. A lapse is
-//! **not** an error, same idle shape as the capped tool loop.
+//! **not** an error, same idle shape as a capped metadata turn.
 //!
 //! `chat_structured` clears `tool_choice` itself (structured output and
 //! `tool_choice` are mutually exclusive), so there is no schema/tool
@@ -30,7 +29,7 @@ use crate::model::{AppEvent, LogLevel};
 use crate::workspace::{Workspace, characters, glossary};
 /// Kill switch for the single-shot path: default on, disabled only when
 /// `SHOYA_STRUCTURED_PRESYNC` is `0`/`false`/`off`/`no` (case-insensitive).
-/// With it off, `presync.rs` runs the legacy tool loop directly.
+/// With it off, `presync.rs` skips seeding this chapter entirely.
 pub(super) fn structured_presync_enabled() -> bool {
     !matches!(
         std::env::var("SHOYA_STRUCTURED_PRESYNC").as_deref(),
@@ -88,18 +87,16 @@ pub struct PreSyncDelta {
     pub new_terms: Vec<NewTerm>,
 }
 
-/// What the fast path decided. `UseToolLoop` means "not applicable or
-/// unparseable — run the legacy tool loop".
+/// What the fast path decided.
 pub(super) enum StructuredOutcome {
     Applied(PresyncOutcome),
     Idle,
-    UseToolLoop,
 }
 
 /// True when the delta carries at least one concrete entry. `{}` parses via
 /// `serde(default)` to an empty delta, and blank-only rows apply nothing —
 /// neither is evidence the single-shot call actually seeded the chapter, so
-/// both must fall through to the tool loop instead of reporting `Applied`.
+/// both resolve to [`StructuredOutcome::Idle`] instead of `Applied`.
 fn delta_has_evidence(delta: &PreSyncDelta) -> bool {
     delta
         .new_characters
@@ -149,9 +146,8 @@ pub fn presync_schema() -> serde_json::Value {
 /// Try the single-shot JSON pre-sync for `chapter`.
 ///
 /// Best-effort: empty-roster guard, idle cap and parse failures all resolve
-/// to [`StructuredOutcome::Idle`] / [`StructuredOutcome::UseToolLoop`] — never
-/// an error — so the caller falls back to the tool loop or the per-chunk
-/// turns without failing the chapter.
+/// to [`StructuredOutcome::Idle`] — never an error — so the per-chunk turns
+/// catch up without failing the chapter.
 pub(super) async fn run_structured_presync(
     ctx: &PipelineCtx,
     chapter: u32,
@@ -164,7 +160,7 @@ pub(super) async fn run_structured_presync(
                 level: LogLevel::Warn,
                 msg: format!("chapter {chapter}: structured pre-sync skipped: {e}"),
             });
-            return StructuredOutcome::UseToolLoop;
+            return StructuredOutcome::Idle;
         }
     };
 
@@ -214,10 +210,10 @@ pub(super) async fn run_structured_presync(
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Warn,
                 msg: format!(
-                    "chapter {chapter}: structured pre-sync unusable ({e}); falling back to tool loop"
+                    "chapter {chapter}: structured pre-sync unusable ({e}); per-chunk turns catch up"
                 ),
             });
-            return StructuredOutcome::UseToolLoop;
+            return StructuredOutcome::Idle;
         }
         Err(_) => {
             ctx.tx.send(AppEvent::Log {
@@ -230,15 +226,15 @@ pub(super) async fn run_structured_presync(
         }
     };
     // `{}` (and any evidence-free delta) must not report Applied/spent:
-    // nothing was seeded, so the tool loop gets its chance instead.
+    // nothing was seeded, so the chapter resolves to Idle instead.
     if !delta_has_evidence(&delta) {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Warn,
             msg: format!(
-                "chapter {chapter}: structured pre-sync returned an empty delta; falling back to tool loop"
+                "chapter {chapter}: structured pre-sync returned an empty delta; per-chunk turns catch up"
             ),
         });
-        return StructuredOutcome::UseToolLoop;
+        return StructuredOutcome::Idle;
     }
 
     let applied = apply_delta(&ctx.ws, chapter, &delta);
@@ -466,7 +462,7 @@ mod tests {
 
     /// Repro: `{}` parses via `serde(default)` to an empty delta. It carries
     /// no evidence, so it must not count as an applied (spent) pre-sync —
-    /// the caller falls through to the tool loop instead.
+    /// the chapter resolves to Idle instead.
     #[test]
     fn empty_delta_carries_no_evidence() {
         let from_empty_object: PreSyncDelta =
