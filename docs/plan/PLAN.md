@@ -6,10 +6,13 @@
 > Domänen/Config, Doku/Garantien/Tests) + Stichproben des Coordinators.
 > Jede Aussage unten ist **BESTÄTIGT** (Code gelesen, Datei:Zeile), **DOC**
 > (nur Doku) oder **HYPOTHESE** (abgeleitet, nicht direkt belegt).
-> **Welle 4 läuft parallel** (Worker-Branches: `w4-agents` R9.2+flow-Split,
-> `w4-llm` TM/Models-Splits+Q5-Counter, `w4-tests` tests_e2e-Split fertig,
-> ungemergt). Zeilenangaben zu `flow.rs`/`translation_memory.rs` können nach
-> deren Merge driften; Funktionsnamen sind die stabile Referenz.
+> **Welle 4 gemergt** (2026-12-17, `3accd4a`): `flow.rs` →
+> `flow/{volume,chapter}.rs`, `translation_memory.rs` →
+> `translation_memory/`, `llm/models.rs` → `models/`, `tests_e2e.rs` →
+> `tests_e2e/`; R9.2 Serial-Tail-Cache umgesetzt (S4 erfüllt);
+> Q5-Befund präzisiert (U8 unten). Zeilenangaben zu `flow.rs`/
+> `translation_memory.rs` meinen die neuen Modul-Verzeichnisse;
+> Funktionsnamen sind die stabile Referenz.
 > **Gemini-Deep-Research-Bericht:** im Repo (`docs/`, `ai-guide/research/`)
 > und in der Langzeit-Erinnerung nicht auffindbar (geprüft 2026-12-17).
 > Externe Befunde werden daher **nicht** übernommen. Falls der Bericht
@@ -219,11 +222,13 @@ mitten im Wort bei Sprachen ohne Satzterminatoren (`chunk.rs:716-719`).
   (`translator.rs:351`). Sprachwechsel ⇒ fremde Vorschläge als
   Referenz-Injektion (kein Replay, aber Bias). HYPOTHESE: Auto-Projekte
   kollidieren zusätzlich (`source_code(Auto)="ja"` fix, `:189`).
-- **Q5-Messbarkeit fehlt**: `suggest()`-Counter sind nur In-Memory-
-  `AtomicU64`, nicht persistent (Scout A §3). Die 5%-Regel-Entscheidung
-  (löschen vs. indexieren) ist mit heutigen Daten nicht treffbar.
-  *(W4-llm prüft/ergänzt persistente Zählung gerade — Ergebnis nach
-  Merge in U8 verifizieren.)*
+- **Q5-Messbarkeit** (präzisiert durch W4-llm, verifiziert): `suggest()`-
+  Counter sind auslesbar — Run-Ende-Zeile `tm stats … fuzzy_queries=…`
+  im `debug.log` (`agents/pipeline.rs`) plus `TmSuggestions`-Records auf
+  dem Debug-Bus pro Query — aber nicht strukturiert persistiert, kein
+  Reset/Version, und beide Wege hängen an `debug::enabled()` (Default an).
+  Die 5%-Regel ist daher aus Logzeilen über Läufe aggregierbar; eine
+  strukturierte Persistenz ist Komfort, keine Voraussetzung (U8 → SHOULD).
 
 ### C. Qualitätssicherung
 - Ist-Ebenen (BESTÄTIGT): mechanischer Guard (deterministisch) →
@@ -288,7 +293,7 @@ Sprach-/Domänen-Audit (§4), Problemfelder (§5). Kein Code geändert.
 | U5 | Auto-Semantik ehrlich machen: Import-Detection persistiert konkrete Sprache; `Auto` läuft nicht still als JP (Meldung/Blockade oder explizites „unbekannt/generisch“-Profil — OQ1); `detect()` um TH + weitere Schriften (AR/Hebr/Deva je nach OQ9) | MUST | D2/D3 falsch klassifizieren lautlos. Risiko klein (Import + Projekt-Load), Altprojekte: Legacy-Marker statt stilles JP. | Kein Projekt läuft unbeabsichtigt als JP; Detect-Tests je Skript |
 | U6 | Resume-Identität vervollständigen: `ChunkResumeKey` + Source-Sprache + Effort + Prompt/Schema-Version (Profil-Version aus U3); STYLE-FP auf **eine** Quelle (transformierte Fassung) vereinheitlichen (`markers.rs`, `commit/hash.rs`, `snapshot.rs`) | MUST | §5.B: sonst maskiert Resume die Universalierung; FP-Divergenz pfadabhängig. Bewusst **nicht** hashen: Bible/Glossar/Continuity/POV (Kosten/Invalidierungs-Flut — begründet in OQ5 mitdokumentieren). | Sprachwechsel/Promptwechsel invalidiert exakt Betroffenes; FP-Konsistenztest; Garantie #3 grün |
 | U7 | TM-Fuzzy sprachbinden: `suggest()` mit Source/Target/Modell/Prompt-Version filtern wie Exact; Auto über effektive Sprache statt Fix-`ja` (`translation_memory.rs:485`, `translator.rs:351`) | MUST | §5.B: Fremdvorschläge bei Sprachwechsel. Risiko klein (Signatur + Filter). | Sprachwechsel ⇒ 0 Fremdvorschläge (Test) |
-| U8 | Q5-Messbarkeit: persistente suggest-Counter (TM-Stats-Ablage) od. Telemetrie-Aggregat über Neustarts (`translation_memory.rs`, ggf. W4-llm-Ergebnis übernehmen) | MUST | Ohne Messung keine Q5-Entscheidung (löschen vs. indexieren). | 2–3 echte Läufe liefern Hit-Quote je Sprache |
+| U8 | Q5-Aggregation: suggest-Counter aus den Run-End-Logzeilen (`tm stats … fuzzy_queries/fuzzy_candidates`, `agents/pipeline.rs`) über 2–3 echte Läufe aggregieren; optional strukturierte Persistenz/Anzeige (`translation_memory/types.rs`) | SHOULD | Messung ist aus Logzeilen möglich (W4-llm verifiziert), strukturierte Persistenz ist Komfort. Erst aggregieren, dann Q5. | Hit-Quote je Sprache aus Logzeilen belegt; Q5-Entscheid (OQ6) treffbar |
 | U9 | Presync-/Entity-Namenerkennung profilbasiert je Quellsprache (`presync.rs:114-336`, `entity_candidates.rs`, `excerpt.rs`): DE-Substantiv-Problem gelöst, Noise-/Titel-Listen als Profildaten | MUST | C7: für DE-Quellen wertlos bis schädlich (Kandidaten-Flut). | DE-Quelle ohne Flut (Fixture-Test); EN/JP-Verhalten unverändert |
 | U10 | Chunking-Skriptprofile: Satzterminatoren/Schließer/Quotes als Profildaten (inkl. `„“‚‘«»`), Token-Gewichte je Skriptklasse (TH/Hangul/AR ≠ 0.30), No-Space-Fallback ohne Wort-Mittelschnitt (Unicode-Segment-Grenzen), POV-/Speech-/Location-Signale je Quellprofil (`chunk.rs`, `tokenize.rs`, `signals.rs`, `continuity.rs`) | MUST | C1–C6 + Scout C #5–#8: TH/CJK/KO heute falsch gewichtet/geschnitten. | Fixture-Tests je Skript (Split-Verhalten, keine Wortbrüche) |
 | U11 | Doku-Wahrheit herstellen: architecture.md (Reihenfolge, Hash, Telemetrie-v4), configuration.md (SystemOne raus, TH-Legacy markieren), pipeline.md (Presync-Ist, Serial-Repair-Darstellung, Dispatcher-Stall-Pfad), AGENT.md §1 (Overlap-Tails/4-Stufen korrigieren) | MUST | §5.A. Nach W4-Merge ausführen (Zeilenanker stabil). | Null bekannte Code↔Doku-Widersprüche im Kern-Scope (Re-Scout D) |
