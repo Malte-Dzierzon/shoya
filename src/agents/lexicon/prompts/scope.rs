@@ -256,7 +256,7 @@ mod tests {
                 );
             }
         }
-        // Japanese (and legacy Auto) prompts are byte-identical to before.
+        // Concrete Japanese prompts are byte-identical to before.
         for target in [
             TargetLanguage::Thai,
             TargetLanguage::English,
@@ -266,12 +266,9 @@ mod tests {
                 translator_system_for_source(target, SourceLanguage::Japanese),
                 translator_system(target)
             );
-            assert_eq!(
-                translator_system_for_source(target, SourceLanguage::Auto),
-                translator_system(target)
-            );
             // Every other source cancels the JP-specific rules explicitly.
             for source in [
+                SourceLanguage::Auto,
                 SourceLanguage::English,
                 SourceLanguage::German,
                 SourceLanguage::Chinese,

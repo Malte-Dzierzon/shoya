@@ -348,10 +348,14 @@ impl SourceLanguage {
         }
     }
 
-    /// Effective source for prompt/audit branching: Auto is legacy data and
-    /// behaves like Japanese (all legacy projects are JP imports). This
-    /// silent fallback is legacy behaviour kept for now — U5 (wave 2)
-    /// replaces it with honest auto semantics.
+    /// Legacy compatibility only: Auto resolves to Japanese here. This
+    /// is kept so old stored/serialized data keeps its historical
+    /// meaning, but it must NOT be used on live paths — pipeline,
+    /// prompt, audit, TM and resume code resolves through
+    /// [`Self::resolve_for_text`] (or [`Self::code_or_undetermined`]
+    /// where no text is at hand) so an unresolved project never runs
+    /// silently as Japanese (U5, OQ1 a+c: concrete `ja` data in legacy
+    /// JP projects is unaffected).
     pub fn effective(&self) -> Self {
         match self {
             Self::Auto => Self::Japanese,
@@ -359,12 +363,49 @@ impl SourceLanguage {
         }
     }
 
-    /// True for Japanese (by primary subtag) and for unresolved Auto
-    /// (legacy default).
+    /// True only for a concrete Japanese source. Unresolved Auto is
+    /// not Japanese: callers must not apply Japanese-only handling to
+    /// it (U5).
     pub fn is_japanese(&self) -> bool {
         match self {
-            Self::Auto => true,
+            Self::Auto => false,
             Self::Known(code) => code.primary_subtag() == "ja",
+        }
+    }
+
+    /// Honest runtime resolution against a concrete source text:
+    /// `Known(c)` stays `c`; `Auto` runs [`Self::detect`] over the text
+    /// and takes its concrete result when detection decides. When
+    /// nothing in the text decides (kanji-only Han, signal-free Latin,
+    /// empty), the generic undetermined code ([`LanguageCode::UND`])
+    /// is returned and a warning is recorded on the debug bus — never
+    /// a silent Japanese (or Chinese/English) assumption.
+    pub fn resolve_for_text(&self, text: &str) -> LanguageCode {
+        match self {
+            Self::Known(code) => *code,
+            Self::Auto => match Self::detect(text).known_code() {
+                Some(code) => *code,
+                None => {
+                    crate::debug::bus::global().record_log(
+                        "warn",
+                        "Auto source language unresolved for this text \
+                         (detect: no decisive script/word signal); binding as \
+                         generic undetermined code `und` instead of assuming a language",
+                    );
+                    LanguageCode::UND
+                }
+            },
+        }
+    }
+
+    /// Textless resolution for bindings that carry no source text
+    /// (project-level TM/resume discriminators): `Known(c)` stays `c`;
+    /// `Auto` binds the generic undetermined code instead of silently
+    /// becoming Japanese via [`Self::effective`].
+    pub fn code_or_undetermined(&self) -> LanguageCode {
+        match self {
+            Self::Known(code) => *code,
+            Self::Auto => LanguageCode::UND,
         }
     }
 
@@ -593,7 +634,7 @@ mod tranche_one_tests {
         );
         assert_eq!(SourceLanguage::detect("123 !@#"), SourceLanguage::Auto);
         assert_eq!(SourceLanguage::Auto.effective(), SourceLanguage::Japanese);
-        assert!(SourceLanguage::Auto.is_japanese());
+        assert!(!SourceLanguage::Auto.is_japanese());
         assert!(!SourceLanguage::English.is_japanese());
         assert_eq!(SourceLanguage::German.raw_label(), "German (Source)");
     }
@@ -643,6 +684,52 @@ mod tranche_one_tests {
         assert_eq!(
             SourceLanguage::detect("The bright light fell across the quiet platform."),
             SourceLanguage::English
+        );
+    }
+
+    #[test]
+    fn resolve_for_text_detects_auto_and_warns_when_undecided() {
+        // Known sources pass through untouched, whatever the text says.
+        assert_eq!(
+            SourceLanguage::German.resolve_for_text("彼女は笑った"),
+            LanguageCode::DE
+        );
+        // Auto with Japanese text resolves by detection — recognized,
+        // not guessed via the legacy effective() fallback.
+        assert_eq!(
+            SourceLanguage::Auto.resolve_for_text("彼女は笑った。強い光が差した。"),
+            LanguageCode::JA
+        );
+        assert_eq!(
+            SourceLanguage::Auto.resolve_for_text("นี่คือเรื่องราวของเด็กชายคนหนึ่ง"),
+            LanguageCode::TH
+        );
+        // Auto with undecidable text: generic undetermined code plus a
+        // visible warning record on the debug bus.
+        let marker = "generic undetermined code `und`";
+        let before = crate::debug::bus::global()
+            .feed_lines()
+            .iter()
+            .filter(|line| line.contains(marker))
+            .count();
+        assert_eq!(
+            SourceLanguage::Auto.resolve_for_text("12345 … —"),
+            LanguageCode::UND
+        );
+        let after = crate::debug::bus::global()
+            .feed_lines()
+            .iter()
+            .filter(|line| line.contains(marker))
+            .count();
+        assert!(after > before, "unresolved Auto must warn visibly");
+        // Textless resolution never silently becomes Japanese.
+        assert_eq!(
+            SourceLanguage::Auto.code_or_undetermined(),
+            LanguageCode::UND
+        );
+        assert_eq!(
+            SourceLanguage::Japanese.code_or_undetermined(),
+            LanguageCode::JA
         );
     }
 

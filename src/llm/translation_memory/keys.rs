@@ -63,14 +63,15 @@ pub fn context_version(
 pub fn prompt_version(system_prompt: &str, schema: &str) -> String {
     hash_fields(&["shoya-tm-prompt-v1", system_prompt, schema])
 }
-/// Effective source-language code for a [`SourceLanguage`] (`Auto`
-/// resolves through `effective()`). Single source for the TM exact
-/// key, the fuzzy binding and the resume key — do not re-map elsewhere.
+/// Textless source-language code for project-level bindings
+/// ([`fuzzy_binding`], the resume key): a known source contributes its
+/// code; unresolved `Auto` binds the generic undetermined code `und`
+/// (U5) — never the legacy `effective()` Japanese, so an Auto project
+/// cannot silently share a TM/resume namespace with real `ja`
+/// projects. [`tm_key`] is the text-bearing sibling and resolves per
+/// chunk text instead.
 pub(crate) fn source_code(source: SourceLanguage) -> String {
-    match source.effective().known_code() {
-        Some(code) => code.as_str().to_owned(),
-        None => "ja".to_owned(),
-    }
+    source.code_or_undetermined().as_str().to_owned()
 }
 /// Exact-match TM key: SHA-256 hex over normalized source, source and
 /// target language, provider + model id (+ effort), the context
@@ -87,7 +88,7 @@ pub fn tm_key(
     let normalized = normalize_source(source);
     let provider = format!("{:?}", model.provider);
     let effort = model.effort.map(|e| e.as_str()).unwrap_or("");
-    let source = source_code(source_language);
+    let source = source_language.resolve_for_text(source).as_str().to_owned();
     hash_fields(&[
         "shoya-tm-v1",
         &normalized,
@@ -102,13 +103,14 @@ pub fn tm_key(
 }
 
 /// Fuzzy binding for one translator render: the same discriminator
-/// fields [`tm_key`] hashes (effective source code — `Auto` resolves
-/// through `effective()`, never a hardcoded `"ja"` at the call site —
-/// target code, provider + model + effort, prompt version), carried
-/// per entry since format v3 so `suggest()` can filter exactly like
-/// the exact key. The caller passes its already-resolved
-/// `SourceLanguage`; an `Auto` project therefore binds the effective
-/// language its exact key used.
+/// fields [`tm_key`] hashes (source code, target code, provider +
+/// model + effort, prompt version), carried per entry since format
+/// v3 so `suggest()` can filter exactly like the exact key. This
+/// binding is project-level and textless, so an `Auto` project binds
+/// the undetermined code `und` (see [`source_code`]) at every store
+/// and every query — self-consistent, and never confused with a
+/// concrete `ja` project's entries. (Known sources bind their code
+/// here exactly as in the exact key.)
 pub fn fuzzy_binding(
     source_language: SourceLanguage,
     target_language: TargetLanguage,
@@ -200,5 +202,52 @@ mod tests {
             base,
             key_with_prompt("source", &v1, &prompt_version("pack", "schema"))
         );
+    }
+
+    #[test]
+    fn tm_key_resolves_auto_from_text_and_binds_und_textless() {
+        let v1 = context_version("style", "bible", "glossary: A", &[], "", "", None);
+        let pv = prompt_version("pack", "schema");
+        let jp_text = "彼女は笑った。強い光が差した。";
+        // Auto + detectable text resolves by detection, not by guessing.
+        assert_eq!(
+            tm_key(
+                jp_text,
+                SourceLanguage::Auto,
+                TargetLanguage::German,
+                &model("test/model"),
+                &v1,
+                &pv
+            ),
+            tm_key(
+                jp_text,
+                SourceLanguage::Japanese,
+                TargetLanguage::German,
+                &model("test/model"),
+                &v1,
+                &pv
+            )
+        );
+        // Auto + undecidable text binds `und`, never a silent `ja`.
+        assert_ne!(
+            tm_key(
+                "12345",
+                SourceLanguage::Auto,
+                TargetLanguage::German,
+                &model("test/model"),
+                &v1,
+                &pv
+            ),
+            tm_key(
+                "12345",
+                SourceLanguage::Japanese,
+                TargetLanguage::German,
+                &model("test/model"),
+                &v1,
+                &pv
+            )
+        );
+        assert_eq!(source_code(SourceLanguage::Auto), "und");
+        assert_eq!(source_code(SourceLanguage::Japanese), "ja");
     }
 }

@@ -136,6 +136,9 @@ impl LanguageCode {
     pub const AR: Self = Self::from_static("ar");
     pub const HE: Self = Self::from_static("he");
     pub const HI: Self = Self::from_static("hi");
+    /// Undetermined language: the generic code for unresolved Auto
+    /// sources (U5). Binds no language assumption into TM/resume keys.
+    pub const UND: Self = Self::from_static("und");
 
     /// Parse and canonicalise a code. Legacy long forms (`thai`,
     /// `english`, …) map to their short code; input is case-insensitive,

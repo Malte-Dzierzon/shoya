@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_auto_binding_uses_effective_source_code() {
+    fn fuzzy_auto_binding_binds_undetermined_not_japanese() {
         use crate::llm::translation_memory::fuzzy_binding;
         use crate::model::{AgentModel, SourceLanguage, TargetLanguage};
         let prompt = "prompt-a";
@@ -447,11 +447,11 @@ mod tests {
             &AgentModel::openrouter("test/model"),
             prompt,
         );
-        assert_eq!(
+        assert_ne!(
             auto, japanese,
-            "Auto binds its effective language, not a literal"
+            "Auto must not bind the effective (Japanese) language (U5)"
         );
-        assert_eq!(auto.source_code, "ja");
+        assert_eq!(auto.source_code, "und");
         let (dir, path) = temp_tm_path("fuzzy-auto");
         let tm = TranslationMemory::open(path);
         tm.store_with_source(
@@ -462,9 +462,13 @@ mod tests {
             &auto,
         );
         assert_eq!(
-            tm.suggest(FUZZY_TYPO, "v1", &japanese).len(),
+            tm.suggest(FUZZY_TYPO, "v1", &auto).len(),
             1,
-            "an Auto-stored entry suggests under the effective language"
+            "an Auto-stored entry suggests under the undetermined binding"
+        );
+        assert!(
+            tm.suggest(FUZZY_TYPO, "v1", &japanese).is_empty(),
+            "a Japanese query must not receive the Auto/und entry"
         );
         let korean = fuzzy_binding(
             SourceLanguage::Korean,
@@ -474,7 +478,7 @@ mod tests {
         );
         assert!(
             tm.suggest(FUZZY_TYPO, "v1", &korean).is_empty(),
-            "a Korean query must not receive the Auto/Japanese entry"
+            "a Korean query must not receive the Auto/und entry"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
