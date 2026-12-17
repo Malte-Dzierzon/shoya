@@ -882,9 +882,6 @@ impl App {
                 // The pipeline already moved this chapter into the running slot.
                 self.refresh_queue_panel();
             }
-            AppEvent::ChapterQueued { chapter } => {
-                self.set_chapter_status(*chapter, ChapterStatus::Pending);
-            }
             AppEvent::QueueChanged => {
                 self.refresh_queue_panel();
             }
