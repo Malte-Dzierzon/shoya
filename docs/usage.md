@@ -78,7 +78,7 @@ flowchart TD
     CONV --> RAW
 ```
 
-Diagram and text are maintained together: every node traces to `src/app/flows/import_flow.rs`, `src/epub/parse/import.rs`, `src/epub/parse/segment/`, `src/epub/transform/judge.rs`, and `src/ingest/document_import.rs`.
+Diagram and text are maintained together: every node traces to `src/app/flows/import_flow.rs`, `src/epub/parse/import.rs`, `src/epub/parse/segment/`, and `src/ingest/document_import.rs`.
 
 ## Translate a project
 

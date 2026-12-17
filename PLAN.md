@@ -1,7 +1,10 @@
 # Entwicklungsplan: Universelle Shoya Translation Engine
 
-> **Status:** verbindliche Arbeitsgrundlage (Planung, keine Implementierung in diesem Schritt)
-> **Stand der Verifikation:** `main` @ `7eccea5` (2026-12-17), sauberer Baum.
+> **Status:** UMGESETZT — Phase 1 (U1–U21 inkl. Follow-ups), Phase 2 (S5 umgesetzt;
+> S6/S7 mit Evidenz geparkt, s. Freeze-Record in §11) und Phase 3 (Q1–Q4) sind auf
+> `main` integriert (2026-12-17). Dieser Plan ist ab jetzt Freeze-Record, keine
+> Arbeitsgrundlage mehr.
+> **Stand der ursprünglichen Verifikation:** `main` @ `7eccea5` (2026-12-17), sauberer Baum.
 > **Methode:** 4 parallele Read-only-Scouts (Pipeline-Verträge, Sprach-Audit,
 > Domänen/Config, Doku/Garantien/Tests) + Stichproben des Coordinators.
 > Jede Aussage unten ist **BESTÄTIGT** (Code gelesen, Datei:Zeile), **DOC**
@@ -407,8 +410,47 @@ Sprachübergreifend (Q1/Q2):
 - Doku-Gleichstand: pipeline.md/architecture.md/configuration.md/AGENT.md
   beschreiben den Code ohne bekannten Widerspruch (Re-Scout D, Q3).
 
+**Freeze-Record (2026-12-17, `main` nach Q4):**
+
+- Technisch: `cargo test --all-targets --locked` (1836 Lib-Tests + E2E/Binaries),
+  `cargo clippy --all-targets --locked -- -D warnings`,
+  `cargo build --release --locked` — alle grün auf `main` nach Phase-2-Merge (S5) und
+  Q1/Q3-Integration.
+- Q2: Alle 8 Garantien (§3) haben grüne, benannte Erzwingungs-Tests (einzeln
+  gegengefahren, u. a. `streaming_flush_skips_clean_committed_middle_hole`,
+  `append_leaves_old_or_new_never_torn`,
+  `audit_hash_verified_skips_only_hash_equal_clean_chunks`, `volume_bible`-Gruppe 10/10).
+- Q1: Deterministischer Korpus über 6 Paare (JP→DE, JP→TH, JP→FR, EN→DE, DE→EN,
+  TH→EN), je Chunk/Guard/Resume, 18 Fälle in `src/tests_e2e/corpus.rs`.
+- Menschliche QS-Stichprobe je Paar (Lesbarkeit/Terminologie/Format mit echten
+  Läufen): **OFFEN** — Owner-Aufgabe, kein CI-Ersatz. Paare: JP→DE, JP→TH, JP→FR,
+  EN→DE, DE→EN, TH→EN.
+- Q3: Doku-Gleichstand hergestellt (pipeline/architecture/configuration/AGENT §1+§3
+  gegen Code geprüft, u. a. flow-Split-Pfade, Resume-Bindung, Leaner-Ist,
+  Registry/Codes-als-Daten).
+- Phase 2: S5 umgesetzt (Telemetry-Replay 1×/Volume per Äquivalenz-Pin-Test als
+  bereits korrekt verifiziert; Bible-Doppelread im Snapshot-Load behoben;
+  Single-Shot-Presync war bereits einziger Default). S6 (R4 B/C) und S7
+  (Seeding-Vereinheitlichung) **geparkt** — Evidenz: kein Dual-Path-Testnetz
+  (S6, §10-Sperre, OQ8-Owner-Go fehlt) bzw. „3→1“ als Zielbild falsch,
+  Default-Ersparnis 0 Calls/Volume, Früh-Kapitel-Risiko (S7, OQ7-Owner-Go fehlt).
+
+**Restliste (nach dem Freeze offen):**
+
+1. Menschliche QS-Stichprobe je Korpus-Paar (s. o.).
+2. S6-Unpark: OQ8-Owner-Go + Charakterisierungstests (serial vs. pool, gleiche
+   Mocks); kleinste Scheibe danach: Echo-Strip auf Pool-Clean-Pfad oder POV-Carry
+   über den Dispatcher, je einzeln.
+3. S7-Unpark: OQ7-Owner-Go + Qualitätsmessung Kapitel 1–3; kleinste sichere
+   Scheibe ohne OQ7: Covered-Check nach `ensure_new_project_seed` wiederholen
+   (`presync.rs:586`).
+4. `markers.rs:96` Doc-Kommentar nennt `effective()` — Caller nutzen
+   `resolve_for_text` (nur Kommentar, kein Verhalten).
+5. Optional: Fresh-Replay-Oracle `observe_volume_history` (seit S5 nur noch
+   Test-Oracle) löschen; Bible-Threading in Presync/Metadata-Turns nur mit
+   eigenem Scope-Entscheid.
+
 ---
 
 *Erstellt 2026-12-17 aus dem verifizierten Code-Stand `main@7eccea5`.
-Nächster Schritt nach Owner-Abnahme dieses Plans: Phase 1 mit U12 beginnen.
-Keine Codeänderung in diesem Schritt.*
+Umsetzung 2026-12-17 abgeschlossen (Freeze-Record §11).*
