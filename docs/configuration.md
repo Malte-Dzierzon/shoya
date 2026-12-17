@@ -111,10 +111,13 @@ does not touch are preserved by merge.
   projects — `german` (default) or `english`; these are the only values
   the UI language cycle offers (`TargetLanguage::cycled` in
   `src/model/settings.rs` maps German ↔ English). `thai` remains
-  parseable from legacy project/config data but is no longer selectable.
-  Source detection covers English, German, Chinese, Japanese, Korean
-  (`auto` fallback).
-- `orchestrator_mode`: `chapter-pre-sync` (default, one bundled turn) or
+  parseable from legacy project/config data but is no longer selectable
+  in the cycle. Project/config data may carry any other BCP-47-shaped
+  code (e.g. `fr`, which has a dedicated `LanguageProfile` in
+  `src/model/language.rs`); unregistered codes run on the generic
+  profile. Source detection covers English, German, Chinese, Japanese,
+  Korean, Thai, Arabic, Hebrew and Hindi (`auto` fallback).
+- `orchestrator_mode`: `chapter-pre-sync` (default, one bundled single-shot call) or
   `per-chunk` (legacy metadata turns).
 - `review_mode`: `guard-fallback` (default, deterministic guard + one repair),
   `always` (every chunk through the LLM reviewer, legacy serial path), or

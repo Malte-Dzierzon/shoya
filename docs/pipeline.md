@@ -28,7 +28,7 @@ flowchart TD
         RD[Read raw<br/>image-only short-circuit]
         CK[Chunking<br/>budget-sized]
         RS[Resume scan<br/>hash-verified clean set]
-        PS[Presync<br/>prefilter + bundled turn]
+        PS[Presync<br/>prefilter + bundled call]
         SN[Snapshot<br/>Arc, once per chapter]
     end
     subgraph WK[Per chunk]
@@ -53,7 +53,7 @@ flowchart TD
 ### Per volume
 
 0. **Volume bible** (`ensure_volume_bible`, `src/workspace/domain/volume_bible.rs`,
-   called from `ensure_bible_before_volume` in `src/agents/pipeline/flow.rs`).
+   called from `ensure_bible_before_volume` in `src/agents/pipeline/flow/volume.rs`).
    Purpose: give every chapter of the volume one static ≤40-line context
    block. Input: all `raw/ch_*.md` of the volume. Output:
    `Vol_NN/digests.json` plus `Vol_NN/VOLUME_BIBLE.md`. Map: one fast
@@ -64,17 +64,17 @@ flowchart TD
    fingerprint (digest version + every chapter hash) with bible and all
    digests present means zero LLM calls; the envelope is persisted only
    after the bible write succeeds, so a failed reduce cannot mark a stale
-   bible fresh; best-effort — failure proceeds with an empty bible. The
+   bible fresh; best-effort — failure proceeds with an empty bible (generic, non-literary volumes skip generation entirely). The
    bible rides in the static `system` prefix (stage 6), never in `user`.
-1. **Prepass** (optional, `prepass_extract`, default `false`;
-   `maybe_run_prepass` in `flow.rs` → `src/agents/context/prepass.rs`).
+1. **Prepass** (optional, `prepass_extract`, default `false`, literary-profile volumes only;
+   `maybe_run_prepass` in `flow/volume.rs` → `src/agents/context/prepass.rs`).
    Purpose: seed `CHARACTERS.md` / `GLOSSARY.md` and style exemplars once
    per volume so early chapters start at late-chapter context depth.
    Idempotent via `prepass_done` in `VOLUME.md`; best-effort.
 
 ### Per chapter
 
-2. **Read + image-only short-circuit** (`process_chapter`, `flow.rs`).
+2. **Read + image-only short-circuit** (`process_chapter`, `src/agents/pipeline/flow/chapter.rs`).
    Image-only chapters (per `cleanse::is_image_only`) copy straight to
    `translated/`; no agent runs.
 3. **Chunking** (`chunk_chapter`, `src/agents/context/chunk.rs`). Input: raw
@@ -93,7 +93,8 @@ flowchart TD
    `src/workspace/io/translation/markers.rs`). The existing translated file
    is parsed and only chunks whose stored source-hash marker still matches
    (exact slice text + index + translator model + STYLE fingerprint + target
-   language) count as clean and are skipped. Hash-absent legacy entries are
+   language + source language + translator effort + prompt version) count
+   as clean and are skipped. Hash-absent legacy entries are
    never silently trusted. The expected chunk total is recorded up front so
    a stopped chapter reads back as Partial, not Done.
 5. **Presync** (`run_chapter_presync`, `src/agents/pipeline/presync.rs` →
@@ -149,8 +150,9 @@ flowchart TD
    holds a provider-scheduler lane; translation preempts background work.
 8. **Guard** (`audit_translation_mechanical`, `src/agents/guard/audit.rs`):
    deterministic, in-process, <1 ms. Paragraph parity, residue tokens and
-   prompt delimiters, glossary stems and `Protected: yes` rows, character
-   persona scope, merged `Sie`/`Du` register violations, truncated output.
+   prompt delimiters, mojibake/alien-glyph residue, glossary stems and
+   `Protected: yes` rows, character persona scope, merged profile-register
+   violations, truncated output.
    Output: a findings list (empty = clean).
 9. **Repair / review — the modes diverge after the guard.** Pool mode
    (`guard-fallback`): on guard findings, the asymmetric `repair` slot
@@ -191,8 +193,9 @@ flowchart TD
     for progress, but flagged for a human instead of blocking the run.
 11. **Post-chapter passes** (best-effort; none can fail the chapter):
     join the previous chapter's lore curator (`curator.rs` — additive-only
-    delta over a head excerpt + roster snapshot; protected rows refuse,
-    established renderings stay), optional coherence sweep
+   delta over a head excerpt + snapshot roster merged with the chapter's
+   discoveries; protected rows refuse, established renderings stay),
+   optional coherence sweep
     (`coherence_check`, default off), style refine every 6th chapter while
     `STYLE.md` is under 45 lines, then spawn this chapter's curator beside
     the next chapter. Telemetry emits one record per chunk on span drop
@@ -205,7 +208,7 @@ Chapters run in queue order, or — with `parallel_chapters > 1` — in a
 concurrent window whose finished results buffer in a `BTreeMap` and commit
 through the same `pop_contiguous_ready` discipline, so usage, events, and
 curator applies land in queue order even when a later chapter finishes
-first (`run_volume_chapters_parallel`, `flow.rs`). `process_chapter_watched`
+first (`run_volume_chapters_parallel`, `src/agents/pipeline/flow/volume.rs`). `process_chapter_watched`
 wraps each chapter: a stall outside an active chunk call cancels and
 re-translates the whole chapter (≤ `max_chapter_retranslates`, default 2),
 after which the run halts; the resume scan makes the re-translation skip
@@ -264,8 +267,8 @@ and `tests/m9_fuzz_markers.rs`):
   leaves exactly the old content, and completed appends leave no temp
   litter (`append_leaves_old_or_new_never_torn`,
   `src/workspace/io/translation/io.rs`).
-- **Resume honesty:** only hash-equal, model/style/language-matching,
-  review-clean chunks skip (`audit_hash_verified_skips_only_hash_equal_clean_chunks`);
+- **Resume honesty:** only hash-equal, model/style/source+target-language/
+  effort/prompt-version-matching, review-clean chunks skip (`audit_hash_verified_skips_only_hash_equal_clean_chunks`);
   edited sources or a model switch retranslate exactly the affected chunks.
 - **Chunk shape:** short chapters never split (`short_chapter_never_splits`);
   ≤6-paragraph and break-free-under-cap chapters stay whole
@@ -319,20 +322,18 @@ provider calls (per chunk: one translator call plus at most one repair;
 presync/bible/prepass amortized or resumable). The remaining duplication is
 in code paths and repeated local reads, not in tokens:
 
-- **Duplicate telemetry replay (small, low risk).** `process_chapter`
-  constructs a `TokenBudgetManager` and re-reads up to 500 trailing
-  `telemetry.jsonl` lines per chapter (`flow.rs`). Loading once per volume
-  (or updating incrementally) removes an O(chapters × 500) re-read; care:
-  mid-run lines currently feed later chapters' means.
+- **Telemetry replay (done, R9.1/S5).** The `TokenBudgetManager` is hoisted
+  once per volume (`flow/{volume,chapter}.rs`): the first chapter folds up
+  to 500 trailing `telemetry.jsonl` lines, later chapters fold only lines
+  appended since (`observe_volume_history_incremental`, `budget.rs`) —
+  mid-run lines still feed later chapters' means, with no per-chapter
+  full re-read.
 - **Serial-path continuity re-read (small, low risk).** The serial worker
   and lookahead spawn re-read the translated file per chunk for the
   continuity tail (`last_translated_sentences` in `worker.rs` /
   `attempt.rs`), while the pool path chains in-memory predecessor tails
   (`approved_predecessor_tail`, `commit.rs`). Carrying the tail in memory
   on the serial path mirrors the pool.
-- **Bible map double-read (micro).** `ensure_volume_bible` reads every raw
-  chapter for hashing, then re-reads missing chapters for the excerpt
-  (`volume_bible.rs`). Keeping the texts from the hash pass removes it.
 - **Three lexicon-seeding passes (medium, owner decision).** Bible map
   entities, prepass extraction (default off), and per-chapter presync all
   extract names/terms from the same raw text at different times. The
