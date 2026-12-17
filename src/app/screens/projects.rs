@@ -129,7 +129,6 @@ impl crate::app::App {
         }
 
         let tx = self.tx.clone();
-        let system_one = crate::llm::client::system_one_from_config(&self.cfg);
         self.overlay = Overlay::None;
         self.run_active = true;
         self.toast = Some(Toast::info(format!("updating Vol.{vol:02} images …")));
@@ -139,7 +138,6 @@ impl crate::app::App {
                 project_dir,
                 vol,
                 &tx,
-                system_one.as_ref(),
             )
             .await
             {

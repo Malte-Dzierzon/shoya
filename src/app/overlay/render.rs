@@ -1173,9 +1173,7 @@ impl Overlay {
                 placeholder: "unset".into(),
             },
         };
-        Field::new(d.label, kind)
-            .help(d.help)
-            .disabled(st.settings_disabled(d.field))
+        Field::new(d.label, kind).help(d.help)
     }
 
     /// The import wizard.

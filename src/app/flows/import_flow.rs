@@ -25,7 +25,6 @@ pub(crate) async fn run_import(
     translated_synopsis: String,
     append: bool,
     tx: &EventTx,
-    system_one: Option<crate::llm::decisions::SystemOneHandle>,
 ) -> anyhow::Result<String> {
     if !crate::document_import::is_supported_import_path(&source) {
         anyhow::bail!("unsupported import source: {}", source.display());
@@ -67,7 +66,7 @@ pub(crate) async fn run_import(
     }
 
     if crate::document_import::is_epub_path(&source) {
-        run_epub_import(source, dest.clone(), vol, append, tx, system_one.as_ref()).await?;
+        run_epub_import(source, dest.clone(), vol, append, tx).await?;
     } else {
         run_markitdown_import(source, dest.clone(), title, vol, append, tx).await?;
     }
@@ -81,7 +80,6 @@ async fn run_epub_import(
     vol: u32,
     append: bool,
     tx: &EventTx,
-    system_one: Option<&crate::llm::decisions::SystemOneHandle>,
 ) -> anyhow::Result<()> {
     let prepared = prepare_epub_import(
         epub.clone(),
@@ -89,7 +87,6 @@ async fn run_epub_import(
         dest.join("images"),
         vol,
         tx,
-        system_one,
     )
     .await?;
     let ws = Workspace::new(dest.clone(), vol);
@@ -184,7 +181,6 @@ async fn prepare_epub_import(
     images_dir: PathBuf,
     vol: u32,
     tx: &EventTx,
-    system_one: Option<&crate::llm::decisions::SystemOneHandle>,
 ) -> anyhow::Result<PreparedEpubImport> {
     use crate::epub::import::import_with_media_prefixed;
     use crate::epub::paths::{dir_of, resolve_href};
@@ -312,7 +308,7 @@ async fn prepare_epub_import(
 
     // One classification pass over the whole spine, before any grouping: the
     // per-publisher thresholds only guess at what this answers directly.
-    let roles = match crate::epub::judge::classify_spine(system_one, &docs).await {
+    let roles = match crate::epub::judge::classify_spine(None, &docs).await {
         Some(out) => {
             // An import is not a run, so there is no usage accumulator to fold
             // into here; the log line is where this spend is accounted for.
@@ -366,7 +362,6 @@ pub(crate) async fn run_volume_image_refresh(
     dest: PathBuf,
     vol: u32,
     tx: &EventTx,
-    system_one: Option<&crate::llm::decisions::SystemOneHandle>,
 ) -> anyhow::Result<RefreshImageReport> {
     let work_dir = dest
         .join(".epub_image_refresh")
@@ -378,7 +373,6 @@ pub(crate) async fn run_volume_image_refresh(
         dest.join("images"),
         vol,
         tx,
-        system_one,
     )
     .await?;
     let ws = Workspace::new(dest, vol);

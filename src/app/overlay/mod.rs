@@ -353,10 +353,6 @@ impl Overlay {
             cloudflare_account_id_env: false,
             cloudflare_api_token: String::new(),
             cloudflare_api_token_env: false,
-            typesafe_key: String::new(),
-            typesafe_key_env: false,
-            system_one: Box::new(crate::model::SystemOne::default()),
-            system_one_confidence: "80".to_string(),
             update_mode: UpdateMode::default(),
             release_channel: ReleaseChannel::default(),
             service_tier: None,
@@ -3258,8 +3254,8 @@ mod tests {
         let st = SettingsState::for_test(settings_defs::index_of(SField::PreferredLanguageField));
         assert_eq!(st.tab, SettingsTab::Pipeline);
         let mut st = st;
-        // The System One block is appended to this tab, so walking it reaches
-        // every Pipeline row and then wraps rather than spilling into the next.
+        // Walk every Pipeline row; field nav wraps inside the tab rather than
+        // spilling into the next one.
         let pipeline = Group::Pipeline.fields();
         for expected in pipeline.clone().skip(1) {
             st.next_field();
@@ -3385,107 +3381,6 @@ mod tests {
         let (lines, _) = render_overlay(&mut ov, 100, 30);
         let glyphs: String = lines.concat();
         assert!(glyphs.contains("no matches"), "empty state: {glyphs}");
-    }
-
-    #[test]
-    fn review_gate_mode_cycles_and_reaches_save_action() {
-        use crate::model::{DecisionsProvider, ReviewGateMode};
-
-        let mut st = SettingsState::for_test(settings_defs::index_of(SField::GateMode));
-        assert_eq!(st.system_one.review_gate, ReviewGateMode::Off);
-        st.cycle(true);
-        assert_eq!(st.system_one.review_gate, ReviewGateMode::Gate);
-        st.cycle(true);
-        assert_eq!(st.system_one.review_gate, ReviewGateMode::Standalone);
-        st.cycle(true);
-        assert_eq!(st.system_one.review_gate, ReviewGateMode::Off, "mode wraps");
-        st.cycle(false);
-        assert_eq!(st.system_one.review_gate, ReviewGateMode::Standalone);
-
-        st.system_one_confidence = "65".to_string();
-        let Action::SaveSettings { system_one, .. } = st.save_action() else {
-            panic!("expected SaveSettings");
-        };
-        assert_eq!(system_one.review_gate, ReviewGateMode::Standalone);
-        assert_eq!(system_one.provider, DecisionsProvider::OpenRouter);
-        assert!((system_one.min_confidence - 0.65).abs() < 1e-9);
-    }
-
-    #[test]
-    fn gate_transport_cycle_swaps_the_default_model_id() {
-        use crate::model::DecisionsProvider;
-
-        let mut st = SettingsState::for_test(settings_defs::index_of(SField::GateProvider));
-        assert_eq!(st.system_one.provider, DecisionsProvider::OpenRouter);
-        assert_eq!(st.system_one.model, "typesafe/jev-1.13");
-
-        st.cycle(true);
-        assert_eq!(st.system_one.provider, DecisionsProvider::TypeSafe);
-        assert_eq!(
-            st.system_one.model, "jev-latest",
-            "a model left at the old transport's default follows the transport"
-        );
-
-        // A hand-typed model id must survive a transport switch.
-        st.system_one.model = "jev-pinned".to_string();
-        st.cycle(true);
-        assert_eq!(st.system_one.provider, DecisionsProvider::OpenRouter);
-        assert_eq!(st.system_one.model, "jev-pinned");
-    }
-
-    /// The renderer walks `SystemOneFeature::ALL` from a fixed field index, so
-    /// that index must line up with `SETTINGS_ORDER`.
-    #[test]
-    fn feature_rows_line_up_with_the_field_order() {
-        use crate::model::SystemOneFeature;
-
-        for (offset, feature) in SystemOneFeature::ALL.into_iter().enumerate() {
-            let field = settings_defs::ORDER
-                [settings_defs::index_of(SField::FeatAudit) as usize + offset]
-                .field;
-            assert_eq!(
-                settings_defs::feature_of(field),
-                Some(feature),
-                "settings row {} must be the {feature:?} toggle",
-                settings_defs::index_of(SField::FeatAudit) as usize + offset
-            );
-        }
-        assert_eq!(
-            settings_defs::index_of(SField::FeatAudit) as usize + SystemOneFeature::ALL.len(),
-            Group::Appearance
-                .first_field()
-                .expect("Appearance has rows") as usize,
-            "the feature block must end where the Appearance tab begins"
-        );
-    }
-
-    #[test]
-    fn master_switch_and_each_feature_toggle_independently() {
-        use crate::model::SystemOneFeature;
-
-        let mut st = SettingsState::for_test(settings_defs::index_of(SField::SystemOneEnabled));
-        assert!(!st.system_one.enabled);
-        st.cycle(true);
-        assert!(st.system_one.enabled);
-
-        // Every feature starts armed, so the suite follows the master switch.
-        assert!(
-            SystemOneFeature::ALL
-                .iter()
-                .all(|f| st.system_one.feature(*f))
-        );
-
-        st.focus(settings_defs::index_of(SField::FeatAudit)); // Semantic audit
-        st.cycle(true);
-        assert!(!st.system_one.audit, "the row toggles only its own feature");
-        assert!(st.system_one.continuity);
-
-        let Action::SaveSettings { system_one, .. } = st.save_action() else {
-            panic!("expected SaveSettings");
-        };
-        assert!(system_one.enabled);
-        assert!(!system_one.feature(SystemOneFeature::Audit));
-        assert!(system_one.feature(SystemOneFeature::Continuity));
     }
 
     /// Provider cycling ends at OpenCodeGo; model rows stay free text.

@@ -559,7 +559,6 @@ async fn import_inner(source: PathBuf, title_override: Option<String>) -> anyhow
     let cfg = crate::config::load();
     let models = cfg.models.clone();
     let target_language = cfg.preferred_language;
-    let system_one = crate::llm::client::system_one_from_config(&cfg);
 
     let (raw_tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let tx = crate::model::EventTx(raw_tx);
@@ -576,7 +575,6 @@ async fn import_inner(source: PathBuf, title_override: Option<String>) -> anyhow
         String::new(),
         false,
         &tx,
-        system_one,
     )
     .await;
     drop(tx);

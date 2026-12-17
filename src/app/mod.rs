@@ -51,7 +51,7 @@ use self::action_table::Act;
 use self::lexicon::LexiconScreen;
 use self::overlay::{JumpKind, JumpTarget, Overlay};
 use self::progress::{
-    chapter_complete_on_disk, chapter_ids_list_preview, chapter_list_preview, describe_system_one,
+    chapter_complete_on_disk, chapter_ids_list_preview, chapter_list_preview,
     done_recovery_chapters, glossary_delta, glossary_map, need_review_recovery_chapters,
     project_prose_progress, recovery_body, refine_session_title, refine_session_to_markdown,
     run_history_status, slugify, status_tag, working_root,
@@ -404,11 +404,6 @@ pub enum Action {
         review_mode: crate::model::ReviewMode,
         /// When chapter terminology is synced into GLOSSARY/CHARACTERS.
         orchestrator_mode: crate::model::OrchestratorMode,
-        /// System One settings: master switch, transport, per-feature toggles
-        /// (boxed: keeps `Action` small).
-        system_one: Box<crate::model::SystemOne>,
-        /// New TypeSafe key (same `Some`/`None` semantics as `openrouter_key`).
-        typesafe_key: Option<String>,
     },
     /// Create the bundled sample project (if absent) and open it.
     CreateSample,
@@ -881,9 +876,6 @@ impl App {
                 }
                 // The pipeline already moved this chapter into the running slot.
                 self.refresh_queue_panel();
-            }
-            AppEvent::ChapterQueued { chapter } => {
-                self.set_chapter_status(*chapter, ChapterStatus::Pending);
             }
             AppEvent::QueueChanged => {
                 self.refresh_queue_panel();
@@ -2863,8 +2855,6 @@ impl App {
         let dest = working_root().join(&slug);
         let models = self.cfg.models.clone();
         let tx = self.tx.clone();
-        // Import runs before a project is open, so there is no `ClientSet` yet.
-        let system_one = crate::llm::client::system_one_from_config(&self.cfg);
         self.run_active = true;
         let verb = if append {
             "adding chapters to"
@@ -2885,7 +2875,6 @@ impl App {
                 translated_synopsis,
                 append,
                 &tx,
-                system_one,
             )
             .await
             {
@@ -3101,8 +3090,6 @@ impl App {
         bilingual_epub: bool,
         fallback_models: Vec<String>,
         extra_lanes: Vec<crate::model::ExtraLane>,
-        system_one: crate::model::SystemOne,
-        typesafe_key: Option<String>,
     ) {
         let models_changed = self.cfg.models != models;
         self.cfg.models = models.clone();
@@ -3177,15 +3164,6 @@ impl App {
             keys_changed |= next != self.cfg.cloudflare_api_token;
             self.cfg.cloudflare_api_token = next;
         }
-        if let Some(k) = typesafe_key {
-            let k = k.trim();
-            let next = (!k.is_empty()).then(|| k.to_string());
-            keys_changed |= next != self.cfg.typesafe_api_key;
-            self.cfg.typesafe_api_key = next;
-        }
-        let system_one_changed = self.cfg.system_one != system_one;
-        let system_one_summary = describe_system_one(&system_one);
-        self.cfg.system_one = system_one;
         // Propagate the working model set to the active project so an in-flight
         // session's next chapter / refine turn uses the new selection.
         if let Some(active) = self.active.as_mut() {
@@ -3196,7 +3174,6 @@ impl App {
         if keys_changed
             || tier_changed
             || models_changed
-            || system_one_changed
             || retry_changed
             || lanes_changed
         {
@@ -3232,9 +3209,6 @@ impl App {
                     self.cfg.preferred_language.label()
                 ),
             );
-        }
-        if system_one_changed {
-            self.push_log(LogLevel::Info, format!("System One → {system_one_summary}"));
         }
         // A channel switch should take effect now, not at the next launch: kick
         // off the same background update pass that runs at startup.
