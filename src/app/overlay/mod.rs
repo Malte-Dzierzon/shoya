@@ -3254,8 +3254,8 @@ mod tests {
         let st = SettingsState::for_test(settings_defs::index_of(SField::PreferredLanguageField));
         assert_eq!(st.tab, SettingsTab::Pipeline);
         let mut st = st;
-        // The System One block is appended to this tab, so walking it reaches
-        // every Pipeline row and then wraps rather than spilling into the next.
+        // Walk every Pipeline row; field nav wraps inside the tab rather than
+        // spilling into the next one.
         let pipeline = Group::Pipeline.fields();
         for expected in pipeline.clone().skip(1) {
             st.next_field();

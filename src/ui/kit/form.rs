@@ -828,7 +828,7 @@ mod tests {
                     index: 1,
                 },
             ),
-            Field::new("System One", Kind::Toggle { on: true }),
+            Field::new("Toggle", Kind::Toggle { on: true }),
         ]
     }
 
