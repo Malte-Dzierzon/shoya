@@ -5,10 +5,12 @@
 
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::model::{CanonTier, MemoryMeta, Provenance, SourceLanguage, TargetLanguage};
 use crate::workspace::Workspace;
-use crate::workspace::translation::read_translated;
 
 /// Matches machine-only shoya markers embedded in translated Markdown.
 static MARKER_RE: Lazy<Regex> =
@@ -21,6 +23,183 @@ static TERMINATOR: Lazy<Regex> =
 /// Bounds Thai tails when missing terminators make one "sentence" very long.
 const MAX_CONTINUITY_CHARS: usize = 2000;
 
+/// Initial byte window for the bounded tail read. A chapter tail needs only a
+/// handful of sentences; the window doubles until it holds enough or the whole
+/// file was read.
+const TAIL_WINDOW_BYTES: u64 = 8 * 1024;
+
+/// Identity of one translated chapter file at the last tail read. Any write
+/// (append, in-place hash replacement, external editor, orchestrator tool)
+/// changes length and/or mtime; inode and ctime additionally catch atomic
+/// renames and same-length rewrites on unix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<(i64, i64)>,
+    inode: u64,
+    changed: Option<(i64, i64)>,
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileStamp {
+            len: meta.len(),
+            modified: Some((meta.mtime(), meta.mtime_nsec())),
+            inode: meta.ino(),
+            changed: Some((meta.ctime(), meta.ctime_nsec())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, i64::from(d.subsec_nanos())));
+        FileStamp {
+            len: meta.len(),
+            modified,
+            inode: 0,
+            changed: None,
+        }
+    }
+}
+
+/// Parsed tail of one chapter file plus the stamp it was parsed from. The
+/// sentences are the exact tail of the full file's sentence list: the read
+/// starts at a line boundary and sentence splitting is per line, so a suffix
+/// parses to a suffix of what the whole file would produce.
+#[derive(Clone)]
+struct CachedTail {
+    stamp: FileStamp,
+    sentences: Vec<String>,
+    /// The read reached the start of the file, so `sentences` is the whole list.
+    complete: bool,
+    window: u64,
+}
+
+static TAIL_CACHE: Lazy<Mutex<HashMap<PathBuf, CachedTail>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// One bounded read of a chapter file's end.
+enum TailRead {
+    /// A suffix starting at a line boundary, plus whether it is the whole file.
+    Text(String, bool),
+    /// The window held no line break, so it contains only part of one line.
+    NeedMore,
+    /// The file cannot be read as text (missing, I/O error, invalid UTF-8).
+    Invalid,
+}
+
+async fn read_tail_window(path: &Path, window: u64) -> TailRead {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return TailRead::Invalid;
+    };
+    let Ok(meta) = file.metadata().await else {
+        return TailRead::Invalid;
+    };
+    let start = meta.len().saturating_sub(window);
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return TailRead::Invalid;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).await.is_err() {
+        return TailRead::Invalid;
+    }
+    if start == 0 {
+        return match String::from_utf8(bytes) {
+            Ok(text) => TailRead::Text(text, true),
+            Err(_) => TailRead::Invalid,
+        };
+    }
+    // Drop the first, possibly partial, line: everything after the first
+    // newline starts on a line boundary and is valid UTF-8 in a text file.
+    let Some(nl) = bytes.iter().position(|b| *b == b'\n') else {
+        return TailRead::NeedMore;
+    };
+    match String::from_utf8(bytes[nl + 1..].to_vec()) {
+        Ok(text) => TailRead::Text(text, false),
+        Err(_) => TailRead::Invalid,
+    }
+}
+
+/// Last `min(need, total)` sentences of one translated chapter file, served
+/// from [`TAIL_CACHE`] while the file stamp is unchanged. A changed file is
+/// re-read from its end in a growing window, so a normal chunk costs one small
+/// read instead of the whole chapter.
+async fn chapter_tail(path: &Path, need: usize) -> Vec<String> {
+    if need == 0 {
+        return Vec::new();
+    }
+    let mut window = TAIL_WINDOW_BYTES;
+    let mut races = 0u32;
+    loop {
+        let Ok(meta) = tokio::fs::metadata(path).await else {
+            // Missing file reads as an empty chapter (read_translated's default).
+            return Vec::new();
+        };
+        let stamp = file_stamp(&meta);
+        let len = meta.len();
+        {
+            let cache = TAIL_CACHE.lock().expect("tail cache poisoned");
+            if let Some(entry) = cache.get(path)
+                && entry.stamp == stamp
+            {
+                if entry.complete || entry.sentences.len() >= need {
+                    return entry.sentences.clone();
+                }
+                window = entry.window.saturating_mul(2).min(len.max(1));
+            }
+        }
+        match read_tail_window(path, window).await {
+            TailRead::Text(text, complete) => {
+                // A write that lands between stat and read must not be cached
+                // under the old stamp; retry a few times, then keep going.
+                if tokio::fs::metadata(path).await.ok().map(|m| file_stamp(&m)) != Some(stamp) {
+                    races += 1;
+                    if races <= 3 {
+                        window = TAIL_WINDOW_BYTES;
+                        continue;
+                    }
+                }
+                let cleaned = MARKER_RE.replace_all(&text, " ");
+                let sentences = split_sentences(&cleaned);
+                TAIL_CACHE.lock().expect("tail cache poisoned").insert(
+                    path.to_path_buf(),
+                    CachedTail {
+                        stamp,
+                        sentences: sentences.clone(),
+                        complete,
+                        window,
+                    },
+                );
+                if complete || sentences.len() >= need {
+                    return sentences;
+                }
+                if window >= len {
+                    return sentences;
+                }
+                window = window.saturating_mul(2).min(len.max(1));
+            }
+            TailRead::NeedMore => {
+                if window >= len {
+                    // Whole file is one line without a newline; read it as text.
+                    window = len.max(1);
+                    continue;
+                }
+                window = window.saturating_mul(2).min(len.max(1));
+            }
+            TailRead::Invalid => {
+                // Not a readable text chapter: read_translated yields "".
+                return Vec::new();
+            }
+        }
+    }
+}
+
 /// Return the last `n` non-empty translated sentences ending at `chapter`, walking
 /// backward through earlier chapters as needed. Bounded twice: at most `n`
 /// sentences AND `MAX_CONTINUITY_CHARS` total.
@@ -31,14 +210,8 @@ pub async fn last_translated_sentences(ws: &Workspace, chapter: u32, n: usize) -
 
     let mut tail = Vec::with_capacity(n);
     for candidate in (1..=chapter).rev() {
-        let raw = read_translated(ws, candidate).await;
-        if raw.trim().is_empty() {
-            continue;
-        }
-
-        let cleaned = MARKER_RE.replace_all(&raw, " ");
-        let sentences = split_sentences(&cleaned);
         let missing = n - tail.len();
+        let sentences = chapter_tail(&ws.translated(candidate), missing).await;
         let start = sentences.len().saturating_sub(missing);
         let mut older = sentences[start..].to_vec();
         older.append(&mut tail);
@@ -582,5 +755,206 @@ mod tests {
         let built = SourceWindow::new(std::sync::Arc::from("a"), std::sync::Arc::from("b"));
         assert_eq!(built.memory().canon_tier, CanonTier::Chunk);
         assert_eq!(built.memory().provenance, Provenance::ConfirmedCanon);
+    }
+
+    /// Oracle: the full-read tail exactly as `last_translated_sentences`
+    /// computed it before the cache existed.
+    fn expected_tail(ws: &Workspace, chapter: u32, n: usize) -> Vec<String> {
+        let mut tail: Vec<String> = Vec::new();
+        for candidate in (1..=chapter).rev() {
+            let raw = std::fs::read_to_string(ws.translated(candidate)).unwrap_or_default();
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let cleaned = MARKER_RE.replace_all(&raw, " ");
+            let sentences = split_sentences(&cleaned);
+            let missing = n - tail.len();
+            let start = sentences.len().saturating_sub(missing);
+            let mut older = sentences[start..].to_vec();
+            older.append(&mut tail);
+            tail = older;
+            if tail.len() == n {
+                break;
+            }
+        }
+        while tail.len() > 1 && joined_chars(&tail) > MAX_CONTINUITY_CHARS {
+            tail.remove(0);
+        }
+        if let Some(last) = tail.last_mut() {
+            let count = last.chars().count();
+            if count > MAX_CONTINUITY_CHARS {
+                *last = last.chars().skip(count - MAX_CONTINUITY_CHARS).collect();
+            }
+        }
+        tail
+    }
+
+    fn write_chapter(ws: &Workspace, chapter: u32, text: &str) {
+        let path = ws.translated(chapter);
+        std::fs::create_dir_all(path.parent().expect("translated parent")).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_sees_external_file_change_between_chunks() {
+        let base =
+            std::env::temp_dir().join(format!("shoya_continuity_external_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = Workspace::new(base.clone(), 1);
+        write_chapter(
+            &ws,
+            1,
+            "<!-- honya:chunks-total 1 -->\n\n<!-- honya:chunk 0 -->\nErste Zeile.\nZweite Zeile.\n",
+        );
+        assert_eq!(
+            last_translated_sentences(&ws, 1, 2).await,
+            expected_tail(&ws, 1, 2)
+        );
+
+        // An external writer rewrites the chapter between two chunks.
+        write_chapter(
+            &ws,
+            1,
+            "<!-- honya:chunks-total 1 -->\n\n<!-- honya:chunk 0 -->\nGanz andere Zeile.\nUnd noch eine dritte.\n",
+        );
+        assert_eq!(
+            last_translated_sentences(&ws, 1, 2).await,
+            ["Ganz andere Zeile.", "Und noch eine dritte."]
+        );
+        assert_eq!(
+            last_translated_sentences(&ws, 1, 2).await,
+            expected_tail(&ws, 1, 2)
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn needs_review_banner_in_tail_is_disk_text() {
+        let base =
+            std::env::temp_dir().join(format!("shoya_continuity_banner_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = Workspace::new(base.clone(), 1);
+        write_chapter(
+            &ws,
+            1,
+            "<!-- honya:chunks-total 1 -->\n\n<!-- honya:chunk 0 -->\n<!-- honya:review-needed -->\n> ⚠️ **[REVIEW NEEDED]** chunk 1 — manual review\n\nRettungstext.\n",
+        );
+        write_chapter(
+            &ws,
+            2,
+            "<!-- honya:chunks-total 1 -->\n\n<!-- honya:chunk 0 -->\nKurze Zeile.\n",
+        );
+
+        let tail = last_translated_sentences(&ws, 2, 4).await;
+        assert_eq!(tail, expected_tail(&ws, 2, 4));
+        assert!(
+            tail.iter().any(|s| s.contains("REVIEW NEEDED")),
+            "needs-review banner must stay part of the tail: {tail:?}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn cached_chapter_tails_backfill_across_boundaries() {
+        let base = std::env::temp_dir().join(format!(
+            "shoya_continuity_backfill_cache_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = Workspace::new(base.clone(), 1);
+        for (chapter, text) in [
+            (1, "Erste Kapitelzeile."),
+            (2, "Zweite Kapitelzeile."),
+            (3, "Dritte Kapitelzeile."),
+        ] {
+            write_chapter(
+                &ws,
+                chapter,
+                &format!("<!-- honya:chunks-total 1 -->\n\n<!-- honya:chunk 0 -->\n{text}\n"),
+            );
+        }
+
+        // Warm chapter 2's cache entry on its own, then backfill into 1.
+        assert_eq!(
+            last_translated_sentences(&ws, 2, 1).await,
+            ["Zweite Kapitelzeile."]
+        );
+        assert_eq!(
+            last_translated_sentences(&ws, 3, 3).await,
+            [
+                "Erste Kapitelzeile.",
+                "Zweite Kapitelzeile.",
+                "Dritte Kapitelzeile."
+            ]
+        );
+        assert_eq!(
+            last_translated_sentences(&ws, 3, 5).await,
+            expected_tail(&ws, 3, 5)
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn in_place_hash_replacement_is_reflected() {
+        let base =
+            std::env::temp_dir().join(format!("shoya_continuity_replace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = Workspace::new(base.clone(), 1);
+        crate::workspace::translation::append_chunk_with_hash(&ws, 1, 0, "Alter Satz.", "hash-a")
+            .await
+            .unwrap();
+        let before = last_translated_sentences(&ws, 1, 2).await;
+        assert!(
+            before.iter().any(|s| s.contains("Alter Satz")),
+            "{before:?}"
+        );
+
+        // Same chunk index, new source hash: the block is replaced in place.
+        crate::workspace::translation::append_chunk_with_hash(
+            &ws,
+            1,
+            0,
+            "Ersetzter Satz mit deutlich mehr Text.",
+            "hash-b",
+        )
+        .await
+        .unwrap();
+        let after = last_translated_sentences(&ws, 1, 2).await;
+        assert_eq!(after, expected_tail(&ws, 1, 2));
+        assert!(after.iter().any(|s| s.contains("Ersetzter")), "{after:?}");
+        assert!(!after.iter().any(|s| s.contains("Alter")), "{after:?}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn large_chapter_tail_matches_full_read() {
+        let base =
+            std::env::temp_dir().join(format!("shoya_continuity_large_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = Workspace::new(base.clone(), 1);
+        let filler: String = (0..4000)
+            .map(|i| format!("Zeile {i} mit etwas Text.\n"))
+            .collect();
+        write_chapter(
+            &ws,
+            1,
+            &format!(
+                "<!-- honya:chunks-total 1 -->\n\n<!-- honya:chunk 0 -->\n{filler}Letzte Zeile.\n"
+            ),
+        );
+        assert!(std::fs::metadata(ws.translated(1)).unwrap().len() > TAIL_WINDOW_BYTES);
+        assert_eq!(
+            last_translated_sentences(&ws, 1, 3).await,
+            expected_tail(&ws, 1, 3)
+        );
+
+        // A single line longer than the window: the read has to grow to the
+        // whole file to keep the full-read result.
+        write_chapter(&ws, 2, &"อ".repeat(20_000));
+        assert_eq!(
+            last_translated_sentences(&ws, 2, 2).await,
+            expected_tail(&ws, 2, 2)
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 }
