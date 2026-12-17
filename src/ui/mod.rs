@@ -1,6 +1,7 @@
 //! UI primitives module root: a thin facade over the render helpers. Screens
 //! compose these; nothing here owns app state.
 
+pub mod clipboard;
 pub mod chrome;
 pub mod diff;
 pub mod glyphs;

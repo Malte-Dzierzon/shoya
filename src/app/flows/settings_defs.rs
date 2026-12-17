@@ -80,16 +80,14 @@ pub enum Group {
     Providers,
     Pipeline,
     Appearance,
-    Account,
 }
 
 impl Group {
-    pub const ALL: [Group; 5] = [
+    pub const ALL: [Group; 4] = [
         Group::Agents,
         Group::Providers,
         Group::Pipeline,
         Group::Appearance,
-        Group::Account,
     ];
 
     pub fn title(self) -> &'static str {
@@ -98,25 +96,24 @@ impl Group {
             Group::Providers => "Providers",
             Group::Pipeline => "Pipeline",
             Group::Appearance => "Appearance",
-            Group::Account => "Account",
         }
     }
 
     /// Rows belonging to this group, as a contiguous range of indices into
-    /// [`ORDER`] (contiguity is pinned by test). Account holds none.
+    /// [`ORDER`] (contiguity is pinned by test).
     pub fn fields(self) -> std::ops::Range<u8> {
         let start = self.first_field().unwrap_or(ORDER.len() as u8);
         let len = ORDER.iter().filter(|d| d.group == self).count() as u8;
         start..start + len
     }
 
-    /// The group's row range, or `None` when it holds no rows (Account).
+    /// The group's row range, or `None` when it holds no rows.
     pub fn field_range(self) -> Option<std::ops::Range<u8>> {
         let range = self.fields();
         (range.start < range.end).then_some(range)
     }
 
-    /// The first row of this group, if it has any. Account is actions only.
+    /// The first row of this group, if it has any.
     pub fn first_field(self) -> Option<u8> {
         ORDER.iter().position(|d| d.group == self).map(|i| i as u8)
     }
@@ -672,14 +669,9 @@ mod tests {
     }
 
     #[test]
-    fn every_group_except_account_owns_a_contiguous_run_of_rows() {
+    fn every_group_owns_a_contiguous_run_of_rows() {
         for g in Group::ALL {
             let fields = g.fields();
-            if g == Group::Account {
-                assert!(fields.is_empty(), "Account holds actions, not rows");
-                assert!(g.first_field().is_none());
-                continue;
-            }
             assert!(!fields.is_empty(), "{:?} has no rows", g);
             for (a, b) in fields.clone().zip(fields.clone().skip(1)) {
                 assert_eq!(
@@ -730,8 +722,8 @@ mod tests {
 
     #[test]
     fn group_cycling_wraps_both_ways() {
-        assert_eq!(Group::Agents.cycled(false), Group::Account);
-        assert_eq!(Group::Account.cycled(true), Group::Agents);
+        assert_eq!(Group::Appearance.cycled(true), Group::Agents);
+        assert_eq!(Group::Agents.cycled(false), Group::Appearance);
         assert_eq!(Group::Agents.cycled(true), Group::Providers);
     }
 

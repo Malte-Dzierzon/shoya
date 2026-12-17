@@ -674,13 +674,8 @@ pub(super) fn step(i: usize, len: usize, forward: bool) -> usize {
     }
 }
 
-/// The Account section's controls. They ride [`crate::ui::kit::ZoneKind::Action`]
-/// because the form has already claimed `Button` for its stepper arrows.
-pub(super) const ACCOUNT_GITHUB: u16 = 0;
-pub(super) const ACCOUNT_REMOTE: u16 = 1;
-
 /// Settings: per-agent provider/model/effort, provider keys, pipeline limits, and
-/// the appearance + account controls.
+/// the appearance controls.
 #[derive(Debug, Clone)]
 pub struct SettingsState {
     /// Working copy of the per-agent provider/model/effort selection.
@@ -780,13 +775,6 @@ pub struct SettingsState {
     pub field: u8,
     /// Caret byte-offset into the focused text field. Secret fields edit at the end.
     pub cursor: usize,
-    pub account_login: Option<String>,
-    pub remote_enabled: bool,
-    pub remote_state: crate::remote::protocol::RemoteState,
-    pub remote_watchers: u32,
-    pub remote_auth_code: Option<crate::model::AuthCodePrompt>,
-    /// Dashboard label for the live remote session.
-    pub session_label: Option<String>,
     /// Settings search (`/` or Ctrl-F): while open, keys go to the picker
     /// instead of the form until Enter jumps to the picked field or Esc
     /// cancels back to the form. `None` is the ordinary form.
@@ -1004,13 +992,6 @@ impl SettingsState {
             cursor: 0,
             theme: cfg.theme,
             glyph_set: cfg.glyph_set,
-            account_login: cfg.account.as_ref().map(|a| a.github_login.clone()),
-            // App syncs live remote values after opening Settings.
-            remote_enabled: false,
-            remote_state: crate::remote::protocol::RemoteState::Disconnected,
-            remote_watchers: 0,
-            remote_auth_code: None,
-            session_label: None,
             search: None,
             model_picker: None,
         };
@@ -1520,10 +1501,6 @@ impl SettingsState {
         if let Some(range) = self.tab.field_range() {
             self.focus(range.start);
         }
-    }
-
-    pub(super) fn tab_has_fields(&self) -> bool {
-        self.tab.field_range().is_some()
     }
 
     /// The retries field parsed into a usable attempt count. Empty or

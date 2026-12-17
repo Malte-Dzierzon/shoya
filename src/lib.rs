@@ -37,8 +37,8 @@
 //!   Markdown/EPUB3/DOCX export.
 //! - [`app`], [`ui`], [`theme`] — the TUI: screens, overlays, input,
 //!   render primitives, and palettes.
-//! - [`remote`], [`headless`], [`ops`], [`lockfile`] — remote control,
-//!   offline queue, diagnostics/self-update, per-project run lock.
+//! - [`headless`], [`ops`], [`lockfile`] — offline queue,
+//!   diagnostics/self-update, per-project run lock.
 //! - [`debug`] — the file-backed debug bus and the
 //!   second-terminal monitor (`shoya debug-monitor`).
 //!
@@ -69,7 +69,6 @@ pub mod llm;
 pub mod lockfile;
 pub mod model;
 pub mod ops;
-pub mod remote;
 pub mod theme;
 pub mod ui;
 pub mod workspace;

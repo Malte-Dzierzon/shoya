@@ -380,12 +380,6 @@ impl Overlay {
             tab: settings_defs::Group::of_field(field.min(settings_fields() - 1)),
             field: field.min(settings_fields() - 1),
             cursor: 0,
-            account_login: None,
-            remote_enabled: false,
-            remote_state: crate::remote::protocol::RemoteState::Disconnected,
-            remote_watchers: 0,
-            remote_auth_code: None,
-            session_label: None,
             search: None,
             model_picker: None,
         }))
@@ -393,16 +387,6 @@ impl Overlay {
 
     fn settings_placeholder() -> Self {
         Overlay::settings_at(0)
-    }
-
-    /// Settings opened on the Account tab. That tab holds only actions, so no
-    /// field index selects it and `settings_at` cannot reach it.
-    pub fn settings_account() -> Self {
-        let mut ov = Overlay::settings_at(0);
-        if let Overlay::Settings(st) = &mut ov {
-            st.tab = SettingsTab::Account;
-        }
-        ov
     }
 
     /// Export-volume overlay for `vol` (format checklist → gauge → results).
@@ -763,16 +747,6 @@ impl Overlay {
                     st.focus(id.index as u8);
                     Action::None
                 }
-                // The Account section's controls, which mean exactly what their
-                // Ctrl- accelerators do.
-                ZoneKind::Action => match id.index as u16 {
-                    state::ACCOUNT_GITHUB if st.account_login.is_some() => Action::RemoteLogout,
-                    state::ACCOUNT_GITHUB => Action::StartRemoteLogin,
-                    state::ACCOUNT_REMOTE if st.account_login.is_none() => Action::StartRemoteLogin,
-                    state::ACCOUNT_REMOTE if st.remote_enabled => Action::DisableRemote,
-                    state::ACCOUNT_REMOTE => Action::EnableRemote,
-                    _ => Action::None,
-                },
                 // A stepper arrow moves the value under it. The form numbers
                 // its arrows within the group it drew, so the group's first
                 // row is added back to reach the real field.
@@ -1227,15 +1201,13 @@ impl Overlay {
         match key.code {
             KeyCode::Esc => Action::CloseOverlay,
             // `/` opens the search on rows where it types nothing (choice,
-            // toggle and numeric rows, and the Account tab) — on free-text
-            // and secret rows it stays a typed character, so model ids and
-            // keys keep their `/`. Ctrl-F opens it from any row.
+            // toggle and numeric rows) — on free-text and secret rows it stays
+            // a typed character, so model ids and keys keep their `/`. Ctrl-F
+            // opens it from any row.
             KeyCode::Char('/')
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT)
-                    && (!st.tab_has_fields()
-                        || !st.current_is_editable_text()
-                        || st.current().is_numeric()) =>
+                    && (!st.current_is_editable_text() || st.current().is_numeric()) =>
             {
                 st.open_search();
                 Action::None
@@ -1257,44 +1229,6 @@ impl Overlay {
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 st.service_tier = ServiceTier::cycled(st.service_tier);
                 Action::None
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if st.account_login.is_some() {
-                    Action::None
-                } else {
-                    Action::StartRemoteLogin
-                }
-            }
-            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if st.account_login.is_none() {
-                    Action::StartRemoteLogin
-                } else if st.remote_enabled {
-                    Action::DisableRemote
-                } else {
-                    Action::EnableRemote
-                }
-            }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if st.account_login.is_some() {
-                    Action::RemoteLogout
-                } else {
-                    Action::None
-                }
-            }
-            // Ctrl-modified so focused text fields do not swallow sign-in helpers.
-            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if st.remote_auth_code.is_some() {
-                    Action::OpenAuthUrl
-                } else {
-                    Action::None
-                }
-            }
-            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if st.remote_auth_code.is_some() {
-                    Action::CopyAuthCode
-                } else {
-                    Action::None
-                }
             }
             KeyCode::Enter => {
                 // A model row opens the picker (cache first, refresh follows);
@@ -1330,13 +1264,10 @@ impl Overlay {
                 Action::None
             }
             // Text fields keep Left/Right for caret movement below.
-            KeyCode::Left | KeyCode::Right
-                if st.tab_has_fields() && !st.current_is_editable_text() =>
-            {
+            KeyCode::Left | KeyCode::Right if !st.current_is_editable_text() => {
                 st.cycle(matches!(key.code, KeyCode::Right));
                 preview_if_theme(st)
             }
-            _ if !st.tab_has_fields() => Action::None,
             _ => {
                 let cur = st.current();
                 // Secret (key) fields are masked, so they edit at the end only.
@@ -3352,10 +3283,6 @@ mod tests {
             st.field, appearance.start,
             "appearance field nav wraps within the tab"
         );
-
-        let mut st = SettingsState::for_test(0);
-        st.tab = SettingsTab::Account;
-        assert!(!st.tab_has_fields());
     }
 
     fn type_chars(ov: &mut Overlay, text: &str) {

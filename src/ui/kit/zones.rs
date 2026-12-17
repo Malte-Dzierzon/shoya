@@ -28,8 +28,6 @@ pub enum ZoneKind {
     Crumb,
     /// A tally badge in the header; `index` is a `TallySlot`.
     Tally,
-    /// The remote-link chip.
-    RemoteChip,
     /// A hint in the shortcuts bar; `index` is its position.
     Hint,
     /// The toast's explicit close affordance.
