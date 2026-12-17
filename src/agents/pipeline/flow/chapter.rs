@@ -22,7 +22,7 @@ use super::super::worker::process_chunk_with_lookahead;
 use super::super::{Acc, ChunkOutcome, Outcome, PipelineCtx};
 use crate::agents::chunk::{Chunk, chunk_chapter};
 use crate::cleanse;
-use crate::model::{AppEvent, ChapterStatus, LogLevel, TargetLanguage};
+use crate::model::{AppEvent, ChapterStatus, LanguageCode, LogLevel, TargetLanguage};
 use crate::workspace::translation;
 
 use super::volume::SharedBudgetManager;
@@ -217,6 +217,7 @@ struct ChapterResume {
     committed: BTreeSet<u32>,
     clean_committed: BTreeSet<u32>,
     binding: ResumeBinding,
+    source_code: LanguageCode,
     skipped: usize,
 }
 
@@ -321,10 +322,14 @@ async fn prepare_chapter(
         .iter()
         .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
         .collect();
+    // Resolve the effective source language ONCE per chapter from
+    // the raw chapter text and thread it into this binding and the
+    // snapshot below — verify and every commit share this one value.
+    let chapter_source_code = ctx.source_language.resolve_for_text(&raw);
     // Binding once per chapter (transformed style stand reads the
     // snapshot/TM Fassung); the pool-abort re-derivation below reuses
     // this same binding instead of re-reading anything.
-    let binding = ResumeBinding::from_ctx(ctx);
+    let binding = ResumeBinding::from_ctx_with_source_code(ctx, chapter_source_code);
     let clean_committed: BTreeSet<u32> = translation::hash_verified_clean_indices(
         &existing,
         &sources,
@@ -379,6 +384,7 @@ async fn prepare_chapter(
             committed,
             clean_committed,
             binding,
+            source_code: chapter_source_code,
             skipped,
         },
     )))
@@ -741,10 +747,11 @@ pub(super) async fn process_chapter(
     // M4: the chapter snapshot is built once here, after the pre-sync sealed
     // the chapter-start glossary/characters. Both the pool and the serial
     // loop below filter this in-memory copy — no per-chunk file reads.
-    let snapshot = std::sync::Arc::new(ChapterContextSnapshot::load(
+    let snapshot = std::sync::Arc::new(ChapterContextSnapshot::load_with_source_code(
         &ctx.ws,
         ctx.target_language,
         ctx.vol_number(),
+        resume.source_code,
     ));
     // OVERLAP (serial driver only): fire chapter N+1's pre-sync once, now
     // that N's own seed is in and the long pool drain starts. The concurrent

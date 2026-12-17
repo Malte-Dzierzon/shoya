@@ -3271,7 +3271,9 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
             ),
             style_fingerprint: &super::commit::resume_style_fingerprint(&ws, TargetLanguage::Thai),
             target_language: TargetLanguage::Thai,
-            source_code: &super::commit::resume_source_code(SourceLanguage::Auto),
+            source_code: &super::commit::resume_source_code_for_code(
+                SourceLanguage::Auto.resolve_for_text(&raw),
+            ),
             effort: super::commit::resume_effort(&crate::model::ModelSet::default().translator),
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
@@ -7416,7 +7418,10 @@ async fn parallel_commit_skips_metadata_turn_without_discoveries() {
     };
     let outcome = commit_parallel_chunk(
         &ctx,
-        &super::commit::ResumeBinding::from_ctx(&ctx),
+        &super::commit::ResumeBinding::from_ctx_with_source_code(
+            &ctx,
+            ctx.source_language.code_or_undetermined(),
+        ),
         &mut acc,
         1,
         &res,
@@ -7504,7 +7509,10 @@ async fn parallel_commit_runs_metadata_turn_on_explicit_need() {
     };
     let outcome = commit_parallel_chunk(
         &ctx,
-        &super::commit::ResumeBinding::from_ctx(&ctx),
+        &super::commit::ResumeBinding::from_ctx_with_source_code(
+            &ctx,
+            ctx.source_language.code_or_undetermined(),
+        ),
         &mut acc,
         1,
         &res,
@@ -7866,7 +7874,10 @@ async fn bench_parallel_chapter_pipeline() {
         assert!(res.aborted.is_none(), "sequential worker must not abort");
         let outcome = commit_parallel_chunk(
             &ctx2,
-            &super::commit::ResumeBinding::from_ctx(&ctx2),
+            &super::commit::ResumeBinding::from_ctx_with_source_code(
+                &ctx2,
+                ctx2.source_language.code_or_undetermined(),
+            ),
             &mut acc2,
             1,
             &res,
@@ -9200,7 +9211,9 @@ mod resume_audit {
             ),
             &super::super::commit::resume_style_fingerprint(ws, TargetLanguage::German),
             TargetLanguage::German,
-            &super::super::commit::resume_source_code(SourceLanguage::Auto),
+            &super::super::commit::resume_source_code_for_code(
+                SourceLanguage::Auto.code_or_undetermined(),
+            ),
             super::super::commit::resume_effort(&crate::model::ModelSet::default().translator),
             &prompt_version,
         )
