@@ -7891,6 +7891,51 @@ fn metadata_ping_budget_bounds_a_wedged_turn() {
 }
 
 #[test]
+fn dispatcher_stall_spends_chapter_retranslate_budget_before_abort() {
+    // Default budget (`max_chapter_retranslates` = 2): a stalled chapter
+    // gets both re-translates before the run aborts — previously the
+    // dispatcher-stall path aborted with 0 retries.
+    assert_eq!(
+        stall_retranslate_next(false, 0, 2),
+        StallRetryNext::RetryPool
+    );
+    assert_eq!(
+        stall_retranslate_next(false, 1, 2),
+        StallRetryNext::RetryPool
+    );
+    assert_eq!(
+        stall_retranslate_next(false, 2, 2),
+        StallRetryNext::AbortRun
+    );
+    // Zero budget aborts on the first stall, exactly as before.
+    assert_eq!(
+        stall_retranslate_next(false, 0, 0),
+        StallRetryNext::AbortRun
+    );
+    // Stopped wins over any remaining budget.
+    assert_eq!(stall_retranslate_next(true, 0, 2), StallRetryNext::AbortRun);
+    // Simulated stall series: attempt count reaches the budget, then aborts.
+    let mut stall_retries = 0u32;
+    let mut pool_passes = 0u32;
+    loop {
+        pool_passes += 1;
+        assert!(
+            pool_passes < 100,
+            "stall retries must terminate at the budget"
+        );
+        match stall_retranslate_next(false, stall_retries, 2) {
+            StallRetryNext::RetryPool => stall_retries += 1,
+            StallRetryNext::AbortRun => break,
+        }
+    }
+    assert_eq!(stall_retries, 2);
+    assert_eq!(
+        pool_passes, 3,
+        "initial pass + 2 budgeted re-translates, then abort"
+    );
+}
+
+#[test]
 fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
     let lang = TargetLanguage::German;
     let key = |idx: u32| translation::ChunkResumeKey {

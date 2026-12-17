@@ -591,7 +591,7 @@ use self::commit::{
     parse_retry_after_secs, pop_contiguous_ready, predecessor_continuity, process_chapter_parallel,
 };
 #[cfg(test)]
-use self::flow::clean_committed_after_pool_abort;
+use self::flow::{StallRetryNext, clean_committed_after_pool_abort, stall_retranslate_next};
 use self::lookahead::LookaheadState;
 #[cfg(test)]
 use self::lookahead::{LookaheadOwner, abort_owned_lookahead, discard_prepared_lookahead};

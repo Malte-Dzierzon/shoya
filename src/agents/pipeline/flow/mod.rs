@@ -3,9 +3,11 @@
 mod chapter;
 mod volume;
 
-#[cfg(test)]
-pub(super) use chapter::clean_committed_after_pool_abort;
 pub(super) use chapter::gate;
+#[cfg(test)]
+pub(super) use chapter::{
+    StallRetryNext, clean_committed_after_pool_abort, stall_retranslate_next,
+};
 pub(super) use volume::{ensure_bible_before_volume, maybe_run_prepass, run_volume_chapters};
 
 #[cfg(test)]
