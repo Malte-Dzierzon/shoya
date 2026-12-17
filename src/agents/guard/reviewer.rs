@@ -62,11 +62,13 @@ pub async fn review_chunk(
         temperature: Some(if attempt > 1 { 0.4 } else { 0.0 }),
         messages,
         reasoning: model.reasoning_param(),
-        debug_scope: scope,
         ..ChatRequest::default()
     };
-    let (mut out, usage) =
-        chat_structured::<ReviewerOut>(client, req, "review_result", reviewer_schema(), 0).await?;
+    let (mut out, usage) = crate::debug::calls::with_scope(
+        scope,
+        chat_structured::<ReviewerOut>(client, req, "review_result", reviewer_schema(), 0),
+    )
+    .await?;
     // Slim verdict: approve means exactly PASS, a rejection carries at most
     // two short bullets. Normalize here so pipeline parsing (Vec<String>)
     // never breaks on a chatty model.

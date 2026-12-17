@@ -183,7 +183,6 @@ pub(super) async fn run_structured_presync(
         ],
         temperature: Some(0.2),
         reasoning: ctx.models.orchestrator.reasoning_param(),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("presync").with_chapter(chapter)),
         ..ChatRequest::default()
     };
 
@@ -195,12 +194,15 @@ pub(super) async fn run_structured_presync(
     let window = ctx.cfg.timeout();
     let capped = tokio::time::timeout(
         window,
-        chat_structured::<PreSyncDelta>(
-            orch_client.as_ref(),
-            req,
-            "presync_delta",
-            presync_schema(),
-            0,
+        crate::debug::calls::with_scope(
+            Some(crate::debug::bus::DebugScope::new("presync").with_chapter(chapter)),
+            chat_structured::<PreSyncDelta>(
+                orch_client.as_ref(),
+                req,
+                "presync_delta",
+                presync_schema(),
+                0,
+            ),
         ),
     )
     .await;

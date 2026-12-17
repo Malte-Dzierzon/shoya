@@ -161,7 +161,6 @@ pub async fn run_refine_agent(ctx: RefineCtx, mut rx: UnboundedReceiver<RefineCo
         ctx.model.model.clone(),
         vec![Message::system(refine_system_prompt(ctx.target_language))],
     );
-    req.debug_scope = Some(crate::debug::bus::DebugScope::new("refine"));
     req.tools = Some(refine_tools_vec());
     // Keep configured effort; otherwise ask reasoning models to stream thinking.
     req.reasoning = ctx
@@ -186,7 +185,11 @@ pub async fn run_refine_agent(ctx: RefineCtx, mut rx: UnboundedReceiver<RefineCo
                     interact: &ctx.interact,
                     steering: &ctx.steering,
                 };
-                run_refine_turn(ctx.client.as_ref(), &mut req, &tools, &runtime).await;
+                crate::debug::calls::with_scope(
+                    Some(crate::debug::bus::DebugScope::new("refine")),
+                    run_refine_turn(ctx.client.as_ref(), &mut req, &tools, &runtime),
+                )
+                .await;
                 // Persist through App, tagged so stale session updates are dropped.
                 ctx.tx.send(AppEvent::RefineThreadUpdated {
                     session: current_id.clone(),

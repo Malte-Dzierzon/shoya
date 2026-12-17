@@ -52,13 +52,14 @@ pub async fn translate_synopsis(
             Message::user(user),
         ],
         temperature: Some(temperature),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("synopsis")),
         ..ChatRequest::default()
     };
 
-    let (out, usage) =
-        chat_structured::<TranslatorOut>(client, req, "translation_result", translator_schema(), 2)
-            .await?;
+    let (out, usage) = crate::debug::calls::with_scope(
+        Some(crate::debug::bus::DebugScope::new("synopsis")),
+        chat_structured::<TranslatorOut>(client, req, "translation_result", translator_schema(), 2),
+    )
+    .await?;
     // Treat cut-off or empty completions as failures.
     let translated = out.translated_text.trim().to_string();
     if translated.is_empty() {
@@ -103,13 +104,14 @@ pub async fn translate_title(
             Message::user(user),
         ],
         temperature: Some(temperature),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("synopsis")),
         ..ChatRequest::default()
     };
 
-    let (out, usage) =
-        chat_structured::<TranslatorOut>(client, req, "translation_result", translator_schema(), 2)
-            .await?;
+    let (out, usage) = crate::debug::calls::with_scope(
+        Some(crate::debug::bus::DebugScope::new("synopsis")),
+        chat_structured::<TranslatorOut>(client, req, "translation_result", translator_schema(), 2),
+    )
+    .await?;
     let translated = out
         .translated_text
         .split_whitespace()

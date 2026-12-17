@@ -316,11 +316,15 @@ pub async fn ensure_volume_bible(
                     temperature: Some(0.2),
                     max_tokens: Some(400),
                     reasoning,
-                    debug_scope: Some(crate::debug::bus::DebugScope::new("volume-bible")),
                     ..ChatRequest::default()
                 };
                 // `task_client` is an owned `Arc` clone: `'static` by value.
-                let resp = task_client.chat(&req).await.ok()?;
+                let resp = crate::debug::calls::with_scope(
+                    Some(crate::debug::bus::DebugScope::new("volume-bible")),
+                    task_client.chat(&req),
+                )
+                .await
+                .ok()?;
                 let content = resp
                     .choices
                     .first()
@@ -365,12 +369,15 @@ pub async fn ensure_volume_bible(
         temperature: Some(0.3),
         max_tokens: Some(1200),
         reasoning: reduce_model.reasoning_param(),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("volume-bible")),
         ..ChatRequest::default()
     };
     // M6: reduce is background too.
     let _bg = crate::llm::client::background_guard(client.as_ref()).await;
-    let resp = client.chat(&req).await?;
+    let resp = crate::debug::calls::with_scope(
+        Some(crate::debug::bus::DebugScope::new("volume-bible")),
+        client.chat(&req),
+    )
+    .await?;
     let body = resp
         .choices
         .first()

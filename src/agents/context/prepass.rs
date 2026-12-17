@@ -143,12 +143,14 @@ pub async fn run_prepass(
         ],
         temperature: Some(0.2),
         reasoning: model.reasoning_param(),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("prepass")),
         ..ChatRequest::default()
     };
 
-    let (out, usage) =
-        chat_structured::<PrepassOut>(client, req, "prepass_result", prepass_schema(), 1).await?;
+    let (out, usage) = crate::debug::calls::with_scope(
+        Some(crate::debug::bus::DebugScope::new("prepass")),
+        chat_structured::<PrepassOut>(client, req, "prepass_result", prepass_schema(), 1),
+    )
+    .await?;
 
     // Preserve earlier-volume renderings; the prepass may only enrich the roster.
     let existing_chars = characters::load(ws);

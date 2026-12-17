@@ -43,14 +43,6 @@ pub struct ChatRequest {
     /// [`ClientConfig`](client::ClientConfig) at send time so it applies uniformly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<crate::model::ServiceTier>,
-    /// Debug attribution for the `sha debug` monitor (agent/chapter/chunk).
-    /// Skipped in serialization: never reaches the provider wire format.
-    ///
-    /// Deprecated: the authoritative path is `debug::calls::CallMeta`, set
-    /// through `with_scope`. This field is no longer read anywhere; it only
-    /// stays until the remaining setters are swept out of the callers.
-    #[serde(skip_serializing)]
-    pub debug_scope: Option<crate::debug::bus::DebugScope>,
     /// OpenRouter `reasoning` control (e.g. `{"enabled": true}` to surface a
     /// reasoning model's thinking in the stream). Ignored by non-reasoning models.
     #[serde(skip_serializing_if = "Option::is_none")]

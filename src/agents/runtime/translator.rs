@@ -113,7 +113,7 @@ pub async fn translate_chunk_streaming<F>(
 where
     F: for<'a> FnMut(&'a str) + Send,
 {
-    let mut req = translator_request_for_language(
+    let req = translator_request_for_language(
         &input.model,
         input.target_language,
         input.source_language,
@@ -130,7 +130,6 @@ where
         input.feedback.as_deref(),
         input.attempt,
     );
-    req.debug_scope = scope;
     let mut partial_translated_text = String::new();
     let mut on_delta = on_delta;
     let mut on_reasoning_delta = on_reasoning_delta;
@@ -152,14 +151,17 @@ where
 
     // The pipeline owns Translator retries so it can react to partial streamed
     // `translated_text` instead of silently replaying the same prompt here.
-    let res = chat_structured_stream_fields::<TranslatorOut, _>(
-        client,
-        req,
-        "translation_result",
-        translator_schema(),
-        0,
-        &["scene_analysis", "glossary_check", "translated_text"],
-        &mut relay_delta,
+    let res = crate::debug::calls::with_scope(
+        scope,
+        chat_structured_stream_fields::<TranslatorOut, _>(
+            client,
+            req,
+            "translation_result",
+            translator_schema(),
+            0,
+            &["scene_analysis", "glossary_check", "translated_text"],
+            &mut relay_delta,
+        ),
     )
     .await;
 
