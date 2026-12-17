@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::{GITHUB_CLIENT_ID, RELAY_BASE, enc, user_agent};
-use crate::model::{AppEvent, EventTx};
+use super::{GITHUB_CLIENT_ID, enc, relay_bases, user_agent};
+use crate::model::{AppEvent, EventTx, LogLevel};
 
 const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
@@ -93,7 +93,7 @@ async fn run_device_login(tx: &EventTx) -> Result<(), String> {
     });
 
     let github_token = poll_for_token(&client, tx, &dc).await?;
-    let registered = register_device(&client, &github_token).await?;
+    let registered = register_device(&client, tx, &github_token).await?;
 
     tx.send(AppEvent::RemotePaired {
         login: registered.login,
@@ -179,23 +179,47 @@ async fn poll_for_token(
 
 async fn register_device(
     client: &reqwest::Client,
+    tx: &EventTx,
     github_token: &str,
 ) -> Result<RegisterResponse, String> {
     let label = device_label();
-    let resp = client
-        .post(format!("{RELAY_BASE}/device/register"))
-        .header("Authorization", format!("Bearer {github_token}"))
-        .header("User-Agent", user_agent())
-        .json(&serde_json::json!({ "label": label }))
-        .send()
-        .await
-        .map_err(|e| format!("could not reach the shoya relay: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("relay rejected sign-in ({})", resp.status()));
+    let bases = relay_bases();
+    let mut last_error = None;
+    for (index, base) in bases.iter().enumerate() {
+        let resp = match client
+            .post(format!("{base}/device/register"))
+            .header("Authorization", format!("Bearer {github_token}"))
+            .header("User-Agent", user_agent())
+            .json(&serde_json::json!({ "label": &label }))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            // Transport failure (DNS, connect, timeout): try the next host.
+            Err(e) => {
+                last_error = Some(e);
+                continue;
+            }
+        };
+        // Any HTTP answer means this host is reachable; never fail over then.
+        if index > 0 {
+            tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: super::legacy_host_warning(bases[0], base),
+            });
+        }
+        if !resp.status().is_success() {
+            return Err(format!("relay rejected sign-in ({})", resp.status()));
+        }
+        return resp
+            .json::<RegisterResponse>()
+            .await
+            .map_err(|e| format!("unexpected relay response: {e}"));
     }
-    resp.json::<RegisterResponse>()
-        .await
-        .map_err(|e| format!("unexpected relay response: {e}"))
+    Err(match last_error {
+        Some(e) => format!("could not reach the shoya relay: {e}"),
+        None => "could not reach the shoya relay".to_string(),
+    })
 }
 
 pub(crate) fn device_label() -> String {

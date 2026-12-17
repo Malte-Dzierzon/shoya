@@ -11,7 +11,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{relay_base_candidates, session_ws_url_for, user_agent};
+use super::{legacy_host_warning, relay_bases, session_ws_url_for, user_agent};
 use crate::model::{AppEvent, EventTx, LogLevel};
 use crate::remote::protocol::{Inbound, RemoteOutbound, RemoteState, decode_inbound};
 
@@ -43,8 +43,9 @@ async fn run_relay(
     // candidates in order (build-time override alone, else primary then
     // legacy) and keeps the first host that connects; a disconnect starts a
     // new cycle.
-    let urls: Vec<String> = relay_base_candidates()
-        .into_iter()
+    let bases = relay_bases();
+    let urls: Vec<String> = bases
+        .iter()
         .map(|base| session_ws_url_for(base, &session_id, &label))
         .collect();
     let mut backoff = 1u64;
@@ -58,17 +59,23 @@ async fn run_relay(
         });
         let mut connected = None;
         let mut last_error = None;
-        for url in &urls {
+        for (index, url) in urls.iter().enumerate() {
             match connect(url, &device_token).await {
                 Ok(ws) => {
-                    connected = Some(ws);
+                    connected = Some((index, ws));
                     break;
                 }
                 Err(e) => last_error = Some(e),
             }
         }
         match connected {
-            Some(ws) => {
+            Some((index, ws)) => {
+                if index > 0 {
+                    tx.send(AppEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: legacy_host_warning(bases[0], bases[index]),
+                    });
+                }
                 backoff = 1;
                 tx.send(AppEvent::RemoteStatus {
                     state: RemoteState::Connected,

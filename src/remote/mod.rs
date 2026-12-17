@@ -46,9 +46,15 @@ fn relay_candidates(override_base: Option<&str>) -> Vec<&str> {
     }
 }
 
-/// Candidate hosts for this build, in connect order.
-fn relay_base_candidates() -> Vec<&'static str> {
+/// Candidate hosts for this build, in connect order; the relay loop and
+/// device registration share this one source.
+fn relay_bases() -> Vec<&'static str> {
     relay_candidates(RELAY_OVERRIDE)
+}
+
+/// One-line warning when the primary host failed and the legacy host served.
+fn legacy_host_warning(failed: &str, used: &str) -> String {
+    format!("relay: {failed} unreachable, using legacy {used}")
 }
 
 pub fn github_login_configured() -> bool {
@@ -209,6 +215,23 @@ mod tests {
     fn ws_urls_cover_primary_and_legacy_hosts() {
         assert_eq!(ws_url_for(RELAY_PRIMARY), "wss://api.shoya.altqx.com/relay");
         assert_eq!(ws_url_for(RELAY_LEGACY), "wss://api.honya.altqx.com/relay");
+    }
+
+    #[test]
+    fn relay_bases_follow_the_build_override() {
+        let bases = relay_bases();
+        match RELAY_OVERRIDE {
+            Some(url) => assert_eq!(bases, vec![url]),
+            None => assert_eq!(bases, vec![RELAY_PRIMARY, RELAY_LEGACY]),
+        }
+    }
+
+    #[test]
+    fn legacy_host_warning_names_both_hosts() {
+        assert_eq!(
+            legacy_host_warning(RELAY_PRIMARY, RELAY_LEGACY),
+            "relay: https://api.shoya.altqx.com unreachable, using legacy https://api.honya.altqx.com"
+        );
     }
 
     #[test]
