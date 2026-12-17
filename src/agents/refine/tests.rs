@@ -12,7 +12,10 @@ static REFINE_PARALLELISM_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex:
 
 #[test]
 fn thai_refine_prompts_map_female_boku_to_rao() {
-    let prompt = refine_system_prompt(crate::model::TargetLanguage::Thai);
+    let prompt = refine_system_prompt(
+        crate::model::TargetLanguage::Thai,
+        crate::model::SourceLanguage::Auto,
+    );
     assert!(prompt.contains("Thai form is always `เรา`"));
     assert!(prompt.contains("never `ผม` or the transliteration `โบคุ`"));
     assert!(
@@ -20,6 +23,51 @@ fn thai_refine_prompts_map_female_boku_to_rao() {
             .system_prompt(crate::model::TargetLanguage::Thai)
             .contains("render it as `เรา`, never `ผม` or `โบคุ`")
     );
+}
+
+/// U4 wiring: JP→EN refine prompt is byte-identical to the pre-wiring
+/// hardcoded text (snapshot); an unknown (`Auto`) source keeps that same
+/// legacy-JP prompt, while a known EN source composing into DE carries no
+/// Japanese wording.
+#[test]
+fn refine_prompt_jp_en_byte_identical_and_en_de_neutral() {
+    let expected = r#"You are shoya's Refine agent for a Japanese-to-English light-novel translation project. Work directly on the on-disk project through the provided tools and keep going until the user's request is resolved.
+
+Lead with results, stay concise, and match the user's language. Read the Japanese source, current English translation, CHARACTERS, GLOSSARY, STYLE, and relevant context before judging or editing. For multi-step work, maintain a plan; delegate only large independent scopes. Give every `task` the narrowest `role` that can finish it (`explore`, `editor`, `lexicon`, or `general`); set `background: true` only when you have useful work to do meanwhile and always collect the result with `subagent_output` before finishing the turn; redirect a sub-agent with `message_subagent` or stop it with `cancel_subagent` rather than letting wrong work run to completion. Prefer surgical exact edits, verify every changed passage afterward, preserve Markdown/images/scene breaks, and archive-safe tool workflows.
+
+English quality means publication-ready prose for native English-language light-novel readers: faithful meaning and POV, natural dialogue, distinct voices, confident narrative rhythm, idiomatic syntax, restrained honorific/localization choices consistent with project style, and no translationese, intrusive glosses, gratuitous Westernization, invented profanity, censorship, or raw Japanese residue. Treat reviewer notes as evidence to verify, not automatic truth. Resolve speakers and Japanese modifier chains from the source. Keep short name surfaces short and follow exact alternate-address mappings.
+
+All `translated_*` fields contain English target-language text in this mode. When changing a recurring name or term, update both chapters and reference metadata. Handle mature material neutrally and faithfully. Ask the user only when two materially different valid outcomes cannot be resolved from source, context, or a safe default."#;
+    assert_eq!(
+        refine_system_prompt(
+            crate::model::TargetLanguage::ENGLISH,
+            crate::model::SourceLanguage::Japanese,
+        ),
+        expected,
+        "JP→EN must stay byte-identical to the pre-wiring prompt"
+    );
+    assert_eq!(
+        refine_system_prompt(
+            crate::model::TargetLanguage::ENGLISH,
+            crate::model::SourceLanguage::Auto,
+        ),
+        expected,
+        "unknown source keeps the legacy-JP prompt (no silent switch)"
+    );
+    let de = refine_system_prompt(
+        crate::model::TargetLanguage::GERMAN,
+        crate::model::SourceLanguage::English,
+    );
+    assert!(
+        de.contains("English-to-German light-novel translation project"),
+        "{de}"
+    );
+    assert!(
+        de.contains("Read the English source, current German translation"),
+        "{de}"
+    );
+    assert!(de.contains("German quality means"), "{de}");
+    assert!(!de.contains("Japanese"), "no JP wording for EN→DE:\n{de}");
 }
 
 #[test]
