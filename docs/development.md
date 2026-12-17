@@ -66,7 +66,7 @@ a `CRATES_IO_TOKEN` repo secret. The publish step is idempotent.
 ## Repo layout
 
 - `src/main.rs` — CLI (`update`, `--version`, `--help`, `doctor`,
-  `--headless`, `--import`, `export`, `--remote`) then TUI startup.
+  `--headless`, `--import`, `export`) then TUI startup.
 - `src/agents/` — pipeline, translator, reviewer, repair, audit (deterministic
   guard), prompts, tools, chunking, AIMD limiter.
 - `src/llm/` — OpenAI-compatible clients per provider, mock, structured
@@ -77,7 +77,7 @@ a `CRATES_IO_TOKEN` repo secret. The publish step is idempotent.
   cleanse, chapter split, document import.
 - `src/export/` — Markdown, EPUB3, DOCX writers.
 - `src/app/` — TUI screens, settings, shelf/project state.
-- `src/remote/` — web remote control. `src/headless.rs` — headless queue
+- `src/headless.rs` — headless queue
   runner, `--import`, `export`. `src/model.rs` (+ `src/model/`) — config,
   ModelSet, events. `src/config.rs` — load/save,
   key resolution. `src/ops/` (`doctor`, `update`), `src/theme/`, `src/ui/`.
