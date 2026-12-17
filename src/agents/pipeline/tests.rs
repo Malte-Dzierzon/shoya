@@ -3646,7 +3646,7 @@ fn approved_predecessor_tail_only_chains_finished_approved_results() {
     let text = "Eins. Zwei. Drei. Vier. Fünf.";
     let approved = predecessor_result(Some(text), Vec::new());
     assert_eq!(
-        approved_predecessor_tail(&approved, 3),
+        approved_predecessor_tail(&approved, 3, TargetLanguage::German),
         Some(vec![
             "Drei.".to_string(),
             "Vier.".to_string(),
@@ -3656,14 +3656,26 @@ fn approved_predecessor_tail_only_chains_finished_approved_results() {
     );
     // Guard-failed drafts land as needs-review, never chapter text: no chain.
     let failed = predecessor_result(Some(text), vec!["paragraphs mismatch".to_string()]);
-    assert_eq!(approved_predecessor_tail(&failed, 3), None);
+    assert_eq!(
+        approved_predecessor_tail(&failed, 3, TargetLanguage::German),
+        None
+    );
     // Nothing usable came back: no chain.
     let empty = predecessor_result(None, Vec::new());
-    assert_eq!(approved_predecessor_tail(&empty, 3), None);
+    assert_eq!(
+        approved_predecessor_tail(&empty, 3, TargetLanguage::German),
+        None
+    );
     // Continuity off or empty text: no chain (snapshot fallback stays empty too).
-    assert_eq!(approved_predecessor_tail(&approved, 0), None);
+    assert_eq!(
+        approved_predecessor_tail(&approved, 0, TargetLanguage::German),
+        None
+    );
     let blank = predecessor_result(Some(""), Vec::new());
-    assert_eq!(approved_predecessor_tail(&blank, 3), None);
+    assert_eq!(
+        approved_predecessor_tail(&blank, 3, TargetLanguage::German),
+        None
+    );
 }
 
 #[test]
@@ -6884,6 +6896,35 @@ fn u9_r8_prefilter_german_chapter_covered_by_source_profile() {
         "generic profile floods with article-bound nouns and stays uncovered"
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// U10 wiring: callers that know the source (`chunk_chapter_with_profile`
+/// under `profile_for(resolve_for_text(..))`, as in `flow::chapter` and
+/// the app callers) must not change chunks or budgets versus script
+/// detection for JP/EN/DE known sources.
+#[test]
+fn u10_explicit_profile_chunking_matches_detection_jp_en_de() {
+    use crate::agents::chunk::{chunk_chapter, chunk_chapter_with_profile};
+    use crate::model::SourceLanguage;
+    let ja = "古い家は通りの終わりに立っていた。雨が一晩中窓を叩いた。マルタは台所にランプを持ち込み、テーブルに置いた。\n\n\
+              彼は椅子に座って本を読んだ。外では犬が吠え、風が木々を揺らした。彼女はパンを切り、熱いお茶を注いだ。";
+    let en = "The old house stood at the end of the lane. Rain tapped against the windows all night. Marta carried a lamp into the kitchen and set it on the table.\n\n\
+              He sat down in a chair and read a book. Outside a dog barked and the wind shook the trees. She cut the bread and poured hot tea.";
+    let de = "Das alte Haus stand am Ende der Gasse. Regen trommelte die ganze Nacht gegen die Fenster. Marta trug eine Lampe in die Küche und stellte sie auf den Tisch.\n\n\
+              Er setzte sich auf einen Stuhl und las ein Buch. Draußen bellte ein Hund und der Wind schüttelte die Bäume. Sie schnitt das Brot und schenkte heißen Tee ein.";
+    for (label, text) in [("ja", ja), ("en", en), ("de", de)] {
+        let detected = chunk_chapter(text, 25, 35);
+        let code = SourceLanguage::Auto.resolve_for_text(text);
+        let explicit = chunk_chapter_with_profile(text, 25, 35, &crate::model::profile_for(&code));
+        assert!(
+            detected.len() > 1,
+            "{label}: fixture must split (code={code})"
+        );
+        assert_eq!(
+            explicit, detected,
+            "{label}: explicit profile (code={code}) must keep chunks and budgets identical to detection"
+        );
+    }
 }
 
 /// U9: EN and JP (incl. legacy Auto) expectations are unchanged.

@@ -21,9 +21,9 @@ use super::super::style_refine::maybe_refine_style;
 use super::super::watchdog::{LoopReason, Watchdog};
 use super::super::worker::process_chunk_with_lookahead;
 use super::super::{Acc, ChunkOutcome, Outcome, PipelineCtx};
-use crate::agents::chunk::{Chunk, chunk_chapter};
+use crate::agents::chunk::{Chunk, chunk_chapter_with_profile};
 use crate::cleanse;
-use crate::model::{AppEvent, ChapterStatus, LogLevel, TargetLanguage};
+use crate::model::{AppEvent, ChapterStatus, LogLevel, TargetLanguage, profile_for};
 use crate::workspace::translation;
 
 use super::volume::SharedBudgetManager;
@@ -281,7 +281,9 @@ async fn prepare_chapter(
             false,
         );
         drop(budget);
-        chunk_chapter(&raw, target, ctx.cfg.chunk_hard_cap_tokens)
+        let source_code = ctx.source_language.resolve_for_text(&raw);
+        let profile = profile_for(&source_code);
+        chunk_chapter_with_profile(&raw, target, ctx.cfg.chunk_hard_cap_tokens, &profile)
     };
     if chunks.is_empty() {
         // No translatable prose after chunking — treat as image-only passthrough.

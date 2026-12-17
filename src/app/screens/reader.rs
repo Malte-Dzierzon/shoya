@@ -750,8 +750,13 @@ impl ReaderScreen {
         let Some(chunk_idx) = translation_chunk_at_line(&self.translated_text, cur) else {
             return;
         };
-        let chunks =
-            crate::agents::chunk::chunk_chapter(&self.ja, self.chunk_cfg.0, self.chunk_cfg.1);
+        let profile = crate::model::profile_for(&self.source.resolve_for_text(&self.ja));
+        let chunks = crate::agents::chunk::chunk_chapter_with_profile(
+            &self.ja,
+            self.chunk_cfg.0,
+            self.chunk_cfg.1,
+            &profile,
+        );
         let Some(chunk) = chunks.get(chunk_idx as usize) else {
             return;
         };
@@ -775,8 +780,13 @@ impl ReaderScreen {
 
     /// Source chunk text, re-chunked with the pipeline settings.
     fn source_for_chunk(&self, chunk: u32) -> Option<String> {
-        let chunks =
-            crate::agents::chunk::chunk_chapter(&self.ja, self.chunk_cfg.0, self.chunk_cfg.1);
+        let profile = crate::model::profile_for(&self.source.resolve_for_text(&self.ja));
+        let chunks = crate::agents::chunk::chunk_chapter_with_profile(
+            &self.ja,
+            self.chunk_cfg.0,
+            self.chunk_cfg.1,
+            &profile,
+        );
         chunks.get(chunk as usize).map(|c| c.text.clone())
     }
 

@@ -24,7 +24,7 @@ use crate::agents::translator::TranslatorStreamError;
 use crate::llm::Usage;
 use crate::model::{
     AgentModel, AppEvent, ChapterStatus, ChunkState, LogLevel, TargetLanguage, ThoughtProcess,
-    TranslatorOut,
+    TranslatorOut, profile_for,
 };
 
 /// Volume-wide parallel-pool budget shared by concurrently running
@@ -296,10 +296,12 @@ async fn translate_chunk_parallel_worker_inner(
         ctx.target_language,
         Some(&ctx.tx),
     );
-    let window = continuity::source_window_at(
+    let profile = profile_for(&ctx.source_language.resolve_for_text(&chunk.text));
+    let window = continuity::source_window_at_with_profile(
         prev_text.as_deref(),
         next_text.as_deref(),
         chunk.start.is_break(),
+        &profile,
     );
     // P2 continuity chaining: a finished predecessor's tail (computed by the
     // dispatcher at spawn) wins over the frozen chapter-start snapshot;

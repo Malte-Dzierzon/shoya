@@ -10,7 +10,7 @@ use crate::llm::Usage;
 use crate::llm::client::LlmClient;
 use crate::model::{
     AgentRole, AppEvent, EventTx, GlossaryTerm, LogLevel, ReviewerOut, TargetLanguage,
-    ThoughtProcessField, TokenUsage,
+    ThoughtProcessField, TokenUsage, profile_for,
 };
 use crate::ui::text::excerpt;
 #[cfg(test)]
@@ -612,10 +612,12 @@ pub(super) async fn fresh_translator_input(
     );
     let previous_translation =
         continuity::last_translated_sentences(&ctx.ws, chapter, ctx.cfg.continuity_sentences).await;
-    let window = crate::agents::continuity::source_window_at(
+    let profile = profile_for(&ctx.source_language.resolve_for_text(&chunk.text));
+    let window = crate::agents::continuity::source_window_at_with_profile(
         previous_source,
         next_source,
         chunk.start.is_break(),
+        &profile,
     );
     (
         translator_input(
