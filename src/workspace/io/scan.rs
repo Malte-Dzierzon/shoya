@@ -1,9 +1,14 @@
 //! Discover projects/volumes/chapters on disk for the Shelf and Project screens.
-//! A project is a dir with a `PROJECT.md`; volumes are `Vol_NN` subdirs; chapters
-//! are `raw/ch_NNN.md` with status from the matching `translated/ch_NNN.md`.
+//! A project is a dir with a `PROJECT.md`; volumes are `Vol_NN` subdirs (the
+//! materialization convention import writes) — free-named dirs holding chapter
+//! files are discovered too (U14). Chapters are `raw/ch_NNN.md` with status
+//! from the matching `translated/ch_NNN.md`; free `.md` names in `raw/`,
+//! direct `.md` files and chapter subdirs are discovered with natural
+//! (lexicographic-numeric) ordering.
 //! All functions are sync (std::fs + walkdir) so they stay usable from render paths.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -72,12 +77,16 @@ pub fn scan_one_project(dir: &Path) -> Option<Project> {
     })
 }
 
-/// Discover `Vol_NN` volumes under a project directory, ascending by number.
+/// Discover volumes under a project directory, ascending by number.
+/// `Vol_NN` dirs keep their parsed number (legacy projects scan exactly as
+/// before); free-named dirs that hold chapter files (U14: `raw/` subdir,
+/// `VOLUME.md`, direct `.md` files, or chapter subdirs) take their first
+/// embedded number, or the next unused number in natural name order.
 pub fn scan_volumes(project_dir: &Path) -> Vec<Volume> {
-    let mut volumes = Vec::new();
+    let mut candidates: Vec<(PathBuf, String, Option<u32>)> = Vec::new();
     let entries = match std::fs::read_dir(project_dir) {
         Ok(e) => e,
-        Err(_) => return volumes,
+        Err(_) => return Vec::new(),
     };
 
     for entry in entries.flatten() {
@@ -86,59 +95,160 @@ pub fn scan_volumes(project_dir: &Path) -> Vec<Volume> {
             continue;
         }
         let name = match dir.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
+            Some(n) => n.to_string(),
             None => continue,
         };
-        let number = match parse_vol_number(name) {
-            Some(n) => n,
-            None => continue,
-        };
-
-        // VOLUME.md's data block carries the persisted per-chapter usage totals.
-        let vol_data: VolumeData = data_block::read_data_block(&dir.join("VOLUME.md"));
-        let chapters = scan_chapters(&dir, &vol_data);
-        let label = read_volume_label(&dir);
-        volumes.push(Volume {
-            number,
-            dir,
-            label,
-            chapters,
-        });
+        if name.starts_with('.') || name.eq_ignore_ascii_case("images") {
+            continue;
+        }
+        let legacy = parse_vol_number(&name);
+        if legacy.is_none() && !looks_like_volume(&dir) {
+            continue;
+        }
+        let extracted = legacy.or_else(|| first_number_in(&name));
+        candidates.push((dir, name, extracted));
     }
+
+    let items: Vec<(&str, Option<u32>)> = candidates
+        .iter()
+        .map(|(_, name, n)| (name.as_str(), *n))
+        .collect();
+    let numbers = assign_numbers(&items);
+
+    let mut volumes: Vec<Volume> = candidates
+        .into_iter()
+        .zip(numbers)
+        .map(|((dir, _, _), number)| {
+            // VOLUME.md's data block carries the persisted per-chapter usage totals.
+            let vol_data: VolumeData = data_block::read_data_block(&dir.join("VOLUME.md"));
+            let chapters = scan_chapters(&dir, &vol_data);
+            let label = read_volume_label(&dir);
+            Volume {
+                number,
+                dir,
+                label,
+                chapters,
+            }
+        })
+        .collect();
 
     volumes.sort_by_key(|v| v.number);
     volumes
 }
 
-/// Discover chapters from `raw/ch_NNN.md`, ascending. Title defaults to
-/// "Chapter NNN" since the EPUB TOC title is not persisted on disk. `vol_data`
-/// supplies each chapter's persisted lifetime usage.
+/// Discover chapters of one volume, ascending by chapter number. Legacy
+/// `raw/ch_NNN.md` files keep their parsed number, exact paths and status
+/// derivation. Free layouts (U14) are discovered alongside: any `.md`
+/// name in `raw/` (`Kapitel 1.md`, `chapter-01.md`), direct `.md` files in
+/// the volume dir (except `VOLUME*.md` metadata), and chapter subdirs
+/// (`Kapitel 1/…md`). Numbers come from the legacy parse, else the first
+/// embedded digit run, else the next unused number in natural name order.
+/// Title defaults to "Chapter NNN" since the EPUB TOC title is not
+/// persisted on disk. `vol_data` supplies each chapter's persisted
+/// lifetime usage.
 pub fn scan_chapters(vol_dir: &Path, vol_data: &VolumeData) -> Vec<Chapter> {
-    let raw_dir = vol_dir.join("raw");
-    let mut numbers: Vec<u32> = Vec::new();
+    struct Candidate {
+        key: String,
+        extracted: Option<u32>,
+        raw_path: PathBuf,
+        folder: Option<PathBuf>,
+    }
+    let file_key = |path: &Path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+    };
+    let mut candidates: Vec<Candidate> = Vec::new();
 
-    if let Ok(entries) = std::fs::read_dir(&raw_dir) {
+    // Convention layout first: every `.md` in raw/ (legacy ch_NNN plus free names).
+    if let Ok(entries) = std::fs::read_dir(vol_dir.join("raw")) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || !is_md_name(&path) {
                 continue;
             }
-            if let Some(n) = parse_chapter_number(path.file_name().and_then(|n| n.to_str())) {
-                numbers.push(n);
+            let Some(key) = file_key(&path) else { continue };
+            let extracted = parse_chapter_number(Some(&key)).or_else(|| first_number_in(&key));
+            candidates.push(Candidate {
+                key,
+                extracted,
+                raw_path: path,
+                folder: None,
+            });
+        }
+    }
+
+    // Free layouts: direct .md files and chapter subdirs in the volume dir.
+    if let Ok(entries) = std::fs::read_dir(vol_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = file_key(&path) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_file() && is_md_name(&path) {
+                if name.eq_ignore_ascii_case("VOLUME.md")
+                    || name.eq_ignore_ascii_case("VOLUME_BIBLE.md")
+                {
+                    continue;
+                }
+                let extracted =
+                    parse_chapter_number(Some(&name)).or_else(|| first_number_in(&name));
+                candidates.push(Candidate {
+                    key: name,
+                    extracted,
+                    raw_path: path,
+                    folder: None,
+                });
+            } else if path.is_dir()
+                && name != "raw"
+                && name != "translated"
+                && let Some(md) = first_md_in(&path)
+            {
+                let extracted = first_number_in(&name).or_else(|| {
+                    md.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(first_number_in)
+                });
+                candidates.push(Candidate {
+                    key: name,
+                    extracted,
+                    raw_path: md,
+                    folder: Some(path),
+                });
             }
         }
     }
 
-    numbers.sort_unstable();
-    numbers.dedup();
+    // One chapter per source file even if two layouts name it.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    candidates.retain(|c| seen.insert(c.raw_path.clone()));
 
-    numbers
+    let items: Vec<(&str, Option<u32>)> = candidates
+        .iter()
+        .map(|c| (c.key.as_str(), c.extracted))
+        .collect();
+    let numbers = assign_numbers(&items);
+
+    let mut ordered: Vec<(u32, Candidate)> = candidates
         .into_iter()
-        .map(|number| {
-            let raw_path = vol_dir.join("raw").join(format!("ch_{number:03}.md"));
-            let tr_path = vol_dir
-                .join("translated")
-                .join(format!("ch_{number:03}.md"));
+        .zip(numbers)
+        .map(|(c, n)| (n, c))
+        .collect();
+    ordered.sort_by_key(|(number, _)| *number);
+
+    ordered
+        .into_iter()
+        .map(|(number, candidate)| {
+            let raw_path = candidate.raw_path.clone();
+            let tr_path = translated_candidate(
+                vol_dir,
+                &candidate.raw_path,
+                candidate.folder.as_deref(),
+                number,
+            );
             let raw_fp = file_fp(&raw_path);
             let tr_fp = file_fp(&tr_path);
             // M1.3: unchanged files skip the full re-read; usage/spine ride
@@ -374,6 +484,173 @@ fn parse_chapter_number(name: Option<&str>) -> Option<u32> {
     let stem = name.strip_suffix(".md")?;
     let num = stem.strip_prefix("ch_")?;
     num.parse::<u32>().ok()
+}
+
+/// True for a `.md` path (extension case-insensitive, U14 free names).
+fn is_md_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.to_str().is_some_and(|e| e.eq_ignore_ascii_case("md")))
+}
+
+/// First `.md` file directly inside `dir` in natural name order (U14
+/// chapter-folder layout: `Kapitel 1/text.md`).
+fn first_md_in(dir: &Path) -> Option<PathBuf> {
+    let mut names: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_file() && is_md_name(&path) && !name.starts_with('.') {
+                names.push(path);
+            }
+        }
+    }
+    names.sort_by(|a, b| {
+        natural_cmp(
+            a.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            b.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        )
+    });
+    names.into_iter().next()
+}
+
+/// A free-named dir counts as a volume when it carries chapter material:
+/// a `raw/` subdir, `VOLUME.md`, direct `.md` files, or chapter subdirs.
+fn looks_like_volume(dir: &Path) -> bool {
+    if dir.join("raw").is_dir() || dir.join("VOLUME.md").is_file() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && is_md_name(&path) {
+            return true;
+        }
+        if path.is_dir() && first_md_in(&path).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Translated counterpart for display-status derivation: the same file
+/// name under `translated/`, else the legacy `ch_NNN.md`, else (chapter
+/// folders) the folder name under `translated/`. First existing wins;
+/// legacy chapters resolve to exactly their old path (both names equal).
+fn translated_candidate(
+    vol_dir: &Path,
+    raw_path: &Path,
+    folder: Option<&Path>,
+    number: u32,
+) -> PathBuf {
+    let tr_dir = vol_dir.join("translated");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(name) = raw_path.file_name() {
+        candidates.push(tr_dir.join(name));
+    }
+    candidates.push(tr_dir.join(format!("ch_{number:03}.md")));
+    if let Some(folder) = folder
+        && let Some(name) = folder.file_name()
+    {
+        candidates.push(tr_dir.join(format!("{}.md", name.to_string_lossy())));
+    }
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates.into_iter().next().expect("legacy candidate"))
+}
+
+/// First ASCII digit run (≤6 digits) in a free name: `Kapitel 12` → 12,
+/// `chapter-01` → 1. Longer runs (years-as-names aside) are not chapter
+/// numbers and yield `None` (the caller assigns sequentially instead).
+fn first_number_in(name: &str) -> Option<u32> {
+    let mut run = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_digit() {
+            run.push(ch);
+        } else if !run.is_empty() {
+            break;
+        }
+    }
+    if run.is_empty() || run.len() > 6 {
+        None
+    } else {
+        run.parse().ok()
+    }
+}
+
+/// Assign unique numbers aligned with `items`: extracted numbers claim
+/// first (in natural name order, duplicates bump to the sequential pool),
+/// unnumbered entries take the smallest unused positive number in
+/// natural order. Pure-legacy inputs keep their parsed numbers exactly.
+fn assign_numbers(items: &[(&str, Option<u32>)]) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| natural_cmp(items[a].0, items[b].0).then_with(|| a.cmp(&b)));
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut out = vec![0u32; items.len()];
+    for &i in &order {
+        if let Some(n) = items[i].1
+            && used.insert(n)
+        {
+            out[i] = n;
+        }
+    }
+    let mut next = 1u32;
+    for &i in &order {
+        if out[i] == 0 {
+            while used.contains(&next) {
+                next += 1;
+            }
+            out[i] = next;
+            used.insert(next);
+        }
+    }
+    out
+}
+
+/// Natural (lexicographic-numeric) ordering: digit runs compare by value
+/// (`Kapitel 2` < `Kapitel 10`), other chars case-insensitively; the
+/// plain string compare breaks remaining ties (`01` vs `1`).
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (si, mut ei) = (i, i);
+            while ei < a.len() && a[ei].is_ascii_digit() {
+                ei += 1;
+            }
+            let (sj, mut ej) = (j, j);
+            while ej < b.len() && b[ej].is_ascii_digit() {
+                ej += 1;
+            }
+            let na: String = a[si..ei].iter().filter(|c| **c != '0').collect();
+            let nb: String = b[sj..ej].iter().filter(|c| **c != '0').collect();
+            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i = ei;
+            j = ej;
+        } else {
+            let ca = a[i].to_lowercase().next().unwrap_or(a[i]);
+            let cb = b[j].to_lowercase().next().unwrap_or(b[j]);
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a.len() - i).cmp(&(b.len() - j)).then_with(|| {
+        a.iter()
+            .collect::<String>()
+            .cmp(&b.iter().collect::<String>())
+    })
 }
 
 /// Read the project title from PROJECT.md's first `# ` heading.
@@ -660,6 +937,125 @@ mod tests {
         assert_eq!(third[0].total_chunks, 2);
         assert_eq!(third[0].committed_chunks, 1);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn write_md(path: &std::path::Path, heading: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).unwrap();
+        std::fs::write(path, format!("# {heading}\n\nbody text\n")).unwrap();
+    }
+
+    /// U14: legacy `Vol_NN/raw/ch_NNN.md` projects scan with unchanged
+    /// numbers (gaps preserved, no renumbering) and order.
+    #[test]
+    fn legacy_vol_chapter_fixture_keeps_parsed_numbers_and_order() {
+        let base =
+            std::env::temp_dir().join(format!("shoya_scan_legacy_u14_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for vol in [2u32, 5] {
+            let dir = base.join(format!("Vol_{vol:02}"));
+            write_md(&dir.join("raw/ch_010.md"), "Zehn");
+            write_md(&dir.join("raw/ch_002.md"), "Zwei");
+            write_md(&dir.join("raw/ch_001.md"), "Eins");
+        }
+        let volumes = scan_volumes(&base);
+        let numbers: Vec<u32> = volumes.iter().map(|v| v.number).collect();
+        assert_eq!(numbers, vec![2, 5], "legacy volume numbers unchanged");
+        let chapters = &volumes[0].chapters;
+        let got: Vec<(u32, &str)> = chapters
+            .iter()
+            .map(|c| (c.number, c.title.as_str()))
+            .collect();
+        assert_eq!(got, vec![(1, "Eins"), (2, "Zwei"), (10, "Zehn")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// U14: free `.md` names in `raw/` are discovered in natural numeric
+    /// order (2 before 10), unnumbered names take the next free number.
+    #[test]
+    fn free_chapter_filenames_discover_in_natural_order() {
+        let base =
+            std::env::temp_dir().join(format!("shoya_scan_free_files_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let vol = base.join("Roman");
+        write_md(&vol.join("raw/Kapitel 10.md"), "Zehn");
+        write_md(&vol.join("raw/Kapitel 2.md"), "Zwei");
+        write_md(&vol.join("raw/Kapitel 1.md"), "Eins");
+        let chapters = scan_chapters(&vol, &VolumeData::default());
+        let got: Vec<(u32, &str)> = chapters
+            .iter()
+            .map(|c| (c.number, c.title.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(1, "Eins"), (2, "Zwei"), (10, "Zehn")],
+            "natural order, not lexicographic"
+        );
+
+        // Unnumbered-only names order naturally and number sequentially.
+        let vol2 = base.join("Notizen");
+        write_md(&vol2.join("raw/Beta.md"), "Beta");
+        write_md(&vol2.join("raw/Alpha.md"), "Alpha");
+        let chapters = scan_chapters(&vol2, &VolumeData::default());
+        let got: Vec<(u32, &str)> = chapters
+            .iter()
+            .map(|c| (c.number, c.title.as_str()))
+            .collect();
+        assert_eq!(got, vec![(1, "Alpha"), (2, "Beta")]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// U14: chapter folders (`Kapitel N/…md`) and free volume dirs are
+    /// discovered; dotdirs and `images/` are not volumes.
+    #[test]
+    fn chapter_folders_and_free_volume_dirs_discover() {
+        let base =
+            std::env::temp_dir().join(format!("shoya_scan_free_dirs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("projekt");
+        write_md(&proj.join("Band 10/Kapitel 1/text.md"), "Band10Kap1");
+        write_md(&proj.join("Band 2/Kapitel 10/text.md"), "Zehn");
+        write_md(&proj.join("Band 2/Kapitel 2/text.md"), "Zwei");
+        write_md(&proj.join("Band 2/Kapitel 1/text.md"), "Eins");
+        write_md(&proj.join("Band 1/raw/ch_001.md"), "Band1Kap1");
+        write_md(&proj.join(".hidden/raw/ch_001.md"), "hidden");
+        std::fs::create_dir_all(proj.join("images")).unwrap();
+        std::fs::write(proj.join("images/bild.md"), "kein Kapitel").unwrap();
+
+        let volumes = scan_volumes(&proj);
+        let numbers: Vec<u32> = volumes.iter().map(|v| v.number).collect();
+        assert_eq!(
+            numbers,
+            vec![1, 2, 10],
+            "free volume dirs by embedded number"
+        );
+        let band2 = &volumes[1];
+        let got: Vec<(u32, &str)> = band2
+            .chapters
+            .iter()
+            .map(|c| (c.number, c.title.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(1, "Eins"), (2, "Zwei"), (10, "Zehn")],
+            "chapter folders in natural order"
+        );
+
+        // Direct .md files in a flat volume dir (no raw/, no folders).
+        let flat = base.join("Flach");
+        write_md(&flat.join("02-zweiter.md"), "Zweit");
+        write_md(&flat.join("01-erster.md"), "Erst");
+        write_md(&flat.join("VOLUME.md"), "Metadaten");
+        let chapters = scan_chapters(&flat, &VolumeData::default());
+        let got: Vec<(u32, &str)> = chapters
+            .iter()
+            .map(|c| (c.number, c.title.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(1, "Erst"), (2, "Zweit")],
+            "direct files; VOLUME.md is metadata, not a chapter"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
