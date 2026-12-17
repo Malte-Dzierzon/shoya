@@ -783,7 +783,7 @@ async fn commit_chapter_result(
 /// Clean-committed set after a pool pass that did NOT drain (stall abort,
 /// gate stop): chunks the pool already flushed to disk carry source hashes,
 /// so re-derive the hash-verified clean set from the on-disk text exactly
-/// like chapter resume does. Without this the serial loop re-translates
+/// like chapter resume does. Without this the pool retry re-translates
 /// (and re-spends on) chunks the pool committed before aborting.
 pub(super) fn clean_committed_after_pool_abort(
     on_disk: &str,
@@ -793,6 +793,51 @@ pub(super) fn clean_committed_after_pool_abort(
     lang: TargetLanguage,
 ) -> BTreeSet<u32> {
     translation::hash_verified_clean_indices(on_disk, sources, translator_model, style_fp, lang)
+}
+
+/// What `process_chapter` does after a pool pass returns `Partial`
+/// (GuardFallback only): rerun the remainder through the pool, stop, or
+/// abort the chapter. Pure helper so the decision is unit-testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PartialNext {
+    /// The pass committed new chunks: retry the remainder via the pool.
+    RetryPool,
+    /// The run was stopped: end the chapter as stopped, nothing else runs.
+    Stopped,
+    /// Nothing gained and not stopped (e.g. dispatcher stall): explicit,
+    /// logged chapter abort instead of a silent path switch.
+    AbortChapter,
+}
+
+/// Pool-partial decision (Q1 = R4 Stufe A): a `Partial` pool pass in
+/// GuardFallback mode never falls through to the serial reviewer loop.
+/// Termination: `RetryPool` requires the on-disk committed count to have
+/// grown during the pass; the count is bounded by the chapter's chunk
+/// total, so retries cannot loop forever. Stopped wins over progress
+/// (a stop pressed during the pass ends the chapter immediately).
+pub(super) fn partial_next_action(
+    stopped: bool,
+    committed_before: usize,
+    committed_after: usize,
+) -> PartialNext {
+    if stopped {
+        PartialNext::Stopped
+    } else if committed_after > committed_before {
+        PartialNext::RetryPool
+    } else {
+        PartialNext::AbortChapter
+    }
+}
+
+/// Chapter status a stopped/aborted chapter rests at, from what is
+/// actually on disk: untouched chapters stay `Pending`, everything else
+/// is `Partial`. Mirrors the serial loop's gate-failure resting state.
+fn resting_chapter_state(on_disk: &str) -> ChapterStatus {
+    if translation::committed_chunk_indices_in(on_disk).is_empty() {
+        ChapterStatus::Pending
+    } else {
+        ChapterStatus::Partial
+    }
 }
 
 /// Process a chapter under the outer stall watchdog. Active model-call stalls are
@@ -1043,9 +1088,8 @@ pub(super) async fn process_chapter(
     }
 
     // Parallel phases 2-4: the worker pool translates every pending chunk and
-    // commits in index order. Afterwards the serial loop below only sees
-    // already-committed chunks and skips them, so each chunk is translated
-    // exactly once. `Always` and `Selective` keep the serial reviewer path —
+    // commits in index order, so each chunk is translated exactly once.
+    // `Always` and `Selective` keep the serial reviewer path —
     // `Selective` risk-gates the reviewer call per chunk instead of skipping it.
     // M4: the chapter snapshot is built once here, after the pre-sync sealed
     // the chapter-start glossary/characters. Both the pool and the serial
@@ -1063,45 +1107,109 @@ pub(super) async fn process_chapter(
     if overlap && next_presync.is_none() {
         *next_presync = spawn_next_chapter_presync(ctx, chapter);
     }
-    if ctx.cfg.review_mode == crate::model::ReviewMode::GuardFallback && !ctx.ctl.is_stopped() {
-        match process_chapter_parallel(
-            ctx,
-            chapter,
-            &chunks,
-            acc,
-            wd,
-            &existing_translation,
-            &clean_committed,
-            total,
-            snapshot.clone(),
-            shared_pool.clone(),
-        )
-        .await?
-        {
-            PoolOutcome::Drained => {
-                let on_disk = translation::read_translated(&ctx.ws, chapter).await;
-                committed = translation::committed_chunk_indices_in(&on_disk);
-                clean_committed = committed.clone();
-            }
-            PoolOutcome::Partial => {
-                // Pool pass aborted/stopped partway: chunks it already flushed
-                // are on disk with source hashes — adopt the hash-verified
-                // clean set so the serial loop below does not re-translate
-                // (double-spend on) them; only genuinely pending chunks rerun.
-                let on_disk = translation::read_translated(&ctx.ws, chapter).await;
-                clean_committed = clean_committed_after_pool_abort(
-                    &on_disk,
-                    &sources,
-                    &translator_model_id,
-                    &style_fp,
-                    ctx.target_language,
-                );
-            }
-            PoolOutcome::Aborted { reason } => {
-                // Controlled chapter abort: finished siblings and shells
-                // are already on disk; the run halts here instead of
-                // erroring through to the next chapter.
-                return Ok(Outcome::Aborted { reason });
+    // GuardFallback (default): the pool is the only engine. A `Partial`
+    // pass (dispatcher stall / gate stop with chunks uncommitted) retries
+    // the remainder through the pool itself — Q1 = R4 Stufe A decouples
+    // the partial fallback from the serial reviewer loop, which stays
+    // reachable only via the explicit `always`/`selective` modes below.
+    let pool_mode = ctx.cfg.review_mode == crate::model::ReviewMode::GuardFallback;
+    if pool_mode {
+        if ctx.ctl.is_stopped() {
+            ctx.tx.send(AppEvent::ChapterStateChanged {
+                chapter,
+                state: resting_chapter_state(&existing_translation),
+            });
+            return Ok(Outcome::Stopped);
+        }
+        let mut pool_existing = existing_translation;
+        let mut committed_before = committed.len();
+        loop {
+            match process_chapter_parallel(
+                ctx,
+                chapter,
+                &chunks,
+                acc,
+                wd,
+                &pool_existing,
+                &clean_committed,
+                total,
+                snapshot.clone(),
+                shared_pool.clone(),
+            )
+            .await?
+            {
+                PoolOutcome::Drained => {
+                    let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+                    committed = translation::committed_chunk_indices_in(&on_disk);
+                    clean_committed = committed.clone();
+                    break;
+                }
+                PoolOutcome::Partial => {
+                    // Pool pass aborted/stopped partway: chunks it already flushed
+                    // are on disk with source hashes — adopt the hash-verified
+                    // clean set so the retry does not re-translate
+                    // (double-spend on) them; only genuinely pending chunks rerun.
+                    let on_disk = translation::read_translated(&ctx.ws, chapter).await;
+                    clean_committed = clean_committed_after_pool_abort(
+                        &on_disk,
+                        &sources,
+                        &translator_model_id,
+                        &style_fp,
+                        ctx.target_language,
+                    );
+                    let committed_after = translation::committed_chunk_indices_in(&on_disk);
+                    let remaining = total.saturating_sub(committed_after.len());
+                    match partial_next_action(
+                        ctx.ctl.is_stopped(),
+                        committed_before,
+                        committed_after.len(),
+                    ) {
+                        PartialNext::Stopped => {
+                            ctx.tx.send(AppEvent::Log {
+                                level: LogLevel::Warn,
+                                msg: format!(
+                                    "chapter {chapter}: pool pass stopped partway; {remaining} chunk(s) stay pending for resume (no serial fallback)"
+                                ),
+                            });
+                            ctx.tx.send(AppEvent::ChapterStateChanged {
+                                chapter,
+                                state: resting_chapter_state(&on_disk),
+                            });
+                            return Ok(Outcome::Stopped);
+                        }
+                        PartialNext::AbortChapter => {
+                            let reason = format!(
+                                "chapter {chapter}: pool pass ended partial without progress (dispatcher stall or gate stop); aborting chapter — committed chunks stay on disk, remainder stays pending for resume"
+                            );
+                            ctx.tx.send(AppEvent::Log {
+                                level: LogLevel::Warn,
+                                msg: reason.clone(),
+                            });
+                            ctx.tx.send(AppEvent::ChapterStateChanged {
+                                chapter,
+                                state: resting_chapter_state(&on_disk),
+                            });
+                            return Ok(Outcome::Aborted { reason });
+                        }
+                        PartialNext::RetryPool => {
+                            ctx.tx.send(AppEvent::Log {
+                                level: LogLevel::Info,
+                                msg: format!(
+                                    "chapter {chapter}: pool pass partial after {} committed chunk(s); retrying {remaining} remaining chunk(s) via the pool (no reviewer)",
+                                    committed_after.len()
+                                ),
+                            });
+                            committed_before = committed_after.len();
+                            pool_existing = on_disk;
+                        }
+                    }
+                }
+                PoolOutcome::Aborted { reason } => {
+                    // Controlled chapter abort: finished siblings and shells
+                    // are already on disk; the run halts here instead of
+                    // erroring through to the next chapter.
+                    return Ok(Outcome::Aborted { reason });
+                }
             }
         }
     }
@@ -1113,6 +1221,12 @@ pub(super) async fn process_chapter(
     let mut prev_chunk_text: Option<&str> = None;
     let mut prepared: Option<PreparedLookahead> = None;
     for (position, chunk) in chunks.iter().enumerate() {
+        // GuardFallback: the pool above is the only engine (partial passes
+        // retry through the pool — Q1 = R4 Stufe A). This loop is the
+        // explicit serial mode (`always`/`selective`) only.
+        if pool_mode {
+            break;
+        }
         if clean_committed.contains(&(chunk.index as u32)) {
             if let Some(draft) = prepared.take() {
                 discard_prepared_lookahead(
@@ -1144,11 +1258,7 @@ pub(super) async fn process_chapter(
             // stop mid-chapter must not linger as Translating/Paused (or read
             // back as Done on the next scan).
             let on_disk = translation::read_translated(&ctx.ws, chapter).await;
-            let state = if translation::committed_chunk_indices_in(&on_disk).is_empty() {
-                ChapterStatus::Pending
-            } else {
-                ChapterStatus::Partial
-            };
+            let state = resting_chapter_state(&on_disk);
             ctx.tx
                 .send(AppEvent::ChapterStateChanged { chapter, state });
             return Ok(Outcome::Stopped);
@@ -1187,11 +1297,7 @@ pub(super) async fn process_chapter(
             ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
             ChunkOutcome::Aborted { reason } => {
                 let on_disk = translation::read_translated(&ctx.ws, chapter).await;
-                let state = if translation::committed_chunk_indices_in(&on_disk).is_empty() {
-                    ChapterStatus::Pending
-                } else {
-                    ChapterStatus::Partial
-                };
+                let state = resting_chapter_state(&on_disk);
                 ctx.tx
                     .send(AppEvent::ChapterStateChanged { chapter, state });
                 return Ok(Outcome::Aborted { reason });
@@ -1282,7 +1388,7 @@ pub(super) async fn gate(ctx: &PipelineCtx, chapter: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::window_allows_refill;
+    use super::{PartialNext, partial_next_action, window_allows_refill};
 
     #[test]
     fn b7_refill_counts_buffered_chapters_against_window() {
@@ -1300,5 +1406,19 @@ mod tests {
         assert!(window_allows_refill(1, 1, 3));
         assert!(window_allows_refill(0, 0, 1));
         assert!(!window_allows_refill(0, 1, 1));
+    }
+
+    #[test]
+    fn q1_pool_partial_retries_only_on_progress_and_never_when_stopped() {
+        // Progress, not stopped: retry the remainder through the pool.
+        assert_eq!(partial_next_action(false, 0, 1), PartialNext::RetryPool);
+        assert_eq!(partial_next_action(false, 2, 5), PartialNext::RetryPool);
+        // No progress, not stopped (dispatcher stall): explicit chapter
+        // abort — never a silent fall-through to the serial reviewer loop.
+        assert_eq!(partial_next_action(false, 0, 0), PartialNext::AbortChapter);
+        assert_eq!(partial_next_action(false, 3, 3), PartialNext::AbortChapter);
+        // Stopped wins over both progress and no-progress.
+        assert_eq!(partial_next_action(true, 0, 2), PartialNext::Stopped);
+        assert_eq!(partial_next_action(true, 2, 2), PartialNext::Stopped);
     }
 }

@@ -317,9 +317,10 @@ pub(super) fn dynamic_dispatch_stagger_ms(
 
 // PARALLEL-6b (M2 bounded dispatcher)
 // Run one chapter through the pool and commit in index order. `Drained`
-// when every pending chunk was committed (the serial loop then skips
-// all); a worker/commit abort preserves finished siblings (shells for
-// the gaps) and reports `Aborted` for a controlled chapter abort.
+// when every pending chunk was committed; a worker/commit abort preserves
+// finished siblings (shells for the gaps) and reports `Aborted` for a
+// controlled chapter abort. `flow.rs` retries a `Partial` pass through
+// the pool itself (never the serial reviewer loop).
 // Bound: at most `dispatch_bound(workers)` JoinSet tasks exist at once;
 // the rest wait in `pending[next_spawn..]`. Commit order stays
 // index-ordered via `BTreeMap` + `pop_contiguous_ready`.
