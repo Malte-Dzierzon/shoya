@@ -465,7 +465,6 @@ impl RefineTools {
                 Message::user(user),
             ],
         );
-        req.debug_scope = Some(crate::debug::bus::DebugScope::new("refine-subagent"));
         req.tools = Some(role.tools());
         req.reasoning = self.model.reasoning_param();
         let checkpoint = SubagentCheckpointState::for_request(
@@ -510,7 +509,6 @@ impl RefineTools {
             .reasoning
             .clone()
             .or_else(|| self.model.reasoning_param());
-        req.debug_scope = Some(crate::debug::bus::DebugScope::new("refine-subagent"));
         let initial_tool_call_count = checkpoint.tool_call_count;
         let checkpoint_id = checkpoint.id.clone();
         let title = checkpoint.task.clone();
@@ -569,13 +567,20 @@ impl RefineTools {
 
         if spec.background {
             let id = spec.event_id;
-            tokio::spawn(drive_subagent(run));
+            tokio::spawn(crate::debug::calls::with_scope(
+                Some(crate::debug::bus::DebugScope::new("refine-subagent")),
+                drive_subagent(run),
+            ));
             return ToolResult::data(
                 format!("sub-agent `{id}` started in the background"),
                 json!({ "id": id, "status": "running", "background": true }),
             );
         }
-        drive_subagent(run).await
+        crate::debug::calls::with_scope(
+            Some(crate::debug::bus::DebugScope::new("refine-subagent")),
+            drive_subagent(run),
+        )
+        .await
     }
 }
 

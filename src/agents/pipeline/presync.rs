@@ -557,7 +557,6 @@ pub(super) async fn run_orchestrator_metadata_turn(
         temperature: Some(0.2),
         tools: Some(tools),
         reasoning: ctx.models.orchestrator.reasoning_param(),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("orchestrator").with_chapter(chapter)),
         ..ChatRequest::default()
     };
 
@@ -574,9 +573,12 @@ pub(super) async fn run_orchestrator_metadata_turn(
     // Cap: 2 rounds per chapter — round 1 batches upsert_glossary /
     // upsert_character calls, round 2 optionally advances the recap via
     // update_volume_recap, then the tool loop hard-breaks.
-    let outcome = run_tool_loop(orch_client.as_ref(), req, &executor, metadata_tool_rounds())
-        .await
-        .map_err(|e| anyhow::anyhow!("orchestrator tool loop failed: {e}"))?;
+    let outcome = crate::debug::calls::with_scope(
+        Some(crate::debug::bus::DebugScope::new("orchestrator").with_chapter(chapter)),
+        run_tool_loop(orch_client.as_ref(), req, &executor, metadata_tool_rounds()),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("orchestrator tool loop failed: {e}"))?;
 
     Ok((outcome.usage, outcome.tool_calls))
 }

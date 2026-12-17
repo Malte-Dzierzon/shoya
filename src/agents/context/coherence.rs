@@ -90,13 +90,14 @@ pub async fn coherence_sweep(
         ],
         temperature: Some(0.0),
         reasoning: model.reasoning_param(),
-        debug_scope: Some(crate::debug::bus::DebugScope::new("coherence")),
         ..ChatRequest::default()
     };
 
-    let (out, usage) =
-        chat_structured::<CoherenceOut>(client, req, "coherence_result", coherence_schema(), 1)
-            .await?;
+    let (out, usage) = crate::debug::calls::with_scope(
+        Some(crate::debug::bus::DebugScope::new("coherence")),
+        chat_structured::<CoherenceOut>(client, req, "coherence_result", coherence_schema(), 1),
+    )
+    .await?;
     Ok((out, usage, truncated))
 }
 
