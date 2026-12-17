@@ -26,8 +26,6 @@ use crate::model::{AgentModel, AppConfig, DecisionsProvider, Provider};
 pub struct LaneClient {
     /// Direct client for the lane's endpoint.
     pub client: Arc<dyn LlmClient>,
-    /// Normalized base URL (trailing slashes trimmed).
-    pub base_url: String,
     /// Models this lane serves; empty means every model.
     pub models: Vec<String>,
 }
@@ -145,10 +143,6 @@ pub struct ClientSet {
     /// answers typed questions and cannot serve an agent — so it sits beside the
     /// provider slots rather than in them.
     decisions: Option<Arc<dyn DecisionsBackend>>,
-    /// Extra lanes from `AppConfig::extra_lanes`, in config order.
-    lanes: Vec<LaneClient>,
-    /// Fallback model ids, tried in order after an upstream failover.
-    fallback_models: Vec<String>,
 }
 
 impl ClientSet {
@@ -211,8 +205,6 @@ impl ClientSet {
             cloudflare: Self::with_failover(cloudflare, &lanes, &fallback_models),
             opencodego: Self::with_failover(opencodego, &lanes, &fallback_models),
             decisions: build_decisions(cfg)?,
-            lanes,
-            fallback_models,
         })
     }
 
@@ -326,7 +318,6 @@ impl ClientSet {
                             Arc::new(client) as Arc<dyn LlmClient>,
                             "openrouter",
                         ),
-                        base_url,
                         models: lane.models.clone(),
                     });
                 }
@@ -385,8 +376,6 @@ impl ClientSet {
             google: None,
             cloudflare: None,
             decisions: None,
-            lanes: Vec::new(),
-            fallback_models: Vec::new(),
         }
     }
 
@@ -473,24 +462,22 @@ mod tests {
 
     #[test]
     fn extra_lanes_build_with_distinct_keys() {
-        let set = ClientSet::build(&cfg_with_lanes()).expect("lanes build");
-        assert_eq!(set.lanes.len(), 2);
+        let lanes = ClientSet::extra_lanes(&cfg_with_lanes()).expect("lanes build");
+        assert_eq!(lanes.len(), 2);
         // New lanes are new scheduler keys: a 429 gate on one never blocks
         // the other. The trailing slash normalizes away.
-        let first = set.lanes[0].client.scheduler_key();
-        let second = set.lanes[1].client.scheduler_key();
+        let first = lanes[0].client.scheduler_key();
+        let second = lanes[1].client.scheduler_key();
         assert_ne!(first, second);
         assert_eq!(first, "https://lane-one.example/v1");
         assert_eq!(second, "https://lane-two.example/v1");
-        assert_eq!(set.lanes[1].models, vec!["special".to_string()]);
-        assert_eq!(set.fallback_models, ["fallback-a", "fallback-b"]);
+        assert_eq!(lanes[1].models, vec!["special".to_string()]);
     }
 
     #[test]
-    fn no_lanes_means_no_failover_target() {
-        let set = ClientSet::build(&AppConfig::default()).expect("builds without keys");
-        assert!(set.lanes.is_empty());
-        assert!(set.fallback_models.is_empty());
+    fn no_extra_lanes_in_default_config() {
+        let lanes = ClientSet::extra_lanes(&AppConfig::default()).expect("builds without keys");
+        assert!(lanes.is_empty());
     }
     struct StubClient {
         key: String,
@@ -572,7 +559,6 @@ mod tests {
             primary: primary.clone() as Arc<dyn LlmClient>,
             lanes: vec![LaneClient {
                 client: lane.clone() as Arc<dyn LlmClient>,
-                base_url: "https://lane.example/v1".to_string(),
                 models: vec![],
             }],
             fallback_models: vec![],
@@ -623,7 +609,6 @@ mod tests {
             primary: primary.clone() as Arc<dyn LlmClient>,
             lanes: vec![LaneClient {
                 client: lane.clone() as Arc<dyn LlmClient>,
-                base_url: "https://lane.example/v1".to_string(),
                 models: vec![],
             }],
             fallback_models: vec!["fallback-a".to_string()],
@@ -729,10 +714,8 @@ mod tests {
     }
 
     fn stream_lane(client: Arc<StreamStubClient>) -> LaneClient {
-        let base_url = client.key.clone();
         LaneClient {
             client: client as Arc<dyn LlmClient>,
-            base_url,
             models: vec![],
         }
     }
