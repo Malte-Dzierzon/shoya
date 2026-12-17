@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 use super::keys::normalize_source;
-use super::types::{TmSuggestion, TranslationMemory};
+use super::types::{TmFuzzyBinding, TmSuggestion, TranslationMemory};
 
 /// Minimum normalized source length (chars) for fuzzy suggestions.
 /// Below this, one differing word flips meaning while trigram overlap
@@ -58,14 +58,22 @@ impl TranslationMemory {
     ///
     /// Returns up to [`FUZZY_MAX_CANDIDATES`] entries whose normalized
     /// source clears *both* gates (char-trigram Dice and normalized
-    /// Levenshtein similarity, see the `FUZZY_MIN_*` constants) **and**
-    /// whose stored context version equals `context_version`. A
-    /// suggestion is reference material for the caller, never a replay:
-    /// this method does not touch the hit/miss counters of [`Self::get`],
-    /// does not promote anything, and the same near-duplicate source
-    /// still misses via `get()` afterwards. Legacy (v1/metadata-less)
-    /// entries are invisible here. No source or payload text is logged.
-    pub fn suggest(&self, source: &str, context_version: &str) -> Vec<TmSuggestion> {
+    /// Levenshtein similarity, see the `FUZZY_MIN_*` constants), whose
+    /// stored context version equals `context_version` **and** whose
+    /// stored fuzzy binding equals `binding` (effective source +
+    /// target code, prompt version, provider/model/effort — the
+    /// exact-key discriminators, U7). Binding-less legacy (v1/v2)
+    /// entries never match. A suggestion is reference material for
+    /// the caller, never a replay: this method does not touch the
+    /// hit/miss counters of [`Self::get`], does not promote anything,
+    /// and the same near-duplicate source still misses via `get()`
+    /// afterwards. No source or payload text is logged.
+    pub fn suggest(
+        &self,
+        source: &str,
+        context_version: &str,
+        binding: &TmFuzzyBinding,
+    ) -> Vec<TmSuggestion> {
         self.fuzzy_queries.fetch_add(1, Ordering::Relaxed);
         let query_chars: Vec<char> = normalize_source(source).chars().collect();
         if query_chars.len() < FUZZY_MIN_SOURCE_CHARS {
@@ -83,7 +91,9 @@ impl TranslationMemory {
             let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
             sources
                 .iter()
-                .filter(|(_, meta)| meta.context_version == context_version)
+                .filter(|(_, meta)| {
+                    meta.context_version == context_version && binding.matches(meta)
+                })
                 .map(|(key, meta)| (key.clone(), meta.source.clone()))
                 .collect()
         };
@@ -127,7 +137,8 @@ impl TranslationMemory {
                 match sources.get(&key) {
                     Some(meta)
                         if meta.source == cand_source
-                            && meta.context_version == context_version =>
+                            && meta.context_version == context_version
+                            && binding.matches(meta) =>
                     {
                         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
                         entries.get(&key).cloned()
@@ -169,7 +180,7 @@ mod tests {
     use super::*;
     use crate::llm::translation_memory::TranslationMemory;
     use crate::llm::translation_memory::persist::{FILE_VERSION, FLUSH_EVERY_NEW, journal_path};
-    use crate::llm::translation_memory::test_support::{key_with, temp_tm_path};
+    use crate::llm::translation_memory::test_support::{binding, key_with, temp_tm_path};
     use crate::llm::translation_memory::types::TmFile;
 
     const FUZZY_BASE: &str =
@@ -188,6 +199,7 @@ mod tests {
             "{\"translated_text\":\"alt\"}".into(),
             FUZZY_BASE,
             "v1",
+            &binding(),
         );
         // The exact path stays the only replay path: the typo's own key
         // misses even though a near-identical source is stored.
@@ -195,7 +207,7 @@ mod tests {
             tm.get(&typo_key, FUZZY_TYPO).is_none(),
             "fuzzy similarity must never turn get() into a replay"
         );
-        let suggestions = tm.suggest(FUZZY_TYPO, "v1");
+        let suggestions = tm.suggest(FUZZY_TYPO, "v1", &binding());
         assert_eq!(suggestions.len(), 1, "one-char typo must be suggested");
         let s = &suggestions[0];
         assert_eq!(s.source, FUZZY_BASE);
@@ -229,17 +241,19 @@ mod tests {
             "payload".into(),
             FUZZY_BASE,
             "v1",
+            &binding(),
         );
         tm.store_with_source(
             key_with("Anna geht nach Hause.", "v1"),
             "short".into(),
             "Anna geht nach Hause.",
             "v1",
+            &binding(),
         );
         // Same text, different context version: never a candidate —
         // a renamed glossary term invalidates references as well as keys.
         assert!(
-            tm.suggest(FUZZY_TYPO, "v2").is_empty(),
+            tm.suggest(FUZZY_TYPO, "v2", &binding()).is_empty(),
             "context-version mismatch must exclude candidates"
         );
         // Topically related but lexically distant prose stays below both
@@ -247,7 +261,8 @@ mod tests {
         assert!(
             tm.suggest(
                 "Die junge Frau schloss eilig das Tor des belebten Hofes und ging fort.",
-                "v1"
+                "v1",
+                &binding()
             )
             .is_empty(),
             "distant text must not be suggested"
@@ -256,21 +271,22 @@ mod tests {
         // size a single differing word flips meaning while trigram dice
         // still looks high, so no threshold could separate them safely.
         assert!(
-            tm.suggest("Anna geht nach Haus.", "v1").is_empty(),
+            tm.suggest("Anna geht nach Haus.", "v1", &binding())
+                .is_empty(),
             "sources under the minimum length must never be suggested"
         );
         // A near-doubling of length fails the length-ratio/edit gates even
         // though every original trigram survives as a subset.
         let doubled = format!("{FUZZY_BASE} Er sah sich um und lächelte bitter.");
         assert!(
-            tm.suggest(&doubled, "v1").is_empty(),
+            tm.suggest(&doubled, "v1", &binding()).is_empty(),
             "length-mismatched text must not be suggested"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn fuzzy_metadata_persists_v2_and_v1_files_still_load_exact_only() {
+    fn fuzzy_metadata_persists_v3_and_v1_files_still_load_exact_only() {
         let (dir, path) = temp_tm_path("fuzzy-persist");
         std::fs::create_dir_all(&dir).expect("temp dir");
         let v1_key = key_with("legacy source text here", "v1");
@@ -286,7 +302,8 @@ mod tests {
             "v1 exact entries must keep hitting after the format bump"
         );
         assert!(
-            tm.suggest("legacy source text here!", "v1").is_empty(),
+            tm.suggest("legacy source text here!", "v1", &binding())
+                .is_empty(),
             "v1 entries carry no source metadata and stay fuzzy-invisible"
         );
         tm.store_with_source(
@@ -294,6 +311,7 @@ mod tests {
             "{\"translated_text\":\"neu\"}".into(),
             FUZZY_BASE,
             "v1",
+            &binding(),
         );
         tm.flush();
         #[cfg(unix)]
@@ -306,15 +324,15 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "TM snapshot must stay 0600");
         }
         let parsed: TmFile =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("snapshot")).expect("v2");
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("snapshot")).expect("v3");
         assert_eq!(parsed.version, FILE_VERSION);
         assert!(
             parsed.sources.contains_key(&key_with(FUZZY_BASE, "v1")),
-            "v2 snapshot must persist the source metadata"
+            "v3 snapshot must persist the source metadata"
         );
         drop(tm);
         let reopened = TranslationMemory::open(path);
-        assert_eq!(reopened.suggest(FUZZY_TYPO, "v1").len(), 1);
+        assert_eq!(reopened.suggest(FUZZY_TYPO, "v1", &binding()).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -331,15 +349,158 @@ mod tests {
                         "Ganz anderer Abschnitt Nummer {i} mit eigenem Inhalt, eigenen Namen und einer eigenen Laenge."
                     )
                 };
-                tm.store_with_source(format!("filler-{i}"), "x".into(), &src, "v1");
+                tm.store_with_source(format!("filler-{i}"), "x".into(), &src, "v1", &binding());
             }
             assert!(journal_path(&path).exists(), "periodic flush must journal");
         }
         let reopened = TranslationMemory::open(path);
         let near = "Der alte Mann öffnete langsam die Tür des verlassenen Hauses und trat ein! Er nickte kurz und wartete.";
-        let suggestions = reopened.suggest(near, "v1");
+        let suggestions = reopened.suggest(near, "v1", &binding());
         assert_eq!(suggestions.len(), 1, "journaled metadata must replay");
         assert!(suggestions[0].source.contains("Er nickte kurz"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_rejects_candidates_from_other_binding_dimensions() {
+        let (dir, path) = temp_tm_path("fuzzy-binding");
+        let tm = TranslationMemory::open(path);
+        tm.store_with_source(
+            key_with(FUZZY_BASE, "v1"),
+            "payload".into(),
+            FUZZY_BASE,
+            "v1",
+            &binding(),
+        );
+        assert_eq!(
+            tm.suggest(FUZZY_TYPO, "v1", &binding()).len(),
+            1,
+            "identical binding suggests like before"
+        );
+        let mismatches: Vec<(&str, TmFuzzyBinding)> = vec![
+            (
+                "source language",
+                TmFuzzyBinding {
+                    source_code: "ko".into(),
+                    ..binding()
+                },
+            ),
+            (
+                "target language",
+                TmFuzzyBinding {
+                    target_code: "en".into(),
+                    ..binding()
+                },
+            ),
+            (
+                "prompt version",
+                TmFuzzyBinding {
+                    prompt_version: "prompt-old".into(),
+                    ..binding()
+                },
+            ),
+            (
+                "model",
+                TmFuzzyBinding {
+                    model: "other/model".into(),
+                    ..binding()
+                },
+            ),
+            (
+                "provider",
+                TmFuzzyBinding {
+                    provider: "Other".into(),
+                    ..binding()
+                },
+            ),
+            (
+                "effort",
+                TmFuzzyBinding {
+                    effort: "high".into(),
+                    ..binding()
+                },
+            ),
+        ];
+        for (label, wrong) in mismatches {
+            assert!(
+                tm.suggest(FUZZY_TYPO, "v1", &wrong).is_empty(),
+                "{label} mismatch must exclude the candidate"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_auto_binding_uses_effective_source_code() {
+        use crate::llm::translation_memory::fuzzy_binding;
+        use crate::model::{AgentModel, SourceLanguage, TargetLanguage};
+        let prompt = "prompt-a";
+        let auto = fuzzy_binding(
+            SourceLanguage::Auto,
+            TargetLanguage::German,
+            &AgentModel::openrouter("test/model"),
+            prompt,
+        );
+        let japanese = fuzzy_binding(
+            SourceLanguage::Japanese,
+            TargetLanguage::German,
+            &AgentModel::openrouter("test/model"),
+            prompt,
+        );
+        assert_eq!(
+            auto, japanese,
+            "Auto binds its effective language, not a literal"
+        );
+        assert_eq!(auto.source_code, "ja");
+        let (dir, path) = temp_tm_path("fuzzy-auto");
+        let tm = TranslationMemory::open(path);
+        tm.store_with_source(
+            key_with(FUZZY_BASE, "v1"),
+            "payload".into(),
+            FUZZY_BASE,
+            "v1",
+            &auto,
+        );
+        assert_eq!(
+            tm.suggest(FUZZY_TYPO, "v1", &japanese).len(),
+            1,
+            "an Auto-stored entry suggests under the effective language"
+        );
+        let korean = fuzzy_binding(
+            SourceLanguage::Korean,
+            TargetLanguage::German,
+            &AgentModel::openrouter("test/model"),
+            prompt,
+        );
+        assert!(
+            tm.suggest(FUZZY_TYPO, "v1", &korean).is_empty(),
+            "a Korean query must not receive the Auto/Japanese entry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_file_loads_exact_but_never_suggests() {
+        let (dir, path) = temp_tm_path("fuzzy-v2");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let key = key_with(FUZZY_BASE, "v1");
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"version\":2,\"entries\":{{\"{key}\":\"payload\"}},\"sources\":{{\"{key}\":{{\"s\":\"{FUZZY_BASE}\",\"c\":\"v1\"}}}}}}"
+            ),
+        )
+        .expect("write v2 fixture");
+        let tm = TranslationMemory::open(path);
+        assert_eq!(
+            tm.get(&key, FUZZY_BASE).as_deref(),
+            Some("payload"),
+            "v2 exact entries keep hitting after the v3 bump"
+        );
+        assert!(
+            tm.suggest(FUZZY_TYPO, "v1", &binding()).is_empty(),
+            "v2 metadata carries no binding and must never suggest"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -336,6 +336,9 @@ mod tests {
             translator_model: "model-a",
             style_fingerprint: "style-a",
             target_language: lang,
+            source_code: "ja",
+            effort: "",
+            prompt_version: "prompt-a",
         };
 
         record_total_chunks(&ws, 1, 2).await.unwrap();
@@ -355,6 +358,9 @@ mod tests {
             "model-a",
             "style-a",
             lang,
+            "ja",
+            "",
+            "prompt-a",
         );
         assert_eq!(clean, BTreeSet::from([0]));
 
@@ -366,6 +372,9 @@ mod tests {
             "model-b",
             "style-a",
             lang,
+            "ja",
+            "",
+            "prompt-a",
         );
         assert!(clean.is_empty(), "model switch retranslates");
         let clean = hash_verified_clean_indices(
@@ -374,6 +383,9 @@ mod tests {
             "model-a",
             "style-b",
             lang,
+            "ja",
+            "",
+            "prompt-a",
         );
         assert!(clean.is_empty(), "style switch retranslates");
 
@@ -391,7 +403,10 @@ mod tests {
                 &[(0, "Quelle null")],
                 "model-a",
                 "style-a",
-                lang
+                lang,
+                "ja",
+                "",
+                "prompt-a"
             )
             .is_empty(),
             "old project retranslates once"
@@ -410,7 +425,10 @@ mod tests {
                 &[(0, "Quelle null")],
                 "model-a",
                 "style-a",
-                lang
+                lang,
+                "ja",
+                "",
+                "prompt-a"
             ),
             BTreeSet::from([0]),
             "upgraded project resumes cleanly"

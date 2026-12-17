@@ -3234,8 +3234,14 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
             translator_model: &super::commit::translator_model_id(
                 &crate::model::ModelSet::default().translator,
             ),
-            style_fingerprint: &super::commit::resume_style_fingerprint(&ws),
+            style_fingerprint: &super::commit::resume_style_fingerprint(&ws, TargetLanguage::Thai),
             target_language: TargetLanguage::Thai,
+            source_code: &super::commit::resume_source_code(SourceLanguage::Auto),
+            effort: super::commit::resume_effort(&crate::model::ModelSet::default().translator),
+            prompt_version: &super::commit::resume_prompt_version(
+                TargetLanguage::Thai,
+                SourceLanguage::Auto,
+            ),
         },
     );
     translation::append_chunk_with_hash(&ws, 1, 0, "ข้อความเดิม", &h0)
@@ -7220,9 +7226,16 @@ async fn parallel_commit_skips_metadata_turn_without_discoveries() {
         aborted: None,
         pressure: None,
     };
-    let outcome = commit_parallel_chunk(&ctx, &mut acc, 1, &res, &wd)
-        .await
-        .unwrap();
+    let outcome = commit_parallel_chunk(
+        &ctx,
+        &super::commit::ResumeBinding::from_ctx(&ctx),
+        &mut acc,
+        1,
+        &res,
+        &wd,
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(outcome, ChunkOutcome::Committed),
         "clean chunk commits"
@@ -7301,9 +7314,16 @@ async fn parallel_commit_runs_metadata_turn_on_explicit_need() {
         aborted: None,
         pressure: None,
     };
-    let outcome = commit_parallel_chunk(&ctx, &mut acc, 1, &res, &wd)
-        .await
-        .unwrap();
+    let outcome = commit_parallel_chunk(
+        &ctx,
+        &super::commit::ResumeBinding::from_ctx(&ctx),
+        &mut acc,
+        1,
+        &res,
+        &wd,
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(outcome, ChunkOutcome::Committed),
         "approved chunk commits"
@@ -7656,9 +7676,16 @@ async fn bench_parallel_chapter_pipeline() {
         )
         .await;
         assert!(res.aborted.is_none(), "sequential worker must not abort");
-        let outcome = commit_parallel_chunk(&ctx2, &mut acc2, 1, &res, &wd2)
-            .await
-            .unwrap();
+        let outcome = commit_parallel_chunk(
+            &ctx2,
+            &super::commit::ResumeBinding::from_ctx(&ctx2),
+            &mut acc2,
+            1,
+            &res,
+            &wd2,
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(outcome, ChunkOutcome::Committed),
             "sequential chunk commits"
@@ -8065,6 +8092,9 @@ fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
         translator_model: "model-a",
         style_fingerprint: "style-a",
         target_language: lang,
+        source_code: "ja",
+        effort: "",
+        prompt_version: "prompt-a",
     };
     let h0 = translation::source_chunk_hash("s0", &key(0));
     let h1 = translation::source_chunk_hash("s1 edited", &key(1));
@@ -8078,8 +8108,13 @@ fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
     let clean = clean_committed_after_pool_abort(
         &on_disk,
         &[(0, "s0"), (1, "s1"), (2, "s2")],
-        "model-a",
-        "style-a",
+        &super::commit::ResumeBinding {
+            translator_model: "model-a".to_string(),
+            style_fingerprint: "style-a".to_string(),
+            source_code: "ja".to_string(),
+            effort: "",
+            prompt_version: "prompt-a".to_string(),
+        },
         lang,
     );
     assert_eq!(
@@ -8780,20 +8815,18 @@ async fn repair_429_sets_pressure_and_never_grows_aimd() {
 /// (basis `9231982`, B6/B7/B10): abort-and-resume ordering, hash-verified
 /// skip sets, and idempotent replay/repair.
 ///
-/// KNOWN GAP — resume-hash Bible blindness: `ChunkResumeKey` binds only
-/// chunk index, exact source slice, translator model, STYLE fingerprint
-/// and target language (`workspace/io/translation/markers.rs`). It does
-/// NOT bind the volume bible or the glossary/characters reference context.
-/// The translation-memory key is stricter: `tm_key` folds in
-/// `context_version(style, bible, reference_ctx, …)`, so a bible or
-/// glossary edit busts TM hits and forces a fresh rendering — but only
-/// for chunks that are actually re-dispatched. A hash-verified clean
-/// chunk is skipped before any TM lookup, so after a bible/glossary edit
-/// resume silently keeps chunks rendered under the old bible/glossary.
+/// Deliberate non-binding (OQ5): `ChunkResumeKey` binds chunk index,
+/// exact source slice, translator model, transformed STYLE fingerprint
+/// (the snapshot/TM Fassung, U6), source + target language, effort and
+/// prompt version (`workspace/io/translation/markers.rs`). It does NOT
+/// bind the volume bible, glossary/characters, continuity or POV —
+/// those move constantly while a volume is learned and binding them
+/// would invalidate every committed chunk on the next run. The TM key
+/// is stricter (`context_version(style, bible, reference_ctx, …)`), so
+/// a bible/glossary edit busts TM hits for chunks actually
+/// re-dispatched, while hash-verified clean chunks stay skipped.
 /// `audit_resume_hash_blind_to_bible_glossary_known_gap` pins this
-/// behavior so it stays a documented decision, not a silent surprise;
-/// binding bible/glossary fingerprints into `ChunkResumeKey` (call sites:
-/// `commit/hash.rs`, `flow.rs` resume) is the fix when it is scheduled.
+/// documented decision.
 mod resume_audit {
     use super::*;
     use std::collections::BTreeSet;
@@ -8967,14 +9000,21 @@ mod resume_audit {
             .enumerate()
             .map(|(i, s)| (i as u32, s.as_str()))
             .collect();
+        let prompt_version = super::super::commit::resume_prompt_version(
+            TargetLanguage::German,
+            SourceLanguage::Auto,
+        );
         translation::hash_verified_clean_indices(
             on_disk,
             &tuples,
             &super::super::commit::translator_model_id(
                 &crate::model::ModelSet::default().translator,
             ),
-            &super::super::commit::resume_style_fingerprint(ws),
+            &super::super::commit::resume_style_fingerprint(ws, TargetLanguage::German),
             TargetLanguage::German,
+            &super::super::commit::resume_source_code(SourceLanguage::Auto),
+            super::super::commit::resume_effort(&crate::model::ModelSet::default().translator),
+            &prompt_version,
         )
     }
 
@@ -9153,6 +9193,9 @@ mod resume_audit {
             translator_model: "model-a",
             style_fingerprint: "style-a",
             target_language: lang,
+            source_code: "ja",
+            effort: "",
+            prompt_version: "prompt-a",
         };
         let hash = |idx: u32, src: &str| translation::source_chunk_hash(src, &key(idx));
         let shifted = translation::source_chunk_hash(
@@ -9180,31 +9223,97 @@ mod resume_audit {
             translation::source_hash_marker(5, &hash(5, "s5")),
         );
         let sources: Vec<(u32, &str)> = vec![(0, "s0"), (1, "s1"), (2, "s2"), (3, "s3"), (4, "s4")];
-        let clean = |model: &str, style: &str, lang: TargetLanguage| {
-            translation::hash_verified_clean_indices(&on_disk, &sources, model, style, lang)
+        let clean = |model: &str,
+                     style: &str,
+                     lang: TargetLanguage,
+                     src: &str,
+                     effort: &str,
+                     prompt: &str| {
+            translation::hash_verified_clean_indices(
+                &on_disk, &sources, model, style, lang, src, effort, prompt,
+            )
         };
         assert_eq!(
-            clean("model-a", "style-a", lang),
+            clean("model-a", "style-a", lang, "ja", "", "prompt-a"),
             BTreeSet::from([0]),
             "only chunk 0 is committed, clean and hash-equal"
         );
         assert_eq!(
-            clean("model-a", "style-a", lang),
+            clean("model-a", "style-a", lang, "ja", "", "prompt-a"),
             BTreeSet::from([0]),
             "pure derivation is repeatable (idempotent)"
         );
         assert!(
-            clean("model-b", "style-a", lang).is_empty(),
+            clean("model-b", "style-a", lang, "ja", "", "prompt-a").is_empty(),
             "model switch invalidates even chunk 0"
         );
         assert!(
-            clean("model-a", "style-b", lang).is_empty(),
+            clean("model-a", "style-b", lang, "ja", "", "prompt-a").is_empty(),
             "style switch invalidates even chunk 0"
         );
         assert!(
-            clean("model-a", "style-a", TargetLanguage::Thai).is_empty(),
+            clean(
+                "model-a",
+                "style-a",
+                TargetLanguage::Thai,
+                "ja",
+                "",
+                "prompt-a"
+            )
+            .is_empty(),
             "target-language switch invalidates even chunk 0"
         );
+        assert!(
+            clean("model-a", "style-a", lang, "en", "", "prompt-a").is_empty(),
+            "source-language switch invalidates even chunk 0"
+        );
+        assert!(
+            clean("model-a", "style-a", lang, "ja", "high", "prompt-a").is_empty(),
+            "effort switch invalidates even chunk 0"
+        );
+        assert!(
+            clean("model-a", "style-a", lang, "ja", "", "prompt-b").is_empty(),
+            "prompt-version switch invalidates even chunk 0"
+        );
+    }
+
+    /// U6: the resume STYLE fingerprint is the transformed Fassung the
+    /// snapshot (and TM context version) hash — `target_style_context`
+    /// over the data-block body — not the raw `STYLE.md` file. An edit
+    /// past the `honya:data` block changes the raw file but not the
+    /// transformed stand, so resume, snapshot and TM stay consistent.
+    #[test]
+    fn audit_resume_style_fingerprint_matches_snapshot_transformed_block() {
+        let (base, ws) = temp_ws("audit_style_fp");
+        let lang = TargetLanguage::German;
+        let write_style = |tail: &str| {
+            std::fs::write(
+                ws.style_md(),
+                format!("# Style\nvoice rules\n\n<!-- honya:data\nraw tail {tail}\n-->"),
+            )
+            .unwrap();
+        };
+        write_style("v1");
+        let fp1 = super::super::commit::resume_style_fingerprint(&ws, lang);
+        let raw1 = translation::style_fingerprint(&std::fs::read_to_string(ws.style_md()).unwrap());
+        write_style("v2");
+        let fp2 = super::super::commit::resume_style_fingerprint(&ws, lang);
+        let raw2 = translation::style_fingerprint(&std::fs::read_to_string(ws.style_md()).unwrap());
+        assert_ne!(raw1, raw2, "raw-file edit really happened");
+        assert_eq!(fp1, fp2, "transformed stand unchanged by a raw-only edit");
+        let snapshot =
+            crate::agents::pipeline::snapshot::ChapterContextSnapshot::load(&ws, lang, 1);
+        assert_eq!(
+            fp2,
+            translation::style_fingerprint(snapshot.style_block()),
+            "resume FP equals the snapshot/TM style block fingerprint"
+        );
+        assert_eq!(
+            fp2,
+            translation::style_fingerprint(&target_style_context(&ws, lang)),
+            "resume FP equals the transformed style context"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Characterization of the KNOWN GAP in the module comment: the TM
@@ -9220,6 +9329,9 @@ mod resume_audit {
             translator_model: "model-a",
             style_fingerprint: "style-a",
             target_language: lang,
+            source_code: "ja",
+            effort: "",
+            prompt_version: "prompt-a",
         };
         let h0 = translation::source_chunk_hash("s0", &key);
         let on_disk = format!(
@@ -9236,6 +9348,9 @@ mod resume_audit {
                 "model-a",
                 "style-a",
                 lang,
+                "ja",
+                "",
+                "prompt-a",
             ),
             BTreeSet::from([0]),
             "KNOWN GAP: resume hash has no bible/glossary input, so the \
@@ -9256,6 +9371,9 @@ mod resume_audit {
             translator_model: "model-a",
             style_fingerprint: "style-a",
             target_language: lang,
+            source_code: "ja",
+            effort: "",
+            prompt_version: "prompt-a",
         };
         let h1 = translation::source_chunk_hash("s0", &key);
         let h2 = translation::source_chunk_hash("s0 edited", &key);

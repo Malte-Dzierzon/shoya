@@ -1,37 +1,131 @@
 //! Resume-hash key construction for approved chunks (extracted from
-//! `commit.rs`): binds each committed slice to the translator model and
-//! STYLE stand it was translated under (see `ChunkResumeKey`).
+//! `commit.rs`): binds each committed slice to the translator model,
+//! the transformed STYLE stand, languages, effort and prompt version
+//! it was translated under (see `ChunkResumeKey`).
 
-use super::super::PipelineCtx;
+use super::super::{PipelineCtx, style_refine::target_style_context};
 use crate::agents::chunk::Chunk;
+use crate::model::{AgentModel, SourceLanguage, TargetLanguage};
 use crate::workspace::translation;
 
 /// Translator identity bound into resume hashes: provider + model id, so a
 /// model switch invalidates previously committed chunks instead of
 /// silently skipping them on resume.
-pub(crate) fn translator_model_id(model: &crate::model::AgentModel) -> String {
+pub(crate) fn translator_model_id(model: &AgentModel) -> String {
     format!("{}:{}", model.provider.label(), model.model)
 }
 
-/// STYLE stand bound into resume hashes: fingerprint of the current
-/// STYLE.md contents at the project root (empty project = empty stand).
-pub(crate) fn resume_style_fingerprint(ws: &crate::workspace::Workspace) -> String {
-    let text = std::fs::read_to_string(ws.root.join("STYLE.md")).unwrap_or_default();
-    translation::style_fingerprint(&text)
+/// STYLE stand bound into resume hashes: fingerprint of the
+/// *transformed* style block ([`target_style_context`] — the Fassung
+/// the chapter snapshot carries in `style_md` and the TM
+/// `context_version` hashes), never the raw `STYLE.md` file. One
+/// source for resume, snapshot and TM, so a raw-file-only edit
+/// (wrapper/comments outside the data block) cannot split the paths.
+pub(crate) fn resume_style_fingerprint(
+    ws: &crate::workspace::Workspace,
+    target_language: TargetLanguage,
+) -> String {
+    translation::style_fingerprint(&target_style_context(ws, target_language))
+}
+
+/// Fingerprint of an already-transformed style block (chapter
+/// snapshot path: the block was loaded once per chapter, so commits
+/// never re-read `STYLE.md` and cannot drift mid-chapter).
+pub(crate) fn style_block_fingerprint(style_block: &str) -> String {
+    translation::style_fingerprint(style_block)
+}
+
+/// Effective source-language code bound into resume hashes — the TM
+/// `source_code` mapping (`Auto` resolves through `effective()`).
+pub(crate) fn resume_source_code(source: SourceLanguage) -> String {
+    crate::llm::translation_memory::source_code(source)
+}
+
+/// Translator effort discriminator bound into resume hashes (`""`
+/// when no effort is configured, matching the TM exact key).
+pub(crate) fn resume_effort(model: &AgentModel) -> &'static str {
+    model.effort.map(|e| e.as_str()).unwrap_or("")
+}
+
+/// Prompt/schema version bound into resume hashes: exactly the
+/// `prompt_version(system, schema)` the TM exact key uses for this
+/// run's translator (`translator_system_for_source` + strict schema),
+/// so a prompt-pack or schema edit invalidates resume the same way
+/// it busts TM hits. No second versioning scheme.
+pub(crate) fn resume_prompt_version(
+    target_language: TargetLanguage,
+    source_language: SourceLanguage,
+) -> String {
+    crate::llm::translation_memory::prompt_version(
+        &crate::agents::prompts::translator_system_for_source(target_language, source_language),
+        &crate::llm::structured::translator_schema().to_string(),
+    )
+}
+
+/// Every non-slice resume binding of one run/chapter, built once and
+/// shared by the resume verification and every chunk commit of the
+/// chapter. Bible/glossary/continuity/POV are deliberately absent
+/// (OQ5 — see `ChunkResumeKey`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResumeBinding {
+    pub translator_model: String,
+    pub style_fingerprint: String,
+    pub source_code: String,
+    pub effort: &'static str,
+    pub prompt_version: String,
+}
+
+impl ResumeBinding {
+    /// Binding from the run context, reading the transformed style
+    /// block from disk (chapter-prepare path, once per chapter).
+    pub(crate) fn from_ctx(ctx: &PipelineCtx) -> Self {
+        Self::from_parts(ctx, resume_style_fingerprint(&ctx.ws, ctx.target_language))
+    }
+
+    /// Binding from the run context plus an already-loaded
+    /// transformed style block (chapter-snapshot path, once per
+    /// chapter at snapshot load — no per-chunk file read).
+    pub(crate) fn from_ctx_with_style_block(ctx: &PipelineCtx, style_block: &str) -> Self {
+        Self::from_parts(ctx, style_block_fingerprint(style_block))
+    }
+
+    fn from_parts(ctx: &PipelineCtx, style_fingerprint: String) -> Self {
+        Self {
+            translator_model: translator_model_id(&ctx.models.translator),
+            style_fingerprint,
+            source_code: resume_source_code(ctx.source_language),
+            effort: resume_effort(&ctx.models.translator),
+            prompt_version: resume_prompt_version(ctx.target_language, ctx.source_language),
+        }
+    }
+
+    /// The [`translation::ChunkResumeKey`] for one chunk slice.
+    pub(crate) fn key(
+        &self,
+        chunk_index: u32,
+        target_language: TargetLanguage,
+    ) -> translation::ChunkResumeKey<'_> {
+        translation::ChunkResumeKey {
+            chunk_index,
+            translator_model: &self.translator_model,
+            style_fingerprint: &self.style_fingerprint,
+            target_language,
+            source_code: &self.source_code,
+            effort: self.effort,
+            prompt_version: &self.prompt_version,
+        }
+    }
 }
 
 /// Resume hash for one approved chunk slice under the run's current
-/// translator model and style stand (see `ChunkResumeKey`).
-pub(super) fn chunk_resume_hash(ctx: &PipelineCtx, chunk: &Chunk) -> String {
-    let model = translator_model_id(&ctx.models.translator);
-    let style_fp = resume_style_fingerprint(&ctx.ws);
+/// binding (see `ChunkResumeKey`).
+pub(super) fn chunk_resume_hash(
+    binding: &ResumeBinding,
+    target_language: TargetLanguage,
+    chunk: &Chunk,
+) -> String {
     translation::source_chunk_hash(
         &chunk.text,
-        &translation::ChunkResumeKey {
-            chunk_index: chunk.index as u32,
-            translator_model: &model,
-            style_fingerprint: &style_fp,
-            target_language: ctx.target_language,
-        },
+        &binding.key(chunk.index as u32, target_language),
     )
 }

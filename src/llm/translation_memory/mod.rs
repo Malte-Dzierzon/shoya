@@ -43,15 +43,18 @@
 //! `FLUSH_EVERY_NEW` entries), which only costs a re-translation,
 //! never correctness. A torn final journal line (crash mid-append)
 //! fails to parse and is skipped on replay.
-//! Format v2 additionally persists, per entry, the normalized source text
-//! and its context version (`sources`) — the hash-keyed store alone keeps
-//! no plaintext, so without this metadata no fuzzy search could run after
-//! a restart. V1 files (hash-only) still load and hit exactly; their
-//! entries simply stay invisible to [`TranslationMemory::suggest`]. The
-//! snapshot stays 0600 and atomic; journal lines carry the same metadata
-//! (`s`/`c` fields, omitted for metadata-less entries) so periodic
-//! flushes replay identically. Source text is never written to any log —
-//! telemetry carries counts and scores only.
+//! Format v3 additionally persists, per entry, the normalized source text,
+//! its context version and its fuzzy binding (`sources`) — the hash-keyed
+//! store alone keeps no plaintext, so without this metadata no fuzzy
+//! search could run after a restart, and without the binding a fuzzy
+//! candidate could come from a different language direction, model or
+//! prompt stand than the query. V1 files (hash-only) and v2 files
+//! (metadata without binding) still load and hit exactly; their entries
+//! simply stay invisible to [`TranslationMemory::suggest`]. The snapshot
+//! stays 0600 and atomic; journal lines carry the same metadata
+//! (`s`/`c` plus the v3 binding fields, omitted for metadata-less
+//! entries) so periodic flushes replay identically. Source text is
+//! never written to any log — telemetry carries counts and scores only.
 //!
 //! Default: ON — exact hits make resume/retry after a stall or crash
 //! nearly free in background runs, and the feedback bypass keeps repairs
@@ -68,10 +71,10 @@ pub use fuzzy::{
     FUZZY_MAX_CANDIDATES, FUZZY_MIN_EDIT_PERMILLE, FUZZY_MIN_LENGTH_RATIO_PERMILLE,
     FUZZY_MIN_SOURCE_CHARS, FUZZY_MIN_TRIGRAM_PERMILLE,
 };
-pub(crate) use keys::hash_fields;
-pub use keys::{context_version, normalize_source, prompt_version, tm_key};
+pub use keys::{context_version, fuzzy_binding, normalize_source, prompt_version, tm_key};
+pub(crate) use keys::{hash_fields, source_code};
 pub use persist::{TM_FILE, enabled, existing_for_project, for_project, tm_path};
-pub use types::{TmSourceMeta, TmStats, TmSuggestion, TranslationMemory};
+pub use types::{TmFuzzyBinding, TmSourceMeta, TmStats, TmSuggestion, TranslationMemory};
 
 #[cfg(test)]
 pub(super) mod test_support {
@@ -79,7 +82,7 @@ pub(super) mod test_support {
 
     use crate::model::{AgentModel, SourceLanguage, TargetLanguage};
 
-    use super::{TM_FILE, prompt_version, tm_key};
+    use super::{TM_FILE, TmFuzzyBinding, fuzzy_binding, prompt_version, tm_key};
 
     pub(super) fn model(id: &str) -> AgentModel {
         AgentModel::openrouter(id)
@@ -97,6 +100,18 @@ pub(super) mod test_support {
             &model("test/model"),
             version,
             prompt,
+        )
+    }
+
+    /// The binding `key_with` renders under (Japanese→German,
+    /// `test/model`, pack/schema prompt) — store and query must use
+    /// this exact value for a suggestion to fire.
+    pub(super) fn binding() -> TmFuzzyBinding {
+        fuzzy_binding(
+            SourceLanguage::Japanese,
+            TargetLanguage::German,
+            &model("test/model"),
+            &prompt_version("pack", "schema"),
         )
     }
 

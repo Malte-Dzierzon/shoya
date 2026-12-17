@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use super::keys::normalize_source;
 use super::persist::FLUSH_EVERY_NEW;
-use super::types::{PendingEntry, TmSourceMeta, TranslationMemory};
+use super::types::{PendingEntry, TmFuzzyBinding, TmSourceMeta, TranslationMemory};
 
 /// Rough saved-token estimate for a skipped call: source chars / 4. A
 /// heuristic for the stats line only — the provider's real usage is what
@@ -46,25 +46,26 @@ impl TranslationMemory {
     pub fn store(&self, key: String, payload: String) {
         self.store_inner(key, payload, None);
     }
-    /// Insert or replace one entry together with its normalized source
-    /// and context version, making it eligible for [`Self::suggest`]
-    /// (still exact-only via [`Self::get`]). This is the v2 write path
-    /// the translator uses; [`Self::store`] remains for plain payloads.
+    /// Insert or replace one entry together with its normalized source,
+    /// context version and fuzzy binding, making it eligible for
+    /// [`Self::suggest`] under exactly that binding (still exact-only
+    /// via [`Self::get`]). This is the v3 write path the translator
+    /// uses; [`Self::store`] remains for plain payloads.
     pub fn store_with_source(
         &self,
         key: String,
         payload: String,
         source: &str,
         context_version: &str,
+        binding: &TmFuzzyBinding,
     ) {
-        self.store_inner(
-            key,
-            payload,
-            Some(TmSourceMeta {
-                source: normalize_source(source),
-                context_version: context_version.to_string(),
-            }),
-        );
+        let mut meta = TmSourceMeta {
+            source: normalize_source(source),
+            context_version: context_version.to_string(),
+            ..TmSourceMeta::default()
+        };
+        binding.stamp(&mut meta);
+        self.store_inner(key, payload, Some(meta));
     }
     fn store_inner(&self, key: String, payload: String, meta: Option<TmSourceMeta>) {
         if payload.is_empty() {

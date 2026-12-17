@@ -12,9 +12,12 @@ use super::types::{
 pub const TM_FILE: &str = "translation-memory.json";
 /// New entries between background flushes during a run.
 pub(super) const FLUSH_EVERY_NEW: usize = 8;
-/// On-disk format version. V1 files (hash-only, no source metadata) still
-/// load and hit exactly; unknown versions load as an empty cache.
-pub(super) const FILE_VERSION: u32 = 2;
+/// On-disk format version. V1 files (hash-only, no source metadata)
+/// and v2 files (source/context metadata without fuzzy binding)
+/// still load and hit exactly; their entries simply never suggest
+/// (v2 binding fields default empty and match no real binding).
+/// Unknown versions load as an empty cache.
+pub(super) const FILE_VERSION: u32 = 3;
 static DISABLED_ENV: LazyLock<bool> = LazyLock::new(|| {
     std::env::var_os("SHOYA_NO_TRANSLATION_MEMORY").is_some_and(|v| !v.is_empty())
         || std::env::var("SHOYA_TRANSLATION_MEMORY").is_ok_and(|v| v == "0")
@@ -48,7 +51,7 @@ impl TranslationMemory {
         let loaded = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<TmFile>(&raw).ok())
-            .filter(|f| f.version == 1 || f.version == FILE_VERSION);
+            .filter(|f| matches!(f.version, 1 | 2 | FILE_VERSION));
         let mut entries = loaded
             .as_ref()
             .map(|f| f.entries.clone())
@@ -68,6 +71,12 @@ impl TranslationMemory {
                             TmSourceMeta {
                                 source,
                                 context_version: ctx,
+                                source_code: entry.l.clone().unwrap_or_default(),
+                                target_code: entry.t.clone().unwrap_or_default(),
+                                prompt_version: entry.pv.clone().unwrap_or_default(),
+                                provider: entry.pr.clone().unwrap_or_default(),
+                                model: entry.md.clone().unwrap_or_default(),
+                                effort: entry.ef.clone().unwrap_or_default(),
                             },
                         );
                     } else {
@@ -127,6 +136,12 @@ impl TranslationMemory {
                 v,
                 s: meta.as_ref().map(|m| m.source.as_str()),
                 c: meta.as_ref().map(|m| m.context_version.as_str()),
+                l: meta.as_ref().map(|m| m.source_code.as_str()),
+                t: meta.as_ref().map(|m| m.target_code.as_str()),
+                pv: meta.as_ref().map(|m| m.prompt_version.as_str()),
+                pr: meta.as_ref().map(|m| m.provider.as_str()),
+                md: meta.as_ref().map(|m| m.model.as_str()),
+                ef: meta.as_ref().map(|m| m.effort.as_str()),
             })?);
             buf.push('\n');
         }

@@ -72,6 +72,7 @@ async fn commit_aborted_shell(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn flush_ready(
     ctx: &PipelineCtx,
+    binding: &super::ResumeBinding,
     acc: &mut Acc,
     chapter: u32,
     done: &mut BTreeMap<usize, ParallelChunkResult>,
@@ -93,7 +94,7 @@ pub(super) async fn flush_ready(
             abort_reason.get_or_insert_with(|| reason.clone());
             commit_aborted_shell(ctx, chapter, &res, reason).await?;
         } else {
-            match commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await? {
+            match commit_parallel_chunk(ctx, binding, acc, chapter, &res, commit_wd).await? {
                 ChunkOutcome::Committed | ChunkOutcome::NeedsReview => {}
                 ChunkOutcome::Aborted { reason } => {
                     ctx.tx.send(AppEvent::ChapterStateChanged {
@@ -119,6 +120,7 @@ pub(super) async fn flush_ready(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn flush_abort_remainder(
     ctx: &PipelineCtx,
+    binding: &super::ResumeBinding,
     acc: &mut Acc,
     chapter: u32,
     done: &mut BTreeMap<usize, ParallelChunkResult>,
@@ -145,7 +147,7 @@ pub(super) async fn flush_abort_remainder(
                 if let Some(aborted) = &res.aborted {
                     commit_aborted_shell(ctx, chapter, &res, aborted).await?;
                 } else {
-                    commit_parallel_chunk(ctx, acc, chapter, &res, commit_wd).await?;
+                    commit_parallel_chunk(ctx, binding, acc, chapter, &res, commit_wd).await?;
                 }
             }
             None => {
