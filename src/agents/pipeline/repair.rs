@@ -13,20 +13,156 @@ const PARALLEL_GUARD_MAX_RATIO: f64 = 1.45;
 const PARALLEL_GUARD_RATIO_MIN_CHARS: usize = 50;
 
 // PARALLEL-2
-/// Deterministic post-pass over one translated chunk: mechanical audit rules,
-/// length ratio, leftover prompt/file blocks, and address consistency. Returns
-/// the failure list (empty means PASS). Never calls a model. Terms arrive
-/// pre-filtered for the chunk (see the chapter snapshot): the guard itself
-/// performs no file reads.
 /// Verdict of the parallel guard: `errors` block (repair / needs-review),
 /// `advisory` findings never block — the pool has no LLM Reviewer, so they
 /// ride along in the repair prompt when a repair happens anyway and are
 /// logged otherwise (same tier rationale as the serial `assess_draft`).
+/// `dialogue_violations` carries the structured dialogue-register findings
+/// (paragraph indices) behind the formatted dialogue errors in `errors`,
+/// so the pool can route a single implicated paragraph to span repair.
 pub(super) struct ParallelGuardVerdict {
     pub(super) errors: Vec<String>,
     pub(super) advisory: Vec<String>,
+    pub(super) dialogue_violations: Vec<audit::SpanViolation>,
 }
 
+/// Which judgement-shaped checks a draft assessment runs. The two pipeline
+/// paths differ exactly here: the serial path adds the character pronoun
+/// rules and the semantic candidates (heuristic- or judge-decided), the
+/// pool path adds the paragraph-scoped dialogue-register audit instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AssessOptions {
+    /// Semantic candidates: their blocking findings join `blocking`, their
+    /// advisory findings (and the mechanical-advisory tier) join `advisory`.
+    pub semantic: bool,
+    /// `audit_character_pronoun_rules` (roster Sie/du rules) blocks.
+    pub pronoun_rules: bool,
+    /// `audit_dialogue_register` violations are reported per paragraph.
+    pub dialogue_register: bool,
+}
+
+impl AssessOptions {
+    /// Serial path (`assess_draft`): pronoun rules + semantic, no dialogue.
+    pub(super) const SERIAL: Self = Self {
+        semantic: true,
+        pronoun_rules: true,
+        dialogue_register: false,
+    };
+    /// Parallel pool path: dialogue register, no pronoun/semantic checks.
+    pub(super) const POOL: Self = Self {
+        semantic: false,
+        pronoun_rules: false,
+        dialogue_register: true,
+    };
+}
+
+/// Shared deterministic draft assessment behind both pipeline paths: the
+/// serial `assess_draft` (review.rs, which supplies the semantic findings
+/// its judge/heuristic decided) and the parallel guard below. Tier
+/// membership per check is path-identical to the two implementations this
+/// replaces; the stage order is the pool guard's historical sequence
+/// (mechanical → DE stems → pronoun rules → canonical names → semantic),
+/// so pool output is byte-identical and serial output carries the same
+/// findings in that sequence.
+pub(super) struct Assessment {
+    pub(super) blocking: Vec<String>,
+    pub(super) advisory: Vec<String>,
+    pub(super) dialogue_violations: Vec<audit::SpanViolation>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assess(
+    target: TargetLanguage,
+    source: &str,
+    translated: &str,
+    terms: &[GlossaryTerm],
+    characters: &[Character],
+    pov: Option<&str>,
+    speaker: Option<&Character>,
+    options: AssessOptions,
+    semantic_findings: &[audit::SemanticFinding],
+) -> Assessment {
+    let mut blocking = audit::audit_translation_mechanical(target, source, translated, terms);
+    if target == TargetLanguage::German {
+        // The stem verdict supersedes the audit's exact-substring complaints
+        // for the same terms: an inflected form must not read as a violation,
+        // while a genuinely absent stem fails with the term list for repair.
+        // The CD branch complaint is superseded the same way (the stem
+        // check judges triggered branches on their branch rendering). The
+        // retain prefixes match only mechanical-audit terminology findings,
+        // so filtering before the later stages append theirs is exact.
+        blocking.retain(|e| {
+            !e.starts_with("hard-locked glossary term")
+                && !e.starts_with("context-dependent glossary term")
+        });
+        blocking.extend(german_missing_stem_errors(source, translated, terms));
+    }
+    if options.pronoun_rules {
+        blocking.extend(audit::audit_character_pronoun_rules(
+            source, translated, pov, characters,
+        ));
+    }
+    // Canonical character names are hard in both paths: the roster pins
+    // `jp_name` to `translated_name` like a HardLocked term, so a missing
+    // canonical rendering blocks (serial retry / pool Guard→Repair).
+    blocking.extend(audit::hard_character_name_findings(
+        source, translated, characters,
+    ));
+    if options.semantic {
+        blocking.extend(
+            semantic_findings
+                .iter()
+                .filter(|f| !f.advisory)
+                .map(|f| f.message.clone()),
+        );
+    }
+    let dialogue_violations = if options.dialogue_register {
+        audit::audit_dialogue_register(target, translated, speaker, None)
+    } else {
+        Vec::new()
+    };
+    // Advisory tier: the mechanical-advisory findings and the decided
+    // semantic findings are serial-only (the Reviewer adjudicates them);
+    // character alias/address forms and Preferred/ContextDependent term
+    // deviations are advisory in both paths. For German the DE stem guard
+    // above is already the hard superset for Preferred terms, so the
+    // advisory copy would only duplicate it.
+    let mut advisory = Vec::new();
+    if options.semantic {
+        advisory.extend(audit::advisory_findings_mechanical(
+            target, source, translated,
+        ));
+    }
+    advisory = audit::advisory_findings_with_references_mechanical(
+        target, source, translated, characters, advisory,
+    );
+    if target != TargetLanguage::German {
+        advisory.extend(audit::preferred_term_findings(
+            target, source, translated, terms,
+        ));
+    }
+    if options.semantic {
+        advisory.extend(
+            semantic_findings
+                .iter()
+                .filter(|f| f.advisory)
+                .map(|f| f.message.clone()),
+        );
+    }
+    Assessment {
+        blocking,
+        advisory,
+        dialogue_violations,
+    }
+}
+
+/// Deterministic post-pass over one translated chunk: the shared
+/// [`assess`] core plus the pool-only structural checks (paragraph shape,
+/// leftover blocks, address mix, length ratio). Returns the failure list
+/// (empty means PASS) with dialogue-register errors formatted last, as
+/// the pool appended them historically. Never calls a model. Terms arrive
+/// pre-filtered for the chunk (see the chapter snapshot): the guard itself
+/// performs no file reads.
 pub(super) fn guard_parallel_translation(
     terms: &[GlossaryTerm],
     characters: &[Character],
@@ -34,25 +170,33 @@ pub(super) fn guard_parallel_translation(
     source: &str,
     translated: &str,
 ) -> ParallelGuardVerdict {
-    let mut errors = audit::audit_translation_mechanical(target, source, translated, terms);
-    if target == TargetLanguage::German {
-        // The stem verdict supersedes the audit's exact-substring complaints
-        // for the same terms: an inflected form must not read as a violation,
-        // while a genuinely absent stem fails with the term list for repair.
-        // The CD branch complaint is superseded the same way (the stem
-        // check judges triggered branches on their branch rendering).
-        errors.retain(|e| {
-            !e.starts_with("hard-locked glossary term")
-                && !e.starts_with("context-dependent glossary term")
-        });
-        errors.extend(german_missing_stem_errors(source, translated, terms));
-    }
-    // Canonical character names are hard here exactly as in `assess_draft`:
-    // the roster pins `jp_name` to `translated_name` like a HardLocked term,
-    // so a missing canonical rendering enters Guard→Repair→Re-Guard.
-    errors.extend(audit::hard_character_name_findings(
-        source, translated, characters,
-    ));
+    guard_parallel_translation_with_speaker(terms, characters, target, source, translated, None)
+}
+
+/// [`guard_parallel_translation`] with the resolved dialogue speaker (the
+/// pool resolves it from the draft's POV tag against the snapshot roster;
+/// the addressee stays untracked). Only the dialogue-register audit and
+/// the structured violations it feeds differ.
+pub(super) fn guard_parallel_translation_with_speaker(
+    terms: &[GlossaryTerm],
+    characters: &[Character],
+    target: TargetLanguage,
+    source: &str,
+    translated: &str,
+    speaker: Option<&Character>,
+) -> ParallelGuardVerdict {
+    let assessed = assess(
+        target,
+        source,
+        translated,
+        terms,
+        characters,
+        None,
+        speaker,
+        AssessOptions::POOL,
+        &[],
+    );
+    let mut errors = assessed.blocking;
     // Exact paragraph mapping first: one source paragraph in, one out. A
     // dropped or merged paragraph is an omission no ratio can excuse, and
     // block counting never fuzzy-matches.
@@ -80,8 +224,8 @@ pub(super) fn guard_parallel_translation(
             "mixed formal/informal address (Sie vs du): pick one for the whole chunk".to_string(),
         );
     }
-    // Fuzzy length ratio runs last: a chunk with an exact shape match is
-    // never failed by approximate bounds alone.
+    // Fuzzy length ratio runs last among the structural checks: a chunk
+    // with an exact shape match is never failed by approximate bounds alone.
     if source.chars().count() >= PARALLEL_GUARD_RATIO_MIN_CHARS {
         let ratio = translated.chars().count().max(1) as f64 / source.chars().count().max(1) as f64;
         if !(PARALLEL_GUARD_MIN_RATIO..=PARALLEL_GUARD_MAX_RATIO).contains(&ratio) {
@@ -90,23 +234,20 @@ pub(super) fn guard_parallel_translation(
             ));
         }
     }
-    // Advisory tier: alias/address forms (confidence-graded; speaker/context
-    // decides) and Preferred/ContextDependent deviations. For German the DE
-    // stem guard above is already the hard superset for Preferred terms, so
-    // the advisory copy would only duplicate it.
-    let mut advisory = audit::advisory_findings_with_references_mechanical(
-        target,
-        source,
-        translated,
-        characters,
-        Vec::new(),
-    );
-    if target != TargetLanguage::German {
-        advisory.extend(audit::preferred_term_findings(
-            target, source, translated, terms,
+    // Dialogue-register errors come after the structural checks, exactly
+    // where the pool appended them before this unification.
+    for v in &assessed.dialogue_violations {
+        errors.push(format!(
+            "dialogue register (para {}): {}",
+            v.p_idx + 1,
+            v.message
         ));
     }
-    ParallelGuardVerdict { errors, advisory }
+    ParallelGuardVerdict {
+        errors,
+        advisory: assessed.advisory,
+        dialogue_violations: assessed.dialogue_violations,
+    }
 }
 
 /// Blank-line paragraph blocks in a chunk; a lone trailing newline is not a

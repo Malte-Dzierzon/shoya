@@ -10,16 +10,16 @@ use super::attempt::{
 use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
 use super::presync::{MAX_CHARACTERS_IN_CTX, MAX_GLOSSARY_IN_CTX};
 use super::repair::{
-    DialogueSpanPlan, dialogue_span_plan, guard_parallel_translation, span_repair_plan,
-    splice_span_repair,
+    dialogue_span_plan, guard_parallel_translation, guard_parallel_translation_with_speaker,
+    span_repair_plan, splice_span_repair,
 };
 use super::snapshot::ChapterContextSnapshot;
 use super::telemetry::{ChunkSpan, TelemetryHandle};
 use super::watchdog::Watchdog;
 use crate::agents::audit::strip_copied_continuity_for_language;
 use crate::agents::chunk::Chunk;
+use crate::agents::continuity;
 use crate::agents::translator::TranslatorStreamError;
-use crate::agents::{audit, continuity};
 use crate::llm::Usage;
 use crate::model::{
     AgentModel, AppEvent, ChapterStatus, ChunkState, LogLevel, TargetLanguage, ThoughtProcess,
@@ -410,50 +410,46 @@ async fn translate_chunk_parallel_worker_inner(
                         ),
                         ctx.target_language,
                     );
-                    let verdict = guard_parallel_translation(
-                        &guard_terms,
-                        &guard_characters,
-                        ctx.target_language,
-                        &chunk.text,
-                        &out.translated_text,
-                    );
-                    let mut errors = verdict.errors;
-                    let advisory = verdict.advisory;
-                    span.add_guard_ms(g0.elapsed().as_millis() as u64);
-                    // TEIL 3: dialogue-register audit for German. The pipeline only
-                    // resolves a speaker (translator POV tag → snapshot roster); the
-                    // addressee is untracked, so it stays `None`. Violations join the
-                    // GuardFallback error list; a single implicated paragraph routes
-                    // to the narrowed span repair below.
-                    let mut dialogue_span: Option<DialogueSpanPlan> = None;
-                    if ctx.target_language == TargetLanguage::German {
+                    // TEIL 3: dialogue register for German rides the shared
+                    // `assess` core (pool flags). The pipeline only resolves
+                    // a speaker (translator POV tag → snapshot roster); the
+                    // addressee is untracked, so it stays `None` inside the
+                    // guard. Violations already sit in `verdict.errors`; a
+                    // single implicated paragraph routes to the narrowed
+                    // span repair below.
+                    let speaker = if ctx.target_language == TargetLanguage::German {
                         let speaker_name = out.pov.trim();
-                        let speaker = if speaker_name.is_empty() {
+                        if speaker_name.is_empty() {
                             None
                         } else {
                             context
                                 .character_lookup(Some(speaker_name), None)
                                 .into_iter()
                                 .next()
-                        };
-                        let violations = audit::audit_dialogue_register(
-                            ctx.target_language,
-                            &out.translated_text,
-                            speaker.as_ref(),
-                            None,
-                        );
-                        if !violations.is_empty() {
-                            for v in &violations {
-                                errors.push(format!(
-                                    "dialogue register (para {}): {}",
-                                    v.p_idx + 1,
-                                    v.message
-                                ));
-                            }
-                            dialogue_span =
-                                dialogue_span_plan(&chunk.text, &out.translated_text, &violations);
                         }
-                    }
+                    } else {
+                        None
+                    };
+                    let verdict = guard_parallel_translation_with_speaker(
+                        &guard_terms,
+                        &guard_characters,
+                        ctx.target_language,
+                        &chunk.text,
+                        &out.translated_text,
+                        speaker.as_ref(),
+                    );
+                    let errors = verdict.errors;
+                    let advisory = verdict.advisory;
+                    span.add_guard_ms(g0.elapsed().as_millis() as u64);
+                    let dialogue_span = if verdict.dialogue_violations.is_empty() {
+                        None
+                    } else {
+                        dialogue_span_plan(
+                            &chunk.text,
+                            &out.translated_text,
+                            &verdict.dialogue_violations,
+                        )
+                    };
                     if errors.is_empty() {
                         if !advisory.is_empty() {
                             ctx.tx.send(AppEvent::Log {
