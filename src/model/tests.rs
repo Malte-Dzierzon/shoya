@@ -135,145 +135,6 @@ fn cloudflare_provider_round_trips() {
 }
 
 #[test]
-fn system_one_round_trips_and_defaults_to_off() {
-    let g = SystemOne::default();
-    assert!(!g.enabled, "System One must be opt-in as a whole");
-    assert_eq!(g.review_gate, ReviewGateMode::Off);
-    assert_eq!(g.provider, DecisionsProvider::OpenRouter);
-    assert_eq!(g.model, "typesafe/jev-1.13");
-    assert!(
-        g.audit,
-        "features are pre-armed so one switch turns the suite on"
-    );
-    assert!(
-        !g.feature(SystemOneFeature::Audit),
-        "a pre-armed feature stays inert while the master switch is off"
-    );
-    assert!(!g.any_feature_on());
-
-    let json = serde_json::to_string(&g).unwrap();
-    assert_eq!(serde_json::from_str::<SystemOne>(&json).unwrap(), g);
-    assert!(json.contains("\"open-router\""));
-
-    let standalone = SystemOne {
-        enabled: true,
-        review_gate: ReviewGateMode::Standalone,
-        provider: DecisionsProvider::TypeSafe,
-        model: "jev-latest".to_string(),
-        min_confidence: 0.65,
-        ..SystemOne::default()
-    };
-    let json = serde_json::to_string(&standalone).unwrap();
-    assert!(json.contains("\"standalone\""));
-    assert!(json.contains("\"type-safe\""));
-    assert_eq!(
-        serde_json::from_str::<SystemOne>(&json).unwrap(),
-        standalone
-    );
-}
-
-#[test]
-fn master_switch_gates_every_feature() {
-    let mut s = SystemOne {
-        enabled: true,
-        review_gate: ReviewGateMode::Gate,
-        ..SystemOne::default()
-    };
-    assert!(SystemOneFeature::ALL.iter().all(|f| s.feature(*f)));
-    assert_eq!(s.review_gate_mode(), ReviewGateMode::Gate);
-
-    s.enabled = false;
-    assert!(
-        SystemOneFeature::ALL.iter().all(|f| !s.feature(*f)),
-        "the master switch must override every per-feature toggle"
-    );
-    assert_eq!(s.review_gate_mode(), ReviewGateMode::Off);
-    assert!(!s.any_feature_on());
-}
-
-#[test]
-fn individual_features_toggle_independently() {
-    let mut s = SystemOne {
-        enabled: true,
-        ..SystemOne::default()
-    };
-    *s.feature_mut(SystemOneFeature::Segmentation) = false;
-    assert!(!s.feature(SystemOneFeature::Segmentation));
-    assert!(s.feature(SystemOneFeature::Audit));
-    assert!(
-        s.any_feature_on(),
-        "one feature off must not disarm the rest"
-    );
-}
-
-/// A config written before System One existed must still load, with it off.
-#[test]
-fn config_without_system_one_still_loads() {
-    let cfg: AppConfig = serde_json::from_str(
-        r#"{"models":{"orchestrator":"a","translator":"b","reviewer":"c"},
-            "max_attempts":3,"chunk_target_tokens":1000,"chunk_hard_cap_tokens":1200,
-            "continuity_sentences":10,"parallel_lookahead":true,
-            "referer":null,"title":null}"#,
-    )
-    .unwrap();
-    assert!(!cfg.system_one.enabled);
-    assert_eq!(cfg.system_one.review_gate, ReviewGateMode::Off);
-    assert_eq!(cfg.system_one.model, "typesafe/jev-1.13");
-    assert!(cfg.typesafe_api_key.is_none());
-}
-
-/// The pre-`system_one` `review_gate` block keeps its gate and gains nothing
-/// else — an upgrade must never silently start making extra calls.
-#[test]
-fn legacy_review_gate_block_migrates_without_arming_new_features() {
-    let cfg: AppConfig = serde_json::from_str(
-        r#"{"models":{"orchestrator":"a","translator":"b","reviewer":"c"},
-            "max_attempts":3,"chunk_target_tokens":1000,"chunk_hard_cap_tokens":1200,
-            "continuity_sentences":10,"parallel_lookahead":true,
-            "referer":null,"title":null,
-            "review_gate":{"mode":"standalone","provider":"type-safe",
-                           "model":"jev-latest","min_confidence":0.7}}"#,
-    )
-    .unwrap();
-    let s = &cfg.system_one;
-    assert!(s.enabled, "a configured gate stays on across the upgrade");
-    assert_eq!(s.review_gate, ReviewGateMode::Standalone);
-    assert_eq!(s.provider, DecisionsProvider::TypeSafe);
-    assert_eq!(s.model, "jev-latest");
-    assert!((s.min_confidence - 0.7).abs() < 1e-9);
-    assert!(
-        SystemOneFeature::ALL.iter().all(|f| !s.feature(*f)),
-        "judgements added after the config was written must default off"
-    );
-}
-
-/// The same legacy block with the gate off must not turn the master switch on.
-#[test]
-fn legacy_review_gate_off_stays_entirely_off() {
-    let cfg: AppConfig = serde_json::from_str(
-        r#"{"models":{"orchestrator":"a","translator":"b","reviewer":"c"},
-            "max_attempts":3,"chunk_target_tokens":1000,"chunk_hard_cap_tokens":1200,
-            "continuity_sentences":10,"parallel_lookahead":true,
-            "referer":null,"title":null,"review_gate":{"mode":"off"}}"#,
-    )
-    .unwrap();
-    assert!(!cfg.system_one.enabled);
-    assert!(!cfg.system_one.any_feature_on());
-}
-
-/// A malformed threshold must not wedge a judgement permanently open or shut.
-#[test]
-fn confidence_threshold_is_clamped() {
-    let mut g = SystemOne {
-        min_confidence: 4.2,
-        ..SystemOne::default()
-    };
-    assert_eq!(g.confidence_threshold(), 1.0);
-    g.min_confidence = -1.0;
-    assert_eq!(g.confidence_threshold(), 0.0);
-}
-
-#[test]
 fn agent_model_remembers_model_per_provider() {
     assert_eq!(Provider::OpenCodeGo.default_model(), "deepseek-v3.2");
     let mut a = AgentModel::openrouter("openrouter/model");
@@ -343,7 +204,7 @@ fn legacy_modelset_with_bare_strings_still_loads() {
 fn legacy_upstream_config_parses_losslessly() {
     // Old build: ModelSet without `refine`, agents as bare strings,
     // `target_language` instead of `preferred_language`, no opencode keys,
-    // no `service_tier`, no `system_one`.
+    // no `service_tier`.
     let cfg: AppConfig = serde_json::from_str(
         r#"{"models":{"orchestrator":"a/o","translator":"a/t","reviewer":"a/r"},
             "max_attempts":5,"chunk_target_tokens":1000,"chunk_hard_cap_tokens":1200,
@@ -362,7 +223,19 @@ fn legacy_upstream_config_parses_losslessly() {
     assert_eq!(cfg.api_key.as_deref(), Some("sk-test"));
     assert!(cfg.opencode_api_key.is_none());
     assert!(cfg.service_tier.is_none());
-    assert!(!cfg.system_one.enabled);
+}
+
+/// The removed `system_one` and `egress` blocks are unknown fields now:
+/// an old config carrying them must still load (serde ignores unknowns).
+#[test]
+fn legacy_system_one_and_egress_blocks_still_load() {
+    let cfg: AppConfig = serde_json::from_str(
+        r#"{"models":{"orchestrator":"a/o","translator":"a/t","reviewer":"a/r"},
+            "system_one":{"enabled":true,"review_gate":"standalone","audit":true},
+            "egress":{"proxies":["http://127.0.0.1:8080"],"strategy":"spread"}}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.models.translator, AgentModel::openrouter("a/t"));
 }
 
 #[test]

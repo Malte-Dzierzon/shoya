@@ -2,40 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::models::{DecisionsProvider, cycle_in};
-
-/// How the System One review gate takes part in the review step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ReviewGateMode {
-    /// No gate — every chunk goes to the LLM reviewer.
-    #[default]
-    Off,
-    /// Screen every chunk first; only a deferred chunk reaches the LLM reviewer.
-    Gate,
-    /// The gate *is* the reviewer; feedback is synthesized from the failing axes.
-    Standalone,
-}
-
-impl ReviewGateMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            ReviewGateMode::Off => "off",
-            ReviewGateMode::Gate => "gate",
-            ReviewGateMode::Standalone => "standalone",
-        }
-    }
-
-    pub const ALL: [Self; 3] = [Self::Off, Self::Gate, Self::Standalone];
-
-    pub fn cycled(self, forward: bool) -> Self {
-        cycle_in(&Self::ALL, self, forward)
-    }
-
-    pub fn is_on(self) -> bool {
-        !matches!(self, ReviewGateMode::Off)
-    }
-}
+use super::models::cycle_in;
 
 /// How much of the review step the deterministic Rust guard takes over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -91,216 +58,6 @@ impl OrchestratorMode {
 
     pub fn cycled(self, forward: bool) -> Self {
         cycle_in(&Self::ALL, self, forward)
-    }
-}
-
-fn default_system_one_model() -> String {
-    DecisionsProvider::OpenRouter.default_model().to_string()
-}
-
-fn default_system_one_confidence() -> f64 {
-    0.8
-}
-
-/// One independently switchable System One judgement. The review gate is not a
-/// member: it is tri-state (`ReviewGateMode`) and keeps its own row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SystemOneFeature {
-    Audit,
-    Continuity,
-    EntityAlignment,
-    Segmentation,
-    ReferenceScope,
-}
-
-impl SystemOneFeature {
-    pub const ALL: [SystemOneFeature; 5] = [
-        SystemOneFeature::Audit,
-        SystemOneFeature::Continuity,
-        SystemOneFeature::EntityAlignment,
-        SystemOneFeature::Segmentation,
-        SystemOneFeature::ReferenceScope,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            SystemOneFeature::Audit => "Semantic audit",
-            SystemOneFeature::Continuity => "Continuity echo",
-            SystemOneFeature::EntityAlignment => "Character alignment",
-            SystemOneFeature::Segmentation => "Chapter segmentation",
-            SystemOneFeature::ReferenceScope => "Reference scoping",
-        }
-    }
-
-    pub fn desc(self) -> &'static str {
-        match self {
-            SystemOneFeature::Audit => {
-                "Judges transliteration glosses and pronoun frames instead of matching word lists"
-            }
-            SystemOneFeature::Continuity => {
-                "Catches a reworded echo of the continuity tail, not just a verbatim copy"
-            }
-            SystemOneFeature::EntityAlignment => {
-                "Decides whether two roster entries are the same person before merging"
-            }
-            SystemOneFeature::Segmentation => {
-                "Classifies EPUB spine pages at import instead of per-publisher heuristics"
-            }
-            SystemOneFeature::ReferenceScope => {
-                "Ranks glossary/character entries by relevance when a chunk overflows the cap"
-            }
-        }
-    }
-}
-
-/// System One (Jev) settings: one master switch, one transport, and a toggle per
-/// judgement. `enabled` gates every feature, so turning it off restores the
-/// deterministic code path everywhere in one keystroke.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SystemOne {
-    /// Master switch. Off means no decisions call is ever made, whatever the
-    /// per-feature toggles say.
-    pub enabled: bool,
-    pub provider: DecisionsProvider,
-    pub model: String,
-    /// Confidence a judgement must clear before it is acted on.
-    pub min_confidence: f64,
-    pub review_gate: ReviewGateMode,
-    pub audit: bool,
-    pub continuity: bool,
-    pub entity_alignment: bool,
-    pub segmentation: bool,
-    pub reference_scope: bool,
-}
-
-/// Deserialization shape accepting both the current `system_one` object and the
-/// pre-`system_one` `review_gate` one (which carried `mode` instead of
-/// `review_gate` and knew nothing of the other features).
-#[derive(Deserialize)]
-struct SystemOneWire {
-    enabled: Option<bool>,
-    provider: Option<DecisionsProvider>,
-    model: Option<String>,
-    min_confidence: Option<f64>,
-    review_gate: Option<ReviewGateMode>,
-    /// Legacy name for `review_gate`; its presence identifies the old shape.
-    mode: Option<ReviewGateMode>,
-    audit: Option<bool>,
-    continuity: Option<bool>,
-    entity_alignment: Option<bool>,
-    segmentation: Option<bool>,
-    reference_scope: Option<bool>,
-}
-
-impl<'de> Deserialize<'de> for SystemOne {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let w = SystemOneWire::deserialize(d)?;
-        // An upgraded config keeps exactly the behaviour it had: the gate as
-        // configured, every judgement added since then off until asked for.
-        let legacy = w.mode.is_some();
-        let review_gate = w.review_gate.or(w.mode).unwrap_or_default();
-        let feature_default = !legacy;
-        Ok(SystemOne {
-            enabled: w
-                .enabled
-                .unwrap_or(if legacy { review_gate.is_on() } else { true }),
-            provider: w.provider.unwrap_or_default(),
-            model: w.model.unwrap_or_else(default_system_one_model),
-            min_confidence: w
-                .min_confidence
-                .unwrap_or_else(default_system_one_confidence),
-            review_gate,
-            audit: w.audit.unwrap_or(feature_default),
-            continuity: w.continuity.unwrap_or(feature_default),
-            entity_alignment: w.entity_alignment.unwrap_or(feature_default),
-            segmentation: w.segmentation.unwrap_or(feature_default),
-            reference_scope: w.reference_scope.unwrap_or(feature_default),
-        })
-    }
-}
-
-impl Default for SystemOne {
-    fn default() -> Self {
-        Self {
-            // Opt-in as a whole, but every feature pre-armed, so one switch
-            // turns the suite on.
-            enabled: false,
-            provider: DecisionsProvider::default(),
-            model: default_system_one_model(),
-            min_confidence: default_system_one_confidence(),
-            review_gate: ReviewGateMode::default(),
-            audit: true,
-            continuity: true,
-            entity_alignment: true,
-            segmentation: true,
-            reference_scope: true,
-        }
-    }
-}
-
-impl SystemOne {
-    /// Switch transport, replacing the model id only when it was left at the old
-    /// transport's default — the two id namespaces are not interchangeable.
-    pub fn switch_provider(&mut self, next: DecisionsProvider) {
-        if self.model.trim().is_empty() || self.model == self.provider.default_model() {
-            self.model = next.default_model().to_string();
-        }
-        self.provider = next;
-    }
-
-    /// Clamped to a sane probability; a malformed config must not wedge a
-    /// judgement permanently open (0.0) or permanently shut (>1.0).
-    pub fn confidence_threshold(&self) -> f64 {
-        self.min_confidence.clamp(0.0, 1.0)
-    }
-
-    /// The effective gate mode: `Off` whenever the master switch is.
-    pub fn review_gate_mode(&self) -> ReviewGateMode {
-        if self.enabled {
-            self.review_gate
-        } else {
-            ReviewGateMode::Off
-        }
-    }
-
-    /// A feature's own toggle, ignoring the master switch — what Settings shows
-    /// on its row. Use [`SystemOne::feature`] to decide whether to actually run.
-    pub fn armed(&self, f: SystemOneFeature) -> bool {
-        match f {
-            SystemOneFeature::Audit => self.audit,
-            SystemOneFeature::Continuity => self.continuity,
-            SystemOneFeature::EntityAlignment => self.entity_alignment,
-            SystemOneFeature::Segmentation => self.segmentation,
-            SystemOneFeature::ReferenceScope => self.reference_scope,
-        }
-    }
-
-    pub fn feature(&self, f: SystemOneFeature) -> bool {
-        let on = match f {
-            SystemOneFeature::Audit => self.audit,
-            SystemOneFeature::Continuity => self.continuity,
-            SystemOneFeature::EntityAlignment => self.entity_alignment,
-            SystemOneFeature::Segmentation => self.segmentation,
-            SystemOneFeature::ReferenceScope => self.reference_scope,
-        };
-        self.enabled && on
-    }
-
-    pub fn feature_mut(&mut self, f: SystemOneFeature) -> &mut bool {
-        match f {
-            SystemOneFeature::Audit => &mut self.audit,
-            SystemOneFeature::Continuity => &mut self.continuity,
-            SystemOneFeature::EntityAlignment => &mut self.entity_alignment,
-            SystemOneFeature::Segmentation => &mut self.segmentation,
-            SystemOneFeature::ReferenceScope => &mut self.reference_scope,
-        }
-    }
-
-    /// Whether anything at all would call the decisions backend. Building the
-    /// client is pointless otherwise.
-    pub fn any_feature_on(&self) -> bool {
-        self.enabled
-            && (self.review_gate.is_on() || SystemOneFeature::ALL.iter().any(|f| self.feature(*f)))
     }
 }
 
@@ -611,20 +368,6 @@ mod tranche_one_tests {
     use super::*;
 
     #[test]
-    fn gate_modes_cycle_and_report() {
-        assert_eq!(ReviewGateMode::default(), ReviewGateMode::Off);
-        assert!(!ReviewGateMode::Off.is_on());
-        assert!(ReviewGateMode::Gate.is_on() && ReviewGateMode::Standalone.is_on());
-        assert_eq!(ReviewGateMode::Off.label(), "off");
-        assert_eq!(ReviewGateMode::Standalone.cycled(true), ReviewGateMode::Off);
-        assert_eq!(
-            ReviewGateMode::Off.cycled(false),
-            ReviewGateMode::Standalone
-        );
-        assert_eq!(ReviewGateMode::ALL.len(), 3);
-    }
-
-    #[test]
     fn review_and_orchestrator_modes_cycle() {
         assert_eq!(ReviewMode::default(), ReviewMode::GuardFallback);
         assert_eq!(ReviewMode::GuardFallback.label(), "guard-fallback");
@@ -642,50 +385,6 @@ mod tranche_one_tests {
             OrchestratorMode::PerChunk.cycled(true),
             OrchestratorMode::ChapterPreSync
         );
-    }
-
-    #[test]
-    fn system_one_features_cover_all_rows() {
-        assert_eq!(SystemOneFeature::ALL.len(), 5);
-        let labels: Vec<_> = SystemOneFeature::ALL
-            .iter()
-            .map(|f| (f.label(), f.desc()))
-            .collect();
-        assert!(labels.iter().all(|(l, d)| !l.is_empty() && !d.is_empty()));
-        let mut seen = std::collections::HashSet::new();
-        assert!(labels.iter().all(|(l, _)| seen.insert(l.to_string())));
-    }
-
-    #[test]
-    fn system_one_default_is_opt_in_armed_suite() {
-        let sys = SystemOne::default();
-        assert!(!sys.enabled);
-        assert!(!sys.any_feature_on());
-        assert!(SystemOneFeature::ALL.iter().all(|f| sys.armed(*f)));
-        assert_eq!(sys.review_gate_mode(), ReviewGateMode::Off);
-        assert!((sys.confidence_threshold() - 0.8).abs() < f64::EPSILON);
-        let mut enabled = sys;
-        enabled.enabled = true;
-        assert!(enabled.any_feature_on());
-        assert_eq!(enabled.review_gate_mode(), ReviewGateMode::Off);
-    }
-
-    #[test]
-    fn system_one_deserializes_modern_and_legacy_shapes() {
-        let modern: SystemOne = serde_json::from_str(
-            "{\"enabled\":true,\"review_gate\":\"standalone\",\"audit\":false}",
-        )
-        .unwrap();
-        assert!(modern.enabled && modern.review_gate == ReviewGateMode::Standalone);
-        assert!(!modern.audit && modern.continuity);
-        // Legacy `mode` shape: gate preserved, judgements default off.
-        let legacy: SystemOne = serde_json::from_str("{\"mode\":\"gate\"}").unwrap();
-        assert_eq!(legacy.review_gate, ReviewGateMode::Gate);
-        assert!(legacy.enabled);
-        assert!(!legacy.audit && !legacy.reference_scope);
-        // Empty object: enabled default true, gate off, features on.
-        let empty: SystemOne = serde_json::from_str("{}").unwrap();
-        assert!(empty.enabled && empty.review_gate == ReviewGateMode::Off && empty.audit);
     }
 
     #[test]
@@ -742,11 +441,7 @@ mod tranche_one_tests {
     }
 
     #[test]
-    fn mode_enums_serde_round_trip_kebab_case() {
-        let mode = ReviewGateMode::Standalone;
-        let s = serde_json::to_string(&mode).unwrap();
-        assert_eq!(s, "\"standalone\"");
-        assert_eq!(serde_json::from_str::<ReviewGateMode>(&s).unwrap(), mode);
+    fn service_tier_serde_round_trip() {
         let tier = ServiceTier::Priority;
         let s = serde_json::to_string(&tier).unwrap();
         assert_eq!(serde_json::from_str::<ServiceTier>(&s).unwrap(), tier);

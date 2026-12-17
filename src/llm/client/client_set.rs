@@ -7,21 +7,16 @@ use async_trait::async_trait;
 
 use super::{
     ChatRequest, ChatResponse, ClientConfig, GOOGLE_INTERACTIONS_BASE_URL, LlmClient,
-    OPENCODEGO_BASE_URL, OpenRouterClient, Result, RetryPolicy, StreamDelta, TOKENROUTER_BASE_URL,
+    OPENCODEGO_BASE_URL, OpenRouterClient, Result, StreamDelta, TOKENROUTER_BASE_URL,
 };
 use crate::debug::calls::DebugClient;
-use crate::llm::decisions::{
-    DECISIONS_TIMEOUT, DecisionsBackend, DecisionsClient, OPENROUTER_DECISIONS_URL,
-    SystemOneHandle, TYPESAFE_SYSTEMONE_URL,
-};
-use crate::llm::egress::{EgressPool, EndpointHealth, EndpointSlot, install_pool};
 use crate::llm::google::GoogleInteractionsClient;
-use crate::model::{AgentModel, AppConfig, DecisionsProvider, Provider};
+use crate::model::{AgentModel, AppConfig, Provider};
 
 /// One extra provider lane: a direct client for another base URL plus the
 /// models it serves (empty = every model). Same transport as the default
 /// client, but a new scheduler key — a 429 gate on one lane never blocks
-/// another. The shared-URL egress pool stays on the default client only.
+/// another.
 #[derive(Clone)]
 pub struct LaneClient {
     /// Direct client for the lane's endpoint.
@@ -139,19 +134,14 @@ pub struct ClientSet {
     opencodego: Option<Arc<dyn LlmClient>>,
     google: Option<Arc<dyn LlmClient>>,
     cloudflare: Option<Arc<dyn LlmClient>>,
-    /// System One decisions backend. Not an `LlmClient` — a decisions model
-    /// answers typed questions and cannot serve an agent — so it sits beside the
-    /// provider slots rather than in them.
-    decisions: Option<Arc<dyn DecisionsBackend>>,
 }
 
 impl ClientSet {
     pub fn build(cfg: &AppConfig) -> Result<Self> {
         let openrouter = match crate::config::resolve_api_key(cfg) {
-            Some(key) => Some(Self::openrouter_client(
-                cfg,
-                ClientConfig::from_app_config(cfg, key),
-            )?),
+            Some(key) => Some(Self::openrouter_client(ClientConfig::from_app_config(
+                cfg, key,
+            ))?),
             None => None,
         };
         let tokenrouter = match crate::config::resolve_tokenrouter_key(cfg) {
@@ -204,7 +194,6 @@ impl ClientSet {
             google: Self::with_failover(google, &lanes, &fallback_models),
             cloudflare: Self::with_failover(cloudflare, &lanes, &fallback_models),
             opencodego: Self::with_failover(opencodego, &lanes, &fallback_models),
-            decisions: build_decisions(cfg)?,
         })
     }
 
@@ -227,60 +216,13 @@ impl ClientSet {
         }) as Arc<dyn LlmClient>)
     }
 
-    /// Default OpenRouter client, pooled when `cfg.egress` configures proxies
-    /// (M3). An empty proxy list returns the direct client untouched
-    /// (byte-identical wire behavior). A malformed proxy URL skips that slot
-    /// with a debug-log line — startup never fails for a bad proxy entry.
-    fn openrouter_client(cfg: &AppConfig, client_cfg: ClientConfig) -> Result<Arc<dyn LlmClient>> {
-        if !cfg.egress.is_enabled() {
-            return Ok(DebugClient::wrap(
-                Arc::new(OpenRouterClient::new(client_cfg)?) as Arc<dyn LlmClient>,
-                "openrouter",
-            ));
-        }
-        let direct_health = Arc::new(EndpointHealth::new());
-        let direct: Arc<dyn LlmClient> = DebugClient::wrap(
-            Arc::new(
-                OpenRouterClient::new(client_cfg.clone())?
-                    .with_egress_health(Arc::clone(&direct_health)),
-            ) as Arc<dyn LlmClient>,
+    /// Default OpenRouter client. Failover over lanes and fallback models is
+    /// layered on by [`Self::with_failover`].
+    fn openrouter_client(client_cfg: ClientConfig) -> Result<Arc<dyn LlmClient>> {
+        Ok(DebugClient::wrap(
+            Arc::new(OpenRouterClient::new(client_cfg)?) as Arc<dyn LlmClient>,
             "openrouter",
-        );
-        let key = direct.scheduler_key();
-        let direct_slot = Arc::new(EndpointSlot::new(
-            key.clone(),
-            None,
-            key,
-            Arc::clone(&direct),
-            direct_health,
-        ));
-        let mut slots = Vec::new();
-        for url in cfg.egress.proxy_urls() {
-            let health = Arc::new(EndpointHealth::new());
-            match OpenRouterClient::new_with_proxy(client_cfg.clone(), &url) {
-                Ok(proxied) => {
-                    let client: Arc<dyn LlmClient> = DebugClient::wrap(
-                        Arc::new(proxied.with_egress_health(Arc::clone(&health)))
-                            as Arc<dyn LlmClient>,
-                        "openrouter",
-                    );
-                    slots.push(Arc::new(EndpointSlot::new(
-                        client_cfg.base_url.clone(),
-                        Some(url),
-                        client.scheduler_key(),
-                        client,
-                        health,
-                    )));
-                }
-                Err(e) => {
-                    crate::llm::debug_log::append(&format!(
-                        "◉ egress: skipping malformed proxy slot ({e})"
-                    ));
-                }
-            }
-        }
-        install_pool(EgressPool::with_slots(&cfg.egress, direct_slot, slots));
-        Ok(direct)
+        ))
     }
 
     /// Extra lanes from `AppConfig::extra_lanes`: the same
@@ -348,15 +290,7 @@ impl ClientSet {
         self.for_provider(agent.provider)
     }
 
-    /// The System One review-gate backend, when the gate is on and its
-    /// transport has a key.
-    pub fn decisions(&self) -> Option<Arc<dyn DecisionsBackend>> {
-        self.decisions.clone()
-    }
-
     /// True when no provider has a key configured (fully unconfigured).
-    /// The gate backend is excluded on purpose: it cannot translate, so a set
-    /// holding only it is still unusable.
     pub fn is_empty(&self) -> bool {
         self.openrouter.is_none()
             && self.tokenrouter.is_none()
@@ -375,16 +309,7 @@ impl ClientSet {
             opencodego: None,
             google: None,
             cloudflare: None,
-            decisions: None,
         }
-    }
-
-    /// Inject a review-gate backend (used by tests, and by the settings save
-    /// path when only the gate configuration changed).
-    #[cfg(test)]
-    pub fn with_decisions(mut self, backend: Arc<dyn DecisionsBackend>) -> Self {
-        self.decisions = Some(backend);
-        self
     }
 
     /// Override a single provider's client (used by tests to inject a mock).
@@ -399,42 +324,6 @@ impl ClientSet {
         }
         self
     }
-}
-
-/// A System One handle built straight from config, for paths that run before a
-/// `ClientSet` exists — EPUB import happens before a project is open.
-pub fn system_one_from_config(cfg: &AppConfig) -> Option<SystemOneHandle> {
-    SystemOneHandle::new(build_decisions(cfg).ok().flatten(), &cfg.system_one)
-}
-
-/// Build the System One backend for the configured transport, or `None` when
-/// every judgement is off or the transport has no key. A missing key is not an
-/// error: System One is optional and each caller falls back to its
-/// deterministic path.
-fn build_decisions(cfg: &AppConfig) -> Result<Option<Arc<dyn DecisionsBackend>>> {
-    if !cfg.system_one.any_feature_on() {
-        return Ok(None);
-    }
-    let (url, key) = match cfg.system_one.provider {
-        DecisionsProvider::OpenRouter => (
-            OPENROUTER_DECISIONS_URL,
-            crate::config::resolve_api_key(cfg),
-        ),
-        DecisionsProvider::TypeSafe => (
-            TYPESAFE_SYSTEMONE_URL,
-            crate::config::resolve_typesafe_key(cfg),
-        ),
-    };
-    let Some(key) = key else {
-        return Ok(None);
-    };
-    let client = DecisionsClient::new(
-        url,
-        key,
-        DECISIONS_TIMEOUT,
-        RetryPolicy::from_app_config(cfg),
-    )?;
-    Ok(Some(Arc::new(client) as Arc<dyn DecisionsBackend>))
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@
 //! - [`agents`] — chunking, dispatch, the Translator↔Reviewer loop,
 //!   lexicon/context assembly, guards, and the refine agent.
 //! - [`llm`] — OpenAI-compatible clients, streaming/SSE, retry and
-//!   egress routing, metering, and the translation memory.
+//!   metering, and the translation memory.
 //! - [`model`] — shared domain/config/event types (`AppConfig`, …).
 //! - [`workspace`] — project/volume layout on disk (glossary,
 //!   characters, style, translated chapters) and its I/O.

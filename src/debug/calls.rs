@@ -119,8 +119,8 @@ impl Drop for ToolCall {
 }
 
 /// [`LlmClient`] decorator recording every call (counts + timings only).
-/// Scheduler identity delegates to the inner client, so rate-limit gating,
-/// egress routing and failover keep working byte-identically.
+/// Scheduler identity delegates to the inner client, so rate-limit gating
+/// and failover keep working byte-identically.
 pub struct DebugClient {
     inner: Arc<dyn LlmClient>,
     provider: &'static str,

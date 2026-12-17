@@ -404,7 +404,7 @@ impl ClientConfig {
 mod client_set;
 mod openrouter;
 
-pub use client_set::{ClientSet, system_one_from_config};
+pub use client_set::ClientSet;
 pub use openrouter::OpenRouterClient;
 
 /// Error text for a failed HTTP status: the endpoint's `"message"` extracted

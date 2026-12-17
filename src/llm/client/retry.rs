@@ -32,9 +32,9 @@ pub const RATE_LIMIT_MIN_ATTEMPTS: u32 = 10;
 /// the next probe, so a dead endpoint is not hammered.
 pub const NETWORK_HOLD_MIN: Duration = Duration::from_secs(5);
 
-/// The one hold ceiling, in seconds: every hold gate (scheduler, egress
-/// health/config, transport cooldowns) caps a single hold step here, so the
-/// gates cannot drift apart.
+/// The one hold ceiling, in seconds: every hold gate (scheduler,
+/// transport cooldowns) caps a single hold step here, so the gates cannot
+/// drift apart.
 pub const HOLD_MAX_SECS: u64 = 60;
 
 /// [`HOLD_MAX_SECS`] as a duration.

@@ -4,11 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use super::models::ModelSet;
 use super::settings::{
-    GlyphId, OrchestratorMode, ReleaseChannel, ReviewMode, ServiceTier, SystemOne, TargetLanguage,
-    ThemeId, UpdateMode,
+    GlyphId, OrchestratorMode, ReleaseChannel, ReviewMode, ServiceTier, TargetLanguage, ThemeId,
+    UpdateMode,
 };
-
-use crate::llm::egress::EgressConfig;
 
 /// One extra provider lane: another OpenRouter-compatible base URL plus the
 /// models it serves (empty = every model). Built by `ClientSet::build` into
@@ -161,11 +159,6 @@ pub struct AppConfig {
     /// needed for the TypeSafe transport; the OpenRouter one reuses `api_key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typesafe_api_key: Option<String>,
-    /// System One (Jev): the master switch, transport, and a toggle per
-    /// judgement. The `review_gate` alias loads configs written before the other
-    /// judgements existed; those keep the gate they had and nothing more.
-    #[serde(default, alias = "review_gate")]
-    pub system_one: SystemOne,
     /// Active color theme (serde default keeps pre-theme configs loading).
     #[serde(default)]
     pub theme: ThemeId,
@@ -212,10 +205,6 @@ pub struct AppConfig {
     /// exports (Path A only). Off by default; toggled in Settings.
     #[serde(default = "default_false")]
     pub bilingual_epub: bool,
-    /// Optional in-process egress/relay pool. Empty (default) = direct only,
-    /// byte-identical wire behavior.
-    #[serde(default)]
-    pub egress: EgressConfig,
 }
 
 /// Serde default for opt-in-by-default booleans (so older configs enable them).
@@ -317,7 +306,6 @@ impl Default for AppConfig {
             cloudflare_account_id: None,
             cloudflare_api_token: None,
             typesafe_api_key: None,
-            system_one: SystemOne::default(),
             theme: ThemeId::default(),
             glyph_set: GlyphId::default(),
             onboarded: false,
@@ -329,7 +317,6 @@ impl Default for AppConfig {
             prepass_extract: false,
             coherence_check: false,
             bilingual_epub: false,
-            egress: EgressConfig::default(),
         }
     }
 }
