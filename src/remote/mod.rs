@@ -24,7 +24,7 @@ pub const RELAY_BASE: &str = match option_env!("SHOYA_RELAY_BASE") {
     Some(url) => url,
     None => match option_env!("HONYA_RELAY_BASE") {
         Some(url) => url,
-        None => "https://api.honya.altqx.com",
+        None => "https://api.shoya.altqx.com",
     },
 };
 
