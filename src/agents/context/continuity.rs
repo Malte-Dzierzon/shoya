@@ -9,16 +9,20 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::model::{CanonTier, MemoryMeta, Provenance, SourceLanguage, TargetLanguage};
+use crate::model::{
+    CanonTier, LanguageProfile, MemoryMeta, Provenance, SourceLanguage, TargetLanguage,
+};
 use crate::workspace::Workspace;
 
 /// Matches machine-only shoya markers embedded in translated Markdown.
 static MARKER_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"<!--\s*honya:[^>]*-->").expect("marker regex is valid"));
 
-/// Sentence terminators for continuity. Thai `ฯ`/`ๆ` are word-level, so excluded.
-static TERMINATOR: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[.!?。！？…]+[”’」』）】\)\]]*").expect("terminator regex is valid"));
+/// Default sentence terminators/closers for continuity tails (U10/S4):
+/// the former global regex sets, now plain char lists scanned manually.
+/// Thai `ฯ`/`ๆ` are word-level, so excluded.
+const DEFAULT_TERMINATORS: &[char] = &['.', '!', '?', '。', '！', '？', '…'];
+const DEFAULT_CLOSERS: &[char] = &['”', '’', '」', '』', '）', '】', ')', ']'];
 
 /// Bounds Thai tails when missing terminators make one "sentence" very long.
 const MAX_CONTINUITY_CHARS: usize = 2000;
@@ -309,19 +313,58 @@ pub fn source_window_at(
     next_text: Option<&str>,
     starts_at_break: bool,
 ) -> SourceWindow {
+    source_window_at_with(
+        prev_text,
+        next_text,
+        starts_at_break,
+        DEFAULT_TERMINATORS,
+        DEFAULT_CLOSERS,
+    )
+}
+
+/// [`source_window_at`] under a language profile (U10/S4): the
+/// neighbouring source sentences split on the profile's terminators
+/// and closers instead of the default global sets.
+pub fn source_window_at_with_profile(
+    prev_text: Option<&str>,
+    next_text: Option<&str>,
+    starts_at_break: bool,
+    profile: &LanguageProfile,
+) -> SourceWindow {
+    source_window_at_with(
+        prev_text,
+        next_text,
+        starts_at_break,
+        profile.sentence_terminators,
+        profile.closers,
+    )
+}
+
+fn source_window_at_with(
+    prev_text: Option<&str>,
+    next_text: Option<&str>,
+    starts_at_break: bool,
+    terminators: &[char],
+    closers: &[char],
+) -> SourceWindow {
     let prev_tail = if starts_at_break {
         String::new()
     } else {
         prev_text
             .map(|t| {
-                let sentences = split_sentences(t);
+                let sentences = split_sentences_with(t, terminators, closers);
                 let start = sentences.len().saturating_sub(4);
                 sentences[start..].join("\n")
             })
             .unwrap_or_default()
     };
     let next_head = next_text
-        .map(|t| split_sentences(t).into_iter().next().unwrap_or_default())
+        .map(|t| {
+            split_sentences_with(t, terminators, closers)
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     SourceWindow {
         prev_tail: std::sync::Arc::from(prev_tail.as_str()),
@@ -339,11 +382,30 @@ fn joined_chars(tail: &[String]) -> usize {
 /// the last `n` sentences of `raw`, markers stripped, bounded like the async
 /// original (at most `n` sentences AND `MAX_CONTINUITY_CHARS` total).
 pub fn last_translated_sentences_from_text(raw: &str, n: usize) -> Vec<String> {
+    last_translated_tail(raw, n, DEFAULT_TERMINATORS, DEFAULT_CLOSERS)
+}
+
+/// [`last_translated_sentences_from_text`] under a language profile
+/// (U10/S4): sentences split on the profile's terminators/closers.
+pub fn last_translated_sentences_from_text_with_profile(
+    raw: &str,
+    n: usize,
+    profile: &LanguageProfile,
+) -> Vec<String> {
+    last_translated_tail(raw, n, profile.sentence_terminators, profile.closers)
+}
+
+fn last_translated_tail(
+    raw: &str,
+    n: usize,
+    terminators: &[char],
+    closers: &[char],
+) -> Vec<String> {
     if n == 0 {
         return Vec::new();
     }
     let cleaned = MARKER_RE.replace_all(raw, " ");
-    let sentences = split_sentences(&cleaned);
+    let sentences = split_sentences_with(&cleaned, terminators, closers);
     let start = sentences.len().saturating_sub(n);
     let mut tail = sentences[start..].to_vec();
     while tail.len() > 1 && joined_chars(&tail) > MAX_CONTINUITY_CHARS {
@@ -358,8 +420,15 @@ pub fn last_translated_sentences_from_text(raw: &str, n: usize) -> Vec<String> {
     tail
 }
 
-/// Split text into trimmed non-empty sentences on terminal punctuation and line breaks.
+/// Split text into trimmed non-empty sentences on terminal punctuation
+/// and line breaks, under the default global terminator/closer sets.
 fn split_sentences(text: &str) -> Vec<String> {
+    split_sentences_with(text, DEFAULT_TERMINATORS, DEFAULT_CLOSERS)
+}
+
+/// [`split_sentences`] with explicit terminator/closer sets: a sentence
+/// end is a run of terminators followed by a run of closers.
+fn split_sentences_with(text: &str, terminators: &[char], closers: &[char]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
 
@@ -372,10 +441,29 @@ fn split_sentences(text: &str) -> Vec<String> {
         }
 
         let mut last = 0usize;
-        for m in TERMINATOR.find_iter(line) {
-            current.push_str(&line[last..m.end()]);
+        let mut it = line.char_indices().peekable();
+        while let Some((idx, c)) = it.next() {
+            if !terminators.contains(&c) {
+                continue;
+            }
+            let mut end = idx + c.len_utf8();
+            while let Some(&(_, p)) = it.peek() {
+                if !terminators.contains(&p) {
+                    break;
+                }
+                end += p.len_utf8();
+                it.next();
+            }
+            while let Some(&(_, p)) = it.peek() {
+                if !closers.contains(&p) {
+                    break;
+                }
+                end += p.len_utf8();
+                it.next();
+            }
+            current.push_str(&line[last..end]);
             push_trimmed(&mut current, &mut out);
-            last = m.end();
+            last = end;
         }
         current.push_str(&line[last..]);
         // Each source line ends a logical unit for our coarse splitter.
@@ -960,5 +1048,19 @@ mod tests {
             expected_tail(&ws, 2, 2)
         );
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// U10/S4: the profiled tail split uses only the profile's
+    /// terminators (TH has no `。`), while the default keeps the former
+    /// global sets.
+    #[test]
+    fn profiled_tail_splits_on_profile_terminators_only() {
+        let raw = "Satz eins。Zweiter Satz. Dritter Satz.";
+        assert_eq!(last_translated_sentences_from_text(raw, 10).len(), 3);
+        let th = crate::model::profile_for(&crate::model::LanguageCode::TH);
+        assert_eq!(
+            last_translated_sentences_from_text_with_profile(raw, 10, &th),
+            ["Satz eins。Zweiter Satz.", "Dritter Satz."]
+        );
     }
 }

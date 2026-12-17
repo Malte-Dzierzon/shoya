@@ -305,6 +305,66 @@ const DE_ABBREVIATIONS: &[&str] = &[
     "dr", "prof", "nr", "ca", "bzw", "usw", "inkl", "ggf", "evtl",
 ];
 
+/// Narrative-signal pattern lists (chunking, U10/S4): formerly hardcoded
+/// JP/EN sets in `chunk/signals.rs`. Profiles without lexical signals
+/// (TH/DE/FR/ZH/KO and the generic fallback) carry empty lists, so their
+/// chunking sees only language-neutral signals (quote pairs from
+/// `quotes`, paragraph/structural breaks).
+const JA_POV_MARKERS: &[&str] = &["俺", "私", "僕", "あたし", "わたし", "おれ", "ぼく"];
+const JA_SPEECH_VERBS: &[&str] = &[
+    "言った",
+    "答えた",
+    "述べた",
+    "続けた",
+    "叫んだ",
+    "尋ねた",
+    "つぶやいた",
+    "ささやいた",
+    "返した",
+];
+const JA_TRANSITIONS: &[&str] = &[
+    "その頃",
+    "一方",
+    "数日後",
+    "数時間後",
+    "数週間後",
+    "翌日",
+    "その夜",
+    "その翌日",
+    "後日",
+    "場所を移し",
+    "場面は変わ",
+];
+const EN_POV_MARKERS: &[&str] = &["I"];
+const EN_SPEECH_VERBS: &[&str] = &[
+    "said",
+    "replied",
+    "asked",
+    "whispered",
+    "shouted",
+    "answered",
+    "muttered",
+    "continued",
+    "added",
+];
+const EN_TRANSITIONS: &[&str] = &[
+    "meanwhile",
+    "elsewhere",
+    "later that ",
+    "later,",
+    "the next morning",
+    "the next day",
+    "the next afternoon",
+    "the next evening",
+    "a few days later",
+    "a few hours later",
+    "a few weeks later",
+    "hours later",
+    "that evening",
+    "that morning",
+    "that night",
+];
+
 /// Language-neutral translator rules for the generic profile: the English
 /// pack's shape with every English-specific assumption removed.
 const GENERIC_PACK_RULES: &str = r#"Target-language text: publication-ready prose for native readers of the target language.
@@ -351,6 +411,16 @@ pub struct LanguageProfile {
     /// Lowercase abbreviations whose trailing '.' does not end a sentence
     /// (chunk splitting); empty for profiles without such a rule.
     pub abbreviations: &'static [&'static str],
+    /// First-person narrator markers for POV-change signals (chunking);
+    /// empty when the profile carries no lexical POV signal.
+    pub pov_markers: &'static [&'static str],
+    /// Speech-attribution verbs for speaker-change signals (chunking);
+    /// empty when the profile carries no lexical speech signal.
+    pub speech_verbs: &'static [&'static str],
+    /// Paragraph-initial time/place transition openers for
+    /// location-change signals (chunking, lowercase for spaced scripts);
+    /// empty when the profile carries no lexical transition signal.
+    pub transitions: &'static [&'static str],
     /// Estimated tokens per character, from [`ScriptClass::token_weight`].
     pub token_weight: f32,
     /// Source→target character-ratio corridor `(min, max)`: the audit's
@@ -418,6 +488,9 @@ Thai finishing check: ก่อนตอบ เทียบ SOURCE กับ tra
     closers: TH_CLOSERS,
     quotes: TH_QUOTES,
     abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Thai.token_weight(),
     len_ratio: (0.75, f32::INFINITY),
     register: None,
@@ -449,6 +522,9 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     closers: EN_CLOSERS,
     quotes: EN_QUOTES,
     abbreviations: EN_ABBREVIATIONS,
+    pov_markers: EN_POV_MARKERS,
+    speech_verbs: EN_SPEECH_VERBS,
+    transitions: EN_TRANSITIONS,
     token_weight: ScriptClass::Latin.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -482,6 +558,9 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     closers: DE_CLOSERS,
     quotes: DE_QUOTES,
     abbreviations: DE_ABBREVIATIONS,
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Latin.token_weight(),
     len_ratio: (0.4, f32::INFINITY),
     register: Some(DE_REGISTER_TERMS),
@@ -512,6 +591,9 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     closers: FR_CLOSERS,
     quotes: FR_QUOTES,
     abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Latin.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -534,6 +616,9 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     closers: JA_CLOSERS,
     quotes: JA_QUOTES,
     abbreviations: &[],
+    pov_markers: JA_POV_MARKERS,
+    speech_verbs: JA_SPEECH_VERBS,
+    transitions: JA_TRANSITIONS,
     token_weight: ScriptClass::CjkKana.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -556,6 +641,9 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     closers: GLOBAL_CLOSERS,
     quotes: ZH_QUOTES,
     abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::CjkHan.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -578,6 +666,9 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     closers: KO_CLOSERS,
     quotes: KO_QUOTES,
     abbreviations: &[],
+    pov_markers: &[],
+    speech_verbs: &[],
+    transitions: &[],
     token_weight: ScriptClass::Hangul.token_weight(),
     len_ratio: (0.5, f32::INFINITY),
     register: None,
@@ -630,6 +721,9 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         closers: GLOBAL_CLOSERS,
         quotes: GLOBAL_QUOTES,
         abbreviations: &[],
+        pov_markers: &[],
+        speech_verbs: &[],
+        transitions: &[],
         token_weight: ScriptClass::Other.token_weight(),
         len_ratio: (0.5, f32::INFINITY),
         register: None,

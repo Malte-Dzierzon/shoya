@@ -591,3 +591,69 @@ fn ko_hard_split_never_cuts_a_word() {
         }
     }
 }
+
+/// U10/S4: a paragraph-initial transition opener from the EN profile
+/// (`Meanwhile,`) opens a fresh chunk under the English profile.
+#[test]
+fn en_profile_transition_starts_a_new_chunk() {
+    let a = "The courtyard flowers were blooming in the sun. ".repeat(30);
+    let b = "Meanwhile, the library opened its doors for the day. ".repeat(30);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &profile_for(&LanguageCode::EN));
+    assert!(
+        chunks.iter().any(|c| c.start
+            == ChunkStart::NarrativeBreak(NarrativeSignal::LocationChange)
+            && c.text.starts_with("Meanwhile")),
+        "transition opener must head a new chunk: {chunks:?}"
+    );
+}
+
+/// U10/S4: EN speech attribution (`X said`) from the profile's verb list
+/// opens a fresh chunk when the subject changes.
+#[test]
+fn en_profile_speaker_change_starts_a_new_chunk() {
+    let a = "Mara said the gate was open. Birds sang outside. ".repeat(20);
+    let b = "The gate closed loudly. Jonas said nothing at first. ".repeat(20);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &profile_for(&LanguageCode::EN));
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c.start == ChunkStart::NarrativeBreak(NarrativeSignal::SpeakerChange)),
+        "speaker change must head a new chunk: {chunks:?}"
+    );
+}
+
+/// U10/S4: the generic (Arabic) profile carries no lexical signal lists,
+/// so even transition-style openers and quote-led turns stay plain
+/// continuations — neutral behaviour, no crash.
+#[test]
+fn generic_ar_profile_has_no_lexical_signals() {
+    let ar = profile_for(&LanguageCode::new("ar").unwrap());
+    assert!(!ar.has_dedicated);
+    let a = "كانت الحديقة هادئة في ضوء الصباح. ".repeat(30);
+    let b = "«وفي تلك الأثناء» فتحت المكتبة أبوابها لليوم. ".repeat(30);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &ar);
+    assert!(chunks.len() > 1, "must pack by size: {chunks:?}");
+    assert!(
+        chunks.iter().all(|c| c.start == ChunkStart::Continuation),
+        "generic profile must not fire lexical signals: {chunks:?}"
+    );
+}
+
+/// U10/S4: the DE profile's lexical signal lists are empty, so German
+/// transition-style openers and quoted first person stay continuations
+/// (JP/EN pattern behaviour is unchanged — see the JP/EN tests above).
+#[test]
+fn de_profile_has_no_lexical_signals() {
+    let a = "Er lächelte. „Ich komme gleich nach Hause“, sagte er. ".repeat(25);
+    let b = "Am nächsten Morgen öffnete der Laden seine Türen. ".repeat(25);
+    let md = format!("{a}\n\n{a}\n\n{a}\n\n{a}\n\n{a}\n\n{b}\n\n{b}\n\n{b}\n\n{b}\n\n{b}");
+    let chunks = chunk_chapter_with_profile(&md, 1000, 1000, &profile_for(&LanguageCode::DE));
+    assert!(chunks.len() > 1, "must pack by size: {chunks:?}");
+    assert!(
+        chunks.iter().all(|c| c.start == ChunkStart::Continuation),
+        "DE profile must not fire lexical signals: {chunks:?}"
+    );
+}

@@ -95,17 +95,19 @@ pub fn is_cjk(c: char) -> bool {
     )
 }
 
-/// Dominant-script profile for `text` (U10): letters are counted per
-/// script block and the winner resolves through [`profile_for`] —
-/// Arabic/Hebrew have no dedicated profile and land on the generic
-/// fallback. Ties keep the earlier candidate (kana → han → hangul →
-/// thai → arabic → hebrew → latin); letterless text falls back to the
-/// English profile (the former latin/abbreviation behaviour). Callers
-/// that know the source code should pass `profile_for(source_code)` to
-/// the chunker directly instead of relying on detection.
+/// Script-presence profile for `text` (U10): letters are counted per
+/// script block and resolved through [`profile_for`] — Arabic/Hebrew
+/// have no dedicated profile and land on the generic fallback. Kana
+/// presence selects Japanese regardless of the han count (pure Chinese
+/// carries no kana, however many kanji a Japanese text carries);
+/// hangul, Thai, Arabic, Hebrew and han-only text follow in that
+/// order, Latin (and letterless text) falls back to English (the
+/// former latin/abbreviation behaviour). Callers that know the source
+/// code should pass `profile_for(source_code)` to the chunker directly
+/// instead of relying on detection.
 pub fn detect_script_profile(text: &str) -> Cow<'static, LanguageProfile> {
-    let (mut kana, mut han, mut hangul, mut thai, mut arabic, mut hebrew, mut latin) =
-        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut kana, mut han, mut hangul, mut thai, mut arabic, mut hebrew) =
+        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     for c in text.chars() {
         match c as u32 {
             0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F => kana += 1,
@@ -122,25 +124,23 @@ pub fn detect_script_profile(text: &str) -> Cow<'static, LanguageProfile> {
             | 0xFB50..=0xFDFF
             | 0xFE70..=0xFEFF => arabic += 1,
             0x0590..=0x05FF => hebrew += 1,
-            0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x1E00..=0x1EFF => latin += 1,
             _ => {}
         }
     }
-    let counts = [kana, han, hangul, thai, arabic, hebrew, latin];
-    let mut pick = 6usize;
-    for i in 0..6 {
-        if counts[i] > counts[pick] {
-            pick = i;
-        }
-    }
-    match pick {
-        0 => profile_for(&LanguageCode::JA),
-        1 => profile_for(&LanguageCode::ZH),
-        2 => profile_for(&LanguageCode::KO),
-        3 => profile_for(&LanguageCode::TH),
-        4 => generic_profile_for("ar"),
-        5 => generic_profile_for("he"),
-        _ => profile_for(&LanguageCode::EN),
+    if kana > 0 && kana >= hangul {
+        profile_for(&LanguageCode::JA)
+    } else if hangul > 0 {
+        profile_for(&LanguageCode::KO)
+    } else if thai > 0 {
+        profile_for(&LanguageCode::TH)
+    } else if arabic > 0 {
+        generic_profile_for("ar")
+    } else if hebrew > 0 {
+        generic_profile_for("he")
+    } else if han > 0 {
+        profile_for(&LanguageCode::ZH)
+    } else {
+        profile_for(&LanguageCode::EN)
     }
 }
 
@@ -209,5 +209,8 @@ mod tests {
         let ar = detect_script_profile("هذا نص عربي طويل");
         assert_eq!(ar.code.as_str(), "ar");
         assert!(!ar.has_dedicated);
+        let he = detect_script_profile("זהו טקסט בעברית ארוך");
+        assert_eq!(he.code.as_str(), "he");
+        assert!(!he.has_dedicated);
     }
 }
