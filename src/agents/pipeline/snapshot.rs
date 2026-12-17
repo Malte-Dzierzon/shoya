@@ -92,7 +92,8 @@ impl ChapterContextSnapshot {
         // Speculatively derived entries from an older digest/bible version
         // are invalidated out of the chapter snapshot; confirmed canon and
         // unversioned legacy records stay in.
-        let memory_version = volume_bible::current_memory_version(ws);
+        let bible_text = volume_bible::volume_bible_text(ws, vol);
+        let memory_version = volume_bible::memory_version_with_bible(ws, &bible_text);
         let current_volume = ws.volume_number();
         let glossary = glossary::load(ws)
             .into_iter()
@@ -109,7 +110,7 @@ impl ChapterContextSnapshot {
             },
             volume: VolumeMemory {
                 synopsis: volume.translated_synopsis.clone(),
-                bible: Arc::from(volume_bible::volume_bible_text(ws, vol).as_str()),
+                bible: Arc::from(bible_text.as_str()),
                 examples: volume.style_examples.clone(),
             },
             glossary,

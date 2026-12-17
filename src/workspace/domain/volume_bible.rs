@@ -161,7 +161,17 @@ pub fn memory_version(ws: &Workspace, vol: u32) -> String {
 
 /// [`memory_version`] for the workspace's active volume.
 pub fn current_memory_version(ws: &Workspace) -> String {
-    memory_version(ws, ws.volume_number())
+    let bible = std::fs::read_to_string(bible_path(ws, ws.volume_number())).unwrap_or_default();
+    memory_version_with_bible(ws, &bible)
+}
+
+/// [`current_memory_version`] with the bible text already loaded: callers
+/// that need the text itself (the chapter snapshot) read `VOLUME_BIBLE.md`
+/// once per load instead of once for the version and once for the field.
+/// The version hashes the same digests bytes plus the supplied bible bytes.
+pub fn memory_version_with_bible(ws: &Workspace, bible: &str) -> String {
+    let digests = std::fs::read_to_string(digests_path(ws, ws.volume_number())).unwrap_or_default();
+    memory_version_from(&digests, bible)
 }
 
 fn memory_version_from(digests_json: &str, bible: &str) -> String {
@@ -508,6 +518,34 @@ mod tests {
             .unwrap();
         }
         (Workspace::new(root.clone(), 1), root)
+    }
+
+    /// S5 pin: threading the already-loaded bible text must hash to the
+    /// same memory version as re-reading the file — and still move when
+    /// the bible bytes move, so stale-speculation filtering is unchanged.
+    #[test]
+    fn memory_version_with_bible_matches_current_memory_version() {
+        let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
+        std::fs::write(root.join("Vol_01").join("digests.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("Vol_01").join("VOLUME_BIBLE.md"),
+            "# Bible\none\n",
+        )
+        .unwrap();
+        let bible = volume_bible_text(&ws, 1);
+        assert_eq!(
+            memory_version_with_bible(&ws, &bible),
+            current_memory_version(&ws)
+        );
+        assert_eq!(
+            memory_version_with_bible(&ws, &bible),
+            memory_version(&ws, 1)
+        );
+        assert_ne!(
+            memory_version_with_bible(&ws, "# Bible\ntwo\n"),
+            current_memory_version(&ws)
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
