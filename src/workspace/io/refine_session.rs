@@ -1,7 +1,9 @@
-//! Refine chat persistence under `<root>/.honya/refine/<id>.json`.
+//! Refine chat persistence under `<root>/.shoya/refine/<id>.json`.
 //! The App is the sole writer for sessions and App writes are atomic. Refine
-//! sub-agents also keep atomic checkpoint files under `.honya/refine/subagents/`
+//! sub-agents also keep atomic checkpoint files under `.shoya/refine/subagents/`
 //! so interrupted delegated work can resume with its tool context intact.
+//! Sessions written before the branding rename still live in
+//! `<root>/.honya/refine/`: reads fall back there, writes never go back.
 
 use std::path::{Path, PathBuf};
 
@@ -89,12 +91,24 @@ pub struct SubagentCheckpointMeta {
     pub depth: usize,
 }
 
+const REFINE_DIR: &str = "refine";
+
+/// Where new sessions and checkpoints are written.
 fn sessions_dir(root: &Path) -> PathBuf {
-    root.join(".honya").join("refine")
+    root.join(".shoya").join(REFINE_DIR)
+}
+
+/// Pre-rename location; read-only fallback so owner data stays untouched.
+fn legacy_sessions_dir(root: &Path) -> PathBuf {
+    root.join(".honya").join(REFINE_DIR)
 }
 
 fn subagents_dir(root: &Path) -> PathBuf {
     sessions_dir(root).join("subagents")
+}
+
+fn legacy_subagents_dir(root: &Path) -> PathBuf {
+    legacy_sessions_dir(root).join("subagents")
 }
 
 fn session_path(root: &Path, id: &str) -> PathBuf {
@@ -103,6 +117,13 @@ fn session_path(root: &Path, id: &str) -> PathBuf {
 
 fn subagent_path(root: &Path, id: &str) -> PathBuf {
     subagents_dir(root).join(format!("{}.json", filesystem_id(id)))
+}
+
+/// Read the first existing file: the current directory wins over the legacy one.
+fn read_current_or_legacy(current: &Path, legacy: &Path) -> Option<String> {
+    std::fs::read_to_string(current)
+        .or_else(|_| std::fs::read_to_string(legacy))
+        .ok()
 }
 
 pub fn new_id() -> String {
@@ -142,10 +163,17 @@ fn filesystem_id(id: &str) -> String {
 
 pub fn list(root: &Path) -> Vec<SessionMeta> {
     let mut out = Vec::new();
-    for text in read_json_texts(&sessions_dir(root)) {
+    let mut seen = std::collections::HashSet::new();
+    for text in read_json_texts(&sessions_dir(root))
+        .into_iter()
+        .chain(read_json_texts(&legacy_sessions_dir(root)))
+    {
         let Ok(session) = serde_json::from_str::<RefineSession>(&text) else {
             continue;
         };
+        if !seen.insert(session.id.clone()) {
+            continue;
+        }
         out.push(SessionMeta {
             id: session.id,
             title: session.title,
@@ -158,7 +186,11 @@ pub fn list(root: &Path) -> Vec<SessionMeta> {
 }
 
 pub fn load(root: &Path, id: &str) -> Option<RefineSession> {
-    let text = std::fs::read_to_string(session_path(root, id)).ok()?;
+    let name = format!("{id}.json");
+    let text = read_current_or_legacy(
+        &sessions_dir(root).join(&name),
+        &legacy_sessions_dir(root).join(&name),
+    )?;
     serde_json::from_str(&text).ok()
 }
 
@@ -167,19 +199,33 @@ pub fn save(root: &Path, session: &RefineSession) -> std::io::Result<()> {
 }
 
 pub fn delete(root: &Path, id: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(session_path(root, id)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    let name = format!("{id}.json");
+    for path in [
+        sessions_dir(root).join(&name),
+        legacy_sessions_dir(root).join(&name),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 pub fn list_subagents(root: &Path) -> Vec<SubagentCheckpointMeta> {
     let mut out = Vec::new();
-    for text in read_json_texts(&subagents_dir(root)) {
+    let mut seen = std::collections::HashSet::new();
+    for text in read_json_texts(&subagents_dir(root))
+        .into_iter()
+        .chain(read_json_texts(&legacy_subagents_dir(root)))
+    {
         let Ok(cp) = serde_json::from_str::<SubagentCheckpoint>(&text) else {
             continue;
         };
+        if !seen.insert(cp.id.clone()) {
+            continue;
+        }
         out.push(SubagentCheckpointMeta {
             id: cp.id,
             task: cp.task,
@@ -197,7 +243,11 @@ pub fn list_subagents(root: &Path) -> Vec<SubagentCheckpointMeta> {
 }
 
 pub fn load_subagent(root: &Path, id: &str) -> Option<SubagentCheckpoint> {
-    let text = std::fs::read_to_string(subagent_path(root, id)).ok()?;
+    let name = format!("{}.json", filesystem_id(id));
+    let text = read_current_or_legacy(
+        &subagents_dir(root).join(&name),
+        &legacy_subagents_dir(root).join(&name),
+    )?;
     serde_json::from_str(&text).ok()
 }
 
@@ -223,11 +273,18 @@ pub fn save_subagent(root: &Path, checkpoint: &SubagentCheckpoint) -> std::io::R
 }
 
 pub fn delete_subagent(root: &Path, id: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(subagent_path(root, id)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    let name = format!("{}.json", filesystem_id(id));
+    for path in [
+        subagents_dir(root).join(&name),
+        legacy_subagents_dir(root).join(&name),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -257,6 +314,11 @@ mod tests {
         a.messages.push(Message::user("hi"));
         save(&root, &a).unwrap();
 
+        assert!(
+            sessions_dir(&root).join("a-id.json").is_file(),
+            "new sessions land under .shoya/refine"
+        );
+
         let b = RefineSession::new("b-id".to_string(), "m".to_string());
         save(&root, &b).unwrap();
 
@@ -270,6 +332,60 @@ mod tests {
         delete(&root, "a-id").unwrap();
         assert!(load(&root, "a-id").is_none());
         assert_eq!(list(&root).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_honya_refine_is_read_but_new_writes_go_to_shoya() {
+        let root = temp_root("legacy");
+        let legacy = legacy_sessions_dir(&root);
+        std::fs::create_dir_all(legacy.join("subagents")).unwrap();
+
+        let mut old = RefineSession::new("old-id".to_string(), "m".to_string());
+        old.title = "from legacy".to_string();
+        std::fs::write(
+            legacy.join("old-id.json"),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+
+        let checkpoint = SubagentCheckpoint {
+            id: "call_1".to_string(),
+            task: "t".to_string(),
+            scope: None,
+            role: String::new(),
+            model: "m".to_string(),
+            reasoning: None,
+            messages: Vec::new(),
+            tool_call_count: 0,
+            max_rounds: 0,
+            depth: 0,
+            created: Utc::now(),
+            updated: Utc::now(),
+        };
+        std::fs::write(
+            legacy.join("subagents").join("call_1.json"),
+            serde_json::to_string_pretty(&checkpoint).unwrap(),
+        )
+        .unwrap();
+
+        let listed = list(&root);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "old-id");
+        assert_eq!(load(&root, "old-id").unwrap().title, "from legacy");
+        assert_eq!(list_subagents(&root).len(), 1);
+        assert!(load_subagent(&root, "call_1").is_some());
+
+        let mut fresh = RefineSession::new("new-id".to_string(), "m".to_string());
+        fresh.title = "new".to_string();
+        save(&root, &fresh).unwrap();
+        assert!(sessions_dir(&root).join("new-id.json").is_file());
+        assert!(
+            legacy.join("old-id.json").is_file(),
+            "reading legacy data never migrates or deletes it"
+        );
+        assert_eq!(list(&root).len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }
