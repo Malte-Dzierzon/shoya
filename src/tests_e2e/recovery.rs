@@ -285,6 +285,10 @@ fn resume_uses_the_projects_language_not_the_current_preference() {
     use crate::workspace::session::{self, SessionCheckpoint};
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // The recovery Enter key kicks off a translation run via tokio::spawn;
+    // production always runs inside the TUI runtime, so enter one here.
+    let _rt = tokio::runtime::Runtime::new().unwrap();
+    let _rt_guard = _rt.enter();
     let tmp = std::env::temp_dir().join(format!("shoya_recover_language_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
