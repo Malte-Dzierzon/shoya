@@ -161,22 +161,6 @@ impl AimdLimiter {
             }
         }
     }
-
-    /// Source-aware pressure: free-tier (and unclassified) 429s halve the
-    /// slots exactly like [`Self::on_pressure`], which stays as the legacy
-    /// wrapper; an upstream-shared-pool 429 is not our lane's congestion —
-    /// traffic fails over instead — so slots and the clean streak are left
-    /// untouched (`None`). Atomics only: no permit crosses an await (there
-    /// is no await here at all).
-    pub fn on_pressure_with_source(
-        &self,
-        source: crate::llm::client::LimitSource,
-    ) -> Option<(usize, usize)> {
-        if matches!(source, crate::llm::client::LimitSource::UpstreamSharedPool) {
-            return None;
-        }
-        self.on_pressure()
-    }
 }
 
 #[cfg(test)]
@@ -198,26 +182,6 @@ mod tests {
         assert_eq!(l.on_pressure(), Some((2, 1)));
         assert_eq!(l.on_pressure(), None);
         assert_eq!(l.slots(), 1);
-    }
-
-    #[test]
-    fn upstream_pressure_keeps_slots_for_failover() {
-        use crate::llm::client::LimitSource;
-        let l = AimdLimiter::new(8);
-        assert_eq!(
-            l.on_pressure_with_source(LimitSource::UpstreamSharedPool),
-            None
-        );
-        assert_eq!(l.slots(), 8, "failover pressure must not shrink the lane");
-        // Free-tier (and unknown) halve exactly like the legacy call.
-        assert_eq!(
-            l.on_pressure_with_source(LimitSource::FreeTierPerMinute),
-            Some((8, 4))
-        );
-        assert_eq!(
-            l.on_pressure_with_source(LimitSource::Unknown),
-            Some((4, 2))
-        );
     }
 
     #[test]
