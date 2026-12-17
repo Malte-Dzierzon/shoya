@@ -24,19 +24,42 @@ invariants that keep parallel translation ordered and lossless.
 
 ## Pipeline stages
 
-One chapter, in order:
+The literal runtime order nests volume, chapter, and chunk passes
+(`run_pipeline` in `src/agents/pipeline.rs`, `process_chapter` in
+`src/agents/pipeline/flow/chapter.rs`):
 
-1. **Presync** — `ChapterPreSync` (default) makes exactly one bundled
-   Orchestrator turn per chapter before translation, syncing new names and
-   terms into `CHARACTERS.md` / `GLOSSARY.md`. A stopword + frequency
-   prefilter skips the turn when the translator reported nothing new and
-   every name-like token is already indexed.
+1. **Volume bible (+ optional prepass)** — before any chapter runs, the
+   best-effort volume bible builds (no-op for volumes with < 2 chapters;
+   `ensure_bible_before_volume`), followed by the optional prepass when
+   `prepass_extract` is on (default off; `maybe_run_prepass`).
 2. **Chunking** — the source splits into ~2500-token chunks (hard cap 3400)
    with continuity sentences carried between chunks. The target size flows
    through the [token-budget manager](#token-budget), which shrinks it
    toward the measured context budget once the volume telemetry holds
    per-model means.
-3. **Snapshot** — right after the presync, `ChapterContextSnapshot::load`
+3. **Resume scan** — the existing translated file is parsed and only
+   hash-verified clean chunks are counted as committed. The
+   `<!-- honya:source-hash … -->` marker binds the exact realized slice
+   text plus chunk index, translator model, STYLE fingerprint, and target
+   language (`ChunkResumeKey` in
+   `src/workspace/io/translation/markers.rs`). The configured chunking
+   params (`chunk_target_tokens`, `chunk_hard_cap_tokens`) are
+   deliberately **not** bound: the realized slice already encodes the
+   boundaries the chunking produced, and binding the soft target would
+   invalidate every chunk whenever the learned budget moves. Hash-absent
+   legacy entries are never silently trusted.
+4. **Presync** — only when the resume scan left work and
+   `orchestrator_mode` is `chapter-pre-sync` (the default), the chapter's
+   new names and terms are filed into `CHARACTERS.md` / `GLOSSARY.md`
+   before any worker runs. A stopword + frequency prefilter skips the
+   call entirely when every name-like token is already indexed;
+   otherwise exactly one bundled single-shot strict-JSON Orchestrator
+   call runs (`run_chapter_presync` in `src/agents/pipeline/presync.rs`,
+   `run_structured_presync` in `presync_structured.rs`). Its window is the
+   configured request timeout (`cfg.timeout()`, default 120 s) — there is
+   no 45 s cap and no tool-round loop on this path; a lapse or unusable
+   payload resolves to idle and the per-chunk metadata turns catch up.
+5. **Snapshot** — right after the presync, `ChapterContextSnapshot::load`
    reads glossary, characters, style block, project body, style examples,
    volume synopsis, and volume bible exactly once per chapter and shares the
    immutable copy via `Arc` with every chunk worker (serial and parallel).
@@ -44,46 +67,58 @@ One chapter, in order:
    Orchestrator metadata turns still use the live files (they interleave
    writes); workers see chapter-start data, so a term indexed by chunk K
    reaches worker prompts from the next chapter on.
-4. **Translation** — a bounded dispatcher feeds the parallel `JoinSet`
-   worker pool: in-flight tasks stay at most `parallel_workers` + 2
-   (`dispatch_bound`), and each spawn is staggered (see
-   [concurrency](#concurrency-and-ordering)). Every LLM call holds a
+6. **Translation** — in the default `guard-fallback` mode a bounded
+   dispatcher feeds the parallel `JoinSet` worker pool: in-flight tasks
+   stay at most `parallel_workers` + 2 (`dispatch_bound`), and each spawn
+   is staggered (see [concurrency](#concurrency-and-ordering)). In
+   `always` / `selective` the serial loop translates one chunk at a time
+   (with optional lookahead drafts). Every LLM call holds a
    provider-scheduler lane guard — translation preempts background calls.
-5. **Guard** — the deterministic Rust guard in `agents/guard/audit.rs`
-   screens every chunk in-process (< 1 ms): paragraph parity, glossary
-   stems, register (`Sie`/`Du`) consistency.
-6. **Selective review gate** — only when `review_mode` is `selective`
-   (opt-in): a clean draft with no audit findings and no gate verdict is
-   risk-scored, and only a score of 0 skips the LLM reviewer call.
-   Anything uncertain fails open to a full review; every decision is
-   logged and recorded — see [Selective review](#selective-review).
-7. **Repair** — on guard FAIL, the asymmetric `repair` slot fixes exactly one
-   paragraph per turn (1-turn limit for span repair); multi-span failures
-   fall back to a full-draft repair.
-8. **Commit** — streaming Ordered Commit writes contiguous finished chunks to
-   `translated/` in chunk order. Each committed chunk carries a
-   `<!-- honya:source-hash N <hex> -->` marker binding the exact source
-   text plus the chunking params (`chunk_target_tokens`,
-   `chunk_hard_cap_tokens`) and target language (SHA-256). Exhausted chunks
-   are committed with a review marker plus a `review-reasons-NN.json`
-   sidecar entry instead of blocking the run.
+7. **Guard** — the deterministic Rust guard (`repair::assess` core via
+   `assess_draft` serial / `guard_parallel_translation` parallel) screens
+   every chunk in-process (< 1 ms): paragraph parity, glossary stems,
+   register (`Sie`/`Du`) consistency.
+8. **Mode-dependent decision** — the two execution modes diverge after the
+   guard. Pool (`guard-fallback`): on guard FAIL the asymmetric `repair`
+   slot fixes exactly one paragraph per turn (span repair; multi-span
+   failures fall back to a full-draft repair), once, with no reviewer
+   call. Serial (`always` / `selective`): guard findings go into the
+   reviewer loop as audit findings — the reviewer's approval only commits
+   when the findings are also empty; in `selective` a clean draft is
+   risk-scored and only score 0 skips the LLM reviewer call (see
+   [Selective review](#selective-review)). Anything uncertain fails open
+   to the reviewer; exhausted attempts commit with a review marker.
+9. **Commit** — streaming Ordered Commit writes contiguous finished chunks to
+   `translated/` in chunk order, each carrying the source-hash marker
+   from stage 3. Exhausted chunks are committed with a review marker
+   plus a `review-reasons-NN.json` sidecar entry instead of blocking the
+   run. A pool pass that ends `Partial` without committing anything new
+   (and without a stop) aborts the chapter as `Aborted` with zero
+   watchdog retranslates — committed chunks stay on disk and the
+   remainder stays pending for resume (`partial_next_action` /
+   `run_pool_phase` in `src/agents/pipeline/flow/chapter.rs`); that is a
+   separate abort path from the watchdog's whole-chapter retranslation
+   budget ([Quality guards](#quality-guards)).
 
 ## Pipeline diagram
 
 ```mermaid
 flowchart LR
-    P[Presync<br/>ChapterPreSync] --> C[Chunking<br/>~2500 tokens]
-    C --> S[Snapshot<br/>Arc once/chapter]
-    S --> D[Dispatch<br/>bounded workers+2]
-    D --> T[Translation<br/>pool workers]
+    VB[Volume bible<br/>+ optional prepass] --> C[Chunking<br/>~2500 tokens]
+    C --> RS[Resume scan<br/>hash-verified]
+    RS --> P[Presync<br/>only if work left]
+    P --> S[Snapshot<br/>Arc once/chapter]
+    S --> D[Dispatch<br/>bounded workers+2 / serial]
+    D --> T[Translation<br/>pool or serial workers]
     T --> G{Guard<br/>audit}
-    G -->|PASS| M[Commit<br/>ordered]
-    G -->|FAIL: repair, then commit| M
+    G -->|pool FAIL: 1 repair| M[Commit<br/>ordered]
+    G -->|serial: findings to reviewer| M
+    G -->|PASS| M
     SCH[(Provider scheduler<br/>Retry-After + lanes)] -. gate .-> D
     SCH -. gate .-> T
 ```
 
-The FAIL edge compresses the repair loop; the full decision — span repair vs full draft, reviewer rounds, selective-review bypass — lives in the [guard, repair, and review decision](#guard-repair-and-review-decision) below. The volume bible path runs beside the main flow: digests accumulate per chapter and merge into a static prefix the provider can cache. The selective-review gate only exists when `review_mode` is `selective`: a risk-scored clean draft bypasses the reviewer, anything uncertain fails open to it. The provider scheduler gates every LLM attempt and feeds the dispatch stagger.
+The FAIL edges compress the mode-dependent decision — pool repairs once with no reviewer call, serial sends guard findings into the reviewer loop; span repair vs full draft, reviewer rounds, and the selective-review bypass live in the [guard, repair, and review decision](#guard-repair-and-review-decision) below. The volume bible path runs before the chapters: digests accumulate per chapter and merge into a static prefix the provider can cache. The selective-review gate only exists when `review_mode` is `selective`: a risk-scored clean draft bypasses the reviewer, anything uncertain fails open to it. The provider scheduler gates every LLM attempt and feeds the dispatch stagger.
 
 ## Agents and model slots
 
@@ -105,7 +140,9 @@ payload; retired-model 410s surface as actionable errors.
 - Register audit: `Sie`/`Du` address forms are checked per span.
 - Loop watchdog: a chapter with no pipeline progress for `loop_stall_secs`
   (default 180 s) is abandoned and re-translated whole, at most
-  `max_chapter_retranslates` times (default 2).
+  `max_chapter_retranslates` times (default 2). This is separate from the
+  pool dispatcher-stall abort in stage 9, which consumes zero watchdog
+  retranslates.
 
 ## Selective review
 
@@ -134,28 +171,41 @@ reviewer (risk score 0)`) and recorded in telemetry as
 
 ## Guard, repair, and review decision
 
-What happens to one translated draft on the serial path (`always` /
-`selective`; the parallel `guard-fallback` path repairs once with the
-guard's error list and never calls the reviewer). The deterministic audit
-runs first, then the repair slot, then the reviewer loop — at most
-`max_attempts` rounds before the chunk is committed with a review marker.
+What happens to one translated draft differs by execution mode; the
+deterministic audit runs first on both.
+
+**Serial path** (`always` / `selective` in
+`src/agents/pipeline/worker.rs`): there is no repair-slot call. The audit
+(`assess_draft` in `review.rs`) produces blocking findings plus advisory
+signals, and both go into the reviewer loop
+(`run_reviewer_attempts`); a chunk commits only when the reviewer approves
+**and** the audit findings are empty (`worker.rs`: `approved =
+review.approved() && audit_findings.is_empty()`). Rejections retry the
+translator with combined feedback — at most `max_attempts` rounds
+(default 2) — before the chunk is committed with a review marker. In
+`selective` mode only, `prescreen_review` (`prescreen.rs`) may bypass the
+reviewer up front: clean audit, risk score 0.
 
 ```mermaid
 flowchart TD
     DFT[Translator draft] --> ADT[Deterministic audit]
-    ADT -->|Blocking findings| REP[Repair slot: span splice, else full draft]
-    REP --> REV[LLM reviewer: approve or itemized reject]
-    ADT -->|Clean| MOD{review_mode}
-    MOD -->|selective, risk 0| COM[Ordered commit]
-    MOD -->|always, or uncertain| REV
-    REV -->|Approved| COM
-    REV -->|Rejected, attempts left| DFT
+    ADT -->|blocking + advisory findings| REV[LLM reviewer loop: approve or itemized reject]
+    ADT -->|clean, selective risk 0| COM[Ordered commit]
+    ADT -->|clean, always or uncertain| REV
+    REV -->|Approved and no findings| COM
+    REV -->|Rejected / findings, attempts left| DFT
     REV -->|Exhausted| NRS[Commit with review marker + sidecar]
 ```
+
+**Parallel path** (`guard-fallback`, `pool.rs`): on guard FAIL the repair
+slot runs exactly once with the guard's error list — span splice when one
+paragraph is implicated, full-draft repair otherwise — and never calls
+the reviewer. A still-failing repair lands as needs-review.
 
 Diagram and text are maintained together: every node traces to
 `src/agents/pipeline/worker.rs` (attempt loop, `max_attempts`),
 `src/agents/pipeline/review.rs` (`assess_draft`, reviewer attempts),
+`src/agents/pipeline/prescreen.rs` (selective bypass),
 `src/agents/pipeline/repair.rs` (span splice vs full-draft fallback),
 `src/agents/pipeline/pool.rs` (parallel guard + single repair), and
 `src/agents/pipeline/commit.rs` (ordered commit, needs-review sidecar).
@@ -207,17 +257,22 @@ Three best-effort passes run beside or after chunk work; none of them can fail a
 One append-only `telemetry.jsonl` per volume directory, opened when the
 volume run starts (skipped in tests). One JSON record per chunk, emitted
 exactly once when its span drops — attempts, usage, and error counts are
-aggregated across the chunk's translator calls. Schema version 3 carries
-the translator model id per record, so the
+aggregated across the chunk's translator calls. Schema version 4
+(`SCHEMA_VERSION` in `src/agents/pipeline/telemetry.rs`) carries the
+translator model id per record (since v3), so the
 [token-budget manager](#token-budget) can replay per-model means from
-previous runs.
+previous runs; v4 adds cached-token accounting, the prompt-prefix hash /
+prompt version pair, and the narrative scene-start kind.
 
 Recorded per chunk: `schema_version`, `ts_unix_ms` (wall-clock emit
 time), `run_id` (unix nanos at writer start, so lines from resumed runs
 stay separable), `chapter`, `chunk`, `model`, `attempts`,
 `queue_wait_ms`, `ttft_ms` (first streamed delta), `gen_duration_ms`
 (summed translator walls), `prompt_tokens` / `completion_tokens` /
-`total_tokens`, `toks_per_sec`, `guard_ms`, `repair_ms`,
+`total_tokens`, `cached_tokens` / `cache_hit_rate` (provider-cache share
+of prompt tokens, v4), `prompt_prefix_hash` / `prompt_version` (static
+prefix fingerprint + TM prompt version, v4), `scene_start` (narrative
+start kind, v4), `toks_per_sec`, `guard_ms`, `repair_ms`,
 `review_verdict` (`approve` / `reject` / `bypassed`), `risk_score` /
 `risk_factors` (selective-review decision), `retry_count` /
 `retry_causes`, `aimd_slots` (admission sample), `count_429` /
@@ -271,7 +326,7 @@ Diagram and text are maintained together: every node traces to
 counted in each record), `src/debug_session.rs` (per-project
 `session-*.log`, `SESSION_KEEP = 20`), `src/lockfile.rs` (PID lock, stale
 locks removed, exactly one winner on races), and
-`src/agents/pipeline/watchdog.rs` with `src/agents/pipeline/flow.rs`
+`src/agents/pipeline/watchdog.rs` with `src/agents/pipeline/flow/`
 (pause/stop honored between chapters; a tripped watchdog re-translates the
 chapter whole, up to `max_chapter_retranslates`).
 
