@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use crate::model::{Character, GlossaryTerm, StyleExample, TargetLanguage};
+use crate::model::{Character, GlossaryTerm, LanguageCode, StyleExample, TargetLanguage};
 use crate::workspace::{Workspace, characters, glossary, io::data_block, volume, volume_bible};
 
 use super::presync::{filter_character_roster, filter_glossary_terms};
@@ -62,12 +62,26 @@ pub struct ChapterContextSnapshot {
     volume: VolumeMemory,
     glossary: Vec<GlossaryTerm>,
     characters: Vec<Character>,
+    source_code: LanguageCode,
 }
 
 impl ChapterContextSnapshot {
     /// Load every domain exactly once. Call sites must invoke this once per
     /// chapter, after the pre-sync, and share the result.
     pub fn load(ws: &Workspace, target_language: TargetLanguage, vol: u32) -> Self {
+        Self::load_with_source_code(ws, target_language, vol, LanguageCode::UND)
+    }
+
+    /// Load with the chapter-start resolved source code threaded in
+    /// (once per chapter from the raw chapter text — see
+    /// `prepare_chapter`). Textless bindings (resume source code, TM
+    /// fuzzy) read it from here instead of re-resolving per chunk.
+    pub fn load_with_source_code(
+        ws: &Workspace,
+        target_language: TargetLanguage,
+        vol: u32,
+        source_code: LanguageCode,
+    ) -> Self {
         // One `volume::load` serves examples and the translated synopsis
         // (the per-chunk path loaded the file twice per chunk).
         let volume = volume::load(ws);
@@ -96,6 +110,7 @@ impl ChapterContextSnapshot {
             },
             glossary,
             characters,
+            source_code,
         }
     }
 
@@ -165,6 +180,12 @@ impl ChapterContextSnapshot {
         &self.volume.bible
     }
 
+    /// Chapter-start resolved effective source code (`und` for
+    /// textless/legacy loads — see [`Self::load`]).
+    pub fn source_code(&self) -> LanguageCode {
+        self.source_code
+    }
+
     pub fn volume_bible_arc(&self) -> Arc<str> {
         self.volume.bible.clone()
     }
@@ -208,6 +229,24 @@ mod tranche_one_tests {
         assert!(snap.style_block().starts_with("Target language: German."));
         assert!(snap.project_body().is_empty());
         assert!(snap.style_examples().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_carries_threaded_source_code_and_defaults_und() {
+        let root = std::env::temp_dir().join(format!("shoya_snap_src_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ws = Workspace::new(root.clone(), 1);
+        let threaded = ChapterContextSnapshot::load_with_source_code(
+            &ws,
+            TargetLanguage::German,
+            1,
+            LanguageCode::JA,
+        );
+        assert_eq!(threaded.source_code(), LanguageCode::JA);
+        let plain = ChapterContextSnapshot::load(&ws, TargetLanguage::German, 1);
+        assert_eq!(plain.source_code(), LanguageCode::UND);
         let _ = std::fs::remove_dir_all(&root);
     }
 

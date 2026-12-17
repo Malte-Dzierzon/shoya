@@ -581,6 +581,7 @@ pub(super) fn translator_input(
         model: ctx.models.translator.clone(),
         target_language: ctx.target_language,
         source_language: ctx.source_language,
+        source_code: snapshot.source_code(),
         style_md: snapshot.style_block_arc(),
         bible_md: snapshot.volume_bible_arc(),
         reference_ctx: std::sync::Arc::from(reference_ctx),

@@ -42,7 +42,7 @@ use hash::chunk_resume_hash;
 /// from these helpers without a full `PipelineCtx`.
 #[cfg(test)]
 pub(super) use hash::{
-    resume_effort, resume_prompt_version, resume_source_code, resume_style_fingerprint,
+    resume_effort, resume_prompt_version, resume_source_code_for_code, resume_style_fingerprint,
     translator_model_id,
 };
 
@@ -400,7 +400,8 @@ pub(super) async fn process_chapter_parallel(
     // Resume binding once per chapter from the snapshot's transformed
     // style block — every pool commit below hashes against this one
     // stand, never a per-chunk file read (no mid-chapter drift).
-    let binding = ResumeBinding::from_ctx_with_style_block(ctx, context.style_block());
+    let binding =
+        ResumeBinding::from_ctx_with_style_block(ctx, context.style_block(), context.source_code());
     // Chapter-watchdog wiring: pool workers stream into their own
     // per-attempt watchdogs, so nothing pings the chapter watchdog while
     // the pool runs. Holding an external-wait token for the whole pool
@@ -748,7 +749,11 @@ pub(super) async fn commit_approved_chunk(
     // Binding from the chapter snapshot's transformed style block:
     // loaded once per chapter, so no per-chunk STYLE.md read and no
     // mid-chapter style drift on the serial path either.
-    let binding = ResumeBinding::from_ctx_with_style_block(ctx, snapshot.style_block());
+    let binding = ResumeBinding::from_ctx_with_style_block(
+        ctx,
+        snapshot.style_block(),
+        snapshot.source_code(),
+    );
     let source_hash = chunk_resume_hash(&binding, ctx.target_language, chunk);
     let bytes = translation::append_chunk_with_hash(
         &ctx.ws,

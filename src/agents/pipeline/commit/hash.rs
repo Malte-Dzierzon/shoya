@@ -5,7 +5,7 @@
 
 use super::super::{PipelineCtx, style_refine::target_style_context};
 use crate::agents::chunk::Chunk;
-use crate::model::{AgentModel, SourceLanguage, TargetLanguage};
+use crate::model::{AgentModel, LanguageCode, SourceLanguage, TargetLanguage};
 use crate::workspace::translation;
 
 /// Translator identity bound into resume hashes: provider + model id, so a
@@ -35,19 +35,20 @@ pub(crate) fn style_block_fingerprint(style_block: &str) -> String {
     translation::style_fingerprint(style_block)
 }
 
-/// Source-language code bound into resume hashes — the TM textless
-/// `source_code` mapping: a known source contributes its code, `Auto`
-/// binds the generic undetermined code `und` (U5), never the legacy
-/// `effective()` Japanese. The binding is built once per chapter from
-/// `PipelineCtx`, which carries no chapter/chunk text, and the same
-/// value must serve both the chapter-start verification and every
-/// chunk commit — so it stays textless rather than resolving per
-/// chunk (per-chunk detection would split verify vs. commit for
-/// chapters whose chunks differ in detectability). Resolving from the
-/// chapter's first chunk at chapter start needs the resolved code
-/// threaded through the chapter snapshot; tracked as an open point.
-pub(crate) fn resume_source_code(source: SourceLanguage) -> String {
-    crate::llm::translation_memory::source_code(source)
+/// Resume source-language code from the chapter-start resolved
+/// effective source language: `Known(c)` → `c`; `Auto` + detectable
+/// text → the detected code; `Auto` + undecidable text → `und`
+/// (the `resolve_for_text` warning path). The textless TM
+/// `source_code` mapping (`und` for `Auto`, never the legacy
+/// `effective()` Japanese) remains the last resort in
+/// `translation_memory::keys` for callers without chapter text;
+/// the live chapter path binds this threaded code instead, so an
+/// Auto project with detectable text binds its detected code
+/// (e.g. `ja`) rather than `und`. Verify and commit read that one
+/// chapter value — never per-chunk detection, which would split
+/// them for chapters whose chunks differ in detectability.
+pub(crate) fn resume_source_code_for_code(code: LanguageCode) -> String {
+    code.as_str().to_owned()
 }
 
 /// Translator effort discriminator bound into resume hashes (`""`
@@ -85,24 +86,40 @@ pub(crate) struct ResumeBinding {
 }
 
 impl ResumeBinding {
-    /// Binding from the run context, reading the transformed style
-    /// block from disk (chapter-prepare path, once per chapter).
-    pub(crate) fn from_ctx(ctx: &PipelineCtx) -> Self {
-        Self::from_parts(ctx, resume_style_fingerprint(&ctx.ws, ctx.target_language))
+    /// Binding with the chapter-start resolved source code from the
+    /// raw chapter text (chapter-start verify path in
+    /// `prepare_chapter`; the same value threads into the snapshot
+    /// for every commit of this chapter).
+    pub(crate) fn from_ctx_with_source_code(ctx: &PipelineCtx, source_code: LanguageCode) -> Self {
+        Self::from_parts(
+            ctx,
+            resume_style_fingerprint(&ctx.ws, ctx.target_language),
+            resume_source_code_for_code(source_code),
+        )
     }
 
     /// Binding from the run context plus an already-loaded
     /// transformed style block (chapter-snapshot path, once per
-    /// chapter at snapshot load — no per-chunk file read).
-    pub(crate) fn from_ctx_with_style_block(ctx: &PipelineCtx, style_block: &str) -> Self {
-        Self::from_parts(ctx, style_block_fingerprint(style_block))
+    /// chapter at snapshot load — no per-chunk file read). The
+    /// source code is the snapshot's chapter-start resolved code,
+    /// so commit hashes match the verify-side binding exactly.
+    pub(crate) fn from_ctx_with_style_block(
+        ctx: &PipelineCtx,
+        style_block: &str,
+        source_code: LanguageCode,
+    ) -> Self {
+        Self::from_parts(
+            ctx,
+            style_block_fingerprint(style_block),
+            resume_source_code_for_code(source_code),
+        )
     }
 
-    fn from_parts(ctx: &PipelineCtx, style_fingerprint: String) -> Self {
+    fn from_parts(ctx: &PipelineCtx, style_fingerprint: String, source_code: String) -> Self {
         Self {
             translator_model: translator_model_id(&ctx.models.translator),
             style_fingerprint,
-            source_code: resume_source_code(ctx.source_language),
+            source_code,
             effort: resume_effort(&ctx.models.translator),
             prompt_version: resume_prompt_version(ctx.target_language, ctx.source_language),
         }

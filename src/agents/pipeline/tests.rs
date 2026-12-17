@@ -3271,7 +3271,9 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
             ),
             style_fingerprint: &super::commit::resume_style_fingerprint(&ws, TargetLanguage::Thai),
             target_language: TargetLanguage::Thai,
-            source_code: &super::commit::resume_source_code(SourceLanguage::Auto),
+            source_code: &super::commit::resume_source_code_for_code(
+                SourceLanguage::Auto.resolve_for_text(&raw),
+            ),
             effort: super::commit::resume_effort(&crate::model::ModelSet::default().translator),
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
@@ -3341,6 +3343,267 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
         "review-needed chunks should be visibly rerun"
     );
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn chapter_resume_ctx(
+    ws: &Workspace,
+    cfg: crate::model::AppConfig,
+    client: std::sync::Arc<CountingClient>,
+    source: SourceLanguage,
+    target: TargetLanguage,
+) -> (PipelineCtx, tokio::sync::mpsc::UnboundedReceiver<AppEvent>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (
+        PipelineCtx {
+            clients: ClientSet::single(client as std::sync::Arc<dyn crate::llm::client::LlmClient>),
+            ws: ws.clone(),
+            models: crate::model::ModelSet::default(),
+            cfg,
+            target_language: target,
+            source_language: source,
+            tx: crate::model::EventTx(tx),
+            ctl: RunControl::new(),
+            queue: ChapterQueue::new(vec![]),
+        },
+        rx,
+    )
+}
+
+fn hash_verified_with_code(
+    ws: &Workspace,
+    on_disk: &str,
+    chunks: &[Chunk],
+    code: &str,
+    target: TargetLanguage,
+    source_for_prompt: SourceLanguage,
+) -> BTreeSet<u32> {
+    let sources: Vec<(u32, &str)> = chunks
+        .iter()
+        .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
+        .collect();
+    let prompt_version = super::commit::resume_prompt_version(target, source_for_prompt);
+    translation::hash_verified_clean_indices(
+        on_disk,
+        &sources,
+        &super::commit::translator_model_id(&crate::model::ModelSet::default().translator),
+        &super::commit::resume_style_fingerprint(ws, target),
+        target,
+        code,
+        super::commit::resume_effort(&crate::model::ModelSet::default().translator),
+        &prompt_version,
+    )
+}
+
+fn undecided_warn_count() -> usize {
+    crate::debug::bus::global()
+        .feed_lines()
+        .iter()
+        .filter(|line| line.contains("generic undetermined code `und`"))
+        .count()
+}
+
+/// Auto project + Japanese chapter text: the chapter-start resolution
+/// binds `ja` (not `und`) on verify and commit alike, so a rerun
+/// resumes every chunk the first run committed.
+#[tokio::test]
+async fn auto_jp_chapter_binds_detected_ja_verify_and_commit() {
+    let (base, ws) = temp_ws("resume_auto_ja");
+    let raw = format!(
+        "# 第一章\n\n{}",
+        (1..=8)
+            .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let cfg = crate::model::AppConfig {
+        chunk_target_tokens: 4,
+        chunk_hard_cap_tokens: 8,
+        ..crate::model::AppConfig::default()
+    };
+    let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+    assert!(chunks.len() >= 3, "test raw should create multiple chunks");
+    translation::write_raw(&ws, 1, &raw).unwrap();
+    let client = std::sync::Arc::new(CountingClient::default());
+    let (ctx, _rx) = chapter_resume_ctx(
+        &ws,
+        cfg.clone(),
+        client.clone(),
+        SourceLanguage::Auto,
+        TargetLanguage::Thai,
+    );
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+    assert_eq!(client.schema_calls("translation_result"), chunks.len());
+    let on_disk = translation::read_translated(&ws, 1).await;
+    let all: BTreeSet<u32> = chunks.iter().map(|c| c.index as u32).collect();
+    assert_eq!(
+        hash_verified_with_code(
+            &ws,
+            &on_disk,
+            &chunks,
+            "ja",
+            TargetLanguage::Thai,
+            SourceLanguage::Auto
+        ),
+        all,
+        "commit hashes must bind the detected chapter code ja"
+    );
+    assert!(
+        hash_verified_with_code(
+            &ws,
+            &on_disk,
+            &chunks,
+            "und",
+            TargetLanguage::Thai,
+            SourceLanguage::Auto
+        )
+        .is_empty(),
+        "commit hashes must not bind the textless und fallback"
+    );
+    let (ctx2, _rx2) = chapter_resume_ctx(
+        &ws,
+        cfg,
+        client.clone(),
+        SourceLanguage::Auto,
+        TargetLanguage::Thai,
+    );
+    run_pipeline(ctx2, vec![1]).await.expect("rerun");
+    assert_eq!(
+        client.schema_calls("translation_result"),
+        chunks.len(),
+        "rerun resumes every committed chunk: verify and commit share the chapter code"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Auto project + undecidable text: binding stays `und` and the
+/// unresolved-Auto warning record fires visibly.
+#[tokio::test]
+async fn auto_undecidable_chapter_binds_und_and_warns() {
+    let (base, ws) = temp_ws("resume_auto_und");
+    let raw = format!(
+        "# 1\n\n{}",
+        (1..=8)
+            .map(|i| format!(
+                "mark{i} {}",
+                "blorp qwix zrelm ponaf vexil tundra molka ".repeat(25)
+            ))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    assert_eq!(
+        SourceLanguage::Auto.resolve_for_text(&raw),
+        crate::model::LanguageCode::UND
+    );
+    let cfg = crate::model::AppConfig {
+        chunk_target_tokens: 4,
+        chunk_hard_cap_tokens: 8,
+        ..crate::model::AppConfig::default()
+    };
+    let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+    assert!(chunks.len() >= 3, "test raw should create multiple chunks");
+    translation::write_raw(&ws, 1, &raw).unwrap();
+    let client = std::sync::Arc::new(CountingClient::default());
+    let (ctx, _rx) = chapter_resume_ctx(
+        &ws,
+        cfg,
+        client.clone(),
+        SourceLanguage::Auto,
+        TargetLanguage::Thai,
+    );
+    let warns_before = undecided_warn_count();
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+    assert!(
+        undecided_warn_count() > warns_before,
+        "unresolved Auto chapter must leave a visible warning record"
+    );
+    let on_disk = translation::read_translated(&ws, 1).await;
+    let all: BTreeSet<u32> = chunks.iter().map(|c| c.index as u32).collect();
+    assert_eq!(
+        hash_verified_with_code(
+            &ws,
+            &on_disk,
+            &chunks,
+            "und",
+            TargetLanguage::Thai,
+            SourceLanguage::Auto
+        ),
+        all,
+        "undecidable Auto chapter binds und on the commit side too"
+    );
+    assert!(
+        hash_verified_with_code(
+            &ws,
+            &on_disk,
+            &chunks,
+            "ja",
+            TargetLanguage::Thai,
+            SourceLanguage::Auto
+        )
+        .is_empty(),
+        "undecidable text must never bind a guessed ja"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Known project: the configured code passes through regardless of
+/// the chapter text (here: German project, Japanese text binds `de`).
+#[tokio::test]
+async fn known_source_chapter_binds_configured_code_not_detected() {
+    let (base, ws) = temp_ws("resume_known_de");
+    let raw = format!(
+        "# 第一章\n\n{}",
+        (1..=8)
+            .map(|i| format!("第{i}文目。{}", "つづきのぶんしょうです。".repeat(25)))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let cfg = crate::model::AppConfig {
+        chunk_target_tokens: 4,
+        chunk_hard_cap_tokens: 8,
+        ..crate::model::AppConfig::default()
+    };
+    let chunks = chunk_chapter(&raw, cfg.chunk_target_tokens, cfg.chunk_hard_cap_tokens);
+    assert!(chunks.len() >= 3, "test raw should create multiple chunks");
+    translation::write_raw(&ws, 1, &raw).unwrap();
+    let h0 = translation::source_chunk_hash(
+        &chunks[0].text,
+        &translation::ChunkResumeKey {
+            chunk_index: 0,
+            translator_model: &super::commit::translator_model_id(
+                &crate::model::ModelSet::default().translator,
+            ),
+            style_fingerprint: &super::commit::resume_style_fingerprint(&ws, TargetLanguage::Thai),
+            target_language: TargetLanguage::Thai,
+            source_code: &super::commit::resume_source_code_for_code(
+                crate::model::LanguageCode::DE,
+            ),
+            effort: super::commit::resume_effort(&crate::model::ModelSet::default().translator),
+            prompt_version: &super::commit::resume_prompt_version(
+                TargetLanguage::Thai,
+                SourceLanguage::German,
+            ),
+        },
+    );
+    translation::append_chunk_with_hash(&ws, 1, 0, "ข้อความเดิม", &h0)
+        .await
+        .unwrap();
+    let client = std::sync::Arc::new(CountingClient::default());
+    let (ctx, _rx) = chapter_resume_ctx(
+        &ws,
+        cfg,
+        client.clone(),
+        SourceLanguage::German,
+        TargetLanguage::Thai,
+    );
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+    assert_eq!(
+        client.schema_calls("translation_result"),
+        chunks.len() - 1,
+        "known de binding resumes the pre-committed chunk despite Japanese text"
+    );
+    let translated = translation::read_translated(&ws, 1).await;
+    assert!(translated.contains("ข้อความเดิม"));
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -7416,7 +7679,10 @@ async fn parallel_commit_skips_metadata_turn_without_discoveries() {
     };
     let outcome = commit_parallel_chunk(
         &ctx,
-        &super::commit::ResumeBinding::from_ctx(&ctx),
+        &super::commit::ResumeBinding::from_ctx_with_source_code(
+            &ctx,
+            ctx.source_language.code_or_undetermined(),
+        ),
         &mut acc,
         1,
         &res,
@@ -7504,7 +7770,10 @@ async fn parallel_commit_runs_metadata_turn_on_explicit_need() {
     };
     let outcome = commit_parallel_chunk(
         &ctx,
-        &super::commit::ResumeBinding::from_ctx(&ctx),
+        &super::commit::ResumeBinding::from_ctx_with_source_code(
+            &ctx,
+            ctx.source_language.code_or_undetermined(),
+        ),
         &mut acc,
         1,
         &res,
@@ -7866,7 +8135,10 @@ async fn bench_parallel_chapter_pipeline() {
         assert!(res.aborted.is_none(), "sequential worker must not abort");
         let outcome = commit_parallel_chunk(
             &ctx2,
-            &super::commit::ResumeBinding::from_ctx(&ctx2),
+            &super::commit::ResumeBinding::from_ctx_with_source_code(
+                &ctx2,
+                ctx2.source_language.code_or_undetermined(),
+            ),
             &mut acc2,
             1,
             &res,
@@ -9200,7 +9472,9 @@ mod resume_audit {
             ),
             &super::super::commit::resume_style_fingerprint(ws, TargetLanguage::German),
             TargetLanguage::German,
-            &super::super::commit::resume_source_code(SourceLanguage::Auto),
+            &super::super::commit::resume_source_code_for_code(
+                SourceLanguage::Auto.code_or_undetermined(),
+            ),
             super::super::commit::resume_effort(&crate::model::ModelSet::default().translator),
             &prompt_version,
         )

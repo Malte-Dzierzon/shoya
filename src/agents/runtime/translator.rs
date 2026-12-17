@@ -10,7 +10,7 @@ use crate::llm::structured::{
 };
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::{
-    AgentModel, SourceLanguage, TargetLanguage, ThoughtProcessField, TranslatorOut,
+    AgentModel, LanguageCode, SourceLanguage, TargetLanguage, ThoughtProcessField, TranslatorOut,
 };
 
 /// Every value that can change a Translator request. Lookahead drafts are reusable
@@ -21,6 +21,11 @@ pub struct TranslatorInput {
     pub target_language: TargetLanguage,
     /// Detected language of `raw_chunk` (Auto behaves like Japanese).
     pub source_language: SourceLanguage,
+    /// Chapter-start resolved effective source code, threaded from
+    /// the chapter snapshot (`und` when unresolved/textless). Binds
+    /// the TM fuzzy key; prompts still compose from
+    /// `source_language` above.
+    pub source_code: LanguageCode,
     /// Complete project STYLE.md for the system prompt (KV-Ordnung).
     pub style_md: std::sync::Arc<str>,
     /// Volume bible text for the volume (`Vol_NN/volume_bible.md`, may be
@@ -350,8 +355,8 @@ where
     // not cacheable, so they never see suggestions either.
     let suggestions = match (tm, versions.as_ref()) {
         (Some(mem), Some((ctx, prompt_version))) => {
-            let binding = crate::llm::translation_memory::fuzzy_binding(
-                input.source_language,
+            let binding = crate::llm::translation_memory::fuzzy_binding_for_code(
+                input.source_code.as_str(),
                 input.target_language,
                 &input.model,
                 prompt_version,
@@ -397,8 +402,8 @@ where
             (tm, key.as_deref(), versions.as_ref())
         && let Ok(payload) = serde_json::to_string(out)
     {
-        let binding = crate::llm::translation_memory::fuzzy_binding(
-            input.source_language,
+        let binding = crate::llm::translation_memory::fuzzy_binding_for_code(
+            input.source_code.as_str(),
             input.target_language,
             &input.model,
             prompt_version,
@@ -799,6 +804,7 @@ mod tests {
             model: AgentModel::openrouter("test/model"),
             target_language: TargetLanguage::Thai,
             source_language: SourceLanguage::Auto,
+            source_code: LanguageCode::UND,
             style_md: std::sync::Arc::from(""),
             bible_md: std::sync::Arc::from(""),
             reference_ctx: "reference".into(),
@@ -860,6 +866,10 @@ mod tests {
             },
             TranslatorInput {
                 source_language: SourceLanguage::Japanese,
+                ..base.clone()
+            },
+            TranslatorInput {
+                source_code: LanguageCode::JA,
                 ..base.clone()
             },
             TranslatorInput {

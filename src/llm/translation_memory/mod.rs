@@ -76,8 +76,11 @@ pub use fuzzy::{
     FUZZY_MAX_CANDIDATES, FUZZY_MIN_EDIT_PERMILLE, FUZZY_MIN_LENGTH_RATIO_PERMILLE,
     FUZZY_MIN_SOURCE_CHARS, FUZZY_MIN_TRIGRAM_PERMILLE,
 };
-pub use keys::{context_version, fuzzy_binding, normalize_source, prompt_version, tm_key};
-pub(crate) use keys::{hash_fields, source_code};
+pub(crate) use keys::hash_fields;
+pub use keys::{
+    context_version, fuzzy_binding, fuzzy_binding_for_code, normalize_source, prompt_version,
+    tm_key,
+};
 pub use persist::{TM_FILE, enabled, existing_for_project, for_project, tm_path};
 pub use stats::{
     TM_STATS_FILE, TmRunStats, TmStatsAggregate, TmStatsAggregation, aggregate_tm_stats,

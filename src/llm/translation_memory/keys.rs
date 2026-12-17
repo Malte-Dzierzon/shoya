@@ -106,19 +106,38 @@ pub fn tm_key(
 /// fields [`tm_key`] hashes (source code, target code, provider +
 /// model + effort, prompt version), carried per entry since format
 /// v3 so `suggest()` can filter exactly like the exact key. This
-/// binding is project-level and textless, so an `Auto` project binds
-/// the undetermined code `und` (see [`source_code`]) at every store
-/// and every query — self-consistent, and never confused with a
-/// concrete `ja` project's entries. (Known sources bind their code
-/// here exactly as in the exact key.)
+/// textless form binds `Auto` as `und` (see [`source_code`]) — kept
+/// as the last resort for callers without chapter text. The live
+/// chapter path binds through [`fuzzy_binding_for_code`] with the
+/// chapter-start resolved code threaded via the snapshot, so an
+/// Auto project with detectable text fuzzy-binds its detected code
+/// (e.g. `ja` at store and query alike) instead of `und`. (Known
+/// sources bind their code here exactly as in the exact key.)
 pub fn fuzzy_binding(
     source_language: SourceLanguage,
     target_language: TargetLanguage,
     model: &AgentModel,
     prompt_version: &str,
 ) -> TmFuzzyBinding {
+    fuzzy_binding_for_code(
+        &source_code(source_language),
+        target_language,
+        model,
+        prompt_version,
+    )
+}
+
+/// Fuzzy binding from an already-resolved source code (the
+/// chapter-start value threaded through the snapshot): every other
+/// discriminator field matches [`fuzzy_binding`] exactly.
+pub fn fuzzy_binding_for_code(
+    source_code: &str,
+    target_language: TargetLanguage,
+    model: &AgentModel,
+    prompt_version: &str,
+) -> TmFuzzyBinding {
     TmFuzzyBinding {
-        source_code: source_code(source_language).to_string(),
+        source_code: source_code.to_string(),
         target_code: target_language.code().to_string(),
         prompt_version: prompt_version.to_string(),
         provider: format!("{:?}", model.provider),
@@ -130,6 +149,7 @@ pub fn fuzzy_binding(
 mod tests {
     use super::*;
     use crate::llm::translation_memory::test_support::{key_with, key_with_prompt, model};
+    use crate::model::LanguageCode;
 
     #[test]
     fn normalization_unifies_line_endings_and_trailing_space() {
@@ -249,5 +269,37 @@ mod tests {
         );
         assert_eq!(source_code(SourceLanguage::Auto), "und");
         assert_eq!(source_code(SourceLanguage::Japanese), "ja");
+    }
+    #[test]
+    fn fuzzy_binding_for_code_uses_threaded_code() {
+        let pv = prompt_version("pack", "schema");
+        let threaded = fuzzy_binding_for_code(
+            LanguageCode::JA.as_str(),
+            TargetLanguage::German,
+            &model("test/model"),
+            &pv,
+        );
+        assert_eq!(threaded.source_code, "ja");
+        // Textless last resort unchanged: Auto binds `und`, Known its code.
+        assert_eq!(
+            fuzzy_binding(
+                SourceLanguage::Auto,
+                TargetLanguage::German,
+                &model("test/model"),
+                &pv,
+            )
+            .source_code,
+            "und"
+        );
+        assert_eq!(
+            fuzzy_binding(
+                SourceLanguage::Japanese,
+                TargetLanguage::German,
+                &model("test/model"),
+                &pv,
+            )
+            .source_code,
+            "ja"
+        );
     }
 }
