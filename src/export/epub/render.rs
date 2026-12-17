@@ -4,6 +4,7 @@ use super::super::book::ExportBook;
 use super::super::html::blocks_to_xhtml_lang;
 use super::assets::{cover_name, find_cover_file, is_asset_name};
 use super::xhtml::{CONTAINER, chapter_href, chapter_xhtml, content_opf, front_xhtml, nav_xhtml};
+use crate::epub::parse::paths::percent_decode;
 use crate::epub::patch;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read, Write};
@@ -241,25 +242,6 @@ fn normalize_archive_path(path: &str) -> String {
         }
     }
     parts.join("/")
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn write_path_a(
