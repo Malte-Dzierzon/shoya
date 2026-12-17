@@ -265,12 +265,6 @@ pub struct PipelineCtx {
 }
 
 impl PipelineCtx {
-    /// The System One handle for this run: the decisions backend paired with the
-    /// settings governing it, or `None` when no judgement is available.
-    fn system_one(&self) -> Option<crate::llm::decisions::SystemOneHandle> {
-        crate::llm::decisions::SystemOneHandle::new(self.clients.decisions(), &self.cfg.system_one)
-    }
-
     /// Resolve the live client for an agent's configured provider, or an error
     /// naming the missing provider (the run preflight normally catches this).
     fn client_for(&self, agent: &AgentModel) -> anyhow::Result<Arc<dyn LlmClient>> {
@@ -612,9 +606,9 @@ use self::watchdog::{looks_like_degenerate_repetition, source_repetition_budget}
 
 #[cfg(test)]
 use self::presync::{
-    ORCHESTRATOR_MAX_TOOL_ROUNDS, PRESYNC_TIMEOUT_SECS, chunk_proper_nouns_covered,
-    fold_presync_outcome, metadata_tool_rounds, presync_tool_rounds, proper_noun_candidates,
-    run_chapter_presync, spawn_next_chapter_presync, term_in_chunk,
+    ORCHESTRATOR_MAX_TOOL_ROUNDS, chunk_proper_nouns_covered, fold_presync_outcome,
+    metadata_tool_rounds, proper_noun_candidates, run_chapter_presync, spawn_next_chapter_presync,
+    term_in_chunk,
 };
 #[cfg(test)]
 use self::repair::{

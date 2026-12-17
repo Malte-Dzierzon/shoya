@@ -246,7 +246,6 @@ fn guard_terms_for(ws: &Workspace, target: TargetLanguage, source: &str) -> Vec<
 async fn a_draft_can_be_assessed_without_a_run() {
     let (dir, ws) = temp_ws("assess_draft");
     let (ctx, _rx) = audit_only_ctx(&ws);
-    let wd = Watchdog::new(&ctx.cfg);
     let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
 
     let clean = assess_draft(
@@ -257,9 +256,7 @@ async fn a_draft_can_be_assessed_without_a_run() {
         &[],
         &[],
         None,
-        &wd,
-    )
-    .await;
+    );
     assert!(
         clean.blocking.is_empty(),
         "a clean draft blocks nothing: {:?}",
@@ -275,18 +272,11 @@ async fn a_draft_can_be_assessed_without_a_run() {
         &[],
         &[],
         None,
-        &wd,
-    )
-    .await;
+    );
     assert!(
         !residue.blocking.is_empty(),
         "markup left in the target text must force a retry"
     );
-
-    // With no System One configured the heuristics decide, so the
-    // assessment costs nothing and has nothing to say to the log.
-    assert_eq!(residue.usage.total_tokens, 0);
-    assert!(residue.summary.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -296,22 +286,11 @@ async fn canonical_name_miss_blocks_recovers_history_and_preferred_is_advisory()
     let (dir, ws) = temp_ws("canonical_preferred_assess");
     glossary::upsert(&ws, term("聖剣", "ดาบศักดิ์สิทธิ์")).unwrap();
     let (ctx, _rx) = audit_only_ctx(&ws);
-    let wd = Watchdog::new(&ctx.cfg);
     let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
     let chars = vec![character("ai", "清水愛", "ชิมิซุ ไอ")];
     let source = chunk_of("清水愛は聖剣を見た。");
 
-    let miss = assess_draft(
-        &ctx,
-        &snap,
-        &source,
-        "เธอมองดูดาบเทพ",
-        &[],
-        &chars,
-        None,
-        &wd,
-    )
-    .await;
+    let miss = assess_draft(&ctx, &snap, &source, "เธอมองดูดาบเทพ", &[], &chars, None);
     assert!(
         miss.blocking
             .iter()
@@ -356,9 +335,7 @@ async fn canonical_name_miss_blocks_recovers_history_and_preferred_is_advisory()
         &[],
         &chars,
         None,
-        &wd,
-    )
-    .await;
+    );
     assert!(
         !ok.blocking.iter().any(|f| f.contains("canonical")),
         "canonical present must not block: {:?}",
@@ -2965,204 +2942,6 @@ async fn translator_retry_keeps_review_feedback_after_generic_retry() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Canned System One backend. Answers every key the gate can ask for, so it
-/// works whether or not a reference bundle made the glossary axis appear.
-struct FakeGate {
-    approve: bool,
-    confidence: f64,
-    calls: std::sync::atomic::AtomicUsize,
-}
-
-impl FakeGate {
-    fn new(approve: bool, confidence: f64) -> Self {
-        Self {
-            approve,
-            confidence,
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-    fn calls(&self) -> usize {
-        self.calls.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::llm::decisions::DecisionsBackend for FakeGate {
-    async fn decide(
-        &self,
-        _req: &crate::llm::decisions::DecisionsRequest,
-    ) -> crate::llm::client::Result<crate::llm::decisions::DecisionsResponse> {
-        use crate::llm::decisions::{Answer, DecisionsResponse, DecisionsUsage};
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut answers = std::collections::BTreeMap::new();
-        answers.insert(
-            "verdict".to_string(),
-            Answer::Choice {
-                choice: if self.approve { "approve" } else { "revise" }.to_string(),
-                confidence: Some(self.confidence),
-            },
-        );
-        answers.insert("completeness".to_string(), Answer::Noul { noul: 0.99 });
-        answers.insert("glossary".to_string(), Answer::Noul { noul: 0.99 });
-        answers.insert("residue".to_string(), Answer::Noul { noul: 0.01 });
-        for k in ["accuracy", "fluency"] {
-            answers.insert(
-                k.to_string(),
-                Answer::Score {
-                    score: 1.95,
-                    confidence: Some(0.95),
-                },
-            );
-        }
-        Ok(DecisionsResponse {
-            answers,
-            usage: DecisionsUsage {
-                input_tokens: 400,
-                output_tokens: 60,
-                cost: Some(0.000018),
-                ..DecisionsUsage::default()
-            },
-        })
-    }
-}
-
-fn gate_cfg(mode: crate::model::ReviewGateMode) -> crate::model::AppConfig {
-    crate::model::AppConfig {
-        max_attempts: 2,
-        system_one: crate::model::SystemOne {
-            enabled: true,
-            review_gate: mode,
-            ..crate::model::SystemOne::default()
-        },
-        ..crate::model::AppConfig::default()
-    }
-}
-
-/// The whole point of the gate: a confident clean pass costs no reviewer call.
-#[tokio::test]
-async fn review_gate_approval_skips_the_reviewer_call() {
-    let (base, ws) = temp_ws("review_gate_approves");
-    // `None` is an approve in this mock; `Some(..)` would be a reject.
-    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
-        vec!["คุณอากุริยิ้ม"],
-        vec![None],
-    ));
-    let gate = std::sync::Arc::new(FakeGate::new(true, 0.97));
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let ctx = PipelineCtx {
-        clients:
-            ClientSet::single(client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>)
-                .with_decisions(
-                    gate.clone() as std::sync::Arc<dyn crate::llm::decisions::DecisionsBackend>
-                ),
-        ws: ws.clone(),
-        models: crate::model::ModelSet::default(),
-        cfg: gate_cfg(crate::model::ReviewGateMode::Gate),
-        target_language: TargetLanguage::Thai,
-        source_language: SourceLanguage::Auto,
-        tx: crate::model::EventTx(tx),
-        ctl: RunControl::new(),
-        queue: ChapterQueue::new(vec![]),
-    };
-    let chunk = Chunk {
-        index: 0,
-        text: "亜玖璃さんは笑った。".to_string(),
-        est_tokens: 1,
-        start: Default::default(),
-    };
-    let wd = Watchdog::new(&ctx.cfg);
-    let mut acc = Acc::default();
-
-    let outcome = process_chunk(
-        &ctx,
-        &chapter_snapshot(&ctx.ws, ctx.target_language),
-        1,
-        &chunk,
-        &mut acc,
-        &wd,
-        &mut None,
-        None,
-    )
-    .await
-    .expect("process_chunk");
-    assert!(matches!(outcome, ChunkOutcome::Committed));
-
-    assert_eq!(gate.calls(), 1, "the gate should screen the chunk once");
-    assert_eq!(
-        client.schema_calls("review_result"),
-        0,
-        "a confident clean gate pass must skip the LLM reviewer entirely"
-    );
-    assert_eq!(client.schema_calls("translation_result"), 1);
-    assert!(
-        translation::read_translated(&ws, 1)
-            .await
-            .contains("คุณอากุริยิ้ม")
-    );
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-/// A gate that is not confident must change nothing about today's behaviour.
-#[tokio::test]
-async fn review_gate_deferral_falls_through_to_the_reviewer() {
-    let (base, ws) = temp_ws("review_gate_defers");
-    // `None` is an approve in this mock; `Some(..)` would be a reject.
-    let client = std::sync::Arc::new(ReviewRetryContextClient::with_review_responses(
-        vec!["คุณอากุริยิ้ม"],
-        vec![None],
-    ));
-    let gate = std::sync::Arc::new(FakeGate::new(true, 0.20));
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let ctx = PipelineCtx {
-        clients:
-            ClientSet::single(client.clone() as std::sync::Arc<dyn crate::llm::client::LlmClient>)
-                .with_decisions(
-                    gate.clone() as std::sync::Arc<dyn crate::llm::decisions::DecisionsBackend>
-                ),
-        ws: ws.clone(),
-        models: crate::model::ModelSet::default(),
-        cfg: gate_cfg(crate::model::ReviewGateMode::Gate),
-        target_language: TargetLanguage::Thai,
-        source_language: SourceLanguage::Auto,
-        tx: crate::model::EventTx(tx),
-        ctl: RunControl::new(),
-        queue: ChapterQueue::new(vec![]),
-    };
-    let chunk = Chunk {
-        index: 0,
-        text: "亜玖璃さんは笑った。".to_string(),
-        est_tokens: 1,
-        start: Default::default(),
-    };
-    let wd = Watchdog::new(&ctx.cfg);
-    let mut acc = Acc::default();
-
-    let outcome = process_chunk(
-        &ctx,
-        &chapter_snapshot(&ctx.ws, ctx.target_language),
-        1,
-        &chunk,
-        &mut acc,
-        &wd,
-        &mut None,
-        None,
-    )
-    .await
-    .expect("process_chunk");
-    assert!(matches!(outcome, ChunkOutcome::Committed));
-
-    assert_eq!(gate.calls(), 1);
-    assert_eq!(
-        client.schema_calls("review_result"),
-        1,
-        "a low-confidence gate result must still get a real review"
-    );
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
 /// M5: a clean low-risk draft in Selective mode skips the LLM reviewer call.
 #[tokio::test]
 async fn selective_clean_draft_bypasses_reviewer() {
@@ -3995,66 +3774,12 @@ fn reference_ctx_carries_previous_chunk_character() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Answers every presence Noul with `present`, so the scoped bundle can be
-/// compared against the string test on the same roster.
-struct FakePresence {
-    present: bool,
-    calls: std::sync::atomic::AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl crate::llm::decisions::DecisionsBackend for FakePresence {
-    async fn decide(
-        &self,
-        req: &crate::llm::decisions::DecisionsRequest,
-    ) -> crate::llm::client::Result<crate::llm::decisions::DecisionsResponse> {
-        use crate::llm::decisions::{Answer, DecisionsResponse, DecisionsUsage};
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(DecisionsResponse {
-            answers: req
-                .questions
-                .keys()
-                .map(|k| {
-                    (
-                        k.clone(),
-                        Answer::Noul {
-                            noul: if self.present { 0.95 } else { 0.02 },
-                        },
-                    )
-                })
-                .collect(),
-            usage: DecisionsUsage::default(),
-        })
-    }
-}
-
-fn presence_handle(
-    present: bool,
-) -> (
-    crate::llm::decisions::SystemOneHandle,
-    std::sync::Arc<FakePresence>,
-) {
-    let backend = std::sync::Arc::new(FakePresence {
-        present,
-        calls: std::sync::atomic::AtomicUsize::new(0),
-    });
-    let handle = crate::llm::decisions::SystemOneHandle {
-        backend: backend.clone(),
-        config: crate::model::SystemOne {
-            enabled: true,
-            reference_scope: true,
-            ..crate::model::SystemOne::default()
-        },
-    };
-    (handle, backend)
-}
-
-/// The gap `contains` cannot close: the chunk carries ひかり only as 彼女,
-/// and there is no previous chunk to fall back on.
-#[tokio::test]
-async fn scoped_ctx_injects_a_character_the_chunk_only_implies() {
-    let (base, ws) = temp_ws("ref_scope_implied");
+/// The scoped bundle is the string-test bundle: a character the chunk only
+/// implies (pronoun reference, no previous chunk) is not injected, and the
+/// snapshot-backed bundle matches the live-file one byte for byte.
+#[test]
+fn scoped_ctx_matches_string_test() {
+    let (base, ws) = temp_ws("scoped_string_test");
     std::fs::create_dir_all(&ws.vol_dir).unwrap();
     characters::upsert(
         &ws,
@@ -4077,97 +3802,13 @@ async fn scoped_ctx_injects_a_character_the_chunk_only_implies() {
     .unwrap();
 
     let chunk = "彼女はそっと窓を開けた。";
-    assert!(
-        !build_reference_ctx(&ws, chunk, None).contains("ฮิคาริ"),
-        "precondition: the string test cannot see a pronoun reference"
-    );
-    // M4: one snapshot serves every scoped call below (live-file and
-    // snapshot views must agree byte for byte — see the last assertion).
     let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
-
-    let (handle, backend) = presence_handle(true);
-    let scoped = build_scoped_reference_ctx(
-        &snap,
-        chunk,
-        None,
-        TargetLanguage::Thai,
-        Some(&handle),
-        None,
-    )
-    .await
-    .0;
+    let scoped = build_scoped_reference_ctx(&snap, chunk, None, TargetLanguage::Thai, None);
     assert!(
-        scoped.contains("ฮิคาริ"),
-        "implied character must reach the Translator:\n{scoped}"
+        !scoped.contains("ฮิคาริ"),
+        "pronoun-only reference stays out of the string-test bundle:\n{scoped}"
     );
-    assert_eq!(backend.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-
-    // A "not present" answer leaves the bundle exactly as the string test had it.
-    let (handle, _) = presence_handle(false);
-    let scoped = build_scoped_reference_ctx(
-        &snap,
-        chunk,
-        None,
-        TargetLanguage::Thai,
-        Some(&handle),
-        None,
-    )
-    .await
-    .0;
-    assert!(!scoped.contains("ฮิคาริ"));
-
-    // No handle at all: the string test is in charge, byte for byte.
-    let unscoped = build_scoped_reference_ctx(&snap, chunk, None, TargetLanguage::Thai, None, None)
-        .await
-        .0;
-    assert_eq!(unscoped, build_reference_ctx(&ws, chunk, None));
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-/// Everyone on the roster is already named in the chunk, so there is nothing
-/// to add and nothing overflowing — the judgement is not worth a round trip.
-#[tokio::test]
-async fn scoped_ctx_skips_the_call_when_it_could_not_change_anything() {
-    let (base, ws) = temp_ws("ref_scope_skip");
-    std::fs::create_dir_all(&ws.vol_dir).unwrap();
-    characters::upsert(
-        &ws,
-        crate::model::Character {
-            id: "hikari".into(),
-            jp_name: "ひかり".into(),
-            translated_name: "ฮิคาริ".into(),
-            romaji: None,
-            gender: None,
-            honorific: None,
-            speech_style: None,
-            relationships: Vec::new(),
-            aliases: Vec::new(),
-            also_called: Vec::new(),
-            notes: None,
-            first_seen_chapter: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let (handle, backend) = presence_handle(true);
-    let snap = chapter_snapshot(&ws, TargetLanguage::Thai);
-    let (scoped, _) = build_scoped_reference_ctx(
-        &snap,
-        "ひかりは振り返った。",
-        None,
-        TargetLanguage::Thai,
-        Some(&handle),
-        None,
-    )
-    .await;
-    assert!(scoped.contains("ฮิคาริ"));
-    assert_eq!(
-        backend.calls.load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "no absent roster member and no overflow means no call"
-    );
+    assert_eq!(scoped, build_reference_ctx(&ws, chunk, None));
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -5935,7 +5576,6 @@ async fn assess_draft_german_stem_miss_blocks_like_parallel_guard() {
         ctl: RunControl::new(),
         queue: ChapterQueue::default(),
     };
-    let wd = Watchdog::new(&ctx.cfg);
     let snap = chapter_snapshot(&ws, TargetLanguage::German);
     let source = chunk_of("家を見た。");
 
@@ -5947,9 +5587,7 @@ async fn assess_draft_german_stem_miss_blocks_like_parallel_guard() {
         &[],
         &[],
         None,
-        &wd,
-    )
-    .await;
+    );
     assert!(
         miss.blocking
             .iter()
@@ -5966,9 +5604,7 @@ async fn assess_draft_german_stem_miss_blocks_like_parallel_guard() {
         &[],
         &[],
         None,
-        &wd,
-    )
-    .await;
+    );
     assert!(
         !ok.blocking
             .iter()
@@ -6164,15 +5800,15 @@ fn parallel_guard_preferred_advisory_and_german_stem_suppression() {
     );
 }
 
-/// Minimal orchestrator mock for the pre-sync overlap test: never emits a
-/// tool call, so the bundled call completes after exactly one chat round
-/// with fixed usage.
+/// Minimal orchestrator mock for the pre-sync overlap test: answers the
+/// structured `presync_delta` schema with one evidenced entry and every
+/// other request with prose, always with fixed usage.
 struct NoToolOrchestrator {
     calls: AtomicU32,
 }
 
 impl NoToolOrchestrator {
-    fn response() -> crate::llm::ChatResponse {
+    fn response(content: &str) -> crate::llm::ChatResponse {
         crate::llm::ChatResponse {
             id: Some("no-tool-orchestrator".to_string()),
             model: Some("shoya/test".to_string()),
@@ -6180,7 +5816,7 @@ impl NoToolOrchestrator {
                 index: 0,
                 message: crate::llm::ResponseMessage {
                     role: Some("assistant".to_string()),
-                    content: Some("(test orchestrator: no tools)".to_string()),
+                    content: Some(content.to_string()),
                     tool_calls: None,
                 },
                 finish_reason: Some("stop".to_string()),
@@ -6202,10 +5838,20 @@ impl NoToolOrchestrator {
 impl crate::llm::client::LlmClient for NoToolOrchestrator {
     async fn chat(
         &self,
-        _req: &crate::llm::ChatRequest,
+        req: &crate::llm::ChatRequest,
     ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Self::response())
+        let is_presync_delta = matches!(
+            &req.response_format,
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema })
+                if json_schema.name == "presync_delta"
+        );
+        let content = if is_presync_delta {
+            r#"{"new_characters":[{"name":"アリステア","aliases":[],"register":"unknown"}],"new_terms":[]}"#
+        } else {
+            "(test orchestrator: no tools)"
+        };
+        Ok(Self::response(content))
     }
 }
 
@@ -6250,8 +5896,8 @@ async fn background_presync_warms_next_chapter_without_touching_live_acc() {
 
 #[tokio::test]
 async fn background_presync_spend_folds_when_next_chapter_starts() {
-    // Uncovered names spend the structured attempt in the background; the
-    // prose mock fails JSON parsing, so the tool-loop fallback completes it.
+    // Uncovered names spend the structured call in the background; the mock
+    // answers it with an evidenced delta, so the outcome is Applied/spent.
     // Nothing folds into N's acc until N+1 starts and folds the outcome.
     let (dir, ws) = temp_ws("presync_overlap_spent");
     std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
@@ -6297,7 +5943,7 @@ async fn background_presync_spend_folds_when_next_chapter_starts() {
     let calls = client.calls.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
         (1..=4).contains(&calls),
-        "bounded background calls (empty-roster seed attempts + structured + tool fallback), got {calls}"
+        "bounded background calls (empty-roster seed attempt + structured), got {calls}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6818,16 +6464,6 @@ async fn parallel_worker_span_fallback_full_repair_parity() {
 }
 
 #[test]
-fn phase3_presync_capped_at_two_rounds() {
-    assert_eq!(presync_tool_rounds(), 2);
-    assert_eq!(PRESYNC_TIMEOUT_SECS, 45);
-    assert!(
-        presync_tool_rounds() < ORCHESTRATOR_MAX_TOOL_ROUNDS,
-        "pre-sync stays well below the orchestrator budget"
-    );
-}
-
-#[test]
 fn phase3_metadata_turn_capped_at_two_rounds() {
     assert_eq!(metadata_tool_rounds(), 2);
     assert!(
@@ -6841,9 +6477,10 @@ fn phase3_metadata_turn_capped_at_two_rounds() {
 }
 
 /// A model that never stops calling tools must hit the hard break after
-/// exactly 2 chat rounds on both capped loops (round counter on the loop).
+/// exactly 2 chat rounds on the capped metadata loop (round counter on
+/// the loop).
 #[tokio::test]
-async fn phase3_chapter_tool_loops_hard_break_after_two_rounds() {
+async fn phase3_metadata_tool_loop_hard_breaks_after_two_rounds() {
     use crate::llm::tool_loop::ToolExecutor;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6891,25 +6528,24 @@ async fn phase3_chapter_tool_loops_hard_break_after_two_rounds() {
         }
     }
 
-    for rounds in [presync_tool_rounds(), metadata_tool_rounds()] {
-        assert!(rounds <= 2, "loop budget is at most 2 rounds");
-        let client = AlwaysToolClient {
-            calls: AtomicUsize::new(0),
-        };
-        let err = match run_tool_loop(&client, ChatRequest::default(), &NoopTools, rounds).await {
-            Ok(_) => panic!("never-settling tool caller must hit the hard break"),
-            Err(e) => e,
-        };
-        assert_eq!(
-            client.calls.load(Ordering::SeqCst),
-            2,
-            "hard break after exactly 2 tool rounds"
-        );
-        assert!(
-            format!("{err:?}").contains("exceeded 2 rounds"),
-            "hard-break error names the 2-round cap: {err:?}"
-        );
-    }
+    let rounds = metadata_tool_rounds();
+    assert!(rounds <= 2, "loop budget is at most 2 rounds");
+    let client = AlwaysToolClient {
+        calls: AtomicUsize::new(0),
+    };
+    let err = match run_tool_loop(&client, ChatRequest::default(), &NoopTools, rounds).await {
+        Ok(_) => panic!("never-settling tool caller must hit the hard break"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        client.calls.load(Ordering::SeqCst),
+        2,
+        "hard break after exactly 2 tool rounds"
+    );
+    assert!(
+        format!("{err:?}").contains("exceeded 2 rounds"),
+        "hard-break error names the 2-round cap: {err:?}"
+    );
 }
 
 #[test]
@@ -7719,9 +7355,14 @@ async fn bench_parallel_chapter_pipeline() {
     let mut acc = Acc::default();
     run_chapter_presync(&ctx, &mut acc, 1, &raw).await;
     assert_eq!(
-        client.other_calls(),
+        client.schema_calls("presync_delta"),
         1,
-        "chapter pre-sync fires exactly one orchestrator call (Alistair is uncovered)"
+        "chapter pre-sync fires exactly one structured orchestrator call (Alistair is uncovered)"
+    );
+    assert_eq!(
+        client.other_calls(),
+        0,
+        "no tool-loop fallback call after the structured attempt"
     );
 
     let wd = Watchdog::new(&ctx.cfg);
@@ -7774,7 +7415,7 @@ async fn bench_parallel_chapter_pipeline() {
     );
     assert_eq!(
         client.other_calls(),
-        1,
+        0,
         "no metadata-commit turn on clean chunks"
     );
     let committed = std::fs::read_to_string(ctx.ws.translated(1)).unwrap();

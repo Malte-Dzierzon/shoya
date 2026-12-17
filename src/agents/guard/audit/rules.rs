@@ -640,8 +640,7 @@ fn is_japanese_parenthetical_punct(ch: char) -> bool {
 
 /// The audit checks whose verdict is a judgement about meaning rather than a
 /// mechanical property of the text. Each is found by an over-inclusive scan in
-/// code and then decided — by System One when it is on (`agents::audit_judge`),
-/// otherwise by the hand-tuned predicate that has always decided it.
+/// code and then decided by its hand-tuned predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticCheck {
     /// A parenthetical repeating a name/term in another script or spelling

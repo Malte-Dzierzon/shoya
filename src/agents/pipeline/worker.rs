@@ -121,17 +121,13 @@ async fn process_chunk_with_lookahead_inner(
     });
 
     // Context and continuity are stable across this chunk's attempts.
-    let (reference_ctx, scope_usage) = build_scoped_reference_ctx(
+    let reference_ctx = build_scoped_reference_ctx(
         snapshot,
         &chunk.text,
         prev_chunk_text,
         ctx.target_language,
-        ctx.system_one().as_ref(),
         Some(&ctx.tx),
-    )
-    .await;
-    acc.fold(&scope_usage);
-    span.add_usage(&scope_usage);
+    );
     let audit_characters = target_characters(
         snapshot.characters_for_chunk(&chunk.text, prev_chunk_text, MAX_CHARACTERS_IN_CTX),
         ctx.target_language,
@@ -591,7 +587,7 @@ async fn process_chunk_with_lookahead_inner(
             }
         }
 
-        // M1: guard phase wall (mechanical audit + judgement calls).
+        // M1: guard phase wall (mechanical audit).
         let g0 = Instant::now();
         let assessment = assess_draft(
             ctx,
@@ -601,18 +597,8 @@ async fn process_chunk_with_lookahead_inner(
             &previous_translation,
             &audit_characters,
             pov.as_deref(),
-            wd,
-        )
-        .await;
+        );
         span.add_guard_ms(g0.elapsed().as_millis() as u64);
-        acc.fold(&assessment.usage);
-        span.add_usage(&assessment.usage);
-        if let Some(summary) = &assessment.summary {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Info,
-                msg: format!("ch{chapter} chunk{} {summary}", chunk.index),
-            });
-        }
         let audit_findings = assessment.blocking;
         let advisory = assessment.advisory;
         ctx.tx.send(AppEvent::ChunkStateChanged {
@@ -624,24 +610,17 @@ async fn process_chunk_with_lookahead_inner(
             chapter,
             state: ChapterStatus::Reviewing,
         });
-        let (prescreened, prescreen_usage) = prescreen_review(
+        let prescreened = prescreen_review(
             ctx,
             snapshot,
             span,
-            wd,
             chapter,
             chunk,
-            attempt,
             &translated,
-            &reference_ctx,
-            &previous_translation,
             &audit_findings,
             &advisory,
             saw_repetition_or_stall,
-        )
-        .await;
-        acc.fold(&prescreen_usage);
-        span.add_usage(&prescreen_usage);
+        );
 
         let (review, r_usage) = match prescreened {
             Some(review) => (review, Usage::default()),

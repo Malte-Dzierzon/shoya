@@ -6,11 +6,12 @@
 //! into inter-rater consistency metrics and an error taxonomy, fed into the
 //! QA report (`app::flows::qa`). This module is never consulted at runtime:
 //! no gate, no retry, no commit decision reads it, and nothing here touches
-//! `reviewer.rs` / `review_gate.rs`.
+//! `reviewer.rs`.
 //!
-//! Fail-open, mirroring `audit_judge`: a corrupt line, a missing file, an
-//! unknown verdict string, or a `bypassed`/`None` verdict excludes that
-//! record from the affected denominator instead of inventing a judgement.
+//! Fail-open: a corrupt line, a missing file, an unknown verdict string, or
+//! a `bypassed`/`None` verdict excludes that record from the affected
+//! denominator instead of inventing a judgement.
+//!
 //! Summaries are counts only — reason texts and prose never leave the
 //! volume dir, and the only emission is one `record_log` line on the debug
 //! bus (see [`EvalSummary::record_debug`]); there is no side channel.
@@ -25,11 +26,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-
-/// Marked follow-up marker, surfaced in [`EvalSummary::one_line`] so a
-/// calibration consumer can never mistake step-1 agreement for accuracy
-/// against ground truth.
-pub const GOLDEN_FOLLOW_UP: &str = "golden-corpus binding is 5.3 step 2 (not yet wired)";
 
 /// One persisted telemetry line, leniently projected. Fields that are
 /// absent or mistyped in v-lagging lines degrade to "unknown", never to a
@@ -101,7 +97,7 @@ impl EvalSummary {
         format!(
             "chunks={} attempts={} skipped_lines={} skipped_files={} correlated={} \
              orphans={} approve={} reject={} bypassed={} bypass_needs_review={} \
-             paired={} agreement={:?} kappa={:?} taxonomy={:?} ({})",
+             paired={} agreement={:?} kappa={:?} taxonomy={:?}",
             self.chunks,
             self.attempt_records,
             self.skipped_lines,
@@ -116,7 +112,6 @@ impl EvalSummary {
             agreement,
             kappa,
             self.taxonomy,
-            GOLDEN_FOLLOW_UP,
         )
     }
 
@@ -491,7 +486,7 @@ mod tests {
         let s = collect(Path::new("/nonexistent/shoya-eval-missing-volume"));
         assert!(s.is_empty());
         assert_eq!(s.agreement, None);
-        assert!(s.one_line().contains(GOLDEN_FOLLOW_UP));
+        assert!(s.one_line().contains("chunks=0"));
     }
 
     #[test]
