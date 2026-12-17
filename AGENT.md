@@ -12,32 +12,47 @@ single source of truth.
 
 ## 1. End-to-end architecture & pipeline contracts
 
-`shoya` translates English fiction/web novels into literary German
-(Thai/English targets supported) via a four-stage, KV-cache-aligned
-pipeline over OpenAI-compatible APIs:
+`shoya` translates chapters (source language auto-detected at import —
+`SourceLanguage::detect` covers Japanese/Korean/Chinese/German/English,
+`auto` otherwise, `src/model/settings.rs`) into a per-project target
+language (German default; English selectable; Thai legacy-parseable only,
+`TargetLanguage::cycled`) via a nested volume → chapter → chunk,
+KV-cache-aligned pipeline over OpenAI-compatible APIs:
 
 ```text
-EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
-  ▼ 1. Chunking (agents/chunk.rs): 1 chunk for short chapters; longer
-      chapters split on paragraph boundaries with overlap tails
-  ▼ 2. Volume memory (workspace/volume_bible.rs): map/reduce prescan
-      → Vol_NN/digests.json → VOLUME_BIBLE.md (≤ 40 lines), static in
-      `system` for KV-cache reuse
-  ▼ 3. ChapterPreSync (agents/pipeline.rs, agents/tools.rs): <1 ms
-      prefilter; ≤ 1 bundled turn/chapter (≤ 2 rounds / 45 s cap)
-  ▼ 4. Workers + guard + ordered commit: JoinSet+Semaphore+AIMD →
-      audit (<1 ms) → span/full-draft repair → BTreeMap flush →
-      EPUB Path-A export
+Per volume (run_pipeline, src/agents/pipeline.rs): volume bible
+  (best-effort, no-op < 2 chapters) → optional prepass (default off)
+Per chapter (process_chapter, src/agents/pipeline/flow/chapter.rs):
+  chunking → resume scan (hash-verified) → presync (single-shot JSON,
+  only with remaining work) → snapshot (Arc, once per chapter)
+Per chunk: translation (TM replay or streamed call; pool default /
+  serial reviewer loop in always|selective) → deterministic guard →
+  pool: 1 repair | serial: reviewer loop → ordered commit
+Post-chapter passes (curator / coherence / style refine) beside the flow.
+Export is an on-demand user action (export_volume), not a pipeline stage.
 ```
+
+Input formats: `EPUB / DOCX / PDF / MD` (`SUPPORTED_IMPORT_EXTS`,
+`document_import.rs`).
 
 ### Verified subsystem behavior
 
 1. **Chunking:** short chapters stay one chunk; longer ones cut on
-   paragraph boundaries with `prev_source_tail` / `next_source_head`.
-2. **Volume memory:** `digests.json` resume cache → `VOLUME_BIBLE.md`
+   paragraph boundaries. There are no overlap tails on `Chunk`
+   (`src/agents/context/chunk.rs`: index/text/est_tokens/start only); the
+   read-only source window (`prev_source_tail` / `next_source_head`) is
+   built per attempt from neighbouring chunks
+   (`source_window_at`, `src/agents/context/continuity.rs`), is context
+   only (never translated), and drops the previous tail at
+   structural/narrative breaks.
+2. **Volume memory (`src/workspace/domain/volume_bible.rs`):** `digests.json` resume cache → `VOLUME_BIBLE.md`
    (40-line cap, atomic write), pinned in static `system` prefix.
 3. **Presync & lexicon:** stopword prefilter, `>= 2×` sentence-start
-   exception, speech verbs; ≤ 2 tool rounds / 45 s; given name always
+   exception, speech verbs; presync itself is one single-shot strict-JSON
+   call under `cfg.timeout()` (configured request timeout, default 120 s —
+   no 45 s cap, no tool rounds; 0 calls when the prefilter finds every
+   name already indexed; the ≤2 tool-round cap belongs to the per-chunk
+   metadata turn); given name always
    in `Aliases:`; `(source, persona)` isolation; conflict guard for
    `Protected: yes`; best-effort sync on light `NeedsReview`.
 4. **Workers & wire (`agents/aimd.rs`, `llm/client.rs`):** AIMD starts
@@ -45,17 +60,22 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
    At `Effort::Off` thinking params are *omitted* (never `"none"`
    placeholders) with 400-minimal-payload fallback; adaptive
    `max_tokens`; idle watchdog only, no total SSE timeout.
-5. **Guard & repair (`agents/audit.rs`):** `audit_translation_mechanical`
+5. **Guard & repair/review (`src/agents/guard/audit.rs`):** `audit_translation_mechanical`
    <1 ms (stems, `Protected: yes`, persona scope, Sie/Du, parity).
-   All findings pointing at one paragraph → span repair
+   Modes diverge after the guard: pool (`guard-fallback`) repairs once —
+   all findings pointing at one paragraph → span repair
    (`span_repair_target`/`splice_span_repair` via optional
    `ModelSet.repair`, rest byte-identical); ambiguous/wide errors →
-   full-draft repair, else `NeedsReview` + sidecar JSON.
-6. **Commit & export:** `BTreeMap` flushes contiguous `0..N` chunks
+   full-draft repair, else `NeedsReview` + sidecar JSON, and never calls
+   the reviewer. Serial (`always`/`selective`) has no repair-slot call:
+   guard findings go into the reviewer loop and commit requires reviewer
+   approval **and** empty findings (≤ `max_attempts`, default 2).
+6. **Commit:** `BTreeMap` flushes contiguous `0..N` chunks
    atomically (`temp → flush → rename`), 0 post-chunk turns.
    `maybe_refine_style` every 6 chapters (skip if `STYLE.md` ≥45
-   lines). EPUB Path A clones `Vol_NN/original.epub` (`„…"`,
-   title/TOC sync, legacy relink, bilingual toggle in Settings).
+   lines). Export is on-demand, not a pipeline stage: on export, EPUB
+   Path A clones `Vol_NN/original.epub` (`„…"`, title/TOC sync, legacy
+   relink, bilingual toggle in Settings).
 
 ## 2. Hard rules (when → do → avoid → verify)
 
