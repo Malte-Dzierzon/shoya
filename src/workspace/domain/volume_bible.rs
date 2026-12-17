@@ -237,14 +237,17 @@ pub async fn ensure_volume_bible(
     if chapters.len() < 2 {
         return Ok(false);
     }
-    let hashes: BTreeMap<u32, String> = chapters
-        .iter()
-        .filter_map(|ch| {
-            std::fs::read_to_string(raw_path(ws, vol, *ch))
-                .ok()
-                .map(|text| (*ch, chapter_source_hash(&text)))
-        })
-        .collect();
+    // Carry the hash-pass texts into the map pass below (R9.3) instead of
+    // re-reading (and re-hashing) every missing chapter. The texts live
+    // only for this call, bounded by the volume's raw size.
+    let mut texts: BTreeMap<u32, String> = BTreeMap::new();
+    let mut hashes: BTreeMap<u32, String> = BTreeMap::new();
+    for ch in &chapters {
+        if let Ok(text) = std::fs::read_to_string(raw_path(ws, vol, *ch)) {
+            hashes.insert(*ch, chapter_source_hash(&text));
+            texts.insert(*ch, text);
+        }
+    }
     let current_fingerprint = digests_fingerprint(&hashes);
     let digests_file = digests_path(ws, vol);
     let stored = load_digests_file(&digests_file);
@@ -277,12 +280,16 @@ pub async fn ensure_volume_bible(
         .copied()
         .filter(|ch| !digests.contains_key(ch))
     {
-        let Ok(text) = std::fs::read_to_string(raw_path(ws, vol, ch)) else {
+        // R9.3: reuse the hash-pass text (and its hash) — no second read.
+        let Some(text) = texts.get(&ch) else {
             continue;
         };
-        let source_hash = chapter_source_hash(&text);
+        let source_hash = hashes
+            .get(&ch)
+            .cloned()
+            .unwrap_or_else(|| chapter_source_hash(text));
         let clipped =
-            crate::agents::context::excerpt::stratified_excerpt(&text, MAP_CLIP_CHARS).text;
+            crate::agents::context::excerpt::stratified_excerpt(text, MAP_CLIP_CHARS).text;
         let model = fast_model.clone();
         let reasoning = fast_reasoning.clone();
         let sem = Arc::clone(&sem);
