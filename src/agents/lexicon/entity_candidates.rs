@@ -1,13 +1,15 @@
 //! Title-led multi-word names (`Title + Name`) for the chapter pre-sync.
 //!
-//! Generic English addresses/titles only — no book-specific names here.
-//! A bare trailing word (e.g. the `Justice` in `Miss Justice`) must never
-//! reach the Orchestrator as an isolated candidate or glossary term; the
-//! full `Title + Name` phrase is the one character entry.
+//! Title bases are per-source-language data (U9): the English set is the
+//! default for the glossary-term guard, DE/FR sets serve profile-driven
+//! callers in presync. A bare trailing word (e.g. the `Justice` in
+//! `Miss Justice`) must never reach the Orchestrator as an isolated
+//! candidate or glossary term; the full `Title + Name` phrase is the one
+//! character entry.
 
-/// Address/title bases recognised as the head of a `Title + Name` phrase.
-/// Compared case-insensitively after stripping one trailing `.`.
-const TITLE_BASES: &[&str] = &[
+/// English address/title bases recognised as the head of a `Title + Name`
+/// phrase. Compared case-insensitively after stripping one trailing `.`.
+pub const TITLE_BASES_EN: &[&str] = &[
     "mr",
     "mrs",
     "ms",
@@ -28,14 +30,43 @@ const TITLE_BASES: &[&str] = &[
     "dr",
 ];
 
+/// German person titles. DE followers are capitalized like common nouns,
+/// so the base list stays restricted to person titles (a following bare
+/// word after `Herr`/`Frau` still reads person-referring).
+pub const TITLE_BASES_DE: &[&str] = &[
+    "herr",
+    "frau",
+    "doktor",
+    "professor",
+    "graf",
+    "baron",
+    "fürst",
+    "herzog",
+];
+
+/// French person titles (lowercase comparison, like the EN set).
+pub const TITLE_BASES_FR: &[&str] = &[
+    "monsieur",
+    "madame",
+    "docteur",
+    "professeur",
+    "capitaine",
+    "colonel",
+];
+
 /// True for a generic English address/title token (`Mr.`, `Miss`, `Lord`, …).
 pub fn is_title_token(token: &str) -> bool {
+    is_title_token_with(token, TITLE_BASES_EN)
+}
+
+/// True when `token` (trailing `.` stripped) is in the given title bases.
+pub fn is_title_token_with(token: &str, bases: &[&str]) -> bool {
     let base = trim_edge(token).trim_end_matches('.');
     if base.is_empty() {
         return false;
     }
-    let lower = base.to_ascii_lowercase();
-    TITLE_BASES.contains(&lower.as_str())
+    let lower = base.to_lowercase();
+    bases.contains(&lower.as_str())
 }
 
 /// True for a lone ASCII word (the guard only judges those, never phrases).
@@ -48,15 +79,28 @@ pub fn is_single_english_word(term: &str) -> bool {
 
 /// Multi-word `Title + Name` phrases in reading order, e.g. `Miss Justice`
 /// or `Mr. Hanged Man` (one title head plus 1–3 capitalized followers).
+/// Uses the English title bases (legacy default).
 pub fn title_collocations(text: &str) -> Vec<String> {
+    title_collocations_with(text, TITLE_BASES_EN)
+}
+
+/// [`title_collocations`] over an explicit per-language title-base set;
+/// an empty set yields no phrases (no titlecase convention assumed).
+pub fn title_collocations_with(text: &str, bases: &[&str]) -> Vec<String> {
+    if bases.is_empty() {
+        return Vec::new();
+    }
     let spans = word_spans(text);
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < spans.len() {
-        if is_title_token(spans[i]) {
+        if is_title_token_with(spans[i], bases) {
             let mut followers: Vec<String> = Vec::new();
             let mut j = i + 1;
-            while j < spans.len() && followers.len() < 3 && is_capitalized_word(spans[j]) {
+            while j < spans.len()
+                && followers.len() < 3
+                && is_capitalized_word_with(spans[j], bases)
+            {
                 followers.push(display_name_token(spans[j]).to_string());
                 j += 1;
             }
@@ -81,23 +125,41 @@ pub fn title_collocations(text: &str) -> Vec<String> {
 /// Drop lone-word candidates that occur (almost) exclusively right after a
 /// title/address, so only the full `Title + Name` phrase is seeded.
 pub fn suppress_bare_title_words(text: &str, candidates: &mut Vec<String>) {
+    suppress_bare_title_words_with(text, candidates, TITLE_BASES_EN)
+}
+
+/// [`suppress_bare_title_words`] over an explicit title-base set.
+pub fn suppress_bare_title_words_with(text: &str, candidates: &mut Vec<String>, bases: &[&str]) {
     candidates.retain(|candidate| {
         if candidate.trim().contains(char::is_whitespace) {
             return true;
         }
-        !is_mostly_title_bound(text, candidate)
+        !is_mostly_title_bound_with(text, candidate, bases)
     });
 }
 
 /// True when `word` appears in `text` only (or mostly) directly after a
 /// title/address — the deterministic `upsert_glossary_term` guard condition.
 pub fn is_mostly_title_bound(text: &str, word: &str) -> bool {
+    is_mostly_title_bound_with(text, word, TITLE_BASES_EN)
+}
+
+/// [`is_mostly_title_bound`] over an explicit title-base set. The word
+/// test is unicode-alphabetic here (DE names like `Müller` count), while
+/// the legacy [`is_single_english_word`] guard entry point is unchanged.
+pub fn is_mostly_title_bound_with(text: &str, word: &str, bases: &[&str]) -> bool {
     let word = word.trim();
-    if !is_single_english_word(word) || is_title_token(word) {
+    if !is_single_word(word) || is_title_token_with(word, bases) {
         return false;
     }
-    let (total, bound) = title_bound_stats(text, word);
+    let (total, bound) = title_bound_stats(text, word, bases);
     total > 0 && bound * 2 >= total
+}
+
+fn is_single_word(term: &str) -> bool {
+    term.chars().count() >= 2
+        && !term.chars().any(|c| c.is_whitespace())
+        && term.chars().all(|c| c.is_alphabetic())
 }
 
 /// Longest-match-first filter: sort `items` by key length (desc) and drop an
@@ -145,8 +207,8 @@ pub fn longest_match_filter<T>(
     out
 }
 
-fn title_bound_stats(text: &str, word: &str) -> (usize, usize) {
-    let want = word.to_ascii_lowercase();
+fn title_bound_stats(text: &str, word: &str, bases: &[&str]) -> (usize, usize) {
+    let want = word.to_lowercase();
     let spans = word_spans(text);
     let mut total = 0;
     let mut bound = 0;
@@ -155,7 +217,7 @@ fn title_bound_stats(text: &str, word: &str) -> (usize, usize) {
             continue;
         }
         total += 1;
-        if i > 0 && is_title_token(spans[i - 1]) {
+        if i > 0 && is_title_token_with(spans[i - 1], bases) {
             bound += 1;
         }
     }
@@ -213,8 +275,8 @@ fn display_name_token(raw: &str) -> &str {
     trim_edge(raw).trim_matches('.')
 }
 
-fn is_capitalized_word(raw: &str) -> bool {
-    if is_title_token(raw) {
+fn is_capitalized_word_with(raw: &str, bases: &[&str]) -> bool {
+    if is_title_token_with(raw, bases) {
         return false;
     }
     let token = display_name_token(raw);
@@ -222,12 +284,12 @@ fn is_capitalized_word(raw: &str) -> bool {
         && token
             .chars()
             .next()
-            .is_some_and(|first| first.is_ascii_uppercase())
+            .is_some_and(|first| first.is_uppercase())
 }
 
 /// Lowercased comparison form of one token (genitive tail stripped).
 fn plain_word(raw: &str) -> String {
-    let lower = display_name_token(raw).to_ascii_lowercase();
+    let lower = display_name_token(raw).to_lowercase();
     lower
         .strip_suffix("'s")
         .or_else(|| lower.strip_suffix("’s"))
@@ -337,5 +399,45 @@ mod tests {
         assert_eq!(kept.first().map(String::as_str), Some("Miss Justice"));
         assert!(kept.contains(&"Mr. Fool".to_string()));
         assert!(!kept.iter().any(|c| c == "Fool"));
+    }
+
+    #[test]
+    fn german_title_bases_form_phrase_and_suppress_bare_word() {
+        let text = "Herr Klein kam gestern. Alle grüßten Herr Klein am Tor.";
+        let phrases = title_collocations_with(text, TITLE_BASES_DE);
+        assert!(
+            phrases.contains(&"Herr Klein".to_string()),
+            "phrases: {phrases:?}"
+        );
+        assert!(
+            !title_collocations(text).contains(&"Herr Klein".to_string()),
+            "EN bases must not claim the DE phrase"
+        );
+        let mut candidates = vec!["Klein".to_string(), "Herr Klein".to_string()];
+        suppress_bare_title_words_with(text, &mut candidates, TITLE_BASES_DE);
+        assert!(
+            !candidates.iter().any(|c| c == "Klein"),
+            "bare Klein must go: {candidates:?}"
+        );
+        assert!(is_mostly_title_bound_with(text, "Klein", TITLE_BASES_DE));
+        assert!(!is_mostly_title_bound_with(text, "Klein", TITLE_BASES_EN));
+    }
+
+    #[test]
+    fn french_title_bases_form_phrase() {
+        let text = "Monsieur Renard entra. Monsieur Renard sourit.";
+        let phrases = title_collocations_with(text, TITLE_BASES_FR);
+        assert!(
+            phrases.contains(&"Monsieur Renard".to_string()),
+            "phrases: {phrases:?}"
+        );
+    }
+
+    #[test]
+    fn empty_title_bases_yield_no_phrases() {
+        assert!(title_collocations_with("Miss Justice entered.", &[]).is_empty());
+        let mut candidates = vec!["Justice".to_string()];
+        suppress_bare_title_words_with("Miss Justice entered.", &mut candidates, &[]);
+        assert_eq!(candidates, vec!["Justice".to_string()]);
     }
 }
