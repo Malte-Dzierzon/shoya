@@ -6765,6 +6765,151 @@ fn phase3_stopword_prefilter_needs_repeat_or_speech_verb() {
     );
 }
 
+/// U9: a German source must not flood the prefilter with article-bound
+/// nouns — capitalization is no name signal there. Baseline (generic
+/// legacy profile on the same text): 25 candidates incl. `Der` x3.
+#[test]
+fn u9_german_source_no_candidate_flood() {
+    use super::presync::proper_noun_candidates_for_source;
+    let text = "Der Mann öffnete die Tür und sah den Garten. Die Frau kam in das Zimmer und stellte die Lampe auf den Tisch. Der Mann setzte sich an den Tisch und las das Buch. Die Frau brachte dem Kind das Brot und die Milch. Klein sagte, dass der Mann kommen solle. Er traf Klein gestern im Hof. Der Hund lag unter dem Baum und die Katze schlief in der Küche.";
+    let legacy = proper_noun_candidates(text);
+    assert!(
+        legacy.len() >= 20 && legacy.iter().any(|c| c == "Der"),
+        "legacy baseline floods: {} {legacy:?}",
+        legacy.len()
+    );
+    let cands = proper_noun_candidates_for_source(text, SourceLanguage::German);
+    assert!(
+        cands.len() <= 4,
+        "DE profile bounds the flood: {} {cands:?}",
+        cands.len()
+    );
+    for banned in [
+        "Der", "Die", "Das", "Mann", "Tür", "Garten", "Frau", "Zimmer", "Tisch", "Buch",
+    ] {
+        assert!(
+            !cands.iter().any(|c| c.eq_ignore_ascii_case(banned)),
+            "{banned} must never be a DE candidate: {cands:?}"
+        );
+    }
+    assert!(
+        cands.iter().any(|c| c == "Klein"),
+        "bare repeated/speech-adjacent name survives: {cands:?}"
+    );
+}
+
+/// U9 DE: one bare mid-sentence name is not guessed (indistinguishable
+/// from a noun), but a speech-verb neighbour still identifies a speaker.
+#[test]
+fn u9_german_single_bare_name_needs_speech_verb() {
+    use super::presync::proper_noun_candidates_for_source;
+    let once = proper_noun_candidates_for_source(
+        "Er traf Hoffmann gestern im Hof.",
+        SourceLanguage::German,
+    );
+    assert!(
+        !once.iter().any(|c| c == "Hoffmann"),
+        "single bare DE name is not guessed: {once:?}"
+    );
+    let said =
+        proper_noun_candidates_for_source("Hoffmann sagte gestern laut.", SourceLanguage::German);
+    assert!(
+        said.iter().any(|c| c == "Hoffmann"),
+        "speech-adjacent DE name counts: {said:?}"
+    );
+    let bound = proper_noun_candidates_for_source(
+        "Der Mann kam herein. Der Mann ging wieder. Er sah den Mann dort.",
+        SourceLanguage::German,
+    );
+    assert!(
+        bound.is_empty(),
+        "article-bound nouns never count: {bound:?}"
+    );
+}
+
+/// U9: EN and JP (incl. legacy Auto) expectations are unchanged.
+#[test]
+fn u9_english_japanese_and_french_profile_expectations() {
+    use super::presync::proper_noun_candidates_for_source;
+    let en = SourceLanguage::English;
+    let repeated =
+        proper_noun_candidates_for_source("Klein opened the door. Klein stepped inside.", en);
+    assert!(
+        repeated.iter().any(|c| c == "Klein"),
+        "EN repeated: {repeated:?}"
+    );
+    let once = proper_noun_candidates_for_source("Klein walked away.", en);
+    assert!(
+        !once.iter().any(|c| c == "Klein"),
+        "EN single sentence-initial is noise: {once:?}"
+    );
+    let the = proper_noun_candidates_for_source("The dog ran.", en);
+    assert!(!the.iter().any(|c| c == "The"), "EN The never: {the:?}");
+    let said = proper_noun_candidates_for_source("Klein said hello.", en);
+    assert!(
+        said.iter().any(|c| c == "Klein"),
+        "EN speech verb: {said:?}"
+    );
+
+    for source in [SourceLanguage::Japanese, SourceLanguage::Auto] {
+        let kana = proper_noun_candidates_for_source("ヒカリは静かに微笑んだ。", source);
+        assert!(
+            kana.iter().any(|c| c == "ヒカリ"),
+            "JP katakana unchanged for {source:?}: {kana:?}"
+        );
+        let mid = proper_noun_candidates_for_source("Er traf Klein gestern.", source);
+        assert!(
+            mid.iter().any(|c| c == "Klein"),
+            "JP legacy mid-sentence capital unchanged for {source:?}: {mid:?}"
+        );
+    }
+
+    let fr = SourceLanguage::known(crate::model::LanguageCode::FR);
+    let marie = proper_noun_candidates_for_source(
+        "Marie entra dans la chambre. Marie sourit. Le chat dormait.",
+        fr,
+    );
+    assert!(marie.iter().any(|c| c == "Marie"), "FR repeated: {marie:?}");
+    assert!(
+        !marie.iter().any(|c| c.eq_ignore_ascii_case("le")),
+        "FR article never: {marie:?}"
+    );
+}
+
+/// U9 DE: `Herr Klein` phrases stay whole; the bare word is suppressed.
+#[test]
+fn u9_german_title_phrase_stays_whole() {
+    use super::presync::proper_noun_candidates_for_source;
+    let text = "Herr Klein kam gestern. Alle grüßten Herr Klein am Tor. Er traf Klein dort.";
+    let cands = proper_noun_candidates_for_source(text, SourceLanguage::German);
+    assert!(
+        cands.iter().any(|c| c == "Herr Klein"),
+        "full DE title phrase: {cands:?}"
+    );
+    assert!(
+        !cands.iter().any(|c| c == "Klein"),
+        "bare Klein suppressed behind the title phrase: {cands:?}"
+    );
+}
+
+/// U9: with a German source the coverage prefilter sees no candidates in
+/// noun-only text (covered, 0 calls), where the legacy profile floods.
+#[test]
+fn u9_german_coverage_prefilter_skips_noun_only_text() {
+    use super::presync::chunk_proper_nouns_covered_for_source;
+    let (base, ws) = temp_ws("u9_de_covered");
+    let text = "Der Mann sah die Frau. Die Frau sah den Mann.";
+    assert!(
+        chunk_proper_nouns_covered_for_source(&ws, text, SourceLanguage::German),
+        "DE noun-only text needs no metadata turn"
+    );
+    assert!(
+        !chunk_proper_nouns_covered(&ws, text),
+        "legacy profile still floods on the same text"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn phase3_aimd_slots() {
     // Slot policy lives in `crate::agents::aimd` (unit-tested there);

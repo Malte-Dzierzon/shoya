@@ -12,7 +12,7 @@ use crate::agents::tools::{WorkspaceTools, orchestrator_tools};
 use crate::cleanse;
 use crate::llm::tool_loop::run_tool_loop;
 use crate::llm::{ChatRequest, Message, Tool, Usage};
-use crate::model::{AppEvent, GlossaryTerm, LogLevel, TranslatorOut};
+use crate::model::{AppEvent, GlossaryTerm, LogLevel, SourceLanguage, TranslatorOut};
 use crate::workspace::{Workspace, characters, glossary};
 pub(super) const MAX_GLOSSARY_IN_CTX: usize = 80;
 pub(super) const MAX_CHARACTERS_IN_CTX: usize = 40;
@@ -105,13 +105,444 @@ fn controlled_term_matches_discovery(term: &GlossaryTerm, out: &TranslatorOut) -
     })
 }
 
-/// Run the Orchestrator metadata turn for a just-approved chunk: a single tool
-/// loop that lets the Orchestrator persist new characters / terms / continuity
-/// notes and advance the volume recap through the backend tools.
-/// Name candidates in a raw chunk: Latin words starting uppercase (plus
-/// apostrophe/genitive tails) and katakana runs. Used to skip an Orchestrator
-/// metadata turn when the chunk surfaced nothing new.
+/// Per-source-language name-candidate data (U9): what counts as
+/// capitalization noise, which determiners bind a following capitalized
+/// word as a common noun, which verbs mark a speaker, and which title
+/// bases lead a `Title + Name` phrase. Data lives here (not in
+/// `model/language.rs`) so the presync heuristic owns its word lists.
+///
+/// `noun_capitalized` is the German case: every noun is capitalized, so
+/// an uppercase first letter carries no name signal at all. Such a token
+/// is only a candidate when it stands bare (not article-bound) at least
+/// twice or directly next to a speech verb — never by case alone.
+pub(super) struct PresyncProfile {
+    pub(super) articles: &'static [&'static str],
+    noise_words: &'static [&'static str],
+    speech_verbs: &'static [&'static str],
+    title_bases: &'static [&'static str],
+    pub(super) noun_capitalized: bool,
+}
+
+/// Closed-class English words that capitalize at a sentence start but
+/// never name anyone. Deliberately excludes name-shaped words ("Will",
+/// "Mark", "Rose", ...) even where they double as verbs or nouns.
+const EN_NOISE: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "i",
+    "you",
+    "he",
+    "she",
+    "it",
+    "we",
+    "they",
+    "me",
+    "him",
+    "her",
+    "us",
+    "them",
+    "my",
+    "your",
+    "his",
+    "its",
+    "our",
+    "their",
+    "mine",
+    "yours",
+    "hers",
+    "ours",
+    "theirs",
+    "this",
+    "that",
+    "these",
+    "those",
+    "who",
+    "whom",
+    "whose",
+    "which",
+    "what",
+    "and",
+    "but",
+    "or",
+    "nor",
+    "so",
+    "yet",
+    "for",
+    "if",
+    "after",
+    "before",
+    "then",
+    "than",
+    "when",
+    "where",
+    "while",
+    "because",
+    "since",
+    "until",
+    "although",
+    "though",
+    "however",
+    "therefore",
+    "thus",
+    "hence",
+    "also",
+    "just",
+    "even",
+    "still",
+    "already",
+    "now",
+    "here",
+    "there",
+    "well",
+    "yes",
+    "no",
+    "not",
+    "never",
+    "always",
+    "often",
+    "sometimes",
+    "usually",
+    "suddenly",
+    "today",
+    "tonight",
+    "yesterday",
+    "tomorrow",
+    "once",
+    "meanwhile",
+    "moreover",
+    "furthermore",
+    "instead",
+    "otherwise",
+    "indeed",
+    "perhaps",
+    "maybe",
+    "oh",
+    "ah",
+    "hey",
+    "hello",
+    "hi",
+    "please",
+];
+
+const EN_SPEECH: &[&str] = &["said", "asked", "replied", "whispered", "shouted"];
+const DE_SPEECH: &[&str] = &[
+    "sagte",
+    "fragte",
+    "flüsterte",
+    "antwortete",
+    "rief",
+    "erklärte",
+    "erzählte",
+    "meinte",
+    "erwiderte",
+    "murmelte",
+];
+/// Legacy union (EN+DE speech verbs) for the generic/Japanese profile:
+/// exactly the pre-U9 `is_speech_verb` set.
+const LEGACY_SPEECH: &[&str] = &[
+    "said",
+    "asked",
+    "replied",
+    "whispered",
+    "shouted",
+    "sagte",
+    "fragte",
+    "flüsterte",
+    "antwortete",
+];
+
+/// German determiners/articles: a capitalized word right after one of
+/// these (allowing one intervening adjective) is a common noun, not a
+/// name. The same forms are part of `DE_NOISE`, so articles themselves
+/// are never candidates at any position.
+const DE_ARTICLES: &[&str] = &[
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines",
+    "kein", "keine", "keinen", "keinem", "keiner", "mein", "meine", "meinen", "meinem", "dein",
+    "deine", "sein", "seine", "ihr", "ihre", "unser", "unsere", "euer", "eure", "dieser", "diese",
+    "dieses", "diesem", "diesen", "jener", "jene", "jenes", "jeder", "jede", "jedem", "jeden",
+    "alle", "allem", "allen",
+];
+
+/// Closed-class German words (articles included): pronouns, conjunctions,
+/// prepositions and adverbs that capitalize sentence-initially or as
+/// nouns lookalikes, but never name anyone.
+const DE_NOISE: &[&str] = &[
+    "der",
+    "die",
+    "das",
+    "den",
+    "dem",
+    "des",
+    "ein",
+    "eine",
+    "einen",
+    "einem",
+    "einer",
+    "eines",
+    "kein",
+    "keine",
+    "keinen",
+    "keinem",
+    "keiner",
+    "er",
+    "sie",
+    "es",
+    "wir",
+    "ihr",
+    "ich",
+    "du",
+    "mich",
+    "ihn",
+    "ihnen",
+    "uns",
+    "mein",
+    "meine",
+    "dein",
+    "deine",
+    "sein",
+    "seine",
+    "ihr",
+    "ihre",
+    "unser",
+    "unsere",
+    "euer",
+    "eure",
+    "dieser",
+    "diese",
+    "dieses",
+    "diesem",
+    "diesen",
+    "jener",
+    "jene",
+    "jenes",
+    "wer",
+    "wen",
+    "wem",
+    "was",
+    "welcher",
+    "welche",
+    "welchem",
+    "welchen",
+    "und",
+    "aber",
+    "oder",
+    "denn",
+    "weil",
+    "dass",
+    "wenn",
+    "als",
+    "ob",
+    "obwohl",
+    "damit",
+    "in",
+    "an",
+    "auf",
+    "aus",
+    "bei",
+    "mit",
+    "nach",
+    "von",
+    "zu",
+    "zum",
+    "zur",
+    "im",
+    "am",
+    "ans",
+    "ins",
+    "vom",
+    "beim",
+    "ist",
+    "sind",
+    "war",
+    "waren",
+    "wird",
+    "werden",
+    "hat",
+    "haben",
+    "hatte",
+    "nicht",
+    "auch",
+    "schon",
+    "noch",
+    "nur",
+    "sehr",
+    "heute",
+    "gestern",
+    "morgen",
+    "jetzt",
+    "dann",
+    "dort",
+    "hier",
+    "da",
+    "nun",
+    "doch",
+    "ja",
+    "nein",
+    "jeder",
+    "jede",
+    "jedem",
+    "jeden",
+    "alle",
+    "allem",
+    "allen",
+    "man",
+    "jemand",
+    "niemand",
+    "etwas",
+    "nichts",
+    "außerdem",
+    "jedoch",
+    "daher",
+    "deshalb",
+    "trotzdem",
+    "danach",
+    "zuvor",
+    "schließlich",
+    "endlich",
+    "zuerst",
+];
+
+const FR_ARTICLES: &[&str] = &["le", "la", "les", "un", "une", "des", "du", "de"];
+const FR_NOISE: &[&str] = &[
+    "le",
+    "la",
+    "les",
+    "un",
+    "une",
+    "des",
+    "du",
+    "de",
+    "ce",
+    "cet",
+    "cette",
+    "ces",
+    "je",
+    "tu",
+    "il",
+    "elle",
+    "nous",
+    "vous",
+    "ils",
+    "elles",
+    "mon",
+    "ton",
+    "son",
+    "notre",
+    "votre",
+    "leur",
+    "ma",
+    "ta",
+    "sa",
+    "mes",
+    "tes",
+    "ses",
+    "nos",
+    "vos",
+    "leurs",
+    "et",
+    "mais",
+    "ou",
+    "donc",
+    "car",
+    "que",
+    "qui",
+    "quoi",
+    "dont",
+    "dans",
+    "sur",
+    "chez",
+    "avec",
+    "sans",
+    "pour",
+    "vers",
+    "par",
+    "en",
+    "au",
+    "aux",
+    "est",
+    "sont",
+    "hier",
+    "demain",
+    "maintenant",
+    "alors",
+    "ici",
+    "aussi",
+    "déjà",
+    "encore",
+    "non",
+];
+const FR_SPEECH: &[&str] = &["dit", "demanda", "cria", "murmura", "expliqua", "raconta"];
+
+const EN_PROFILE: PresyncProfile = PresyncProfile {
+    articles: &["the", "a", "an"],
+    noise_words: EN_NOISE,
+    speech_verbs: EN_SPEECH,
+    title_bases: entity_candidates::TITLE_BASES_EN,
+    noun_capitalized: false,
+};
+
+const DE_PROFILE: PresyncProfile = PresyncProfile {
+    articles: DE_ARTICLES,
+    noise_words: DE_NOISE,
+    speech_verbs: DE_SPEECH,
+    title_bases: entity_candidates::TITLE_BASES_DE,
+    noun_capitalized: true,
+};
+
+const FR_PROFILE: PresyncProfile = PresyncProfile {
+    articles: FR_ARTICLES,
+    noise_words: FR_NOISE,
+    speech_verbs: FR_SPEECH,
+    title_bases: entity_candidates::TITLE_BASES_FR,
+    noun_capitalized: false,
+};
+
+/// Generic/unknown and Japanese: the exact pre-U9 EN heuristic (EN noise
+/// list, EN+DE speech verbs, EN title bases, katakana scan). `Auto`
+/// resolves here via the legacy Japanese effective source, so JP and
+/// unresolved projects behave byte-identically to before U9.
+const GENERIC_PROFILE: PresyncProfile = PresyncProfile {
+    articles: &["the", "a", "an"],
+    noise_words: EN_NOISE,
+    speech_verbs: LEGACY_SPEECH,
+    title_bases: entity_candidates::TITLE_BASES_EN,
+    noun_capitalized: false,
+};
+
+/// The candidate profile for an effective source language. Unknown or
+/// generic codes fall back to the conservative legacy profile — no
+/// guessing at a language's capitalization semantics.
+pub(super) fn profile_for_source(source: SourceLanguage) -> &'static PresyncProfile {
+    match source.effective() {
+        SourceLanguage::Known(code) => match code.primary_subtag() {
+            "de" => &DE_PROFILE,
+            "en" => &EN_PROFILE,
+            "fr" => &FR_PROFILE,
+            _ => &GENERIC_PROFILE,
+        },
+        SourceLanguage::Auto => &GENERIC_PROFILE,
+    }
+}
+
+/// Name candidates in a raw chunk under the generic (legacy) profile.
+/// Used to skip an Orchestrator metadata turn when the chunk surfaced
+/// nothing new; profile-aware callers use
+/// [`proper_noun_candidates_for_source`].
 pub fn proper_noun_candidates(text: &str) -> Vec<String> {
+    candidates_with_profile(text, &GENERIC_PROFILE)
+}
+
+/// Name candidates under the profile of the effective source language.
+pub(super) fn proper_noun_candidates_for_source(text: &str, source: SourceLanguage) -> Vec<String> {
+    candidates_with_profile(text, profile_for_source(source))
+}
+
+fn trim_span_token(token: &str) -> &str {
+    token.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-')
+}
+
+fn candidates_with_profile(text: &str, profile: &PresyncProfile) -> Vec<String> {
     let mut out = Vec::new();
     // Katakana runs: the proper-noun signal in Japanese-source text. CJK
     // scripts have no case, so a shared "alphabetic" run would glue a whole
@@ -129,16 +560,20 @@ pub fn proper_noun_candidates(text: &str) -> Vec<String> {
     if cur.chars().count() >= 2 {
         out.push(cur);
     }
-    // Capitalized Latin words (names in English/German-source text, including
-    // genitives like "Klein's"). A sentence-initial capitalized word is only a
-    // name candidate when it repeats in the chapter text or sits directly next
-    // to a speech verb ("Klein said") — a lone sentence-initial "The"/"Klein"
-    // is capitalization noise, not a name. Mid-sentence capitalized tokens
-    // still count as before, and katakana runs above are untouched.
+    // Capitalized words. Title-case languages (EN/FR/generic): a
+    // sentence-initial capitalized word is only a candidate when it
+    // repeats or sits next to a speech verb; mid-sentence capitals count.
+    // Noun-capitalizing languages (DE): case is no signal — a capitalized
+    // token counts only when bare (not article-bound) at least twice or
+    // next to a speech verb, and noise words never count.
     let mut span_start: Option<usize> = None;
     let mut spans: Vec<(usize, &str)> = Vec::new();
     for (i, ch) in text.char_indices() {
-        let keep = ch.is_ascii_alphanumeric() || ch == '\'' || ch == '\u{2019}' || ch == '-';
+        let keep = ch.is_ascii_alphanumeric()
+            || (profile.noun_capitalized && ch.is_alphanumeric())
+            || ch == '\''
+            || ch == '\u{2019}'
+            || ch == '-';
         if keep {
             if span_start.is_none() {
                 span_start = Some(i);
@@ -150,47 +585,100 @@ pub fn proper_noun_candidates(text: &str) -> Vec<String> {
     if let Some(s) = span_start {
         spans.push((s, &text[s..]));
     }
+    let eligible = |token: &str| -> bool {
+        if profile.noun_capitalized {
+            token.chars().count() >= 2 && token.chars().next().is_some_and(|f| f.is_uppercase())
+        } else {
+            token.len() >= 2 && token.chars().next().is_some_and(|f| f.is_ascii_uppercase())
+        }
+    };
+    let initial: Vec<bool> = spans
+        .iter()
+        .map(|(start, _)| is_sentence_initial(text, *start))
+        .collect();
+    let speech_adjacent = |idx: usize| -> bool {
+        (idx > 0
+            && spans
+                .get(idx - 1)
+                .is_some_and(|(_, t)| is_speech_for(trim_span_token(t), profile)))
+            || spans
+                .get(idx + 1)
+                .is_some_and(|(_, t)| is_speech_for(trim_span_token(t), profile))
+    };
+    // DE only: article-bound occurrences (determiner on either of the two
+    // preceding tokens, so an intervening adjective still binds) and the
+    // bare-occurrence count per token.
+    let mut bound: Vec<bool> = vec![false; spans.len()];
+    let mut bare: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    if profile.noun_capitalized {
+        for idx in 0..spans.len() {
+            if initial[idx] {
+                continue;
+            }
+            let article_before = |back: usize| -> bool {
+                idx >= back
+                    && spans.get(idx - back).is_some_and(|(_, t)| {
+                        profile
+                            .articles
+                            .contains(&lower_base(trim_span_token(t)).as_str())
+                    })
+            };
+            bound[idx] = article_before(1) || article_before(2);
+        }
+        for (idx, (_, raw)) in spans.iter().enumerate() {
+            let token = trim_span_token(raw);
+            if eligible(token) && !bound[idx] && !is_noise_for(token, profile.noise_words) {
+                *bare.entry(token).or_insert(0) += 1;
+            }
+        }
+    }
     let mut freq: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (_, token) in &spans {
-        let token = token.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-');
-        *freq.entry(token).or_insert(0) += 1;
+        *freq.entry(trim_span_token(token)).or_insert(0) += 1;
     }
-    for (idx, (start, token)) in spans.iter().enumerate() {
-        let token = token.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-');
-        if token.len() < 2
-            || !token
-                .chars()
-                .next()
-                .is_some_and(|first| first.is_ascii_uppercase())
-        {
+    for (idx, token) in spans.iter().map(|(_, t)| trim_span_token(t)).enumerate() {
+        if !eligible(token) {
             continue;
         }
-        if !is_sentence_initial(text, *start) {
+        if profile.noun_capitalized {
+            if bound[idx] || is_noise_for(token, profile.noise_words) {
+                continue;
+            }
+            if speech_adjacent(idx) || bare.get(token).is_some_and(|&n| n >= 2) {
+                out.push(token.to_string());
+            }
+            continue;
+        }
+        if !initial[idx] {
             out.push(token.to_string());
             continue;
         }
-        if is_sentence_noise(token) {
+        if is_noise_for(token, profile.noise_words) {
             continue;
         }
-        // shortcut: a repeated or speech-verb-adjacent sentence starter is a
-        // speaker name; a one-off starter is capitalization noise.
+        // A repeated or speech-verb-adjacent sentence starter is a speaker
+        // name; a one-off starter is capitalization noise.
         let repeated = freq.get(token).is_some_and(|&n| n >= 2);
-        let next_to_speech = (idx > 0
-            && spans.get(idx - 1).is_some_and(|(_, t)| {
-                is_speech_verb(t.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-'))
-            }))
-            || spans.get(idx + 1).is_some_and(|(_, t)| {
-                is_speech_verb(t.trim_matches(|c| c == '\'' || c == '\u{2019}' || c == '-'))
-            });
-
-        if repeated || next_to_speech {
+        if repeated || speech_adjacent(idx) {
             out.push(token.to_string());
         }
     }
     // Title-led phrases (`Miss Justice`, `Mr. Hanged Man`) are one
     // candidate; the bare trailing word must not seed the Orchestrator alone.
-    out.extend(entity_candidates::title_collocations(text));
-    entity_candidates::suppress_bare_title_words(text, &mut out);
+    // A phrase whose follower is a profile noise word is dropped: in DE a
+    // title base like `Frau` is also a common noun, so `… die Frau. Die …`
+    // would otherwise glue the next sentence's article on as a fake name.
+    out.extend(
+        entity_candidates::title_collocations_with(text, profile.title_bases)
+            .into_iter()
+            .filter(|phrase| {
+                phrase
+                    .split_whitespace()
+                    .skip(1)
+                    .all(|w| !is_noise_for(w, profile.noise_words))
+            }),
+    );
+    entity_candidates::suppress_bare_title_words_with(text, &mut out, profile.title_bases);
     out
 }
 
@@ -224,138 +712,52 @@ fn is_sentence_initial(text: &str, token_start: usize) -> bool {
     true
 }
 
-/// Closed-class English words that capitalize at a sentence start but never
-/// name anyone: articles, pronouns, demonstratives and the like. Deliberately
-/// excludes name-shaped words ("Will", "Mark", "Rose", ...) even where they
-/// double as verbs or nouns. Compared case-insensitively after stripping an
-/// English genitive tail ("He's" counts as "he").
-fn is_sentence_noise(token: &str) -> bool {
+/// Lowercased comparison base of a token, genitive tail stripped
+/// ("He's" counts as "he").
+fn lower_base(token: &str) -> String {
     let lower = token.to_lowercase();
-    let base = lower
+    lower
         .strip_suffix("'s")
         .or_else(|| lower.strip_suffix("’s"))
-        .unwrap_or(&lower);
-    matches!(
-        base,
-        "a" | "an"
-            | "the"
-            | "i"
-            | "you"
-            | "he"
-            | "she"
-            | "it"
-            | "we"
-            | "they"
-            | "me"
-            | "him"
-            | "her"
-            | "us"
-            | "them"
-            | "my"
-            | "your"
-            | "his"
-            | "its"
-            | "our"
-            | "their"
-            | "mine"
-            | "yours"
-            | "hers"
-            | "ours"
-            | "theirs"
-            | "this"
-            | "that"
-            | "these"
-            | "those"
-            | "who"
-            | "whom"
-            | "whose"
-            | "which"
-            | "what"
-            | "and"
-            | "but"
-            | "or"
-            | "nor"
-            | "so"
-            | "yet"
-            | "for"
-            | "if"
-            | "after"
-            | "before"
-            | "then"
-            | "than"
-            | "when"
-            | "where"
-            | "while"
-            | "because"
-            | "since"
-            | "until"
-            | "although"
-            | "though"
-            | "however"
-            | "therefore"
-            | "thus"
-            | "hence"
-            | "also"
-            | "just"
-            | "even"
-            | "still"
-            | "already"
-            | "now"
-            | "here"
-            | "there"
-            | "well"
-            | "yes"
-            | "no"
-            | "not"
-            | "never"
-            | "always"
-            | "often"
-            | "sometimes"
-            | "usually"
-            | "suddenly"
-            | "today"
-            | "tonight"
-            | "yesterday"
-            | "tomorrow"
-            | "once"
-            | "meanwhile"
-            | "moreover"
-            | "furthermore"
-            | "instead"
-            | "otherwise"
-            | "indeed"
-            | "perhaps"
-            | "maybe"
-            | "oh"
-            | "ah"
-            | "hey"
-            | "hello"
-            | "hi"
-            | "please"
-    )
+        .unwrap_or(&lower)
+        .to_string()
 }
 
-/// Dialogue verbs: a sentence-initial capitalized word directly next to one
-/// is a speaker name ("Klein said"), not capitalization noise.
-fn is_speech_verb(token: &str) -> bool {
-    matches!(
-        token.to_lowercase().as_str(),
-        "said"
-            | "asked"
-            | "replied"
-            | "whispered"
-            | "shouted"
-            | "sagte"
-            | "fragte"
-            | "flüsterte"
-            | "antwortete"
-    )
+/// True when the token is a closed-class word of the profile's language
+/// (compared case-insensitively on [`lower_base`]).
+fn is_noise_for(token: &str, words: &[&str]) -> bool {
+    words.contains(&lower_base(token).as_str())
+}
+
+/// True when the token is a speech verb of the profile's language. A
+/// capitalized word directly next to one is a speaker name ("Klein
+/// said" / "Klein sagte"), not capitalization noise.
+fn is_speech_for(token: &str, profile: &PresyncProfile) -> bool {
+    profile
+        .speech_verbs
+        .contains(&token.to_lowercase().as_str())
 }
 /// True when every proper-noun candidate in the chunk already matches a known
 /// glossary term or character (case-insensitive, inflection-tolerant), so an
-/// Orchestrator turn would only restate the index.
+/// Orchestrator turn would only restate the index. Generic-profile entry
+/// point kept for existing callers; source-aware callers use
+/// [`chunk_proper_nouns_covered_for_source`].
 pub fn chunk_proper_nouns_covered(ws: &Workspace, text: &str) -> bool {
-    let candidates = proper_noun_candidates(text);
+    covered_candidates(ws, proper_noun_candidates(text))
+}
+
+/// [`chunk_proper_nouns_covered`] under the effective source language's
+/// profile (U9): a German chunk's article-bound nouns no longer force a
+/// metadata turn on their own.
+pub(super) fn chunk_proper_nouns_covered_for_source(
+    ws: &Workspace,
+    text: &str,
+    source: SourceLanguage,
+) -> bool {
+    covered_candidates(ws, proper_noun_candidates_for_source(text, source))
+}
+
+fn covered_candidates(ws: &Workspace, candidates: Vec<String>) -> bool {
     if candidates.is_empty() {
         return true;
     }
@@ -465,7 +867,7 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     if ctx.ctl.is_stopped() {
         return idle();
     }
-    if chunk_proper_nouns_covered(&ctx.ws, raw) {
+    if chunk_proper_nouns_covered_for_source(&ctx.ws, raw, ctx.source_language) {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
             msg: format!("chapter {chapter}: pre-sync: all names already indexed - 0 calls"),
@@ -529,7 +931,7 @@ pub(super) async fn run_orchestrator_metadata_turn(
     if out.new_characters.is_empty()
         && out.new_terms.is_empty()
         && out.continuity_notes.is_empty()
-        && chunk_proper_nouns_covered(&ctx.ws, chunk_text)
+        && chunk_proper_nouns_covered_for_source(&ctx.ws, chunk_text, ctx.source_language)
     {
         return Ok((Usage::default(), 0));
     }
