@@ -918,7 +918,11 @@ impl ProjectScreen {
             inner_w,
             "Σ",
             "project",
-            &format!("${:.4} · {} tok", pu.cost_usd, compact_num(pu.tokens.total, CompactNumStyle::Decimal)),
+            &format!(
+                "${:.4} · {} tok",
+                pu.cost_usd,
+                compact_num(pu.tokens.total, CompactNumStyle::Decimal)
+            ),
             theme.accent,
             theme,
         ));
@@ -1246,7 +1250,6 @@ fn find_volume(active: &ActiveProject, chapter: u32) -> Option<&Volume> {
         .find(|v| v.chapters.iter().any(|c| c.number == chapter))
 }
 
-
 /// Inner width of a bordered side-panel block (left + right border).
 fn block_inner_width(area: Rect) -> usize {
     area.width.saturating_sub(2) as usize
@@ -1340,7 +1343,11 @@ fn usage_line(label: &str, u: &UsageStats, width: usize, theme: &Theme) -> Line<
     let value = if col_width(&full) <= budget {
         full
     } else {
-        let mid = format!("{} tok · {} tools", compact_num(u.tokens.total, CompactNumStyle::Decimal), u.tool_calls,);
+        let mid = format!(
+            "{} tok · {} tools",
+            compact_num(u.tokens.total, CompactNumStyle::Decimal),
+            u.tool_calls,
+        );
         if col_width(&mid) <= budget {
             truncate_cols(&mid, budget)
         } else {
@@ -1472,8 +1479,7 @@ mod tests {
         paused.status = ChapterStatus::Paused;
         let mut failed = chapter(3);
         failed.status = ChapterStatus::Failed;
-        let (done, working, pending, failed_n) =
-            tally_chapters(&[chapter(1), paused, failed]);
+        let (done, working, pending, failed_n) = tally_chapters(&[chapter(1), paused, failed]);
         assert_eq!((done, working, pending, failed_n), (0, 1, 1, 1));
     }
 
@@ -1491,6 +1497,7 @@ mod tests {
                 translated_title: String::new(),
                 target_language: crate::model::TargetLanguage::Thai,
                 source_language: crate::model::SourceLanguage::Auto,
+                literary_profile: true,
                 created: None,
                 touched: None,
                 volumes: vec![Volume {

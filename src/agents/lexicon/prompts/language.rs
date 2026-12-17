@@ -36,22 +36,36 @@ const LANG_SLOT: &str = "{LANG}";
 const RULES_SLOT: &str = "{RULES}";
 const SOURCE_SLOT: &str = "{SOURCE}";
 const DOMAIN_SLOT: &str = "{DOMAIN}";
+const LIT_OPEN: &str = "{LIT}";
+const LIT_CLOSE: &str = "{/LIT}";
+const GEN_OPEN: &str = "{GEN}";
+const GEN_CLOSE: &str = "{/GEN}";
 
-/// Literary domain framing for the `{DOMAIN}` slot (U4): the adjective
+/// Literary domain framing for the `{DOMAIN}` slot (U4/U13): the adjective
 /// slot sits directly before its noun in the cores (`{DOMAIN}prose`), so
-/// the value carries its trailing space and an empty domain (the generic
-/// mode U13 will wire) composes cleanly. Until U13 builds the domain
-/// profile, literary is the only wired domain — existing projects keep
-/// their light-novel framing byte-identically (modulo the `{SOURCE}`
-/// substitution), while the cores themselves no longer hardcode it.
+/// the value carries its trailing space and an empty domain (generic
+/// mode) composes cleanly. Literary projects keep their light-novel
+/// framing byte-identically; generic projects get the empty domain and
+/// the `{LIT}`/`{GEN}` clause gating in [`compose_with_source_domain`].
 pub const LITERARY_DOMAIN: &str = "light-novel ";
+
+/// The `{DOMAIN}` slot value for a project profile (U13): literary
+/// framing only in literary mode, empty in generic mode.
+pub fn domain_for(literary_profile: bool) -> &'static str {
+    if literary_profile {
+        LITERARY_DOMAIN
+    } else {
+        ""
+    }
+}
 
 /// Fill the `{LANG}` and `{RULES}` slots of a core prompt in one pass.
 pub fn compose(core: &str, pack: &LanguagePack<'_>, rules: &str) -> String {
     compose_with_source(core, pack, rules, "", "")
 }
 
-/// Fill `{LANG}`, `{RULES}`, `{SOURCE}`, and `{DOMAIN}` slots in one pass.
+/// Fill `{LANG}`, `{RULES}`, `{SOURCE}`, and `{DOMAIN}` slots in one pass
+/// (literary profile: `{LIT}` segments kept, `{GEN}` segments dropped).
 pub fn compose_with_source(
     core: &str,
     pack: &LanguagePack<'_>,
@@ -59,12 +73,50 @@ pub fn compose_with_source(
     source_label: &str,
     domain: &str,
 ) -> String {
+    compose_with_source_domain(core, pack, rules, source_label, domain, true)
+}
+
+/// Domain-aware variant (U13): `{LIT}…{/LIT}` segments (character
+/// voices, roster/POV clauses, `jp_*` wording) compose only in literary
+/// mode, `{GEN}…{/GEN}` alternatives only in generic mode; the markers
+/// themselves never reach the output, so literary composition stays
+/// byte-identical to the unmarked core.
+pub fn compose_with_source_domain(
+    core: &str,
+    pack: &LanguagePack<'_>,
+    rules: &str,
+    source_label: &str,
+    domain: &str,
+    literary_profile: bool,
+) -> String {
     let mut out = String::with_capacity(core.len() + rules.len() + pack.name.len());
     let mut rest = core;
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
-        if let Some(after) = tail.strip_prefix(LANG_SLOT) {
+        if let Some(after) = tail.strip_prefix(LIT_OPEN) {
+            if literary_profile {
+                rest = after;
+            } else {
+                match after.find(LIT_CLOSE) {
+                    Some(end) => rest = &after[end + LIT_CLOSE.len()..],
+                    None => rest = "",
+                }
+            }
+        } else if let Some(after) = tail.strip_prefix(LIT_CLOSE) {
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix(GEN_OPEN) {
+            if literary_profile {
+                match after.find(GEN_CLOSE) {
+                    Some(end) => rest = &after[end + GEN_CLOSE.len()..],
+                    None => rest = "",
+                }
+            } else {
+                rest = after;
+            }
+        } else if let Some(after) = tail.strip_prefix(GEN_CLOSE) {
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix(LANG_SLOT) {
             out.push_str(pack.name);
             rest = after;
         } else if let Some(after) = tail.strip_prefix(RULES_SLOT) {
@@ -150,18 +202,61 @@ pub fn prompt_for_source<F>(
 where
     F: FnOnce(&LanguagePack<'_>) -> &'static str,
 {
+    prompt_for_source_domain(core, target_code, source_code, true, rules)
+}
+
+/// Compose `core` for a source→target pair under a domain profile (U13):
+/// `{DOMAIN}` is the literary framing in literary mode and empty in
+/// generic mode; `{LIT}`/`{GEN}` clause segments gate on the mode.
+/// Literary composition is byte-identical to [`prompt_for_source`].
+pub fn prompt_for_source_domain<F>(
+    core: &str,
+    target_code: &LanguageCode,
+    source_code: &LanguageCode,
+    literary_profile: bool,
+    rules: F,
+) -> String
+where
+    F: FnOnce(&LanguagePack<'_>) -> &'static str,
+{
     let pack = pack_for(target_code);
     let source_profile = profile_for(source_code);
     let source_label = profile_label_en(source_code);
-    let mut out = compose_with_source(core, &pack, rules(&pack), source_label, LITERARY_DOMAIN);
+    let mut out = compose_with_source_domain(
+        core,
+        &pack,
+        rules(&pack),
+        source_label,
+        domain_for(literary_profile),
+        literary_profile,
+    );
     if out.contains(SOURCE_SLOT) {
         out = out.replace(SOURCE_SLOT, source_label);
     }
+    if !literary_profile {
+        // The dedicated language packs carry the domain adjective in their
+        // rules text (`German light-novel prose`, …), outside the cores'
+        // `{DOMAIN}` slot. Generic composition strips it everywhere the
+        // same way the slot composes empty, so no literary framing leaks
+        // through pack/source rules; literary output is untouched.
+        out = strip_literary_domain(&out);
+    }
     if !source_profile.source_rules.is_empty() {
         out.push_str("\n\n");
-        out.push_str(source_profile.source_rules);
+        if literary_profile {
+            out.push_str(source_profile.source_rules);
+        } else {
+            out.push_str(&strip_literary_domain(source_profile.source_rules));
+        }
     }
     out
+}
+
+/// Remove the literary domain adjective for generic composition
+/// (`light-novel prose` → `prose`); the trailing-space form first so
+/// no doubled whitespace remains.
+fn strip_literary_domain(text: &str) -> String {
+    text.replace("light-novel ", "").replace("light-novel", "")
 }
 
 /// Fill `{KEY}` placeholders in a profile template (U2 renderer helper).

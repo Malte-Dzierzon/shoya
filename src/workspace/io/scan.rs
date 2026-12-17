@@ -55,6 +55,7 @@ pub fn scan_one_project(dir: &Path) -> Option<Project> {
     let translated_title = super::scaffold::read_translated_title(dir);
     let target_language = super::scaffold::read_target_language(dir);
     let source_language = super::scaffold::read_source_language(dir);
+    let literary_profile = super::scaffold::read_literary_profile(dir);
 
     Some(Project {
         id,
@@ -63,6 +64,7 @@ pub fn scan_one_project(dir: &Path) -> Option<Project> {
         translated_title,
         target_language,
         source_language,
+        literary_profile,
         created,
         touched,
         volumes,

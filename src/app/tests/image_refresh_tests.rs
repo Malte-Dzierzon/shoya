@@ -1,10 +1,10 @@
 //! image_refresh_tests (moved verbatim from `app/mod.rs`; behavior unchanged).
 
-use crate::app::*;
-use crate::model::Volume;
 use crate::app::flows::import_flow::{
     markdown_image_basenames, rewrite_markdown_image_links, volume_image_prefix,
 };
+use crate::app::*;
+use crate::model::Volume;
 
 #[test]
 fn volume_image_prefix_matches_import_contract() {
@@ -48,6 +48,7 @@ fn missing_source_file_opens_image_source_picker() {
         translated_title: String::new(),
         target_language: crate::model::TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
+        literary_profile: true,
         created: None,
         touched: None,
         volumes: vec![Volume {

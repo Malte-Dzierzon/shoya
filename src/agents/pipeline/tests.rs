@@ -3276,6 +3276,7 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
                 SourceLanguage::Auto,
+                true,
             ),
         },
     );
@@ -9191,6 +9192,7 @@ mod resume_audit {
         let prompt_version = super::super::commit::resume_prompt_version(
             TargetLanguage::German,
             SourceLanguage::Auto,
+            true,
         );
         translation::hash_verified_clean_indices(
             on_disk,

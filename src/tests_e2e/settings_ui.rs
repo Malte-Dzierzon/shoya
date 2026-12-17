@@ -41,6 +41,7 @@ fn reader_note_overlay_saves_line_annotation() {
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
+            literary_profile: true,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -164,6 +165,7 @@ fn project_l_key_is_not_shadowed_by_activity_log() {
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
+        literary_profile: true,
         created: None,
         touched: None,
         volumes: vec![Volume {

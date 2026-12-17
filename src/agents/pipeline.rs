@@ -322,6 +322,15 @@ impl PipelineCtx {
         })
     }
 
+    /// Domain profile (U13): read from the project's PROJECT.md meta
+    /// (`literary_profile`, default `true` for legacy projects). Derived
+    /// on demand instead of carried on the context so the ~40 test/app
+    /// `PipelineCtx` literals stay untouched; PROJECT.md is small and the
+    /// callers are per-chapter/per-attempt beside LLM calls.
+    pub(crate) fn literary_profile(&self) -> bool {
+        crate::workspace::io::scaffold::read_literary_profile(&self.ws.root)
+    }
+
     /// The exact-match translation memory for this project (process-wide
     /// per root, shared across volumes), or `None` when disabled via
     /// `--no-translation-memory` / `SHOYA_NO_TRANSLATION_MEMORY=1`.

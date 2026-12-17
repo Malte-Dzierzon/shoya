@@ -680,6 +680,7 @@ mod tests {
             translated_title: String::new(),
             target_language: crate::model::TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
+            literary_profile: true,
             created: None,
             touched: None,
             volumes: Vec::new(),

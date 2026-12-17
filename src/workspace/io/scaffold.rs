@@ -17,7 +17,12 @@ fn legacy_thai_language() -> TargetLanguage {
     TargetLanguage::Thai
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Projects without `literary_profile` predate U13 and are literary.
+fn default_literary_profile() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProjectMeta {
     title: String,
     /// Target-language title, empty until set.
@@ -35,6 +40,28 @@ struct ProjectMeta {
     /// Legacy projects predate detection and were always Japanese imports.
     #[serde(default)]
     source_language: SourceLanguage,
+    /// Domain profile (U13): `true` = literary (default/legacy), `false` = generic text.
+    #[serde(default = "default_literary_profile")]
+    literary_profile: bool,
+}
+
+/// Manual `Default` (U13): a missing/unparseable PROJECT.md must read as
+/// literary (`true`), matching the serde field default — the derived
+/// `bool` default (`false`) would silently flip legacy/bare projects to
+/// generic. Every other field keeps its derived default.
+impl Default for ProjectMeta {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            translated_title: String::new(),
+            created: String::new(),
+            models: ModelSet::default(),
+            synopsis: String::new(),
+            target_language: TargetLanguage::default(),
+            source_language: SourceLanguage::default(),
+            literary_profile: true,
+        }
+    }
 }
 
 /// STYLE.md machine payload — toggles the style-guide rendering reads.
@@ -129,6 +156,28 @@ pub fn set_source_language(project_dir: &Path, source: SourceLanguage) -> std::i
     data_block::write_with_data(&path, &body, &meta)
 }
 
+/// Domain profile (U13): a missing/legacy PROJECT.md predates the field
+/// and is literary (`true`).
+pub fn read_literary_profile(project_dir: &Path) -> bool {
+    let meta: ProjectMeta = data_block::read_data_block(&project_dir.join("PROJECT.md"));
+    meta.literary_profile
+}
+
+/// Persist the domain profile into PROJECT.md's data block, preserving
+/// the body and every other field (mirrors [`set_source_language`]).
+pub fn set_literary_profile(project_dir: &Path, literary_profile: bool) -> std::io::Result<()> {
+    let path = project_dir.join("PROJECT.md");
+    if !path.exists() {
+        return Ok(());
+    }
+    let (body, mut meta) = data_block::read_parts::<ProjectMeta>(&path);
+    if meta.literary_profile == literary_profile {
+        return Ok(());
+    }
+    meta.literary_profile = literary_profile;
+    data_block::write_with_data(&path, &body, &meta)
+}
+
 /// Replace the value of the "สถานะ / Status:" bullet, preserving every other line
 /// (appended style notes, the synopsis, etc.). Returns the body unchanged when no
 /// such line is present.
@@ -207,6 +256,22 @@ pub fn create_project_for_language(
     vol_number: u32,
     target_language: TargetLanguage,
 ) -> std::io::Result<()> {
+    create_project_for_language_domain(root, title, models, vol_number, target_language, true)
+}
+
+/// Domain-aware variant (U13): generic projects (`literary_profile =
+/// false`) get no CHARACTERS.md roster file (never created, never
+/// required — readers already load a missing roster as empty); an
+/// existing PROJECT.md keeps its stored profile. GLOSSARY.md (generic
+/// terminology) is written in both modes.
+pub fn create_project_for_language_domain(
+    root: &Path,
+    title: &str,
+    models: &ModelSet,
+    vol_number: u32,
+    target_language: TargetLanguage,
+    literary_profile: bool,
+) -> std::io::Result<()> {
     let ws = Workspace::new(root.to_path_buf(), vol_number);
 
     std::fs::create_dir_all(root)?;
@@ -223,6 +288,11 @@ pub fn create_project_for_language(
     } else {
         target_language
     };
+    let literary = if ws.project_md().exists() {
+        read_literary_profile(root)
+    } else {
+        literary_profile
+    };
     if !ws.project_md().exists() {
         let project_meta = ProjectMeta {
             title: title.to_string(),
@@ -232,6 +302,7 @@ pub fn create_project_for_language(
             synopsis: String::new(),
             target_language: project_language,
             source_language: SourceLanguage::default(),
+            literary_profile: literary,
         };
         data_block::write_with_data(
             &ws.project_md(),
@@ -240,7 +311,7 @@ pub fn create_project_for_language(
         )?;
     }
 
-    if !ws.characters_md().exists() {
+    if literary && !ws.characters_md().exists() {
         data_block::write_with_data(
             &ws.characters_md(),
             &characters::render_table(&[]),
@@ -528,6 +599,53 @@ mod status_tests {
         // The importer stamps what it detected; a rescan keeps it.
         set_source_language(&root, SourceLanguage::English).unwrap();
         assert_eq!(read_source_language(&root), SourceLanguage::English);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// U13: generic projects get no CHARACTERS.md roster (GLOSSARY stays),
+    /// the flag round-trips, and a legacy PROJECT.md without the field
+    /// reads back as literary (`true`).
+    #[test]
+    fn generic_project_skips_roster_and_legacy_defaults_literary() {
+        let root = temp_root("genericdoc");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            read_literary_profile(&temp_root("no-such-project")),
+            "missing PROJECT.md defaults to literary"
+        );
+        create_project_for_language_domain(
+            &root,
+            "Doc",
+            &ModelSet::default(),
+            1,
+            TargetLanguage::German,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !root.join("CHARACTERS.md").exists(),
+            "generic scaffold must not create a roster"
+        );
+        assert!(
+            root.join("GLOSSARY.md").exists(),
+            "generic terminology file stays"
+        );
+        assert!(!read_literary_profile(&root));
+        set_literary_profile(&root, true).unwrap();
+        assert!(read_literary_profile(&root));
+
+        // Legacy: drop the field from the data block — reads as literary.
+        let path = root.join("PROJECT.md");
+        let (body, mut meta) = data_block::read_parts::<serde_json::Value>(&path);
+        meta.as_object_mut()
+            .expect("meta object")
+            .remove("literary_profile");
+        data_block::write_with_data(&path, &body, &meta).unwrap();
+        assert!(
+            read_literary_profile(&root),
+            "missing field defaults to literary"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

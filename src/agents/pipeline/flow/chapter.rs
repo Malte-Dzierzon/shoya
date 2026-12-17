@@ -664,13 +664,16 @@ async fn finish_chapter(
     // Whole-chapter coherence sweep: catch cross-chunk drift the per-chunk reviewer
     // can't see. Findings land as continuity notes (surfaced in the QA inbox), never
     // auto-applied. Best-effort — never fails the chapter.
-    if ctx.cfg.coherence_check {
+    if ctx.cfg.coherence_check && ctx.literary_profile() {
         run_coherence_sweep(ctx, snapshot, chapter, raw, acc, wd).await;
     }
 
     // Style refinement (parallel phase 5): every 6th chapter, at most 3 rules,
     // STYLE.md capped at 45 lines, never rewritten without a change.
-    maybe_refine_style(ctx, acc, chapter).await;
+    // Generic profile (U13): style-refine is part of the literary bundle.
+    if ctx.literary_profile() {
+        maybe_refine_style(ctx, acc, chapter).await;
+    }
     // Spawn this chapter's lore curator beside the next chapter's chunks;
     // it is joined at the end of N+1 before that chapter returns.
     // R8 prefilter (single-chunk chapters only): when every proper noun in
@@ -686,9 +689,11 @@ async fn finish_chapter(
                 "chapter {chapter}: lore curator skipped: all names already indexed - 0 calls"
             ),
         });
-    } else {
+    } else if ctx.literary_profile() {
         *next_curator = spawn_curator(ctx, chapter, snapshot, raw);
     }
+    // Generic profile (U13): the curator is a literary roster feature —
+    // never spawned, so no roster file is created or required.
 
     let any_needs_review = translation::read_translated(&ctx.ws, chapter)
         .await
@@ -732,7 +737,11 @@ pub(super) async fn process_chapter(
     // Chapter pre-sync (parallel phase 1): seed the chapter's names/terms into
     // GLOSSARY/CHARACTERS before the chunk phase, so workers translate against
     // warm files. Skipped on full resume hits.
+    // Generic profile (U13): chapter pre-sync is roster/terminology seeding
+    // for literary projects — generic runs discover terms via the
+    // translator schema instead, so both presync calls are skipped.
     if ctx.cfg.orchestrator_mode == crate::model::OrchestratorMode::ChapterPreSync
+        && ctx.literary_profile()
         && resume.skipped < total
     {
         run_chapter_presync(ctx, acc, chapter, &raw).await;
@@ -751,7 +760,7 @@ pub(super) async fn process_chapter(
     // driver (`overlap == false`) disables this chaining — each chapter
     // foreground-pre-syncs itself and builds its own frozen snapshot, so no
     // chapter's discoveries can leak into a neighbour already in flight.
-    if overlap && next_presync.is_none() {
+    if overlap && ctx.literary_profile() && next_presync.is_none() {
         *next_presync = spawn_next_chapter_presync(ctx, chapter);
     }
 

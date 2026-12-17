@@ -208,6 +208,7 @@ fn refine_app_with_project(tag: &str) -> App {
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
+            literary_profile: true,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -284,6 +285,7 @@ fn refine_undo_restores_prior_chapter_text() {
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
+            literary_profile: true,
             created: None,
             touched: None,
             volumes: vec![Volume {

@@ -15,6 +15,9 @@ use crate::llm::{
 pub struct MockClient {
     /// The target-language text returned for every translation turn.
     pub canned_translation: String,
+    /// U13 generic shape: omit `pov`/`new_characters` from the
+    /// `translation_result` payload (generic-mode schema relaxation).
+    pub omit_literary_fields: bool,
     /// Scheduler key, derived once from this instance's address so parallel
     /// tests stay isolated without reformatting on every call.
     scheduler_key: std::sync::OnceLock<String>,
@@ -25,6 +28,7 @@ impl Default for MockClient {
     fn default() -> Self {
         Self {
             canned_translation: "(ข้อความแปลจำลอง — ไม่มีคีย์ API จึงใช้ไคลเอนต์จำลอง)".to_string(),
+            omit_literary_fields: false,
             scheduler_key: std::sync::OnceLock::new(),
             chat_calls: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -36,6 +40,7 @@ impl MockClient {
         Self {
             canned_translation: canned_translation.into(),
             scheduler_key: std::sync::OnceLock::new(),
+            omit_literary_fields: false,
             chat_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -98,16 +103,28 @@ impl LlmClient for MockClient {
         let content = match schema_name {
             Some("translation_result") => {
                 // Shape must match model::TranslatorOut.
-                let payload = serde_json::json!({
-                    "thought_process": {
-                        "scene_analysis": "(mock)",
-                        "glossary_check": "(mock)"
-                    },
-                    "translated_text": self.canned_translation,
-                    "new_characters": [],
-                    "new_terms": [],
-                    "continuity_notes": []
-                });
+                let payload = if self.omit_literary_fields {
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "(mock)",
+                            "glossary_check": "(mock)"
+                        },
+                        "translated_text": self.canned_translation,
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                } else {
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "(mock)",
+                            "glossary_check": "(mock)"
+                        },
+                        "translated_text": self.canned_translation,
+                        "new_characters": [],
+                        "new_terms": [],
+                        "continuity_notes": []
+                    })
+                };
                 payload.to_string()
             }
             Some("review_result") => {
