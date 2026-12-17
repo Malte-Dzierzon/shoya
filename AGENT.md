@@ -13,10 +13,12 @@ single source of truth.
 ## 1. End-to-end architecture & pipeline contracts
 
 `shoya` translates chapters (source language auto-detected at import —
-`SourceLanguage::detect` covers Japanese/Korean/Chinese/German/English,
-`auto` otherwise, `src/model/settings.rs`) into a per-project target
-language (German default; English selectable; Thai legacy-parseable only,
-`TargetLanguage::cycled`) via a nested volume → chapter → chunk,
+`SourceLanguage::detect` covers Japanese/Korean/Chinese/German/English/
+Thai/Arabic/Hebrew/Hindi, `auto` otherwise, `src/model/settings.rs`) into
+a per-project target language (German default; English selectable in the
+UI cycle; any other registered or generic code — e.g. French — via
+project/config data; Thai legacy-parseable only, `TargetLanguage::cycled`)
+via a nested volume → chapter → chunk,
 KV-cache-aligned pipeline over OpenAI-compatible APIs:
 
 ```text
@@ -55,13 +57,14 @@ Input formats: `EPUB / DOCX / PDF / MD` (`SUPPORTED_IMPORT_EXTS`,
    metadata turn); given name always
    in `Aliases:`; `(source, persona)` isolation; conflict guard for
    `Protected: yes`; best-effort sync on light `NeedsReview`.
-4. **Workers & wire (`agents/aimd.rs`, `llm/client.rs`):** AIMD starts
+4. **Workers & wire (`agents/runtime/aimd.rs`, `llm/client.rs`):** AIMD starts
    at max slots, +1/clean chunk, halve on 429/StreamStall (floor 1).
    At `Effort::Off` thinking params are *omitted* (never `"none"`
    placeholders) with 400-minimal-payload fallback; adaptive
    `max_tokens`; idle watchdog only, no total SSE timeout.
 5. **Guard & repair/review (`src/agents/guard/audit.rs`):** `audit_translation_mechanical`
-   <1 ms (stems, `Protected: yes`, persona scope, Sie/Du, parity).
+   <1 ms (stems, `Protected: yes`, persona scope, profile register,
+   mojibake/alien-glyph, parity).
    Modes diverge after the guard: pool (`guard-fallback`) repairs once —
    all findings pointing at one paragraph → span repair
    (`span_repair_target`/`splice_span_repair` via optional
@@ -71,7 +74,10 @@ Input formats: `EPUB / DOCX / PDF / MD` (`SUPPORTED_IMPORT_EXTS`,
    guard findings go into the reviewer loop and commit requires reviewer
    approval **and** empty findings (≤ `max_attempts`, default 2).
 6. **Commit:** `BTreeMap` flushes contiguous `0..N` chunks
-   atomically (`temp → flush → rename`), 0 post-chunk turns.
+   atomically (`temp → flush → rename`); approved text appends app-side
+   with no model call — the per-chunk metadata turn runs only when
+   presync did not sync or the translator reported discoveries (≤2
+   rounds, best-effort, never rolls back an approved chunk).
    `maybe_refine_style` every 6 chapters (skip if `STYLE.md` ≥45
    lines). Export is on-demand, not a pipeline stage: on export, EPUB
    Path A clones `Vol_NN/original.epub` (`„…"`, title/TOC sync, legacy
@@ -145,7 +151,7 @@ Input formats: `EPUB / DOCX / PDF / MD` (`SUPPORTED_IMPORT_EXTS`,
 
 | Domain | Files | Symbols |
 |---|---|---|
-| Pipeline/repair | `agents/pipeline.rs` (497 pure: `RunControl`, `ChapterQueue`, `PipelineCtx`) + `agents/pipeline/{presync,presync_structured,curator,watchdog,lookahead,attempt,review,flow,commit,commit/{flush,hash},pool,worker,repair,style_refine,risk,prescreen,snapshot,telemetry}.rs` (`presync.rs` Tool-Loop-Fallback → structured-only, entfernt in Welle 2a nach Q4), `agents/runtime/aimd.rs`, `agents/context/chunk.rs` (+`chunk/`; kanonisch `agents::context::chunk`, `agents::chunk` ist nur Compat-Re-Export in `agents/mod.rs`), `agents/context/prepass.rs` | `run_pipeline`, `run_project_pipeline`, `run_chapter_presync`, `run_structured_presync`, `spawn_curator`, `join_and_apply_curator`, `maybe_refine_style`, `span_repair_target`, `splice_span_repair`, `AimdConcurrency`, `chunk_chapter`, `prescreen_review`, `assess_review_risk`, `process_chapter_parallel`, `commit_parallel_chunk` |
+| Pipeline/repair | `agents/pipeline.rs` (497 pure: `RunControl`, `ChapterQueue`, `PipelineCtx`) + `agents/pipeline/{presync,presync_structured,curator,watchdog,lookahead,attempt,review,commit,commit/{flush,hash},pool,worker,repair,style_refine,risk,prescreen,snapshot,telemetry}.rs` (`presync.rs` Tool-Loop-Fallback → structured-only, entfernt in Welle 2a nach Q4), `agents/pipeline/flow/{mod,volume,chapter}.rs`, `agents/runtime/aimd.rs`, `agents/context/chunk.rs` (+`chunk/`; kanonisch `agents::context::chunk`, `agents::chunk` ist nur Compat-Re-Export in `agents/mod.rs`), `agents/context/prepass.rs` | `run_pipeline`, `run_project_pipeline`, `run_chapter_presync`, `run_structured_presync`, `spawn_curator`, `join_and_apply_curator`, `maybe_refine_style`, `span_repair_target`, `splice_span_repair`, `AimdConcurrency`, `chunk_chapter`, `prescreen_review`, `assess_review_risk`, `process_chapter_parallel`, `commit_parallel_chunk` |
 | Audit/prompts/tools | `agents/guard/audit.rs` (facade) + `agents/guard/audit/{span,rules,normalize}.rs`, `agents/guard/{eval,reviewer}.rs`, `agents/lexicon/{prompts,tools}.rs` (facades) + `agents/lexicon/prompts/{align,entity,scope,language}.rs` + `agents/lexicon/tools/{ctx,lookup,schema}.rs` + `agents/lexicon/{lore_curator,worker,entity_candidates,memory_model}.rs`, `agents/language.rs` (+`language/ui/{en,de,th}.json`), `agents/runtime/translator.rs` (SystemOne-Pfade `guard/{review_gate,audit_judge}.rs`, `lexicon/{entity_align,reference_scope}.rs` entfernt in Welle 2a nach Q2) | `audit_translation_mechanical`, `SpanViolation.p_idx`, `build_orchestrator_metadata_msg`, `build_span_repair_user_for_draft`, `upsert_character`, `upsert_term`, `apply_curator_delta`, `spawn_curate_join_handle`, `GlossaryWorker`, `GLOSSARY_QUEUE_CAP`, `collect`/`EvalSummary`, `translate_chunk_streaming_cached` |
 | Refine agent | `agents/refine.rs` (facade) + `agents/refine/{session,turns,subagent,tools,tools_chapter,executor,schema,prompts,diff,tool_args}.rs`, `agents/runtime/subagent.rs` (Rollen/Capability-Gates) | `RefineCtx`, `RefineInteract`, `ApprovalMode`, `refine_tools_vec`, `SubagentRole`, `MAX_LIVE_SUBAGENTS` |
 
