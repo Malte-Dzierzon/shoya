@@ -45,18 +45,6 @@ pub(super) struct ChunkTelemetry {
     /// pre-v3 lines, which still parse via the serde default.
     #[serde(default)]
     pub(super) model: Option<String>,
-    /// Prompt kind for calibration grouping (A1-6.4), e.g. `translate_chunk`.
-    /// `None` on pre-v4 lines.
-    #[serde(default)]
-    pub(super) prompt_kind: Option<String>,
-    /// Uncalibrated `estimate_tokens(source chunk)` at call time (A1-6.4):
-    /// the denominator calibration fits real usage against. `None` pre-v4.
-    #[serde(default)]
-    pub(super) source_est_tokens: Option<u32>,
-    /// Per-script-class char counts of the source chunk (A1-6.4), `[cjk,
-    /// thai, other]`; the text itself is never stored. `None` pre-v4.
-    #[serde(default)]
-    pub(super) source_class_chars: Option<[u32; 3]>,
     /// Translator calls for this chunk (initial attempts + guard repairs).
     pub(super) attempts: u32,
     pub(super) queue_wait_ms: u64,
@@ -207,9 +195,6 @@ impl ChunkSpan {
                 chapter,
                 chunk,
                 model: None,
-                prompt_kind: None,
-                source_est_tokens: None,
-                source_class_chars: None,
                 attempts: 0,
                 queue_wait_ms: 0,
                 ttft_ms: None,
@@ -254,14 +239,6 @@ impl ChunkSpan {
         if !model.trim().is_empty() {
             self.rec.model = Some(model.to_string());
         }
-    }
-
-    /// Record the source-chunk estimate + script-class counts for offline
-    /// calibration (A1-6.4). Text is counted, never stored.
-    pub(super) fn set_source_estimate(&mut self, text: &str, kind: &str) {
-        self.rec.prompt_kind = Some(kind.to_string());
-        self.rec.source_est_tokens = Some(crate::agents::tokenize::estimate_tokens(text) as u32);
-        self.rec.source_class_chars = Some(crate::agents::tokenize::class_char_counts(text));
     }
 
     /// Record the chunk's narrative start kind (5.7, C2) from its
@@ -497,9 +474,6 @@ mod tests {
                 outcome: "committed".to_string(),
                 dropped: 0,
                 model: None,
-                prompt_kind: None,
-                source_est_tokens: None,
-                source_class_chars: None,
             };
             handle.emit(&rec);
         }
