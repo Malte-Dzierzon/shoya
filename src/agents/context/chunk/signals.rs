@@ -18,11 +18,15 @@
 //! so chunking stays deterministic and unit-testable.
 
 use super::NarrativeSignal;
+use crate::model::LanguageProfile;
 
 /// Narrative signal before each unit (aligned with `units`; structural-break
 /// units and the first prose unit get `None`). The comparison partner is the
 /// most recent prose unit, so a divider run does not reset POV tracking.
-pub(super) fn signals_before_units(units: &[String]) -> Vec<Option<NarrativeSignal>> {
+pub(super) fn signals_before_units(
+    units: &[String],
+    profile: &LanguageProfile,
+) -> Vec<Option<NarrativeSignal>> {
     let mut out = vec![None; units.len()];
     let mut prev_prose: Option<&str> = None;
     for (i, unit) in units.iter().enumerate() {
@@ -30,7 +34,7 @@ pub(super) fn signals_before_units(units: &[String]) -> Vec<Option<NarrativeSign
             continue;
         }
         if let Some(prev) = prev_prose {
-            out[i] = narrative_signal_before(prev, unit);
+            out[i] = narrative_signal_before(prev, unit, profile);
         }
         prev_prose = Some(unit.as_str());
     }
@@ -38,11 +42,15 @@ pub(super) fn signals_before_units(units: &[String]) -> Vec<Option<NarrativeSign
 }
 
 /// Strongest signal at the `prev` → `cur` paragraph boundary, if any.
-fn narrative_signal_before(prev: &str, cur: &str) -> Option<NarrativeSignal> {
-    if pov_changed(prev, cur) {
+fn narrative_signal_before(
+    prev: &str,
+    cur: &str,
+    profile: &LanguageProfile,
+) -> Option<NarrativeSignal> {
+    if pov_changed(prev, cur, profile) {
         return Some(NarrativeSignal::PovChange);
     }
-    if speaker_changed(prev, cur) {
+    if speaker_changed(prev, cur, profile) {
         return Some(NarrativeSignal::SpeakerChange);
     }
     if transition_opener(cur) {
@@ -53,10 +61,10 @@ fn narrative_signal_before(prev: &str, cur: &str) -> Option<NarrativeSignal> {
 
 /// True when the dominant outside-quote first-person marker differs between
 /// the paragraphs and `cur` declares its (new) marker in its first sentence.
-fn pov_changed(prev: &str, cur: &str) -> bool {
+fn pov_changed(prev: &str, cur: &str, profile: &LanguageProfile) -> bool {
     let (Some(prev_marker), Some(cur_marker)) = (
-        dominant_pov_marker(&strip_quotes(prev)),
-        dominant_pov_marker(first_sentence(&strip_quotes(cur))),
+        dominant_pov_marker(&strip_quotes(prev, profile)),
+        dominant_pov_marker(first_sentence(&strip_quotes(cur, profile), profile)),
     ) else {
         return false;
     };
@@ -100,30 +108,40 @@ fn dominant_pov_marker(stripped: &str) -> Option<&'static str> {
     if tied { None } else { best.map(|(m, _)| m) }
 }
 
-/// Text up to and including the first sentence terminator (whole text when
-/// there is none).
-fn first_sentence(text: &str) -> &str {
+/// Text up to and including the first profile sentence terminator (or a
+/// line break; whole text when there is none).
+fn first_sentence<'a>(text: &'a str, profile: &LanguageProfile) -> &'a str {
     match text
         .char_indices()
-        .find(|(_, c)| matches!(c, '。' | '！' | '？' | '.' | '!' | '?' | '…' | '\n'))
+        .find(|(_, c)| profile.sentence_terminators.contains(c) || *c == '\n')
     {
         Some((idx, c)) => &text[..idx + c.len_utf8()],
         None => text,
     }
 }
 
-/// Remove dialogue-quoted spans (`「…」`, `『…』`, `“…”`, `"…"`): pronouns
-/// inside quotes belong to the speaker of that line, never to the narrator.
-fn strip_quotes(text: &str) -> String {
-    const OPEN_CLOSE: [(char, char); 4] = [('「', '」'), ('『', '』'), ('“', '”'), ('"', '"')];
+/// Remove dialogue-quoted spans per the profile's quote pairs (single-char
+/// pairs only): pronouns inside quotes belong to the speaker of that
+/// line, never to the narrator.
+fn strip_quotes(text: &str, profile: &LanguageProfile) -> String {
+    fn single_char_pair(pair: &(&'static str, &'static str), c: char) -> Option<char> {
+        let open = pair.0.chars().next()?;
+        (open == c && pair.0.chars().count() == 1)
+            .then(|| pair.1.chars().next())
+            .flatten()
+    }
     let mut out = String::with_capacity(text.len());
     let mut close: Option<char> = None;
     for c in text.chars() {
         match close {
             Some(k) if c == k => close = None,
             Some(_) => {}
-            None => match OPEN_CLOSE.iter().find(|(o, _)| *o == c) {
-                Some(&(_, k)) => close = Some(k),
+            None => match profile
+                .quotes
+                .iter()
+                .find_map(|pair| single_char_pair(pair, c))
+            {
+                Some(k) => close = Some(k),
                 None => out.push(c),
             },
         }
@@ -131,11 +149,14 @@ fn strip_quotes(text: &str) -> String {
     out
 }
 
-fn starts_with_quote(text: &str) -> bool {
-    matches!(
-        text.trim_start().chars().next(),
-        Some('「' | '『' | '“' | '"')
-    )
+fn starts_with_quote(text: &str, profile: &LanguageProfile) -> bool {
+    let Some(c) = text.trim_start().chars().next() else {
+        return false;
+    };
+    profile
+        .quotes
+        .iter()
+        .any(|(open, _)| open.chars().count() == 1 && open.starts_with(c))
 }
 
 /// Speech-attribution subjects (JP `Xは言った` / EN `X said`) in order of the
@@ -228,7 +249,7 @@ fn en_attribution_subject(text: &str) -> Option<String> {
 /// True when both paragraphs carry an explicit attribution naming different
 /// subjects — except inside an ongoing quote-led dialogue exchange, where
 /// alternating speakers are the norm and must not fragment the chapter.
-fn speaker_changed(prev: &str, cur: &str) -> bool {
+fn speaker_changed(prev: &str, cur: &str, profile: &LanguageProfile) -> bool {
     let (Some(a), Some(b)) = (attribution_subject(prev), attribution_subject(cur)) else {
         return false;
     };
@@ -237,7 +258,7 @@ fn speaker_changed(prev: &str, cur: &str) -> bool {
     } else {
         a == b
     };
-    !same && !(starts_with_quote(prev) && starts_with_quote(cur))
+    !same && !(starts_with_quote(prev, profile) && starts_with_quote(cur, profile))
 }
 
 /// Paragraph-initial explicit time/place transition openers.

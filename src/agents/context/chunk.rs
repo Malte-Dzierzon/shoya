@@ -9,7 +9,8 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::agents::tokenize::{estimate_tokens, is_cjk};
+use crate::agents::tokenize::{detect_script_profile, estimate_tokens, is_cjk};
+use crate::model::LanguageProfile;
 
 /// How a chunk starts relative to its predecessor: plain continuation, at a
 /// structural break (scene divider / standalone illustration heads the
@@ -78,16 +79,24 @@ enum Atom {
     Protected(String),
 }
 
-// Sentence terminator: JP 。！？．… or western full stop, plus trailing closing brackets/quotes.
-// ASCII '.' matches are filtered by `is_sentence_boundary` (decimals and
-// abbreviations do not end a sentence).
-static SENTENCE_END: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"[。！？．\.…]+[」』）】\)\]”’]*").expect("sentence-end regex is valid")
-});
-
 /// Split chapter markdown into chunks. `target` is the soft budget; `hard_cap`
 /// forces oversized paragraphs through sentence/plain-text fallback splitting.
 pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
+    let profile = detect_script_profile(md);
+    chunk_chapter_with_profile(md, target, hard_cap, &profile)
+}
+
+/// [`chunk_chapter`] under an explicit source-language profile (U10):
+/// sentence terminators, closers, quotes, narrative-signal patterns and
+/// token weights all come from `profile`. Callers that know the source
+/// code pass `profile_for(source_code)`; [`chunk_chapter`] detects the
+/// dominant script instead.
+pub fn chunk_chapter_with_profile(
+    md: &str,
+    target: usize,
+    hard_cap: usize,
+    profile: &LanguageProfile,
+) -> Vec<Chunk> {
     // A soft target above the cap would pack chunks past it (and the
     // shape rule below could return one whole), so the cap wins. Callers
     // that pass target <= hard_cap — the norm — are unaffected.
@@ -102,7 +111,7 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     let mut units: Vec<String> = Vec::new();
     for para in paragraphs {
         if estimate_tokens(&para) > hard_cap {
-            for piece in split_sentences_capped(&para, target, hard_cap) {
+            for piece in split_sentences_capped(&para, target, hard_cap, profile) {
                 if piece.trim().is_empty() {
                     continue;
                 }
@@ -129,7 +138,7 @@ pub fn chunk_chapter(md: &str, target: usize, hard_cap: usize) -> Vec<Chunk> {
     // Deterministic narrative signals (5.7) between consecutive prose units:
     // computed once over the packed units, consulted by the shape rule and
     // the packing loop below. Pure text functions — see `chunk::signals`.
-    let signals = signals::signals_before_units(&units);
+    let signals = signals::signals_before_units(&units, profile);
     let counts: Vec<usize> = units.iter().map(|u| estimate_tokens(u)).collect();
     let total: usize = counts.iter().sum();
     if total <= 2200.min(hard_cap)
@@ -610,8 +619,13 @@ fn find_blank_line(s: &str) -> Option<(usize, usize)> {
 }
 
 /// Split an oversized paragraph on sentence boundaries before hard fallback.
-fn split_sentences_capped(para: &str, target: usize, hard_cap: usize) -> Vec<String> {
-    let sentences = split_into_sentences(para);
+fn split_sentences_capped(
+    para: &str,
+    target: usize,
+    hard_cap: usize,
+    profile: &LanguageProfile,
+) -> Vec<String> {
+    let sentences = split_into_sentences(para, profile);
 
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -734,31 +748,31 @@ fn break_plain_capped(s: &str, cap: usize) -> Vec<String> {
     out
 }
 
-/// Whether a `SENTENCE_END` match really ends a sentence. JP terminators
-/// and ellipses always do; a single ASCII '.' does not when it is glued
-/// to the next char (decimals `3.5`, `example.com`, inner dots of
-/// `e.g.`) or closes a known abbreviation / initial (`Mr. Smith`,
-/// `J. Smith`). Pure function of the surrounding text — chunking stays
-/// deterministic. A glued abbreviation at a true sentence end simply
-/// stays packed with the next sentence; the hard cap still bounds it.
-fn is_sentence_boundary(s: &str, m: regex::Match<'_>) -> bool {
-    let text = m.as_str();
-    if !text.starts_with('.') || text == "..." {
+/// Whether the terminator run in `s[start..term_end]` (plus trailing
+/// closers up to `end`) really ends a sentence. Every terminator run
+/// except a single ASCII '.' always does; a single '.' does not when it
+/// is glued to the next char (decimals `3.5`, `example.com`, inner dots
+/// of `e.g.`) or closes a profile abbreviation / initial (`Mr. Smith`,
+/// `J. Smith`, `Dr. Weber`). Pure function of the surrounding text —
+/// chunking stays deterministic. A glued abbreviation at a true
+/// sentence end simply stays packed with the next sentence; the hard
+/// cap still bounds it.
+fn is_sentence_boundary(
+    s: &str,
+    start: usize,
+    term_end: usize,
+    end: usize,
+    profile: &LanguageProfile,
+) -> bool {
+    if &s[start..term_end] != "." {
         return true;
     }
-    if text
-        .trim_end_matches(['」', '』', '）', '】', ')', ']', '”', '’'])
-        .len()
-        != 1
-    {
-        return true;
-    }
-    if let Some(next) = s[m.end()..].chars().next()
+    if let Some(next) = s[end..].chars().next()
         && !next.is_whitespace()
     {
         return false;
     }
-    let token: String = s[..m.start()]
+    let token: String = s[..start]
         .chars()
         .rev()
         .take_while(|c| c.is_alphabetic())
@@ -769,45 +783,15 @@ fn is_sentence_boundary(s: &str, m: regex::Match<'_>) -> bool {
     if token.chars().count() == 1 {
         return false;
     }
-    !matches!(
-        token.to_ascii_lowercase().as_str(),
-        "mr" | "mrs"
-            | "ms"
-            | "dr"
-            | "prof"
-            | "sr"
-            | "jr"
-            | "st"
-            | "vs"
-            | "etc"
-            | "approx"
-            | "fig"
-            | "figs"
-            | "no"
-            | "nos"
-            | "inc"
-            | "ltd"
-            | "corp"
-            | "dept"
-            | "est"
-            | "al"
-            | "jan"
-            | "feb"
-            | "mar"
-            | "apr"
-            | "jun"
-            | "jul"
-            | "aug"
-            | "sep"
-            | "sept"
-            | "oct"
-            | "nov"
-            | "dec"
-    )
+    !profile
+        .abbreviations
+        .contains(&token.to_ascii_lowercase().as_str())
 }
 
-/// Split on terminal punctuation without cutting inside protected atoms.
-fn split_into_sentences(para: &str) -> Vec<String> {
+/// Split on the profile's terminal punctuation without cutting inside
+/// protected atoms: a sentence end is a run of profile terminators
+/// followed by a run of profile closers.
+fn split_into_sentences(para: &str, profile: &LanguageProfile) -> Vec<String> {
     let atoms = atomize(para);
     let mut sentences: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -817,13 +801,32 @@ fn split_into_sentences(para: &str) -> Vec<String> {
             Atom::Protected(s) => current.push_str(s),
             Atom::Plain(s) => {
                 let mut last = 0usize;
-                for m in SENTENCE_END.find_iter(s) {
-                    if !is_sentence_boundary(s, m) {
+                let mut it = s.char_indices().peekable();
+                while let Some((idx, c)) = it.next() {
+                    if !profile.sentence_terminators.contains(&c) {
                         continue;
                     }
-                    current.push_str(&s[last..m.end()]);
-                    sentences.push(std::mem::take(&mut current));
-                    last = m.end();
+                    let mut end = idx + c.len_utf8();
+                    while let Some(&(_, p)) = it.peek() {
+                        if !profile.sentence_terminators.contains(&p) {
+                            break;
+                        }
+                        end += p.len_utf8();
+                        it.next();
+                    }
+                    let term_end = end;
+                    while let Some(&(_, p)) = it.peek() {
+                        if !profile.closers.contains(&p) {
+                            break;
+                        }
+                        end += p.len_utf8();
+                        it.next();
+                    }
+                    if is_sentence_boundary(s, idx, term_end, end, profile) {
+                        current.push_str(&s[last..end]);
+                        sentences.push(std::mem::take(&mut current));
+                        last = end;
+                    }
                 }
                 current.push_str(&s[last..]);
             }

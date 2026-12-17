@@ -1,6 +1,7 @@
 //! Chunking unit tests (moved verbatim from `chunk.rs`; behavior unchanged).
 
 use super::*;
+use crate::model::{LanguageCode, profile_for};
 
 /// A paragraph with no terminal punctuation must still be broken so no chunk exceeds the hard cap.
 #[test]
@@ -431,9 +432,83 @@ fn giant_paragraphs_over_cap_pack_under_cap() {
 /// a real sentence-final '.' still does.
 #[test]
 fn decimal_and_abbreviation_dots_do_not_split_sentences() {
-    let got: Vec<String> = split_into_sentences("Mr. Smith paid 3.5 dollars. He left.")
-        .iter()
-        .map(|s| s.trim().to_string())
-        .collect();
+    let got: Vec<String> = split_into_sentences(
+        "Mr. Smith paid 3.5 dollars. He left.",
+        &profile_for(&LanguageCode::EN),
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
     assert_eq!(got, ["Mr. Smith paid 3.5 dollars.", "He left."]);
+}
+
+/// U10/S1: German profile terminators/closers split German prose and keep
+/// „…“ dialogue (with nested ‚…‘) intact as sentence spans.
+#[test]
+fn de_profile_splits_on_german_ends_and_keeps_quotes() {
+    let de = profile_for(&LanguageCode::DE);
+    let got: Vec<String> = split_into_sentences(
+        "Er sagte: „Komm her!“ Sie lächelte. ‚Genau so.‘ nickte er.",
+        &de,
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+    assert_eq!(
+        got,
+        [
+            "Er sagte: „Komm her!“",
+            "Sie lächelte.",
+            "‚Genau so.‘",
+            "nickte er."
+        ]
+    );
+}
+
+/// U10/S1: EN abbreviations come from the EN profile data (`dr`), so a
+/// `Dr.` title never ends a sentence under the English profile.
+#[test]
+fn en_profile_dr_abbreviation_does_not_split() {
+    let got: Vec<String> = split_into_sentences(
+        "Dr. Weber paid 3.5 dollars. He left.",
+        &profile_for(&LanguageCode::EN),
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+    assert_eq!(got, ["Dr. Weber paid 3.5 dollars.", "He left."]);
+}
+
+/// U10/S1: the Japanese profile keeps the former global JP terminator
+/// behaviour (。！？… all end sentences).
+#[test]
+fn ja_profile_splits_on_japanese_terminators() {
+    let got: Vec<String> = split_into_sentences(
+        "これは文です。次の文です！大丈夫？はい…",
+        &profile_for(&LanguageCode::JA),
+    )
+    .iter()
+    .map(|s| s.trim().to_string())
+    .collect();
+    assert_eq!(got, ["これは文です。", "次の文です！", "大丈夫？", "はい…"]);
+}
+
+/// U10/S1: chunking a German chapter under the DE profile keeps quoted
+/// dialogue whole inside a chunk while packing to the cap.
+#[test]
+fn de_profile_chunk_keeps_dialogue_intact() {
+    let para = "Er sagte: „Komm her, schnell!“ und sie lächelte freundlich. ".repeat(30);
+    let md = [para.as_str(); 7].join("\n\n");
+    let chunks = chunk_chapter_with_profile(&md, 100, 120, &profile_for(&LanguageCode::DE));
+    assert!(chunks.len() > 1, "must pack into several chunks");
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c.text.contains("„Komm her, schnell!“")),
+        "dialogue span must stay intact: {chunks:?}"
+    );
+    assert!(
+        chunks.iter().all(|c| c.est_tokens <= 120),
+        "hard cap stays binding: {chunks:?}"
+    );
 }
