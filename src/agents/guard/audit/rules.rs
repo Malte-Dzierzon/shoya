@@ -5,26 +5,41 @@ use super::span::{
     copied_continuity, extract_dialogue_spans, japanese_char_count,
 };
 
-use crate::model::{Character, GlossaryTerm, TargetLanguage, TermPolicy};
+use crate::model::{Character, GlossaryTerm, TargetLanguage, TermPolicy, profile_for};
 use crate::ui::text::excerpt;
 use crate::workspace::characters::{text_claims_formal, text_claims_informal};
 use crate::workspace::glossary;
 
 /// Pronoun checks stay with the Reviewer unless there is a global hard ban.
 /// `俺` rendered as `ฉัน` is allowed; only `กู` is prohibited deterministically.
+/// Register enforcement (U20) reads the target profile's register terms;
+/// profiles without register data (EN/TH today) yield no findings here.
 pub fn audit_character_pronoun_rules(
+    target_language: TargetLanguage,
     _source_jp: &str,
     translated: &str,
     _current_pov: Option<&str>,
     characters: &[Character],
 ) -> Vec<String> {
-    german_register_findings(translated, characters)
+    register_findings(target_language, translated, characters)
 }
 
-/// Deterministic German register guard: when CHARACTERS.md carries an explicit
-/// Sie/Du rule, dialogue spans (`„…"`, `"…"`) must not mix the other register.
-/// Word-boundary scan, no regex, early exit — well under 1 ms on chunk sizes.
-pub(super) fn german_register_findings(translated: &str, characters: &[Character]) -> Vec<String> {
+/// Deterministic register guard (U20: profile-driven; formerly the
+/// German-only Sie/Du scan): when CHARACTERS.md carries an explicit
+/// register rule, dialogue spans must not use the other register.
+/// Word lists and finding labels come from the target profile's
+/// register data — for German they reproduce the pre-U20 literals
+/// byte-for-byte. Word-boundary scan, no regex, early exit — well
+/// under 1 ms on chunk sizes.
+pub(super) fn register_findings(
+    target_language: TargetLanguage,
+    translated: &str,
+    characters: &[Character],
+) -> Vec<String> {
+    let profile = profile_for(target_language.code());
+    let Some(terms) = profile.register else {
+        return Vec::new();
+    };
     let mut formal = false;
     let mut informal = false;
     for c in characters {
@@ -67,39 +82,29 @@ pub(super) fn german_register_findings(translated: &str, characters: &[Character
     // Scan spans in place: no joined `String`, and lowering runs per span with
     // early exit. Equivalent to scanning `join("\n")` — `\n` is a word boundary
     // exactly like a span edge, and no pronoun contains `\n`.
-    let has_formal = dialogue.iter().any(|span| {
-        contains_word_case_sensitive(
-            span,
-            &[
-                "Sie", "Ihnen", "Ihrer", "Ihren", "Ihrem", "Ihre", "Ihres", "Ihr",
-            ],
-        )
-    });
-    let has_informal = dialogue.iter().any(|span| {
-        contains_word_lowercased(
-            &span.to_lowercase(),
-            &[
-                "du", "dich", "dir", "dein", "deine", "deinem", "deinen", "deiner", "deines",
-                "deinem",
-            ],
-        )
-    });
+    let has_formal = dialogue
+        .iter()
+        .any(|span| contains_word_case_sensitive(span, terms.formal));
+    let has_informal = dialogue
+        .iter()
+        .any(|span| contains_word_lowercased(&span.to_lowercase(), terms.informal));
+    let first_formal = terms.formal.first().copied().unwrap_or_default();
+    let first_informal = terms.informal.first().copied().unwrap_or_default();
     let mut out = Vec::new();
     if formal && !informal && has_informal {
-        out.push(
-            "register mismatch in dialogue: character rule expects formal Sie, found informal du/dich/dir/dein — switch to Sie/Ihnen/Ihr"
-                .to_string(),
-        );
+        out.push(format!(
+            "register mismatch in dialogue: character rule expects formal {first_formal}, found informal {} — switch to {}",
+            terms.informal_switch, terms.formal_switch
+        ));
     } else if informal && !formal && has_formal {
-        out.push(
-            "register mismatch in dialogue: character rule expects informal du, found formal Sie/Ihnen/Ihr — switch to du/dich/dir/dein"
-                .to_string(),
-        );
+        out.push(format!(
+            "register mismatch in dialogue: character rule expects informal {first_informal}, found formal {} — switch to {}",
+            terms.formal_switch, terms.informal_switch
+        ));
     } else if formal && informal && (has_formal && has_informal) {
-        out.push(
-            "register mismatch in dialogue: mixed Sie/du pronouns in one register-guarded span — keep one address form"
-                .to_string(),
-        );
+        out.push(format!(
+            "register mismatch in dialogue: mixed {first_formal}/{first_informal} pronouns in one register-guarded span — keep one address form"
+        ));
     }
     out
 }
@@ -883,7 +888,7 @@ mod tranche_one_tests {
     #[test]
     fn formal_register_flags_du_in_dialogue() {
         let chars = vec![de_char("a", "Ansprache: Sie (siezt, formal)")];
-        let out = german_register_findings("„Du musst gehen.“", &chars);
+        let out = register_findings(TargetLanguage::German, "„Du musst gehen.“", &chars);
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(out[0].contains("Sie"));
     }
@@ -891,7 +896,7 @@ mod tranche_one_tests {
     #[test]
     fn informal_register_flags_sie_in_dialogue() {
         let chars = vec![de_char("a", "Ansprache: Du (duzt, informal)")];
-        let out = german_register_findings("„Kommen Sie bitte herein.“", &chars);
+        let out = register_findings(TargetLanguage::German, "„Kommen Sie bitte herein.“", &chars);
         assert_eq!(out.len(), 1, "{out:?}");
     }
 
@@ -899,11 +904,43 @@ mod tranche_one_tests {
     fn register_guard_quiet_without_rules_or_dialogue() {
         let chars = vec![de_char("a", "Ansprache: Sie (siezt)")];
         assert!(
-            german_register_findings("Erzähltext ohne Dialog mit du darin.", &chars).is_empty()
+            register_findings(
+                TargetLanguage::German,
+                "Erzähltext ohne Dialog mit du darin.",
+                &chars
+            )
+            .is_empty()
         );
-        assert!(german_register_findings("„Du musst gehen.“", &[]).is_empty());
+        assert!(register_findings(TargetLanguage::German, "„Du musst gehen.“", &[]).is_empty());
         let neutral = de_char("b", "spricht gern");
-        assert!(german_register_findings("„Du musst gehen.“", &[neutral]).is_empty());
+        assert!(
+            register_findings(TargetLanguage::German, "„Du musst gehen.“", &[neutral]).is_empty()
+        );
+    }
+
+    #[test]
+    fn french_register_flags_tu_in_vous_roster_dialogue() {
+        let chars = vec![de_char("a", "Register: formal (vouvoie)")];
+        let out = register_findings(
+            TargetLanguage::French,
+            "«Tu dois partir maintenant.»",
+            &chars,
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(
+            out[0].contains("vous") && out[0].contains("tu"),
+            "{}",
+            out[0]
+        );
+        assert!(
+            register_findings(
+                TargetLanguage::French,
+                "«Vous devez partir maintenant.»",
+                &chars,
+            )
+            .is_empty(),
+            "consistent vous address must be accepted"
+        );
     }
 
     #[test]
