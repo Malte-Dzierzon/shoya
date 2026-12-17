@@ -6779,10 +6779,10 @@ fn u9_german_source_no_candidate_flood() {
         legacy.len()
     );
     let cands = proper_noun_candidates_for_source(text, SourceLanguage::German);
-    assert!(
-        cands.len() <= 4,
-        "DE profile bounds the flood: {} {cands:?}",
-        cands.len()
+    assert_eq!(
+        cands.len(),
+        2,
+        "DE profile bounds the flood to the two bare Klein hits: {cands:?}"
     );
     for banned in [
         "Der", "Die", "Das", "Mann", "Tür", "Garten", "Frau", "Zimmer", "Tisch", "Buch",
