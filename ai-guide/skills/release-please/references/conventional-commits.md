@@ -52,7 +52,7 @@ Use the area touched: `epub`, `pipeline`, `llm`, `tui`, `gui`, `workspace`,
 ## What release-please deliberately does NOT do here
 
 - No `CHANGELOG.md` is written in this repo — the changelog lives in the
-  private `honya-relay` repo (`web/src/data/changelog.ts`).
+  private `shoya-relay` repo (`web/src/data/changelog.ts`).
 - No tag, GitHub Release, or crates.io publish is created by the PR itself —
   merging the release PR triggers `publish.yml`, which does all three.
 - No lockfile or manifest edits beyond `Cargo.toml`/`Cargo.lock` belong in

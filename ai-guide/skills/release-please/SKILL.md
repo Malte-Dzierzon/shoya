@@ -49,12 +49,12 @@ Rules:
    Then run `cargo check --locked` so `Cargo.lock` follows the bump; commit
    both files. Nothing else in `src/` changes in a release PR.
 4. **Changelog**: this repo has no `CHANGELOG.md` — the changelog lives in the
-   private `honya-relay` repo. Prepend a release object to
+   private `shoya-relay` repo. Prepend a release object to
    `web/src/data/changelog.ts`, move `badge: 'latest'`, bump `VERSION` in
    `web/src/data/site.ts` (Thai entries, `add`/`chg`/`fix` tags; see that
    repo's `CLAUDE.md`). Do this only on an explicit release request, and link
    the relay commit in the release PR body.
-5. **Install scripts**: `install.sh`/`install.ps1` live in `honya-relay`
+5. **Install scripts**: `install.sh`/`install.ps1` live in `shoya-relay`
    (`web/public/`). They need no version edit, but the `shoya-<target>`
    asset names in `.github/workflows/release.yml` must stay in sync with them —
    verify the archive names match before releasing.

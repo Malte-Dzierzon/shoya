@@ -212,7 +212,7 @@ Tag factual claims with `[FACT]` during diagnosis phase:
 
 ```
 shoya is a [FACT: Rust TUI] translating in [FACT: ~2500-token chunks].
-It is a [FACT: fork of altqx/honya].
+It is a [FACT: fork of altqx/shoya].
 ```
 
 ### Never Change
@@ -220,12 +220,12 @@ It is a [FACT: fork of altqx/honya].
 | Category        | Examples                                              |
 | --------------- | ----------------------------------------------------- |
 | Technical specs | "~2500-token chunks", "3400 hard cap", "< 1 ms guard" |
-| Proper nouns    | "shoya", "altqx/honya", "EPUB"                        |
+| Proper nouns    | "shoya", "altqx/shoya", "EPUB"                        |
 | Settings        | "`max_attempts`", "`review_mode`", "`Effort::Off`"    |
 | Paths           | "`Vol_NN/translated/`", "`CHARACTERS.md`"            |
 | TUI keys        | "`r` rescans the shelf"                              |
 | URLs            | "github.com/Malte-Dzierzon/shoya", "`docs/` pages"   |
-| Attribution     | "fork of altqx/honya"                                 |
+| Attribution     | "fork of altqx/shoya"                                 |
 | Dates           | "available today", named release dates                |
 | Quotes          | Any attributed quotation                              |
 
@@ -242,17 +242,17 @@ After reconstruction, diff against original `[FACT]` markers:
 
 **Original with markers:**
 
-> shoya is a [FACT: Rust TUI] translating in [FACT: ~2500-token chunks]. It is a [FACT: fork of altqx/honya].
+> shoya is a [FACT: Rust TUI] translating in [FACT: ~2500-token chunks]. It is a [FACT: fork of altqx/shoya].
 
 **Reconstruction:**
 
-> shoya is a Rust TUI that translates English fiction into literary German in ~2500-token chunks over a shared chapter snapshot. EPUB pipeline and agent architecture originate upstream at altqx/honya.
+> shoya is a Rust TUI that translates English fiction into literary German in ~2500-token chunks over a shared chapter snapshot. EPUB pipeline and agent architecture originate upstream at altqx/shoya.
 
 **Verification:**
 
 - ✅ "Rust TUI" preserved
 - ✅ "~2500-token chunks" preserved
-- ✅ "fork of altqx/honya" preserved
+- ✅ "fork of altqx/shoya" preserved
 - **Pass**
 
 ---

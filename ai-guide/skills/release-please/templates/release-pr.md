@@ -31,7 +31,7 @@ Merging this PR releases: CI tags `v<X.Y.Z>`, builds binaries, publishes to crat
 
 ### Notes
 
-- Relay changelog: <link to honya-relay commit updating `web/src/data/changelog.ts`>
+- Relay changelog: <link to shoya-relay commit updating `web/src/data/changelog.ts`>
 - `Release-As:` override used: <yes/no — which commit>
 - Gate: `cargo test --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo build --release --locked` green; `cargo fmt --all --check` green.
 ```

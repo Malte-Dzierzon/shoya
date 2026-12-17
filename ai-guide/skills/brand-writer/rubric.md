@@ -151,7 +151,7 @@ Are assertions supported or supportable?
 
 **Examples:**
 
-- ✅ "Fork of altqx/honya — EPUB pipeline and agent architecture originate upstream"
+- ✅ "Fork of altqx/shoya — EPUB pipeline and agent architecture originate upstream"
 - ❌ "The most advanced translator ever created"
 
 ---

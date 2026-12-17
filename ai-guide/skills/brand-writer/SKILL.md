@@ -10,7 +10,7 @@ description: Write clear, operator-first copy for shoya — leading with facts, 
 > Mechanics unchanged (two-pass draft system, 8-criterion rubric, taboo
 > patterns, review mode); voice and every example mapped from the Zed
 > editor to shoya (literary EN→DE translation tool, deterministic
-> guards, EPUB round-trip, Apache-2.0 + fork note `altqx/honya`).
+> guards, EPUB round-trip, Apache-2.0 + fork note `altqx/shoya`).
 
 Write in shoya's brand voice: thoughtful, technically grounded, and
 quietly confident. Sound like someone who builds translation tools for
@@ -67,7 +67,7 @@ that exhausts `max_attempts` is committed with a review marker
 instead of blocking the run.
 
 **An open fork**
-Apache-2.0, fork of [altqx/honya](https://github.com/altqx/honya) —
+Apache-2.0, fork of [altqx/shoya](https://github.com/altqx/shoya) —
 EPUB pipeline and agent architecture originate upstream; EN→DE
 literary focus, deterministic guards, and docs are shoya work.
 
@@ -169,7 +169,7 @@ Write initial copy. Mark all factual claims with `[FACT]` tags:
 Example:
 
 > shoya is a [FACT: Rust TUI] translating in [FACT: ~2500-token
-> chunks], forked from [FACT: altqx/honya].
+> chunks], forked from [FACT: altqx/shoya].
 
 **Pass 2: Diagnosis**
 
@@ -242,7 +242,7 @@ Present final copy with scorecard:
 ## Facts Verified
 - [FACT: Rust TUI] ✓
 - [FACT: ~2500-token chunks] ✓
-- [FACT: altqx/honya] ✓
+- [FACT: altqx/shoya] ✓
 ```
 
 **Output formats by context:**

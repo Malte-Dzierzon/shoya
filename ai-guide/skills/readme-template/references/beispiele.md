@@ -51,7 +51,7 @@ re scan         # rescan shelf
 | Import | EPUB (+ loose chapters) |
 | Export | Sorted library tree |
 | Ops | `ops/` shelf watchdog + systemd units |
-| Upstream | [altqx/honya](https://github.com/altqx/honya) |
+| Upstream | [altqx/shoya](https://github.com/altqx/shoya) |
 
 ---
 
@@ -106,4 +106,4 @@ Start at [docs/](docs/README.md): getting started, usage, configuration, trouble
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). Fork of [altqx/honya](https://github.com/altqx/honya) — shelf scan and TUI chrome originate upstream; series numbering is `regal` work.
+Apache-2.0 ([LICENSE](LICENSE)). Fork of [altqx/shoya](https://github.com/altqx/shoya) — shelf scan and TUI chrome originate upstream; series numbering is `regal` work.

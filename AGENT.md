@@ -6,7 +6,7 @@ coding agents and sub-agents working in this repository. No separate
 single source of truth.
 
 - **Repository:** `Malte-Dzierzon/shoya` (local: `/home/xealom/Projects/shoya`, `main`)
-- **Stack:** Rust core fork of `altqx/honya` (`Apache-2.0`); one static
+- **Stack:** Rust core fork of `altqx/shoya` (`Apache-2.0`); one static
   binary (Ratatui TUI + web remote), a Streamlit dashboard in `web_ui/`
   and Python ops helpers in `ops/`; no SQLite.
 

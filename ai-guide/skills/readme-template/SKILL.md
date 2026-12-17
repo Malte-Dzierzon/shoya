@@ -27,7 +27,7 @@ No empty sections, no TODOs, no lorem ipsum.
 | `{{owner}}` / `{{repo}}` | GitHub owner + repo for badges/install URLs | `Malte-Dzierzon` / `shoya` |
 | `{{stack-rows}}` | 5–10 `\| Layer \| Software \|` rows | Language, Interface, LLM, Import, Export, Ops, Upstream |
 | `{{area-1}}` / `{{area-2}}` | Feature areas, renamed per project (max 3 `<details>` each) | `Translation pipeline`, `Quality guards` |
-| `{{license-note}}` | License + fork attribution, if any | `Apache-2.0 … Fork of [altqx/honya](…)` |
+| `{{license-note}}` | License + fork attribution, if any | `Apache-2.0 … Fork of [altqx/shoya](…)` |
 
 ## Sections: Pflicht vs optional
 

@@ -349,7 +349,7 @@ fn legacy_upstream_config_parses_losslessly() {
             "max_attempts":5,"chunk_target_tokens":1000,"chunk_hard_cap_tokens":1200,
             "continuity_sentences":10,
             "target_language":"thai",
-            "referer":"https://github.com/altqx/honya","title":"shoya",
+            "referer":"https://github.com/altqx/shoya","title":"shoya",
             "api_key":"sk-test"}"#,
     )
     .unwrap();

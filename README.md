@@ -45,7 +45,7 @@ sha debug        # live monitor in 2nd terminal
 | Import | EPUB spine-ordered, plus PDF, Word, HTML, Text, CSV, JSON, XML via converter |
 | Export | Markdown, EPUB3, DOCX (optional bilingual) |
 | Ops | `ops/` model rotation + shelf watchdog (Python stdlib) + systemd units |
-| Upstream | [altqx/honya](https://github.com/altqx/honya) |
+| Upstream | [altqx/shoya](https://github.com/altqx/shoya) |
 
 ---
 
@@ -80,4 +80,4 @@ This documentation was taken over and restructured with AI assistance. Content w
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). Fork of [altqx/honya](https://github.com/altqx/honya) — EPUB pipeline and agent architecture originate upstream; EN→DE literary focus, deterministic guards, and docs are `shoya` work.
+Apache-2.0 ([LICENSE](LICENSE)). Fork of [altqx/shoya](https://github.com/altqx/shoya) — EPUB pipeline and agent architecture originate upstream; EN→DE literary focus, deterministic guards, and docs are `shoya` work.
