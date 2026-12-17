@@ -261,25 +261,6 @@ pub enum AppEvent {
         epub_telemetry: Option<crate::export::EpubTelemetry>,
     },
 
-    RemoteAuthCode {
-        user_code: String,
-        verification_uri: String,
-        /// GitHub's code-prefilled URL, if provided.
-        verification_uri_complete: String,
-    },
-    RemoteAuthPending,
-    RemotePaired {
-        login: String,
-        device_id: String,
-        device_token: String,
-    },
-    RemoteAuthError {
-        msg: String,
-    },
-    RemoteStatus {
-        state: crate::remote::protocol::RemoteState,
-        watchers: u32,
-    },
     /// A provider's model list finished revalidating (SWR refresh).
     ModelsRefreshed {
         provider: Provider,
@@ -290,7 +271,6 @@ pub enum AppEvent {
         provider: Provider,
         reason: String,
     },
-    RemoteCommand(crate::remote::protocol::RemoteCommand),
 
     // Refine chat agent (src/agents/refine.rs -> UI).
     RefineDelta {
