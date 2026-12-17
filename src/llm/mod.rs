@@ -45,6 +45,10 @@ pub struct ChatRequest {
     pub service_tier: Option<crate::model::ServiceTier>,
     /// Debug attribution for the `sha debug` monitor (agent/chapter/chunk).
     /// Skipped in serialization: never reaches the provider wire format.
+    ///
+    /// Deprecated: the authoritative path is `debug::calls::CallMeta`, set
+    /// through `with_scope`. This field is no longer read anywhere; it only
+    /// stays until the remaining setters are swept out of the callers.
     #[serde(skip_serializing)]
     pub debug_scope: Option<crate::debug::bus::DebugScope>,
     /// OpenRouter `reasoning` control (e.g. `{"enabled": true}` to surface a
@@ -527,6 +531,27 @@ mod usage_tests {
         assert!(approx(acc.cost, 0.75));
         // 0.75 OpenRouter fees + 5.0 upstream.
         assert!(approx(acc.cost_usd(), 5.75));
+    }
+}
+
+#[cfg(test)]
+mod wire_shape_tests {
+    use super::*;
+
+    /// KV-cache guarantee: debug attribution now travels beside the request
+    /// (a task-local `CallMeta`), so nothing debug-related may serialize.
+    #[test]
+    fn chat_request_serializes_without_debug_fields() {
+        let req = ChatRequest::new("m", vec![Message::user("hi")]);
+        let json = serde_json::to_value(&req).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["messages", "model"], "{json}");
     }
 }
 

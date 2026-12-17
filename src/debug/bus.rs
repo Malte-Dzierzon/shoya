@@ -23,8 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::debug::calls::{LlmCall, ToolCall};
-use crate::llm::{ChatRequest, StreamDelta, Usage};
+use crate::debug::calls::{CallMeta, LlmCall, ToolCall};
+use crate::llm::{StreamDelta, Usage};
 
 /// Append feed filename under the config dir.
 pub const FEED_FILE: &str = "debug-bus.jsonl";
@@ -60,8 +60,9 @@ pub(crate) fn preview(text: &str) -> String {
     format!("{cut}…")
 }
 
-/// Where an LLM call comes from. Carried on [`ChatRequest`] (serde-skipped,
-/// never on the wire) so the transport wrapper can attribute every call.
+/// Where an LLM call comes from. Travels beside the request in
+/// [`CallMeta`] (a task-local), never on the wire, so the transport wrapper
+/// can attribute every call.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DebugScope {
     pub agent: String,
@@ -443,12 +444,12 @@ impl Recorder {
     }
 
     /// Track one LLM call from dispatch to completion.
-    pub fn start_llm(&self, provider: &str, req: &ChatRequest, stream: bool) -> LlmCall {
-        let scope = req.debug_scope.clone().unwrap_or_default();
+    pub fn start_llm(&self, provider: &str, model: &str, meta: &CallMeta, stream: bool) -> LlmCall {
+        let scope = &meta.scope;
         let id = self.next_id("llm");
         let live = Arc::new(CallLive {
             provider: provider.to_string(),
-            model: req.model.clone(),
+            model: model.to_string(),
             agent: if scope.agent.is_empty() {
                 "unknown".to_string()
             } else {
@@ -708,9 +709,7 @@ mod tests {
     #[test]
     fn sub_ms_finishes_report_zero_tps() {
         let recorder = test_recorder("tps");
-        let req =
-            crate::llm::ChatRequest::new("jev-1.13", vec![crate::llm::Message::user("judge this")]);
-        let call = recorder.start_llm("system-one", &req, false);
+        let call = recorder.start_llm("system-one", "jev-1.13", &CallMeta::default(), false);
         call.finish(
             Some(&crate::llm::Usage {
                 prompt_tokens: 10,
