@@ -18,22 +18,45 @@ pub const GITHUB_CLIENT_ID: &str = match option_env!("SHOYA_GITHUB_CLIENT_ID") {
     },
 };
 
-/// Relay backend base URL, overridable at build time for staging.
-/// `SHOYA_*` is current; `HONYA_*` is the deprecated fallback.
-pub const RELAY_BASE: &str = match option_env!("SHOYA_RELAY_BASE") {
-    Some(url) => url,
-    None => match option_env!("HONYA_RELAY_BASE") {
-        Some(url) => url,
-        None => "https://api.shoya.altqx.com",
-    },
+/// Primary relay host; the legacy host below is only a fallback.
+const RELAY_PRIMARY: &str = "https://api.shoya.altqx.com";
+/// Pre-rename relay host, still served; tried after the primary fails.
+const RELAY_LEGACY: &str = "https://api.honya.altqx.com";
+
+/// Relay host override, read at BUILD time (`option_env!`), never from the
+/// runtime environment: `SHOYA_RELAY_BASE` is current, `HONYA_RELAY_BASE` is
+/// the deprecated alias.
+const RELAY_OVERRIDE: Option<&str> = match option_env!("SHOYA_RELAY_BASE") {
+    Some(url) => Some(url),
+    None => option_env!("HONYA_RELAY_BASE"),
 };
+
+/// Relay backend base URL: the build-time override if set, else the primary.
+pub const RELAY_BASE: &str = match RELAY_OVERRIDE {
+    Some(url) => url,
+    None => RELAY_PRIMARY,
+};
+
+/// Ordered relay hosts for one connect cycle: an override is the only
+/// candidate; otherwise the primary host is tried before the legacy one.
+fn relay_candidates(override_base: Option<&str>) -> Vec<&str> {
+    match override_base {
+        Some(url) => vec![url],
+        None => vec![RELAY_PRIMARY, RELAY_LEGACY],
+    }
+}
+
+/// Candidate hosts for this build, in connect order.
+fn relay_base_candidates() -> Vec<&'static str> {
+    relay_candidates(RELAY_OVERRIDE)
+}
 
 pub fn github_login_configured() -> bool {
     !GITHUB_CLIENT_ID.contains("placeholder")
 }
 
-pub fn relay_ws_url() -> String {
-    let base = RELAY_BASE.trim_end_matches('/');
+fn ws_url_for(base: &str) -> String {
+    let base = base.trim_end_matches('/');
     let ws = base
         .strip_prefix("https://")
         .map(|rest| format!("wss://{rest}"))
@@ -45,14 +68,23 @@ pub fn relay_ws_url() -> String {
     format!("{ws}/relay")
 }
 
-/// Session-scoped relay URL; `label` is what the dashboard lists.
-pub fn session_ws_url(session_id: &str, label: &str) -> String {
+pub fn relay_ws_url() -> String {
+    ws_url_for(RELAY_BASE)
+}
+
+fn session_ws_url_for(base: &str, session_id: &str, label: &str) -> String {
     format!(
         "{}?session={}&label={}",
-        relay_ws_url(),
+        ws_url_for(base),
         enc(session_id),
         enc(label)
     )
+}
+
+/// Session-scoped relay URL on the configured base; `label` is what the
+/// dashboard lists.
+pub fn session_ws_url(session_id: &str, label: &str) -> String {
+    session_ws_url_for(RELAY_BASE, session_id, label)
 }
 
 /// Per-launch relay id for uniqueness only, not authorization.
@@ -162,6 +194,21 @@ mod tests {
     fn relay_ws_url_swaps_scheme() {
         assert!(relay_ws_url().starts_with("wss://"));
         assert!(relay_ws_url().ends_with("/relay"));
+    }
+
+    #[test]
+    fn relay_candidates_override_or_primary_then_legacy() {
+        assert_eq!(
+            relay_candidates(Some("https://staging.example")),
+            vec!["https://staging.example"]
+        );
+        assert_eq!(relay_candidates(None), vec![RELAY_PRIMARY, RELAY_LEGACY]);
+    }
+
+    #[test]
+    fn ws_urls_cover_primary_and_legacy_hosts() {
+        assert_eq!(ws_url_for(RELAY_PRIMARY), "wss://api.shoya.altqx.com/relay");
+        assert_eq!(ws_url_for(RELAY_LEGACY), "wss://api.honya.altqx.com/relay");
     }
 
     #[test]

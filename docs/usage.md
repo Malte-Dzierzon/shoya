@@ -239,6 +239,8 @@ Why headless runs exist: translation is a queue, and queues belong in scripts, t
 
 `--remote` enables web remote control for the session: a relay pairs the running app with a browser via GitHub account linking (`src/remote/`). Keys never leave the machine except through the authenticated relay channel.
 
+The relay host is tried as `https://api.shoya.altqx.com` first and `https://api.honya.altqx.com` (legacy) only if that connection fails. `SHOYA_RELAY_BASE` (or the deprecated `HONYA_RELAY_BASE`) replaces the candidate list at build time via `option_env!` — it is not read from the runtime environment.
+
 ## Dashboard and ops
 
 Why two extra surfaces: the TUI is for translating; the dashboard is for watching, and `ops/` is for unattended machines.

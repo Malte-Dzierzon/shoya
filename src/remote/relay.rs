@@ -11,7 +11,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{session_ws_url, user_agent};
+use super::{relay_base_candidates, session_ws_url_for, user_agent};
 use crate::model::{AppEvent, EventTx, LogLevel};
 use crate::remote::protocol::{Inbound, RemoteOutbound, RemoteState, decode_inbound};
 
@@ -39,8 +39,14 @@ async fn run_relay(
     mut out_rx: UnboundedReceiver<RemoteOutbound>,
     enabled: Arc<AtomicBool>,
 ) {
-    // Reconnects reuse the same relay session.
-    let url = session_ws_url(&session_id, &label);
+    // Reconnects reuse the same relay session. Each cycle walks the host
+    // candidates in order (build-time override alone, else primary then
+    // legacy) and keeps the first host that connects; a disconnect starts a
+    // new cycle.
+    let urls: Vec<String> = relay_base_candidates()
+        .into_iter()
+        .map(|base| session_ws_url_for(base, &session_id, &label))
+        .collect();
     let mut backoff = 1u64;
     loop {
         if !enabled.load(Ordering::Relaxed) {
@@ -50,8 +56,19 @@ async fn run_relay(
             state: RemoteState::Connecting,
             watchers: 0,
         });
-        match connect(&url, &device_token).await {
-            Ok(ws) => {
+        let mut connected = None;
+        let mut last_error = None;
+        for url in &urls {
+            match connect(url, &device_token).await {
+                Ok(ws) => {
+                    connected = Some(ws);
+                    break;
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        match connected {
+            Some(ws) => {
                 backoff = 1;
                 tx.send(AppEvent::RemoteStatus {
                     state: RemoteState::Connected,
@@ -66,15 +83,17 @@ async fn run_relay(
                     watchers: 0,
                 });
             }
-            Err(e) => {
+            None => {
                 tx.send(AppEvent::RemoteStatus {
                     state: RemoteState::Error,
                     watchers: 0,
                 });
-                tx.send(AppEvent::Log {
-                    level: LogLevel::Warn,
-                    msg: format!("remote link: {e}"),
-                });
+                if let Some(e) = last_error {
+                    tx.send(AppEvent::Log {
+                        level: LogLevel::Warn,
+                        msg: format!("remote link: {e}"),
+                    });
+                }
             }
         }
         if !enabled.load(Ordering::Relaxed) {
