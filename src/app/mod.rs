@@ -7,7 +7,6 @@ pub mod flows;
 pub mod input;
 pub mod overlay;
 pub mod refine;
-mod remote_projection;
 pub mod screens;
 
 // Compatibility facade: every submodule stays addressable as `crate::app::<modul>`.
@@ -111,8 +110,7 @@ pub enum Action {
     /// action to carry, and the screen owns the form.
     CancelLexiconEdit,
     /// A lexicon entry was saved from the Lexicon screen (which writes the
-    /// file itself and reports here so the toast shows and any cached
-    /// remote lexicon projection is invalidated).
+    /// file itself and reports here so the toast shows).
     LexiconSaved {
         msg: String,
     },
@@ -206,12 +204,6 @@ pub enum Action {
     /// Re-discover importable source files while the import wizard is open (its
     /// pick step's `r`), so a freshly-dropped file shows up without reopening.
     RescanImports,
-    /// Re-read the shelf from disk: loose source files and the project list.
-    ///
-    /// Test-only: no live caller remains since the native GUI went away; the
-    /// remote tests drive it through `apply`.
-    #[cfg(test)]
-    RescanShelf,
     /// Clear the toast line.
     ///
     /// An `Action` rather than a bare assignment because three front-end sites
@@ -437,22 +429,10 @@ pub enum Action {
     SaveTheme(ThemeId),
     /// Abandon the picker: restore the previously-saved theme, close.
     CancelTheme,
-    /// Begin GitHub sign-in (Device Flow) to link this app to an account.
-    StartRemoteLogin,
-    /// Connect the web remote-control relay (requires a linked account).
-    EnableRemote,
-    /// Disconnect the relay and stop sharing this session.
-    DisableRemote,
-    /// Sign out: disconnect and forget the linked account.
-    RemoteLogout,
     RefreshModels {
         provider: Provider,
         forced: bool,
     },
-    /// Open the pending GitHub auth URL.
-    OpenAuthUrl,
-    /// Copy the pending GitHub auth code via OSC-52.
-    CopyAuthCode,
     RefineSubmit {
         text: String,
     },
@@ -635,25 +615,6 @@ pub struct App {
     /// action table, and it closes the moment a real overlay opens.
     menu: Option<crate::app::action_table::OpenMenu>,
 
-    /// Outbound feed to the relay task while remote is connected.
-    remote_out: Option<tokio::sync::mpsc::UnboundedSender<crate::remote::protocol::RemoteOutbound>>,
-    /// Cached remote lexicon projection, keyed by project dir. Rebuilt from
-    /// disk only when `lexicon_dirty` or the open project changed — a
-    /// snapshot must not re-parse both lexicon files per pipeline event.
-    remote_lexicon_cache: Option<(PathBuf, crate::remote::protocol::RemoteLexicon)>,
-    lexicon_dirty: bool,
-    /// Cached `(translated_synopsis, running_recap)` for the active volume,
-    /// keyed by `(workspace root, vol)`; rebuilt on recap/synopsis writes.
-    remote_volume_cache: Option<(PathBuf, u32, String, String)>,
-    volume_dirty: bool,
-    /// Kill-switch for the relay task when the channel is not enough.
-    remote_kill: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    remote_state: crate::remote::protocol::RemoteState,
-    remote_watchers: u32,
-    remote_auth_code: Option<crate::model::AuthCodePrompt>,
-    /// Dashboard label for the live remote session.
-    session_label: Option<String>,
-
     /// Long-lived Refine agent task, spawned lazily on first submit.
     refine_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::agents::refine::RefineControl>>,
     refine_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -743,16 +704,6 @@ impl App {
             refine_stale: false,
             focus: crate::ui::kit::Focus::new(),
             menu: None,
-            remote_out: None,
-            remote_lexicon_cache: None,
-            lexicon_dirty: true,
-            remote_volume_cache: None,
-            volume_dirty: true,
-            remote_kill: None,
-            remote_state: crate::remote::protocol::RemoteState::Disconnected,
-            remote_watchers: 0,
-            remote_auth_code: None,
-            session_label: None,
             refine_tx: None,
             refine_cancel: None,
             refine_steering: None,
@@ -762,13 +713,6 @@ impl App {
             refine_session_id: String::new(),
             refine_last_edit: None,
             refine_dirty: false,
-        }
-    }
-
-    /// Kept out of `App::new` so tests never spawn a network task.
-    pub fn init_remote(&mut self, opt_in: bool) {
-        if opt_in && self.cfg.account.is_some() {
-            self.apply(Action::EnableRemote);
         }
     }
 
@@ -1281,79 +1225,18 @@ impl App {
             AppEvent::CharacterUpserted {
                 translated_name, ..
             } => {
-                self.lexicon_dirty = true;
                 self.toast = Some(Toast::info(format!("character → {translated_name}")));
             }
             AppEvent::GlossaryUpserted {
                 jp_term,
                 translated_term,
             } => {
-                self.lexicon_dirty = true;
                 self.toast = Some(Toast::info(format!(
                     "glossary {jp_term} → {translated_term}"
                 )));
             }
-            AppEvent::VolumeRecapUpdated { .. } => {
-                self.volume_dirty = true;
-            }
             AppEvent::ContinuityFlag { severity, note, .. } => {
                 self.push_log(LogLevel::Warn, format!("[{severity}] {note}"));
-            }
-            AppEvent::RemoteAuthCode {
-                user_code,
-                verification_uri,
-                verification_uri_complete,
-            } => {
-                self.remote_auth_code = Some(crate::model::AuthCodePrompt {
-                    code: user_code.clone(),
-                    uri: verification_uri.clone(),
-                    uri_complete: verification_uri_complete.clone(),
-                });
-                self.toast = Some(Toast::info(format!(
-                    "GitHub: enter {user_code} at {verification_uri} · Ctrl-B open · Ctrl-K copy"
-                )));
-                self.push_log(
-                    LogLevel::Info,
-                    format!("GitHub sign-in: code {user_code} → {verification_uri}"),
-                );
-                self.sync_settings_remote();
-            }
-            AppEvent::RemoteAuthPending => {}
-            AppEvent::RemotePaired {
-                login,
-                device_id,
-                device_token,
-            } => {
-                self.cfg.account = Some(crate::model::RemoteAccount {
-                    github_login: login.clone(),
-                    device_id: device_id.clone(),
-                    device_token: device_token.clone(),
-                });
-                self.remote_auth_code = None;
-                self.remote_state = crate::remote::protocol::RemoteState::Disconnected;
-                let _ = crate::config::save(&self.cfg);
-                self.toast = Some(Toast::info(format!("signed in as @{login}")));
-                self.push_log(LogLevel::Info, format!("GitHub account linked: @{login}"));
-                self.apply(Action::EnableRemote);
-            }
-            AppEvent::RemoteAuthError { msg } => {
-                self.remote_auth_code = None;
-                self.remote_state = crate::remote::protocol::RemoteState::Disconnected;
-                self.toast = Some(Toast::error(format!("GitHub sign-in: {msg}")));
-                self.push_log(LogLevel::Warn, format!("GitHub sign-in failed: {msg}"));
-                self.sync_settings_remote();
-            }
-            AppEvent::RemoteStatus { state, watchers } => {
-                let was_watchers = self.remote_watchers;
-                self.remote_state = *state;
-                self.remote_watchers = *watchers;
-                // Re-seed the relay cache for a newly-opened dashboard.
-                if matches!(state, crate::remote::protocol::RemoteState::Connected)
-                    && *watchers >= was_watchers
-                {
-                    self.push_remote_snapshot();
-                }
-                self.sync_settings_remote();
             }
             AppEvent::ModelsRefreshed { provider, models } => {
                 if let self::overlay::Overlay::Settings(st) = &mut self.overlay
@@ -1389,15 +1272,6 @@ impl App {
                     );
                 }
             }
-            AppEvent::RemoteCommand(cmd) => {
-                use crate::remote::protocol::RemoteCommand as Rc;
-                let needs_snapshot = matches!(cmd, Rc::OpenProject { .. } | Rc::SetVolume { .. });
-                let action = Self::map_remote_command(cmd.clone());
-                self.apply(action);
-                if needs_snapshot {
-                    self.push_remote_snapshot();
-                }
-            }
             AppEvent::RefineThreadUpdated { session, messages } => {
                 self.persist_refine_thread(session.clone(), messages.clone());
             }
@@ -1426,11 +1300,6 @@ impl App {
                 self.handle_refine_request(req.clone());
             }
             _ => {}
-        }
-
-        // Project after local state is folded so browsers mirror the TUI.
-        if self.remote_out.is_some() {
-            self.project_and_send_remote(&ev);
         }
     }
 
@@ -2362,7 +2231,6 @@ impl App {
                     Some(Action::Goto(Screen::Project))
                 }
             }
-            ZoneKind::RemoteChip => Some(Action::show_overlay(Overlay::settings_account())),
             ZoneKind::ToastBody | ZoneKind::ToastClose => Some(Action::DismissToast),
             ZoneKind::Hint => match id.index as usize {
                 chrome::HELP_HINT => Some(Action::show_overlay(Overlay::Help(0))),
@@ -2432,13 +2300,6 @@ impl App {
             }
             self.quit_armed_at = Some(std::time::Instant::now());
             return Action::None;
-        }
-
-        if k.modifiers.contains(KeyModifiers::CONTROL)
-            && k.code == KeyCode::Char('r')
-            && let Some(action) = self.remote_shortcut_action()
-        {
-            return action;
         }
 
         // 1) An open overlay gets first refusal (swallows single-letter globals
@@ -2551,15 +2412,6 @@ impl App {
 
         // 6) Otherwise the active screen's navigation arms decide.
         self.route_to_screen(k)
-    }
-
-    fn remote_shortcut_action(&self) -> Option<Action> {
-        self.cfg.account.as_ref()?;
-        Some(if self.remote_out.is_some() {
-            Action::DisableRemote
-        } else {
-            Action::EnableRemote
-        })
     }
 
     /// True when a focused screen text field should swallow single-letter globals.
@@ -2914,25 +2766,6 @@ impl App {
         }
     }
 
-    fn open_auth_url(&mut self) {
-        let Some(prompt) = self.remote_auth_code.as_ref() else {
-            return;
-        };
-        let target = if prompt.uri_complete.is_empty() {
-            prompt.uri.clone()
-        } else {
-            prompt.uri_complete.clone()
-        };
-        match crate::remote::open_url(&target) {
-            Ok(()) => self.toast = Some(Toast::info("opened GitHub in your browser")),
-            Err(_) => {
-                self.toast = Some(Toast::warn(
-                    "couldn't open a browser — copy the code instead",
-                ))
-            }
-        }
-    }
-
     /// Ask whichever front end is running to copy `text`, and say so.
     ///
     /// Neither sink can confirm a copy — OSC-52 has no reply and egui's is
@@ -2953,15 +2786,6 @@ impl App {
         if sink(&text).is_err() {
             self.toast = Some(Toast::warn("couldn't copy — clipboard unavailable"));
         }
-    }
-
-    fn copy_auth_code(&mut self) {
-        let Some(prompt) = self.remote_auth_code.as_ref() else {
-            return;
-        };
-        let code = prompt.code.clone();
-        // The code stays on screen: no sink can confirm the copy landed.
-        self.request_copy(code.clone(), format!("copied {code} — paste at GitHub"));
     }
 
     /// SWR revalidation for the Settings model picker: the picker already shows
@@ -3017,124 +2841,6 @@ impl App {
                 }),
             }
         });
-    }
-
-    fn start_remote_login(&mut self) {
-        if !crate::remote::github_login_configured() {
-            self.toast = Some(Toast::warn("GitHub sign-in isn't configured in this build"));
-            return;
-        }
-        if matches!(
-            self.remote_state,
-            crate::remote::protocol::RemoteState::Pairing
-        ) {
-            return;
-        }
-        self.remote_state = crate::remote::protocol::RemoteState::Pairing;
-        self.remote_auth_code = None;
-        crate::remote::auth::spawn_device_login(self.tx.clone());
-        self.toast = Some(Toast::info("starting GitHub sign-in …"));
-        self.sync_settings_remote();
-    }
-
-    fn enable_remote(&mut self) {
-        let Some(account) = self.cfg.account.clone() else {
-            self.toast = Some(Toast::warn("sign in with GitHub first"));
-            return;
-        };
-        if self.remote_out.is_some() {
-            return;
-        }
-        // Fresh per launch, so parallel local sessions stay distinct.
-        let session_id = crate::remote::new_session_id();
-        let label = self.remote_session_label();
-        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
-        let kill = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        self.remote_out = Some(out_tx);
-        self.remote_kill = Some(kill.clone());
-        self.session_label = Some(label.clone());
-        crate::remote::relay::spawn_relay(
-            self.tx.clone(),
-            account.device_token,
-            session_id,
-            label,
-            out_rx,
-            kill,
-        );
-        self.push_log(LogLevel::Info, "remote control enabled".into());
-        self.sync_settings_remote();
-    }
-
-    /// Dashboard label: project volume or shelf cwd, suffixed with the host.
-    fn remote_session_label(&self) -> String {
-        let host = crate::remote::auth::device_label();
-        let base = match self.active.as_ref() {
-            Some(active) => format!("{} · Vol.{:02}", active.project.title, active.vol),
-            None => {
-                let cwd = std::env::current_dir()
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .unwrap_or_else(|| "shoya".into());
-                format!("shelf {cwd}")
-            }
-        };
-        format!("{base} · {host}")
-    }
-
-    fn disable_remote(&mut self) {
-        if let Some(kill) = self.remote_kill.take() {
-            kill.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.remote_out = None;
-        self.remote_watchers = 0;
-        self.remote_state = crate::remote::protocol::RemoteState::Disconnected;
-        self.session_label = None;
-        self.sync_settings_remote();
-    }
-
-    fn remote_logout(&mut self) {
-        self.disable_remote();
-        self.cfg.account = None;
-        self.remote_auth_code = None;
-        let _ = crate::config::save(&self.cfg);
-        self.toast = Some(Toast::info("signed out of GitHub"));
-        self.sync_settings_remote();
-    }
-
-    fn sync_settings_remote(&mut self) {
-        let login = self.cfg.account.as_ref().map(|a| a.github_login.clone());
-        // Enabled means a live relay feed, not persisted config.
-        let enabled = self.remote_out.is_some();
-        let state = self.remote_state;
-        let watchers = self.remote_watchers;
-        let code = self.remote_auth_code.clone();
-        let session_label = self.session_label.clone();
-        if let self::overlay::Overlay::Settings(st) = &mut self.overlay {
-            st.account_login = login;
-            st.remote_enabled = enabled;
-            st.remote_state = state;
-            st.remote_watchers = watchers;
-            st.remote_auth_code = code;
-            st.session_label = session_label;
-        }
-    }
-
-    /// Browser commands reuse the same mutation funnel as keystrokes.
-    fn map_remote_command(cmd: crate::remote::protocol::RemoteCommand) -> Action {
-        use crate::remote::protocol::RemoteCommand as Rc;
-        match cmd {
-            Rc::Pause => Action::PauseRun,
-            Rc::Stop => Action::StopRun,
-            Rc::StartProject => Action::BeginProjectTranslation,
-            Rc::Enqueue { vol, chapters } => Action::EnqueueChapters {
-                chapters: chapters.into_iter().map(|ch| (vol, ch)).collect(),
-            },
-            Rc::QueueMoveUp { vol, ch } => Action::QueueMoveUp { vol, ch },
-            Rc::QueueMoveDown { vol, ch } => Action::QueueMoveDown { vol, ch },
-            Rc::Dequeue { vol, ch } => Action::DequeueChapter { vol, ch },
-            Rc::OpenProject { id } => Action::OpenProject(id),
-            Rc::SetVolume { vol } => Action::SetActiveVolume { vol },
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3619,7 +3325,6 @@ impl App {
                 &translated_synopsis,
             ) {
                 Ok(()) => {
-                    self.volume_dirty = true;
                     self.toast = Some(Toast::info("synopsis saved"));
                 }
                 Err(e) => self.toast = Some(Toast::error(format!("save failed: {e}"))),
@@ -3887,7 +3592,6 @@ impl App {
         // Everything the chrome needs, read before the registry is borrowed.
         let crumbs = self.crumb_segments();
         let tally = self.tally();
-        let remote = (self.remote_state, self.remote_watchers);
         let screen = self.screen;
         let run_active = self.run_active;
         let agent = self.translate.active_agent_role();
@@ -3906,7 +3610,7 @@ impl App {
                 frame_count,
             );
             ui.fill(area, Style::default().bg(ui.theme.bg));
-            chrome::render_header(&mut ui, sk.header, &crumbs, &tally, remote);
+            chrome::render_header(&mut ui, sk.header, &crumbs, &tally);
             chrome::render_tabbar(&mut ui, sk.tabs, screen, run_active, agent);
             chrome::render_rule(&mut ui, sk.rule);
         }

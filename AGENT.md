@@ -7,7 +7,7 @@ single source of truth.
 
 - **Repository:** `Malte-Dzierzon/shoya` (local: `/home/xealom/Projects/shoya`, `main`)
 - **Stack:** Rust core fork of `altqx/shoya` (`Apache-2.0`); one static
-  binary (Ratatui TUI + web remote), a Streamlit dashboard in `web_ui/`
+  binary (Ratatui TUI), a Streamlit dashboard in `web_ui/`
   and Python ops helpers in `ops/`; no SQLite.
 
 ## 1. End-to-end architecture & pipeline contracts
@@ -126,7 +126,7 @@ EPUB / DOCX / PDF / MD (SUPPORTED_IMPORT_EXTS, document_import.rs)
 | Workspace | `workspace/domain/{volume_bible,glossary(+glossary/),characters(+characters/),kana,style,volume,consistency,data_block}.rs`, `workspace/io/{translation(+translation/{body,io,markers}.rs),scan,scaffold,session,sample,backlog,refine_session}.rs`, `fs.rs` | `read_body`, `BLOCK_OPEN/CLOSE`, `(source, persona)`, `Protected: yes` guard, `review-reasons-{ch:02}.json` |
 
 | EPUB/import/export | `export/{epub(+epub/{assets,render,xhtml}.rs),book,markdown,html}.rs`, `export/tests.rs`, `epub/parse/{import,extract,opf,toc,segment(+segment/{split,toc_class}.rs),media,paths}.rs`, `epub/transform/{patch(+patch/{inline,title}.rs),judge,relink(+relink/)}.rs`, `ingest/{document_import,cleanse(+cleanse/{gaiji,markdown,ruby,sanitize}.rs)}.rs` | `EpubOptions{bilingual}`, Path A, `is_supported_import_path`, `split_markdown_chapters` |
-| TUI/remote | `app/mod.rs` (App-Kern: Events/Render) + `app/screens/{shelf,project,projects,reader,translate,translate_batch,translation,lexicon,lexicon_defs,refine_blocks}.rs`, `app/input/{action_table,actions,bindings,keys}.rs`, `app/flows/{import_flow,progress,qa,settings_defs}.rs`, `app/tests/`, `app/overlay/{mod,state,render}.rs`, `app/refine.rs` (facade) + `app/refine/{screen,scope,session_ui,input,popup,transcript,chrome,panels,picker}.rs`, `ui/{glyphs,glyphs_nerd}.rs` (+`kit/`), `remote/{auth,protocol,relay}.rs` (+ Streamlit dashboard in `web_ui/{app,components,views}/`) | `SField`, `settings_toggle`, `save_action`, `cfg.bilingual_epub` |
+| TUI | `app/mod.rs` (App-Kern: Events/Render) + `app/screens/{shelf,project,projects,reader,translate,translate_batch,translation,lexicon,lexicon_defs,refine_blocks}.rs`, `app/input/{action_table,actions,bindings,keys}.rs`, `app/flows/{import_flow,progress,qa,settings_defs}.rs`, `app/tests/`, `app/overlay/{mod,state,render}.rs`, `app/refine.rs` (facade) + `app/refine/{screen,scope,session_ui,input,popup,transcript,chrome,panels,picker}.rs`, `ui/{glyphs,glyphs_nerd}.rs` (+`kit/`), Streamlit dashboard in `web_ui/{app,components,views}/` | `SField`, `settings_toggle`, `save_action`, `cfg.bilingual_epub` |
 
 Layout: root `PROJECT/STYLE(≤45)/GLOSSARY/CHARACTERS.md`, `images/`;
 `Vol_NN/`: `VOLUME.md`, `VOLUME_BIBLE.md`(≤40), `digests.json`,
@@ -145,7 +145,7 @@ Runtime `~/.config/honya/`: `config.json`, `opencode.key`, `debug.log`
   → `SpanViolation{p_idx}` (0-based) for single-paragraph splice →
   positive + false-positive tests.
 - **AppEvent:** `model.rs` variant → `pipeline.rs` (`ctx.tx.send`) →
-  handle in `app/mod.rs` + `remote/protocol.rs`.
+  handle in `app/mod.rs`.
 - **Live diagnosis:** `~/.config/honya/debug.log` (TTFT vs reasoning,
   429/stall, AIMD slots, guard, repair) + sidecar
   `review-reasons-{ch:02}.json`.

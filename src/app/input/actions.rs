@@ -16,16 +16,6 @@ impl crate::app::App {
             Action::Quit => {
                 self.running = false;
             }
-            #[cfg(test)]
-            Action::RescanShelf => {
-                let root = working_root();
-                self.shelf.rescan(&root);
-                self.projects = crate::workspace::scan::scan_projects(&root);
-                // Nothing downstream folds an event for this, and the snapshot
-                // reads `projects`, so a watching dashboard would otherwise
-                // stay on the old shelf until some unrelated event moved it.
-                self.push_remote_snapshot();
-            }
             Action::DismissToast => {
                 self.toast = None;
             }
@@ -43,7 +33,6 @@ impl crate::app::App {
             }
             Action::LexiconSaved { msg } => {
                 self.toast = Some(Toast::info(msg));
-                self.lexicon_dirty = true;
             }
             Action::CancelLexiconEdit => {
                 self.lexicon.discard_edit();
@@ -98,7 +87,6 @@ impl crate::app::App {
                     Overlay::Palette(_) => self.build_palette_overlay(),
                     other => other,
                 };
-                self.sync_settings_remote();
             }
             Action::CloseOverlay => {
                 // Appearance recolours as it is cycled, so closing without
@@ -557,12 +545,6 @@ impl crate::app::App {
                 self.theme = self.cfg.theme.build_adaptive();
                 self.overlay = Overlay::None;
             }
-            Action::StartRemoteLogin => self.start_remote_login(),
-            Action::EnableRemote => self.enable_remote(),
-            Action::DisableRemote => self.disable_remote(),
-            Action::RemoteLogout => self.remote_logout(),
-            Action::OpenAuthUrl => self.open_auth_url(),
-            Action::CopyAuthCode => self.copy_auth_code(),
             Action::RefreshModels { provider, forced } => self.refresh_models(provider, forced),
             Action::OpenLexiconEntry { jp } => {
                 self.lexicon.set_filter(jp);

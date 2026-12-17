@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::model::{AppConfig, ChapterStatus, LogLevel, Project, RunHistoryStatus};
+use crate::model::{AppConfig, ChapterStatus, Project, RunHistoryStatus};
 use crate::workspace::Workspace;
 
 /// Title from the first user message, with the scope hint stripped.
@@ -74,7 +74,6 @@ pub(crate) fn refine_session_title(messages: &[crate::llm::Message]) -> String {
     "(untitled)".to_string()
 }
 
-// Wire strings are relay protocol values, not display copy.
 /// One-line System One summary for the activity log: the gate mode plus the
 /// judgements actually armed, or `off` when the master switch is down.
 pub(crate) fn describe_system_one(s: &crate::model::SystemOne) -> String {
@@ -89,62 +88,6 @@ pub(crate) fn describe_system_one(s: &crate::model::SystemOne) -> String {
             .map(|f| f.label().to_ascii_lowercase()),
     );
     parts.join(" · ")
-}
-
-pub(crate) fn remote_chapter_status(s: ChapterStatus) -> &'static str {
-    match s {
-        ChapterStatus::Pending => "pending",
-        ChapterStatus::Chunking => "chunking",
-        ChapterStatus::Translating => "translating",
-        ChapterStatus::Reviewing => "reviewing",
-        ChapterStatus::Appended => "appended",
-        ChapterStatus::Done => "done",
-        ChapterStatus::NeedsReview => "needs_review",
-        ChapterStatus::Failed => "failed",
-        ChapterStatus::Paused => "paused",
-        ChapterStatus::Partial => "partial",
-    }
-}
-
-pub(crate) fn remote_chunk_state(s: crate::model::ChunkState) -> &'static str {
-    use crate::model::ChunkState as C;
-    match s {
-        C::Queued => "queued",
-        C::Translating => "translating",
-        C::Reviewing => "reviewing",
-        C::Rejected => "rejected",
-        C::Approved => "approved",
-        C::Committed => "committed",
-        C::NeedsReview => "needs_review",
-    }
-}
-
-pub(crate) fn remote_agent_role(r: crate::model::AgentRole) -> &'static str {
-    use crate::model::AgentRole as R;
-    match r {
-        R::Orchestrator => "orchestrator",
-        R::Translator => "translator",
-        R::Reviewer => "reviewer",
-    }
-}
-
-pub(crate) fn remote_term_policy(p: crate::model::TermPolicy) -> &'static str {
-    use crate::model::TermPolicy as P;
-    match p {
-        P::HardLocked => "hard_locked",
-        P::Preferred => "preferred",
-        P::Forbidden => "forbidden",
-        P::ContextDependent => "context_dependent",
-    }
-}
-
-pub(crate) fn remote_log_level(l: LogLevel) -> &'static str {
-    match l {
-        LogLevel::Trace => "trace",
-        LogLevel::Info => "info",
-        LogLevel::Warn => "warn",
-        LogLevel::Error => "error",
-    }
 }
 
 /// Whole-project recovery progress. Completeness comes from chunk markers on disk,

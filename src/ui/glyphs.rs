@@ -184,8 +184,6 @@ pub const SCROLL_THUMB: Glyph = Glyph::new("┃", "#", 1);
 /// Gauge cells.
 pub const GAUGE_FILLED: Glyph = Glyph::new("▰", "#", 1);
 pub const GAUGE_TRACK: Glyph = Glyph::new("▱", ".", 1);
-/// The remote-link indicator.
-pub const REMOTE_LINK: Glyph = Glyph::new("⇄", "=", 1);
 /// An available update.
 pub const UPGRADE: Glyph = Glyph::new("⬆", "^", 1);
 /// A modal's close affordance.
@@ -319,7 +317,6 @@ mod tests {
             ("SCROLL_THUMB", SCROLL_THUMB),
             ("GAUGE_FILLED", GAUGE_FILLED),
             ("GAUGE_TRACK", GAUGE_TRACK),
-            ("REMOTE_LINK", REMOTE_LINK),
             ("UPGRADE", UPGRADE),
             ("CLOSE", CLOSE),
             ("CHEVRON_DOWN", CHEVRON_DOWN),

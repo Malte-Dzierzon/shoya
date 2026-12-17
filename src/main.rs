@@ -7,7 +7,7 @@
 // Module tree lives in the library root (`lib.rs`) so M9 benches and
 // integration tests link the same code the binary runs. The `use` bindings
 // below keep every existing `crate::<module>` path resolving.
-use shoya::{app, config, doctor, headless, install_launcher, model, remote, ui, update};
+use shoya::{app, config, doctor, headless, install_launcher, model, ui, update};
 
 use std::time::Duration;
 
@@ -60,8 +60,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Long-lived server mode: no TTY init, translate the shelf queue, then exit.
     // `--project <name>` selects one shelf entry; without it the most recently
-    // modified project runs. Checked before remote/TUI setup so a daemon never
-    // touches the terminal or the relay.
+    // modified project runs. Checked before TUI setup so a daemon never
+    // touches the terminal.
     let args: Vec<String> = std::env::args().collect();
     let headless = args.iter().any(|a| a == "--headless");
     let project = args
@@ -137,11 +137,6 @@ async fn main() -> anyhow::Result<()> {
 
     update::spawn_background_update(app.tx.clone(), app.cfg.update_mode, app.cfg.release_channel);
 
-    // Remote startup is opt-in so local sessions do not auto-collide.
-    let remote_opt_in =
-        std::env::args().any(|a| a == "--remote") || config::env_truthy("HONYA_REMOTE");
-    app.init_remote(remote_opt_in);
-
     // Restore the terminal before panic output; normal teardown does not run on panic.
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -196,7 +191,7 @@ async fn run(
     let mut sentinel = Buffer::empty(ratatui::layout::Rect::default());
     while app.running {
         // Drained before the paint so the warning toast, if any, shows on it.
-        app.drain_clipboard(crate::remote::copy_to_clipboard);
+        app.drain_clipboard(ui::clipboard::copy_to_clipboard);
 
         if dirty {
             present(terminal, app, full, &mut sentinel)?;
@@ -329,7 +324,6 @@ fn print_help() {
     println!(
         "                      Writes consistency-report.md/.json into the project; --strict exits 1 when drift is found"
     );
-    println!("    shoya --remote    Launch and enable web remote control for this session");
     println!(
         "    shoya update      Update shoya to the latest release (aliases: self-update, upgrade)"
     );
@@ -367,9 +361,6 @@ fn print_help() {
     );
     println!(
         "    SHOYA_NO_UPDATE_CHECK                Disable the startup update check / auto-update"
-    );
-    println!(
-        "    SHOYA_REMOTE                         Enable web remote control for this session (= --remote)"
     );
     println!(
         "    SHOYA_SESSION_DIR                    Override the crash-recovery checkpoint directory"

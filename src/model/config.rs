@@ -212,30 +212,10 @@ pub struct AppConfig {
     /// exports (Path A only). Off by default; toggled in Settings.
     #[serde(default = "default_false")]
     pub bilingual_epub: bool,
-    /// Holds the relay `device_token` secret, so config.json's 0600 handling matters.
-    /// Remote enablement is per-session, not persisted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<RemoteAccount>,
     /// Optional in-process egress/relay pool. Empty (default) = direct only,
     /// byte-identical wire behavior.
     #[serde(default)]
     pub egress: EgressConfig,
-}
-
-/// Linked GitHub identity and relay credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoteAccount {
-    pub github_login: String,
-    pub device_id: String,
-    pub device_token: String,
-}
-
-/// Pending GitHub device-flow prompt shown while sign-in is in flight.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthCodePrompt {
-    pub code: String,
-    pub uri: String,
-    pub uri_complete: String,
 }
 
 /// Serde default for opt-in-by-default booleans (so older configs enable them).
@@ -349,7 +329,6 @@ impl Default for AppConfig {
             prepass_extract: false,
             coherence_check: false,
             bilingual_epub: false,
-            account: None,
             egress: EgressConfig::default(),
         }
     }

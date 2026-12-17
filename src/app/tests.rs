@@ -9,4 +9,3 @@ mod live_settings_tests;
 mod mouse_tests;
 mod palette_context_tests;
 mod project_width_tests;
-mod remote_tests;

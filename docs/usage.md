@@ -1,6 +1,6 @@
 # Usage
 
-Daily workflows: shelf management, import, translation runs, export, and what each TUI screen does. The CLI covers headless/import/export/remote on purpose — everything interactive lives in the TUI, so each section below says which surface to use and why.
+Daily workflows: shelf management, import, translation runs, export, and what each TUI screen does. The CLI covers headless/import/export on purpose — everything interactive lives in the TUI, so each section below says which surface to use and why.
 
 ## Quick links
 
@@ -17,8 +17,7 @@ Daily workflows: shelf management, import, translation runs, export, and what ea
 7. [CLI commands](#cli-commands)
 8. [Launcher (`sha`)](#launcher-sha)
 9. [Headless runs](#headless-runs)
-10. [Remote control](#remote-control)
-11. [Dashboard and ops](#dashboard-and-ops)
+10. [Dashboard and ops](#dashboard-and-ops)
 
 ## Shelf and projects
 
@@ -163,7 +162,7 @@ Six screens, one per number key. Each owns one stage of the loop above, so you a
 | `5` | Lexicon | characters and glossary browser |
 | `6` | Refine | interactive polish agent on finished chapters |
 
-Settings groups: Agents · Providers · Pipeline · Appearance · Account. The Pipeline group holds the System One (Jev) master switch, transport, and per-judgement toggles; the Account tab holds no settings rows, only actions (key sign-ins and the remote link).
+Settings groups: Agents · Providers · Pipeline · Appearance. The Pipeline group holds the System One (Jev) master switch, transport, and per-judgement toggles.
 
 ## CLI commands
 
@@ -175,7 +174,6 @@ shoya --headless [--project <name>] [--volume <n>] [--chapter <n> | --chapters 3
 shoya --import <file> [--project <name>]
 shoya export --project <dir|name> [--volume <n>] [--bilingual]
 shoya consistency-scan <project> [--apply] [--strict] [--volume <n>] [--json <path>] [--md <path>]
-shoya --remote        # enable web remote control for this session
 shoya update          # self-update (aliases: self-update, upgrade)
 shoya install-launcher [--prefix DIR] [--force] [--dry-run]   # link the sha launcher (once, for cargo-install users)
 shoya --version, -V   # print the version
@@ -210,7 +208,7 @@ sha install [--prefix DIR] # link `sha` into DIR (default `~/.local/bin`)
 sha uninstall              # remove the linked `sha`
 ```
 
-Anything else (`--remote`, `--version`, …) passes through to `shoya` verbatim. `sha --help` prints this list without building anything.
+Anything else (`--version`, …) passes through to `shoya` verbatim. `sha --help` prints this list without building anything.
 
 `sha debug` runs the TUI here and opens the live monitor (`shoya debug-monitor`) in a second terminal: a new tmux window when inside tmux, otherwise Terminal.app, `$TERMINAL`, xterm/kitty/wezterm, or a new Windows Terminal/`cmd` window — with no opener it prints the fallback command instead of failing. `sha debug --here` runs the monitor inline (for SSH sessions) and takes no extra arguments; anything after `--` is forwarded to the TUI in this terminal.
 
@@ -234,12 +232,6 @@ Installed without a checkout (`install.sh`/`install.ps1`), `sha` runs the siblin
 Why headless runs exist: translation is a queue, and queues belong in scripts, timers, and second terminals — no TUI needed.
 
 `--headless` translates the shelf queue with no TTY and exits: `--project` picks one shelf entry (otherwise the most recently modified project runs — matching id, directory name or title, exact first then case-insensitive substring), `--volume <n>` narrows to one volume, `--chapter <n>` / `--chapters a,b` / `--chapters-csv a,b` narrow to chapters. Queue rule (same as the TUI project plan): only prose chapters that are not terminal run — plus `Failed` ones and chapters incomplete on disk. An explicit `--chapter` list runs those prose chapters as-is regardless of status and requeues committed output first (`translated/ch_NNN.md` moved aside to `ch_NNN.md.bak`, the same convention the dashboard lane uses), so explicit chapters always retranslate from scratch; anything else resumes (clean chunks are skipped). One run per project: a live TUI/headless run holds `.honya.lock`, a second run refuses — see [Run locks](troubleshooting.md#run-locks).
-
-## Remote control
-
-`--remote` enables web remote control for the session: a relay pairs the running app with a browser via GitHub account linking (`src/remote/`). Keys never leave the machine except through the authenticated relay channel.
-
-The relay host is tried as `https://api.shoya.altqx.com` first and `https://api.honya.altqx.com` (legacy) only if that connection fails. `SHOYA_RELAY_BASE` (or the deprecated `HONYA_RELAY_BASE`) replaces the candidate list at build time via `option_env!` — it is not read from the runtime environment.
 
 ## Dashboard and ops
 

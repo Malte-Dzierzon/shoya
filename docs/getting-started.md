@@ -46,7 +46,7 @@ Usage: sha [MODE] [ARGS]
   sha debug [--here] [-- args]  # sha here + live monitor in a 2nd terminal
   sha import <file> [ARGS]    import file offline (maps to --import)
   sha doctor | update         diagnostics / self-update
-  sha --remote | --version .. passed through to shoya verbatim
+  sha --version ..            passed through to shoya verbatim
   sha install [--prefix DIR] [--force]  link sha into DIR (~/.local/bin)
   sha uninstall [--prefix DIR]          remove linked sha
   sha --help | help | -h      this help (no build, no network, no venv)
