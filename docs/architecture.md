@@ -29,9 +29,10 @@ The literal runtime order nests volume, chapter, and chunk passes
 `src/agents/pipeline/flow/chapter.rs`):
 
 1. **Volume bible (+ optional prepass)** — before any chapter runs, the
-   best-effort volume bible builds (no-op for volumes with < 2 chapters;
-   `ensure_bible_before_volume`), followed by the optional prepass when
-   `prepass_extract` is on (default off; `maybe_run_prepass`).
+   best-effort volume bible builds (no-op for volumes with < 2 chapters or
+   non-literary volumes; `ensure_bible_before_volume`), followed by the
+   optional prepass when `prepass_extract` is on (default off, literary
+   volumes only; `maybe_run_prepass`).
 2. **Chunking** — the source splits into ~2500-token chunks (hard cap 3400)
    with continuity sentences carried between chunks. The target size flows
    through the [token-budget manager](#token-budget), which shrinks it
@@ -40,8 +41,9 @@ The literal runtime order nests volume, chapter, and chunk passes
 3. **Resume scan** — the existing translated file is parsed and only
    hash-verified clean chunks are counted as committed. The
    `<!-- honya:source-hash … -->` marker binds the exact realized slice
-   text plus chunk index, translator model, STYLE fingerprint, and target
-   language (`ChunkResumeKey` in
+   text plus chunk index, translator model, STYLE fingerprint, target
+   language, source language, translator effort, and prompt version
+   (`ChunkResumeKey` in
    `src/workspace/io/translation/markers.rs`). The configured chunking
    params (`chunk_target_tokens`, `chunk_hard_cap_tokens`) are
    deliberately **not** bound: the realized slice already encodes the
@@ -137,7 +139,11 @@ payload; retired-model 410s surface as actionable errors.
 - Glossary stems and character aliases: indexed terms must appear in their
   locked renderings; the Orchestrator files the bare given name of every
   first+surname person in `aliases` so bare mentions resolve.
-- Register audit: `Sie`/`Du` address forms are checked per span.
+- Register audit: target-profile address forms (DE `Sie`/`Du`, FR
+  `tu`/`vous`) are checked per span.
+- Mojibake/alien-glyph residue: profile script classes flag glyphs that
+  cannot belong to the target (UTF-8-as-Latin-1 mojibake, replacement
+  characters) as hard findings.
 - Loop watchdog: a chapter with no pipeline progress for `loop_stall_secs`
   (default 180 s) is abandoned and re-translated whole, at most
   `max_chapter_retranslates` times (default 2). This is separate from the
@@ -221,7 +227,7 @@ Three best-effort passes run beside or after chunk work; none of them can fail a
 
 - **Coherence sweep** — after all chunks commit, when `coherence_check` is on (default off), the assembled chapter is re-read end to end with the reviewer model over a whole-chapter reference bundle; warning/conflict findings persist as continuity notes surfaced in the QA inbox. Chapters past the character cap are examined partially, and the log names which prefix was covered.
 - **Style refine** — every 6th chapter (`chapter % 6 == 0`), when `STYLE.md` is short (under 45 lines) and a continuity tail exists: one background orchestrator turn proposes new style lines, appended only. Translation preempts it (background lane), so it never slows a run.
-- **Lore curator** — spawned when chapter N commits and joined before chapter N+1 commits, so applied lore lands on disk without ever blocking chunk work: it reads a head excerpt (12 000 chars) plus the active roster/term snapshot (40 characters, 40 terms, longest-name match first) and returns a strictly additive delta (missed faces, roster refinements, new terms). Established renderings stay, protected glossary rows refuse, and a `Register:` marker only fills a missing value — never flips one. Overlong character notes condense on the same 6-chapter cadence plus once at volume end, keeping `Register:` markers and core lines. No spawn happens in tests, when stopped, or when no client resolves for the `curator` slot (else orchestrator).
+- **Lore curator** — spawned when chapter N commits and joined before chapter N+1 commits, so applied lore lands on disk without ever blocking chunk work: it reads a head excerpt (12 000 chars) plus the active roster/term snapshot merged with the chapter's own discoveries (40 characters, 40 terms, longest-name match first) and returns a strictly additive delta (missed faces, roster refinements, new terms). Established renderings stay, protected glossary rows refuse, and a `Register:` marker only fills a missing value — never flips one. Overlong character notes condense on the same 6-chapter cadence plus once at volume end, keeping `Register:` markers and core lines. No spawn happens in tests, when stopped, or when no client resolves for the `curator` slot (else orchestrator).
 
 ## Concurrency and ordering
 
@@ -323,7 +329,7 @@ flowchart TD
 
 Diagram and text are maintained together: every node traces to
 `src/agents/pipeline/telemetry.rs` (bounded channel, depth 256, drops
-counted in each record), `src/debug_session.rs` (per-project
+counted in each record), `src/debug/session.rs` (per-project
 `session-*.log`, `SESSION_KEEP = 20`), `src/lockfile.rs` (PID lock, stale
 locks removed, exactly one winner on races), and
 `src/agents/pipeline/watchdog.rs` with `src/agents/pipeline/flow/`
