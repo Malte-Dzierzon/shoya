@@ -1,4 +1,4 @@
-//! Last-N Thai sentence extraction + Translator user-message assembly.
+//! Last-N sentence extraction + data-driven Translator user-message assembly (U2).
 //!
 //! `last_translated_sentences` returns the previous chunk's tail sentences so the next
 //! chunk's prompt keeps tone/pronouns continuous without re-translating them.
@@ -9,7 +9,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::model::{CanonTier, MemoryMeta, Provenance, SourceLanguage, TargetLanguage};
+use crate::agents::prompts::language::{derived_tag, fill, noted_profile_for};
+use crate::model::{
+    CanonTier, LanguageProfile, MemoryMeta, Provenance, SourceLanguage, TargetLanguage,
+    UserMessageTexts,
+};
 use crate::workspace::Workspace;
 
 /// Matches machine-only shoya markers embedded in translated Markdown.
@@ -425,28 +429,22 @@ pub fn build_translator_user_msg_for_language(
     retry_feedback: Option<&str>,
     attempt: u32,
 ) -> String {
-    match target {
-        TargetLanguage::Thai => build_translator_user_msg_thai(
-            previous,
-            current_pov,
-            window,
-            raw_chunk,
-            retry_feedback,
-            attempt,
-        ),
-        _ => build_translator_user_msg_english(
-            previous,
-            current_pov,
-            window,
-            raw_chunk,
-            retry_feedback,
-            attempt,
-        ),
-    }
+    let profile = noted_profile_for(target.code());
+    render_translator_user_msg(
+        &profile,
+        "Japanese",
+        previous,
+        current_pov,
+        window,
+        raw_chunk,
+        retry_feedback,
+        attempt,
+    )
 }
 
-/// Source-aware Translator user message: the target-language builder plus a
-/// source note for non-Japanese sources (see `orchestrator_system_for_source`).
+/// Source-aware Translator user message: the target-language rendering
+/// plus the source note for non-Japanese sources (see
+/// `orchestrator_system_for_source`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_translator_user_msg_for_source(
     target: TargetLanguage,
@@ -458,110 +456,31 @@ pub fn build_translator_user_msg_for_source(
     retry_feedback: Option<&str>,
     attempt: u32,
 ) -> String {
-    let mut s = build_translator_user_msg_for_language(
-        target,
+    let profile = noted_profile_for(target.code());
+    render_translator_user_msg(
+        &profile,
+        source.effective().label(),
         previous,
         current_pov,
         window,
         raw_chunk,
         retry_feedback,
         attempt,
-    );
-    if !source.is_japanese() {
-        s.push_str(&format!(
-            "\nSOURCE LANGUAGE NOTE: the raw passage under <<SOURCE_JP>> is {label}, not Japanese. \
-             Ignore Japanese-specific checklist items (furigana, honorifics, kana); \
-             judge against the actual {label} source.",
-            label = source.label()
-        ));
-    }
-    s
+    )
 }
 
-fn build_translator_user_msg_thai(
-    previous_translation: &[String],
-    current_pov: Option<&str>,
-    window: &SourceWindow,
-    raw_chunk: &str,
-    retry_feedback: Option<&str>,
-    attempt: u32,
-) -> String {
-    let mut s = String::new();
-
-    if let Some(pov) = current_pov.map(str::trim).filter(|p| !p.is_empty()) {
-        s.push_str(
-            "<<CURRENT_POV: ผู้เล่า (มุมมองบุรุษที่ 1) ที่ไหลมาจากชังก์ก่อนหน้า ใช้เป็นจุดตั้งต้น แต่ถ้าในชังก์นี้มีตัวแบ่งฉากที่สลับผู้เล่า ให้ยึดตามเนื้อความ>>\n",
-        );
-        s.push_str(pov);
-        s.push_str("\n<<END_CURRENT_POV>>\n\n");
-    }
-
-    if !previous_translation.is_empty() {
-        s.push_str(&format!(
-            "<<CONTINUITY: ประโยคแปลล่าสุด {} ประโยคก่อนหน้า (ห้ามแปลซ้ำ ใช้เพื่อความต่อเนื่องเท่านั้น)>>\n",
-            previous_translation.len()
-        ));
-        for line in previous_translation {
-            s.push_str(line.trim());
-            s.push('\n');
-        }
-        s.push_str("<<END_CONTINUITY>>\n\n");
-    }
-
-    s.push_str(
-        "<<TASK: แปลเฉพาะ SOURCE_JP เป็น Markdown ไทยฉบับสุดท้ายตาม system prompt>>\n\
-         - CONTINUITY / SOURCE_WINDOW / REFERENCE / REVIEWER_FEEDBACK เป็นบริบท — ห้ามคัดลอกลง translated_text\n\
-         - ถ้ามี REVIEWER_FEEDBACK ให้ถือเป็นเงื่อนไขผ่าน/ตกของรอบนี้: แก้ทุกข้อที่ถูกตีกลับจริง ห้ามย้อนรูปที่เพิ่งถูกบอกว่าผิด\n\
-         - ก่อนตอบ เทียบ SOURCE_JP กับ translated_text ครบทุกบรรทัด; บันทึกผู้เล่าท้ายชังก์ใน `pov`\n\
-         <<END_TASK>>\n\n",
-    );
-
-    if let Some(feedback) = retry_feedback.map(str::trim).filter(|fb| !fb.is_empty()) {
-        s.push_str(&format!(
-            "<<REVIEWER_FEEDBACK: RETRY {attempt} — ต้องแก้ให้ครบก่อนตอบ JSON>>\n\
-             ข้อความนี้เป็นเงื่อนไขบังคับของ translated_text รอบนี้ ไม่ใช่คำแนะนำเสริม\n\
-             - ทำ checklist จากทุกบรรทัดของ feedback แล้วแก้ในคำแปลฉบับเต็ม\n\
-             - อ่าน SOURCE_JP ที่เกี่ยวข้องใหม่ ห้ามแก้จากความจำหรือแค่แทนคำแบบเดาสุ่ม\n\
-             - Feedback ล่าสุดมีน้ำหนักเหนือ CONTINUITY/คำแปลรอบก่อนในจุดที่ถูกตีกลับ แต่ห้ามละเมิด REFERENCE/CHARACTERS/GLOSSARY\n\
-             - ถ้า feedback เดิมอยู่ในประวัติ ให้ตรวจซ้ำว่าไม่มีความผิดเดิมหลงเหลือ\n\n\
-             {feedback}\n\
-             <<END_REVIEWER_FEEDBACK>>\n\n"
-        ));
-    }
-
-    s.push_str(&render_source_window_thai(window));
-
-    s.push_str("<<SOURCE_JP>>\n");
-    s.push_str(raw_chunk);
-    if !raw_chunk.ends_with('\n') {
-        s.push('\n');
-    }
-    s.push_str("<<END_SOURCE_JP>>");
-    s
-}
-
-fn render_source_window_thai(window: &SourceWindow) -> String {
-    if window.is_empty() {
-        return String::new();
-    }
-    let mut s = String::from(
-        "<<SOURCE_WINDOW: บริบทต้นฉบับรอบชังก์นี้ — อ่านเพื่อแก้สรรพนาม/ทิศเรื่องเท่านั้น ห้ามแปลหรือคัดลอก>>\n",
-    );
-    if !window.prev_tail.is_empty() {
-        s.push_str("PREV_TAIL (ท้ายชังก์ก่อน — ห้ามแปลซ้ำ):\n");
-        s.push_str(window.prev_tail.trim());
-        s.push('\n');
-    }
-    if !window.next_head.is_empty() {
-        s.push_str("NEXT_HEAD (ต้นชังก์ถัดไป — ห้ามแปลล่วงหน้า):\n");
-        s.push_str(window.next_head.trim());
-        s.push('\n');
-    }
-    s.push_str("<<END_SOURCE_WINDOW>>\n\n");
-    s
-}
-
-fn build_translator_user_msg_english(
+/// The one data-driven Translator user-message renderer (U2): every
+/// per-language fragment comes from the target profile's
+/// [`UserMessageTexts`], the task text names the profile's own target
+/// label (`{TARGET}`), and `source_label` drives the trailing source
+/// note for non-Japanese sources. TH/EN outputs are byte-identical to
+/// the pre-renderer builders (snapshot tests in this module); DE/FR and
+/// generic codes get their correct target label instead of the English
+/// task text they previously fell through to (P1).
+#[allow(clippy::too_many_arguments)]
+pub fn render_translator_user_msg(
+    profile: &LanguageProfile,
+    source_label: &str,
     previous: &[String],
     current_pov: Option<&str>,
     window: &SourceWindow,
@@ -569,61 +488,71 @@ fn build_translator_user_msg_english(
     retry_feedback: Option<&str>,
     attempt: u32,
 ) -> String {
+    let texts = profile.user_texts;
     let mut s = String::new();
     if let Some(pov) = current_pov.map(str::trim).filter(|p| !p.is_empty()) {
-        s.push_str("<<CURRENT_POV: narrator carried from the previous chunk; use as the opening anchor, but follow any clear POV switch in this chunk>>\n");
+        s.push_str(&format!("<<CURRENT_POV: {}>>\n", texts.pov_note));
         s.push_str(pov);
         s.push_str("\n<<END_CURRENT_POV>>\n\n");
     }
     if !previous.is_empty() {
+        let tag = derived_tag(texts.continuity_tag, &profile.code, "CONTINUITY_");
         s.push_str(&format!(
-            "<<CONTINUITY_EN: previous {} translated sentence(s), for voice and flow only; DO NOT repeat them>>\n",
-            previous.len()
+            "<<{tag}: {}>>\n",
+            fill(
+                texts.continuity_note,
+                &[("{COUNT}", &previous.len().to_string())]
+            )
         ));
         for line in previous {
             s.push_str(line.trim());
             s.push('\n');
         }
-        s.push_str("<<END_CONTINUITY_EN>>\n\n");
+        s.push_str(&format!("<<END_{tag}>>\n\n"));
     }
-    s.push_str(
-        "<<TASK: translate only SOURCE_JP into final English Markdown per the system prompt>>\n\
-         - Use REFERENCE, CONTINUITY, SOURCE_WINDOW, CURRENT_POV, and REVIEWER_FEEDBACK as constraints, never as text to copy.\n\
-         - Before responding, compare SOURCE_JP and translated_text line by line; save the narrator at chunk end in `pov`.\n\
-         <<END_TASK>>\n\n",
-    );
+    s.push_str("<<TASK: ");
+    s.push_str(&fill(texts.task, &[("{TARGET}", &profile.label_en)]));
+    s.push_str("\n<<END_TASK>>\n\n");
     if let Some(feedback) = retry_feedback.map(str::trim).filter(|fb| !fb.is_empty()) {
-        s.push_str(&format!(
-            "<<REVIEWER_FEEDBACK: RETRY {attempt} — every item is mandatory>>\n\
-             Re-read the relevant SOURCE_JP, revise the complete translation, fix every rejected point, and do not reintroduce an earlier error. REFERENCE remains authoritative.\n\n\
-             {feedback}\n\
-             <<END_REVIEWER_FEEDBACK>>\n\n"
+        s.push_str(&fill(
+            texts.feedback_template,
+            &[
+                ("{ATTEMPT}", &attempt.to_string()),
+                ("{FEEDBACK}", feedback),
+            ],
         ));
     }
-    s.push_str(&render_source_window_english(window));
+    s.push_str(&render_source_window(texts, window));
     s.push_str("<<SOURCE_JP>>\n");
     s.push_str(raw_chunk);
     if !raw_chunk.ends_with('\n') {
         s.push('\n');
     }
     s.push_str("<<END_SOURCE_JP>>");
+    if source_label != "Japanese" {
+        s.push_str(&format!(
+            "\nSOURCE LANGUAGE NOTE: the raw passage under <<SOURCE_JP>> is {source_label}, not Japanese. \
+             Ignore Japanese-specific checklist items (furigana, honorifics, kana); \
+             judge against the actual {source_label} source."
+        ));
+    }
     s
 }
 
-fn render_source_window_english(window: &SourceWindow) -> String {
+fn render_source_window(texts: &UserMessageTexts, window: &SourceWindow) -> String {
     if window.is_empty() {
         return String::new();
     }
-    let mut s = String::from(
-        "<<SOURCE_WINDOW: read-only source neighbourhood — resolve pronouns and direction from it, translate ONLY <<SOURCE_JP>>, never this block>>\n",
-    );
+    let mut s = format!("<<SOURCE_WINDOW: {}>>\n", texts.window_note);
     if !window.prev_tail.is_empty() {
-        s.push_str("PREV_TAIL (previous chunk tail — do not re-translate):\n");
+        s.push_str(texts.prev_tail_label);
+        s.push('\n');
         s.push_str(window.prev_tail.trim());
         s.push('\n');
     }
     if !window.next_head.is_empty() {
-        s.push_str("NEXT_HEAD (next chunk head — do not translate ahead):\n");
+        s.push_str(texts.next_head_label);
+        s.push('\n');
         s.push_str(window.next_head.trim());
         s.push('\n');
     }
@@ -678,6 +607,190 @@ mod tests {
         assert!(msg.contains("Make the dialogue less literal."));
         assert!(!msg.contains("ห้ามใช้ \"กู\""));
         assert!(!msg.contains("Do not Westernize"));
+    }
+    fn snapshot_inputs() -> (Vec<String>, SourceWindow) {
+        (
+            vec!["Erste Zeile.".to_string(), "Zweite Zeile.".to_string()],
+            source_window(
+                Some("一文。二文。三文。四文。五文。"),
+                Some("次の一文。後文。二文目。"),
+            ),
+        )
+    }
+
+    /// Byte-exact snapshot of the Thai translator user message, captured
+    /// from the pre-renderer TH builder (U2: the data-driven renderer must
+    /// reproduce TH/EN byte-identically).
+    #[test]
+    fn translator_user_msg_thai_snapshot() {
+        let (prev, window) = snapshot_inputs();
+        let msg = build_translator_user_msg_for_language(
+            TargetLanguage::Thai,
+            &prev,
+            Some("Keita / first-person narrator"),
+            &window,
+            "俺は笑った。",
+            Some("Make the dialogue less literal."),
+            2,
+        );
+        let expected = r##"<<CURRENT_POV: ผู้เล่า (มุมมองบุรุษที่ 1) ที่ไหลมาจากชังก์ก่อนหน้า ใช้เป็นจุดตั้งต้น แต่ถ้าในชังก์นี้มีตัวแบ่งฉากที่สลับผู้เล่า ให้ยึดตามเนื้อความ>>
+Keita / first-person narrator
+<<END_CURRENT_POV>>
+
+<<CONTINUITY: ประโยคแปลล่าสุด 2 ประโยคก่อนหน้า (ห้ามแปลซ้ำ ใช้เพื่อความต่อเนื่องเท่านั้น)>>
+Erste Zeile.
+Zweite Zeile.
+<<END_CONTINUITY>>
+
+<<TASK: แปลเฉพาะ SOURCE_JP เป็น Markdown ไทยฉบับสุดท้ายตาม system prompt>>
+- CONTINUITY / SOURCE_WINDOW / REFERENCE / REVIEWER_FEEDBACK เป็นบริบท — ห้ามคัดลอกลง translated_text
+- ถ้ามี REVIEWER_FEEDBACK ให้ถือเป็นเงื่อนไขผ่าน/ตกของรอบนี้: แก้ทุกข้อที่ถูกตีกลับจริง ห้ามย้อนรูปที่เพิ่งถูกบอกว่าผิด
+- ก่อนตอบ เทียบ SOURCE_JP กับ translated_text ครบทุกบรรทัด; บันทึกผู้เล่าท้ายชังก์ใน `pov`
+<<END_TASK>>
+
+<<REVIEWER_FEEDBACK: RETRY 2 — ต้องแก้ให้ครบก่อนตอบ JSON>>
+ข้อความนี้เป็นเงื่อนไขบังคับของ translated_text รอบนี้ ไม่ใช่คำแนะนำเสริม
+- ทำ checklist จากทุกบรรทัดของ feedback แล้วแก้ในคำแปลฉบับเต็ม
+- อ่าน SOURCE_JP ที่เกี่ยวข้องใหม่ ห้ามแก้จากความจำหรือแค่แทนคำแบบเดาสุ่ม
+- Feedback ล่าสุดมีน้ำหนักเหนือ CONTINUITY/คำแปลรอบก่อนในจุดที่ถูกตีกลับ แต่ห้ามละเมิด REFERENCE/CHARACTERS/GLOSSARY
+- ถ้า feedback เดิมอยู่ในประวัติ ให้ตรวจซ้ำว่าไม่มีความผิดเดิมหลงเหลือ
+
+Make the dialogue less literal.
+<<END_REVIEWER_FEEDBACK>>
+
+<<SOURCE_WINDOW: บริบทต้นฉบับรอบชังก์นี้ — อ่านเพื่อแก้สรรพนาม/ทิศเรื่องเท่านั้น ห้ามแปลหรือคัดลอก>>
+PREV_TAIL (ท้ายชังก์ก่อน — ห้ามแปลซ้ำ):
+二文。
+三文。
+四文。
+五文。
+NEXT_HEAD (ต้นชังก์ถัดไป — ห้ามแปลล่วงหน้า):
+次の一文。
+<<END_SOURCE_WINDOW>>
+
+<<SOURCE_JP>>
+俺は笑った。
+<<END_SOURCE_JP>>"##;
+        assert_eq!(msg, expected);
+    }
+
+    /// Byte-exact snapshot of the English translator user message, captured
+    /// from the pre-renderer EN builder (U2).
+    #[test]
+    fn translator_user_msg_english_snapshot() {
+        let (prev, window) = snapshot_inputs();
+        let msg = build_translator_user_msg_for_language(
+            TargetLanguage::English,
+            &prev,
+            Some("Keita / first-person narrator"),
+            &window,
+            "俺は笑った。",
+            Some("Make the dialogue less literal."),
+            2,
+        );
+        let expected = r##"<<CURRENT_POV: narrator carried from the previous chunk; use as the opening anchor, but follow any clear POV switch in this chunk>>
+Keita / first-person narrator
+<<END_CURRENT_POV>>
+
+<<CONTINUITY_EN: previous 2 translated sentence(s), for voice and flow only; DO NOT repeat them>>
+Erste Zeile.
+Zweite Zeile.
+<<END_CONTINUITY_EN>>
+
+<<TASK: translate only SOURCE_JP into final English Markdown per the system prompt>>
+- Use REFERENCE, CONTINUITY, SOURCE_WINDOW, CURRENT_POV, and REVIEWER_FEEDBACK as constraints, never as text to copy.
+- Before responding, compare SOURCE_JP and translated_text line by line; save the narrator at chunk end in `pov`.
+<<END_TASK>>
+
+<<REVIEWER_FEEDBACK: RETRY 2 — every item is mandatory>>
+Re-read the relevant SOURCE_JP, revise the complete translation, fix every rejected point, and do not reintroduce an earlier error. REFERENCE remains authoritative.
+
+Make the dialogue less literal.
+<<END_REVIEWER_FEEDBACK>>
+
+<<SOURCE_WINDOW: read-only source neighbourhood — resolve pronouns and direction from it, translate ONLY <<SOURCE_JP>>, never this block>>
+PREV_TAIL (previous chunk tail — do not re-translate):
+二文。
+三文。
+四文。
+五文。
+NEXT_HEAD (next chunk head — do not translate ahead):
+次の一文。
+<<END_SOURCE_WINDOW>>
+
+<<SOURCE_JP>>
+俺は笑った。
+<<END_SOURCE_JP>>"##;
+        assert_eq!(msg, expected);
+    }
+
+    /// P1 regression: every target profile's task text names its own
+    /// target language — DE (the default path) previously received the
+    /// English task text ("final English Markdown").
+    #[test]
+    fn translator_user_msg_task_names_actual_target_per_profile() {
+        let generic = TargetLanguage::new(crate::model::LanguageCode::new("xx").unwrap());
+        for (target, own, other) in [
+            (
+                TargetLanguage::German,
+                "into final German Markdown",
+                "into final English Markdown",
+            ),
+            (
+                TargetLanguage::English,
+                "into final English Markdown",
+                "into final German Markdown",
+            ),
+            (
+                TargetLanguage::French,
+                "into final French Markdown",
+                "into final English Markdown",
+            ),
+            (
+                generic,
+                "into final xx Markdown",
+                "into final English Markdown",
+            ),
+        ] {
+            let msg = build_translator_user_msg_for_language(
+                target,
+                &[],
+                None,
+                &SourceWindow::empty(),
+                "俺は笑った。",
+                None,
+                1,
+            );
+            assert!(
+                msg.contains(own),
+                "{target:?} task must name its target: {msg}"
+            );
+            assert!(
+                !msg.contains(other),
+                "{target:?} task names a wrong target: {msg}"
+            );
+        }
+        let de = build_translator_user_msg_for_language(
+            TargetLanguage::German,
+            &["Sie lachte.".to_string()],
+            None,
+            &SourceWindow::empty(),
+            "俺は笑った。",
+            None,
+            1,
+        );
+        assert!(de.contains("<<CONTINUITY_DE:"), "{de}");
+        let th = build_translator_user_msg_for_language(
+            TargetLanguage::Thai,
+            &[],
+            None,
+            &SourceWindow::empty(),
+            "俺は笑った。",
+            None,
+            1,
+        );
+        assert!(th.contains("เป็น Markdown ไทยฉบับสุดท้าย"), "{th}");
+        assert!(!th.contains("final English"), "{th}");
     }
 
     #[tokio::test]

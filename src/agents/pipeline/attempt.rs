@@ -2,6 +2,7 @@
 
 use crate::agents::chunk::Chunk;
 use crate::agents::continuity;
+use crate::agents::prompts::language::{fill, user_texts_for};
 use crate::agents::translator::{
     TranslatorInput, TranslatorStreamError, translate_chunk_streaming_cached,
 };
@@ -171,52 +172,30 @@ fn render_reference_ctx(
         matched_terms: terms.len(),
         injected_terms: topk_terms.len(),
     };
-    let glossary_label = match target_language {
-        TargetLanguage::Thai => {
-            "<<GLOSSARY: นโยบายคำศัพท์ (hard lock / preferred / forbidden / context)>>"
-        }
-        _ => {
-            "<<GLOSSARY: target terminology policies (hard lock / preferred / forbidden / context)>>"
-        }
-    };
+    let profile_texts = user_texts_for(target_language.code());
+    let glossary_label = profile_texts.bundle_glossary_label;
     // KV-cache order (AGENT.md §2.4): chunk-invariant sections first so the
     // user message shares the longest possible prefix across chunks of a run;
     // the per-chunk glossary/characters follow, right before the continuity
     // and SOURCE_JP blocks appended by the Translator user builder.
     section(
         &mut s,
-        match target_language {
-            TargetLanguage::Thai => {
-                "<<STYLE_EXAMPLES: ตัวอย่างคู่ ญี่ปุ่น→ไทย ใช้เป็นแนวสำนวน/น้ำเสียงที่ต้องการ ห้ามคัดลอกลงคำแปล>>"
-            }
-            TargetLanguage::English => {
-                "<<STYLE_EXAMPLES: Japanese→English examples defining the desired voice; imitate the style, never copy their text>>"
-            }
-            TargetLanguage::German => {
-                "<<STYLE_EXAMPLES: Japanisch→Deutsch-Beispiele für die gewünschte Erzählstimme; Stil übernehmen, Text nie übernehmen>>"
-            }
-            _ => {
-                "<<STYLE_EXAMPLES: Japanese→English examples defining the desired voice; imitate the style, never copy their text>>"
-            }
-        },
+        &fill(
+            profile_texts.bundle_style_examples_label,
+            &[("{TARGET}", target_language.label())],
+        ),
         &render_style_examples(snapshot.style_examples(), target_language),
         "<<END_STYLE_EXAMPLES>>",
     );
     section(
         &mut s,
-        match target_language {
-            TargetLanguage::Thai => "<<VOLUME_SYNOPSIS: เรื่องย่อของเล่มนี้ ใช้เป็นบริบทภาพรวม>>",
-            _ => "<<VOLUME_SYNOPSIS: translated volume synopsis for high-level context>>",
-        },
+        profile_texts.bundle_synopsis_label,
         &excerpt(snapshot.volume_synopsis(), 1200),
         "<<END_VOLUME_SYNOPSIS>>",
     );
     section(
         &mut s,
-        match target_language {
-            TargetLanguage::Thai => "<<PROJECT: บริบท/โครงเรื่องโดยรวม>>",
-            _ => "<<PROJECT: project-wide story context>>",
-        },
+        profile_texts.bundle_project_label,
         &excerpt(snapshot.project_body(), 1400),
         "<<END_PROJECT>>",
     );
@@ -224,10 +203,7 @@ fn render_reference_ctx(
     let chars = target_characters(chars, target_language);
     section(
         &mut s,
-        match target_language {
-            TargetLanguage::Thai => "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
-            _ => "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>",
-        },
+        profile_texts.bundle_characters_label,
         &characters::render_context_blurb_for_language(&chars, target_language),
         "<<END_CHARACTERS>>",
     );
@@ -293,12 +269,13 @@ pub(super) fn target_characters(
     characters
 }
 
-/// Render the few-shot style exemplars as `JP → TH` bullets for the prompt.
+/// Render the few-shot style exemplars as `JP → {target}` bullets for the prompt.
 fn render_style_examples(
     examples: &[crate::model::StyleExample],
     target_language: TargetLanguage,
 ) -> String {
     let mut s = String::new();
+    let tag = target_language.code().primary_subtag().to_ascii_uppercase();
     for ex in examples {
         let jp = ex.jp.trim();
         let translated = ex.translated_text.trim();
@@ -307,15 +284,7 @@ fn render_style_examples(
         }
         s.push_str("- JP: ");
         s.push_str(jp);
-        s.push_str(&match target_language {
-            TargetLanguage::Thai => std::borrow::Cow::Borrowed("\n  TH: "),
-            TargetLanguage::English => std::borrow::Cow::Borrowed("\n  EN: "),
-            TargetLanguage::German => std::borrow::Cow::Borrowed("\n  DE: "),
-            _ => std::borrow::Cow::Owned(format!(
-                "\n  {}: ",
-                target_language.code().primary_subtag().to_ascii_uppercase()
-            )),
-        });
+        s.push_str(&format!("\n  {tag}: "));
         s.push_str(translated);
         if let Some(note) = ex.note.as_deref().filter(|n| !n.trim().is_empty()) {
             s.push_str(&format!("  ({})", note.trim()));
@@ -768,5 +737,82 @@ pub(super) fn replay_buffered_translator_events(
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{LanguageCode, StyleExample};
+
+    /// Style-bullet target tags come from the profile code (uppercased
+    /// primary subtag) for every language — TH/EN/DE byte-identical to
+    /// the pre-renderer match, FR/generic derived the same way (U2).
+    #[test]
+    fn render_style_examples_tags_target_from_profile_code() {
+        let examples = vec![StyleExample {
+            jp: "JP-SRC".to_string(),
+            translated_text: "TT".to_string(),
+            note: None,
+        }];
+        for (target, tag) in [
+            (TargetLanguage::Thai, "TH"),
+            (TargetLanguage::English, "EN"),
+            (TargetLanguage::German, "DE"),
+            (TargetLanguage::French, "FR"),
+            (TargetLanguage::new(LanguageCode::new("xx").unwrap()), "XX"),
+        ] {
+            assert_eq!(
+                render_style_examples(&examples, target),
+                format!("- JP: JP-SRC\n  {tag}: TT\n"),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// Bundle section labels are profile data (U2): TH/EN/DE labels
+    /// byte-identical to the pre-renderer matches; FR/generic style
+    /// label names the actual target instead of English.
+    #[test]
+    fn bundle_labels_come_from_profile_texts() {
+        let th = user_texts_for(&LanguageCode::TH);
+        assert_eq!(
+            th.bundle_style_examples_label,
+            "<<STYLE_EXAMPLES: ตัวอย่างคู่ ญี่ปุ่น→ไทย ใช้เป็นแนวสำนวน/น้ำเสียงที่ต้องการ ห้ามคัดลอกลงคำแปล>>"
+        );
+        assert_eq!(
+            th.bundle_glossary_label,
+            "<<GLOSSARY: นโยบายคำศัพท์ (hard lock / preferred / forbidden / context)>>"
+        );
+
+        let en = user_texts_for(&LanguageCode::EN);
+        assert_eq!(
+            fill(
+                en.bundle_style_examples_label,
+                &[("{TARGET}", TargetLanguage::English.label())],
+            ),
+            "<<STYLE_EXAMPLES: Japanese→English examples defining the desired voice; imitate the style, never copy their text>>"
+        );
+
+        let de = user_texts_for(&LanguageCode::DE);
+        assert_eq!(
+            de.bundle_style_examples_label,
+            "<<STYLE_EXAMPLES: Japanisch→Deutsch-Beispiele für die gewünschte Erzählstimme; Stil übernehmen, Text nie übernehmen>>"
+        );
+        // DE bundle labels other than style examples keep the generic
+        // English header shapes they had before (byte-identical).
+        assert_eq!(de.bundle_glossary_label, en.bundle_glossary_label);
+        assert_eq!(de.bundle_synopsis_label, en.bundle_synopsis_label);
+        assert_eq!(de.bundle_project_label, en.bundle_project_label);
+        assert_eq!(de.bundle_characters_label, en.bundle_characters_label);
+
+        let fr = user_texts_for(&LanguageCode::FR);
+        assert_eq!(
+            fill(
+                fr.bundle_style_examples_label,
+                &[("{TARGET}", TargetLanguage::French.label())],
+            ),
+            "<<STYLE_EXAMPLES: Japanese→French examples defining the desired voice; imitate the style, never copy their text>>"
+        );
     }
 }

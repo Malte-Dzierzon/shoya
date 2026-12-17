@@ -1,11 +1,12 @@
 //! Reviewer user-message builders and the Orchestrator metadata message.
 
+use super::language::{derived_tag, fill, noted_profile_for};
 use crate::model::{GlossaryTerm, SourceLanguage, TargetLanguage, TermPolicy, TranslatorOut};
 use crate::workspace::glossary;
 
 use super::entity::source_note;
 
-/// Build the Reviewer user message: the raw Japanese source paired with the
+/// Build the Reviewer user message: the raw source paired with the
 /// Translator's target-language output, clearly delimited so the model can diff them.
 pub fn build_reviewer_user_for_language(
     target: TargetLanguage,
@@ -16,40 +17,58 @@ pub fn build_reviewer_user_for_language(
     advisory_findings: &[String],
     previous: &[String],
 ) -> String {
-    match target {
-        TargetLanguage::Thai => build_reviewer_user_thai(
-            source_jp,
-            translated,
-            reference_ctx,
-            audit_findings,
-            advisory_findings,
-            previous,
-        ),
-        TargetLanguage::English => build_reviewer_user_english(
-            source_jp,
-            translated,
-            reference_ctx,
-            audit_findings,
-            advisory_findings,
-            previous,
-        ),
-        TargetLanguage::German => build_reviewer_user_german(
-            source_jp,
-            translated,
-            reference_ctx,
-            audit_findings,
-            advisory_findings,
-            previous,
-        ),
-        _ => build_reviewer_user_english(
-            source_jp,
-            translated,
-            reference_ctx,
-            audit_findings,
-            advisory_findings,
-            previous,
-        ),
+    let profile = noted_profile_for(target.code());
+    let texts = profile.user_texts;
+    let label = &*profile.label_en;
+    let mut s = String::new();
+    let rctx = reference_ctx.trim();
+    if !rctx.is_empty() {
+        s.push_str(&format!("<<REFERENCE: {}>>\n", texts.reference_note));
+        s.push_str(rctx);
+        s.push_str("\n<<END_REFERENCE>>\n\n");
     }
+    if !audit_findings.is_empty() {
+        s.push_str("<<DETERMINISTIC_AUDIT: non-negotiable mechanical findings>>\n");
+        for finding in audit_findings {
+            s.push_str("- ");
+            s.push_str(finding.trim());
+            s.push('\n');
+        }
+        s.push_str(texts.audit_suffix);
+        s.push('\n');
+        s.push_str("<<END_DETERMINISTIC_AUDIT>>\n\n");
+    }
+    if !advisory_findings.is_empty() {
+        s.push_str(&format!("<<ADVISORY_CHECKS: {}>>\n", texts.advisory_note));
+        for finding in advisory_findings {
+            s.push_str("- ");
+            s.push_str(finding.trim());
+            s.push('\n');
+        }
+        s.push_str(texts.advisory_suffix);
+        s.push('\n');
+        s.push_str("<<END_ADVISORY_CHECKS>>\n\n");
+    }
+    if !previous.is_empty() {
+        let tag = derived_tag(texts.reviewer_continuity_tag, &profile.code, "CONTINUITY_");
+        s.push_str(&format!(
+            "<<{tag}: {}>>\n",
+            fill(texts.reviewer_continuity_note, &[("{TARGET}", label)])
+        ));
+        for line in previous {
+            s.push_str(line.trim());
+            s.push('\n');
+        }
+        s.push_str(&format!("<<END_{tag}>>\n\n"));
+    }
+    let translation_tag = derived_tag(texts.translation_tag, &profile.code, "");
+    s.push_str(&format!(
+        "<<SOURCE_JP>>\n{source}\n<<END_SOURCE_JP>>\n\n<<TRANSLATION_{translation_tag}>>\n{translated}\n<<END_TRANSLATION_{translation_tag}>>\n\n{compare}",
+        source = source_jp.trim_end(),
+        translated = translated.trim_end(),
+        compare = fill(texts.compare_line, &[("{TARGET}", label)]),
+    ));
+    s
 }
 
 /// Source-aware Reviewer user message: the target-language builder plus the
@@ -78,164 +97,6 @@ pub fn build_reviewer_user_for_source(
         s.push('\n');
         s.push_str(&note);
     }
-    s
-}
-
-fn build_reviewer_user_thai(
-    source_jp: &str,
-    translated: &str,
-    reference_ctx: &str,
-    audit_findings: &[String],
-    advisory_findings: &[String],
-    previous_translation: &[String],
-) -> String {
-    let mut s = String::new();
-    let rctx = reference_ctx.trim();
-    if !rctx.is_empty() {
-        s.push_str("<<REFERENCE: terminology policies / character pronouns / style to enforce>>\n");
-        s.push_str(rctx);
-        s.push_str("\n<<END_REFERENCE>>\n\n");
-    }
-    if !audit_findings.is_empty() {
-        s.push_str("<<DETERMINISTIC_AUDIT: non-negotiable mechanical findings>>\n");
-        for finding in audit_findings {
-            s.push_str("- ");
-            s.push_str(finding.trim());
-            s.push('\n');
-        }
-        s.push_str("If any item above is still true, status MUST be reject and feedback must include the required correction.\n");
-        s.push_str("<<END_DETERMINISTIC_AUDIT>>\n\n");
-    }
-    if !advisory_findings.is_empty() {
-        s.push_str("<<ADVISORY_CHECKS: heuristic flags that MAY be false positives — verify each against the source>>\n");
-        for finding in advisory_findings {
-            s.push_str("- ");
-            s.push_str(finding.trim());
-            s.push('\n');
-        }
-        s.push_str("These are hints, not verdicts: a number may be legitimately spelled out in Thai, Thai length varies, and a name may contain the same syllables as a flagged particle. For exact `วะ/ว่ะ`, reject only when it is an ordinary casual particle; do not treat `หว่า/หวา` realization/self-question endings such as `นี่หว่า`, `อะไรหว่า`, `ทำไมหว่า`, `ยังไงหว่า`, or `งั้นเหรอหว่า` as banned `วะ/ว่ะ`. Do not reject `ฉัน` solely because SOURCE uses `俺`; for reciprocal-bond hints, reject only when Thai has actually made the relation one-way or gift-like.\n");
-        s.push_str("<<END_ADVISORY_CHECKS>>\n\n");
-    }
-    if !previous_translation.is_empty() {
-        s.push_str("<<CONTINUITY_TARGET: previous approved Thai, for flow only; must not be repeated in the current translation>>\n");
-        for line in previous_translation {
-            s.push_str(line.trim());
-            s.push('\n');
-        }
-        s.push_str("<<END_CONTINUITY_TARGET>>\n\n");
-    }
-    s.push_str(&format!(
-        "<<SOURCE_JP>>\n{source}\n<<END_SOURCE_JP>>\n\n<<TRANSLATION_TARGET>>\n{translated}\n<<END_TRANSLATION_TARGET>>\n\nCompare the Thai translation against the Japanese source per your verification checklist and return the review_result.",
-        source = source_jp.trim_end(),
-        translated = translated.trim_end(),
-    ));
-    s
-}
-
-fn build_reviewer_user_english(
-    source_jp: &str,
-    english: &str,
-    reference_ctx: &str,
-    audit_findings: &[String],
-    advisory_findings: &[String],
-    previous: &[String],
-) -> String {
-    let mut s = String::new();
-    let rctx = reference_ctx.trim();
-    if !rctx.is_empty() {
-        s.push_str(
-            "<<REFERENCE: terminology, character voice, names, POV, and style to enforce>>\n",
-        );
-        s.push_str(rctx);
-        s.push_str("\n<<END_REFERENCE>>\n\n");
-    }
-    if !audit_findings.is_empty() {
-        s.push_str("<<DETERMINISTIC_AUDIT: non-negotiable mechanical findings>>\n");
-        for finding in audit_findings {
-            s.push_str("- ");
-            s.push_str(finding.trim());
-            s.push('\n');
-        }
-        s.push_str("If any finding remains true, reject and include its correction.\n<<END_DETERMINISTIC_AUDIT>>\n\n");
-    }
-    if !advisory_findings.is_empty() {
-        s.push_str("<<ADVISORY_CHECKS: heuristics to verify against the source, not automatic failures>>\n");
-        for finding in advisory_findings {
-            s.push_str("- ");
-            s.push_str(finding.trim());
-            s.push('\n');
-        }
-        s.push_str("A number may be spelled out and a retained Japanese name may be intentional; reject only when the source confirms a real error.\n<<END_ADVISORY_CHECKS>>\n\n");
-    }
-    if !previous.is_empty() {
-        s.push_str(
-            "<<CONTINUITY_EN: previous approved English for flow only; it must not be repeated>>\n",
-        );
-        for line in previous {
-            s.push_str(line.trim());
-            s.push('\n');
-        }
-        s.push_str("<<END_CONTINUITY_EN>>\n\n");
-    }
-    s.push_str("<<SOURCE_JP>>\n");
-    s.push_str(source_jp.trim_end());
-    s.push_str("\n<<END_SOURCE_JP>>\n\n<<TRANSLATION_EN>>\n");
-    s.push_str(english.trim_end());
-    s.push_str("\n<<END_TRANSLATION_EN>>\n\nCompare the English translation with SOURCE and return review_result.");
-    s
-}
-
-fn build_reviewer_user_german(
-    source_jp: &str,
-    german: &str,
-    reference_ctx: &str,
-    audit_findings: &[String],
-    advisory_findings: &[String],
-    previous: &[String],
-) -> String {
-    let mut s = String::new();
-    let rctx = reference_ctx.trim();
-    if !rctx.is_empty() {
-        s.push_str(
-            "<<REFERENCE: terminology, character voice, names, Sie/Du forms, POV, and style to enforce>>\n",
-        );
-        s.push_str(rctx);
-        s.push_str("\n<<END_REFERENCE>>\n\n");
-    }
-    if !audit_findings.is_empty() {
-        s.push_str("<<DETERMINISTIC_AUDIT: non-negotiable mechanical findings>>\n");
-        for finding in audit_findings {
-            s.push_str("- ");
-            s.push_str(finding.trim());
-            s.push('\n');
-        }
-        s.push_str("If any finding remains true, reject and include its correction.\n<<END_DETERMINISTIC_AUDIT>>\n\n");
-    }
-    if !advisory_findings.is_empty() {
-        s.push_str("<<ADVISORY_CHECKS: heuristics to verify against the source, not automatic failures>>\n");
-        for finding in advisory_findings {
-            s.push_str("- ");
-            s.push_str(finding.trim());
-            s.push('\n');
-        }
-        s.push_str("These are hints, not verdicts: a retained Japanese name may be intentional, a spelled-out number may be legitimate German style, and proper nouns or Protected:yes terms may legitimately stay foreign — including English-looking names. But running prose must be German: reject an almost-entirely-English chunk unless the source confirms it. Do not reject Sie/Du, „…“/‚…‘, or ß/ä/ö/ü themselves; reject only wrong forms.\n");
-        s.push_str("<<END_ADVISORY_CHECKS>>\n\n");
-    }
-    if !previous.is_empty() {
-        s.push_str(
-            "<<CONTINUITY_DE: previous approved German for flow only; it must not be repeated>>\n",
-        );
-        for line in previous {
-            s.push_str(line.trim());
-            s.push('\n');
-        }
-        s.push_str("<<END_CONTINUITY_DE>>\n\n");
-    }
-    s.push_str("<<SOURCE_JP>>\n");
-    s.push_str(source_jp.trim_end());
-    s.push_str("\n<<END_SOURCE_JP>>\n\n<<TRANSLATION_DE>>\n");
-    s.push_str(german.trim_end());
-    s.push_str("\n<<END_TRANSLATION_DE>>\n\nCompare the German translation with SOURCE and return review_result.");
     s
 }
 
@@ -439,5 +300,147 @@ mod tests {
         assert!(msg.contains("<<TRANSLATION_DE>>"));
         assert!(!msg.contains("<<TRANSLATION_EN>>"));
         assert!(!msg.contains("<<TRANSLATION_TARGET>>"));
+    }
+
+    /// FR and generic codes get their own markers/labels instead of the
+    /// English reviewer's (U2 renderer fallback).
+    #[test]
+    fn reviewer_user_msg_fr_and_generic_use_own_markers() {
+        let fr = build_reviewer_user_for_language(
+            TargetLanguage::French,
+            "彼女は笑った。",
+            "Elle a ri.",
+            "",
+            &[],
+            &[],
+            &["Il a regardé ailleurs.".to_string()],
+        );
+        assert!(fr.contains("<<CONTINUITY_FR:"), "{fr}");
+        assert!(fr.contains("<<TRANSLATION_FR>>"), "{fr}");
+        assert!(fr.contains("Compare the French translation"), "{fr}");
+        assert!(!fr.contains("TRANSLATION_EN"), "{fr}");
+
+        let generic = TargetLanguage::new(crate::model::LanguageCode::new("xx").unwrap());
+        let msg = build_reviewer_user_for_language(
+            generic,
+            "彼女は笑った。",
+            "TRANSLATED",
+            "",
+            &[],
+            &[],
+            &["Prev line.".to_string()],
+        );
+        assert!(msg.contains("<<CONTINUITY_XX:"), "{msg}");
+        assert!(msg.contains("<<TRANSLATION_XX>>"), "{msg}");
+        assert!(msg.contains("Compare the xx translation"), "{msg}");
+        assert!(!msg.contains("TRANSLATION_EN"), "{msg}");
+    }
+    fn reviewer_snapshot(target: TargetLanguage) -> String {
+        build_reviewer_user_for_language(
+            target,
+            "彼女は笑った。",
+            "TRANSLATED",
+            "REFCTX",
+            &["audit finding".to_string()],
+            &["advisory finding".to_string()],
+            &["Prev line.".to_string()],
+        )
+    }
+
+    /// Byte-exact reviewer snapshots captured from the pre-renderer
+    /// TH/EN/DE builders (U2: the data-driven renderer must reproduce
+    /// all three byte-identically).
+    #[test]
+    fn reviewer_user_msg_snapshots() {
+        assert_eq!(
+            reviewer_snapshot(TargetLanguage::Thai),
+            r##"<<REFERENCE: terminology policies / character pronouns / style to enforce>>
+REFCTX
+<<END_REFERENCE>>
+
+<<DETERMINISTIC_AUDIT: non-negotiable mechanical findings>>
+- audit finding
+If any item above is still true, status MUST be reject and feedback must include the required correction.
+<<END_DETERMINISTIC_AUDIT>>
+
+<<ADVISORY_CHECKS: heuristic flags that MAY be false positives — verify each against the source>>
+- advisory finding
+These are hints, not verdicts: a number may be legitimately spelled out in Thai, Thai length varies, and a name may contain the same syllables as a flagged particle. For exact `วะ/ว่ะ`, reject only when it is an ordinary casual particle; do not treat `หว่า/หวา` realization/self-question endings such as `นี่หว่า`, `อะไรหว่า`, `ทำไมหว่า`, `ยังไงหว่า`, or `งั้นเหรอหว่า` as banned `วะ/ว่ะ`. Do not reject `ฉัน` solely because SOURCE uses `俺`; for reciprocal-bond hints, reject only when Thai has actually made the relation one-way or gift-like.
+<<END_ADVISORY_CHECKS>>
+
+<<CONTINUITY_TARGET: previous approved Thai, for flow only; must not be repeated in the current translation>>
+Prev line.
+<<END_CONTINUITY_TARGET>>
+
+<<SOURCE_JP>>
+彼女は笑った。
+<<END_SOURCE_JP>>
+
+<<TRANSLATION_TARGET>>
+TRANSLATED
+<<END_TRANSLATION_TARGET>>
+
+Compare the Thai translation against the Japanese source per your verification checklist and return the review_result."##
+        );
+        assert_eq!(
+            reviewer_snapshot(TargetLanguage::English),
+            r##"<<REFERENCE: terminology, character voice, names, POV, and style to enforce>>
+REFCTX
+<<END_REFERENCE>>
+
+<<DETERMINISTIC_AUDIT: non-negotiable mechanical findings>>
+- audit finding
+If any finding remains true, reject and include its correction.
+<<END_DETERMINISTIC_AUDIT>>
+
+<<ADVISORY_CHECKS: heuristics to verify against the source, not automatic failures>>
+- advisory finding
+A number may be spelled out and a retained Japanese name may be intentional; reject only when the source confirms a real error.
+<<END_ADVISORY_CHECKS>>
+
+<<CONTINUITY_EN: previous approved English for flow only; it must not be repeated>>
+Prev line.
+<<END_CONTINUITY_EN>>
+
+<<SOURCE_JP>>
+彼女は笑った。
+<<END_SOURCE_JP>>
+
+<<TRANSLATION_EN>>
+TRANSLATED
+<<END_TRANSLATION_EN>>
+
+Compare the English translation with SOURCE and return review_result."##
+        );
+        assert_eq!(
+            reviewer_snapshot(TargetLanguage::German),
+            r##"<<REFERENCE: terminology, character voice, names, Sie/Du forms, POV, and style to enforce>>
+REFCTX
+<<END_REFERENCE>>
+
+<<DETERMINISTIC_AUDIT: non-negotiable mechanical findings>>
+- audit finding
+If any finding remains true, reject and include its correction.
+<<END_DETERMINISTIC_AUDIT>>
+
+<<ADVISORY_CHECKS: heuristics to verify against the source, not automatic failures>>
+- advisory finding
+These are hints, not verdicts: a retained Japanese name may be intentional, a spelled-out number may be legitimate German style, and proper nouns or Protected:yes terms may legitimately stay foreign — including English-looking names. But running prose must be German: reject an almost-entirely-English chunk unless the source confirms it. Do not reject Sie/Du, „…“/‚…‘, or ß/ä/ö/ü themselves; reject only wrong forms.
+<<END_ADVISORY_CHECKS>>
+
+<<CONTINUITY_DE: previous approved German for flow only; it must not be repeated>>
+Prev line.
+<<END_CONTINUITY_DE>>
+
+<<SOURCE_JP>>
+彼女は笑った。
+<<END_SOURCE_JP>>
+
+<<TRANSLATION_DE>>
+TRANSLATED
+<<END_TRANSLATION_DE>>
+
+Compare the German translation with SOURCE and return review_result."##
+        );
     }
 }

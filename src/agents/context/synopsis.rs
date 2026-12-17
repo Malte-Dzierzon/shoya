@@ -2,6 +2,7 @@
 //!
 //! Rerolls raise temperature for variety.
 
+use crate::agents::prompts::language::{fill, noted_profile_for};
 use crate::agents::prompts::translator_system_for_source;
 use crate::llm::client::{LlmClient, LlmError, Result};
 use crate::llm::structured::{chat_structured, translator_schema};
@@ -19,6 +20,27 @@ pub fn reroll_temperature(attempt: u32) -> f32 {
     }
 }
 
+/// Synopsis instruction from the target profile's texts (U2): the
+/// `{TARGET}` placeholder names the actual target language — DE/FR and
+/// generic codes no longer receive the English synopsis instruction.
+fn synopsis_instruction(target_language: TargetLanguage) -> String {
+    let profile = noted_profile_for(target_language.code());
+    fill(
+        profile.user_texts.synopsis_instruction,
+        &[("{TARGET}", &*profile.label_en)],
+    )
+}
+
+/// Title instruction from the target profile's texts (U2, same `{TARGET}`
+/// rule as [`synopsis_instruction`]).
+fn title_instruction(target_language: TargetLanguage) -> String {
+    let profile = noted_profile_for(target_language.code());
+    fill(
+        profile.user_texts.title_instruction,
+        &[("{TARGET}", &*profile.label_en)],
+    )
+}
+
 /// Translate source synopsis text into the selected target language.
 pub async fn translate_synopsis(
     client: &dyn LlmClient,
@@ -27,14 +49,7 @@ pub async fn translate_synopsis(
     raw: &str,
     temperature: f32,
 ) -> Result<(String, Usage)> {
-    let instruction = match target_language {
-        TargetLanguage::Thai => {
-            "นี่คือเรื่องย่อของทั้งเล่ม แปลเป็นภาษาไทยที่สละสลวยและเป็นธรรมชาติ คงสาระให้ครบถ้วน"
-        }
-        _ => {
-            "Translate this volume synopsis into concise, polished, natural English for light-novel readers while preserving every material plot point"
-        }
-    };
+    let instruction = synopsis_instruction(target_language);
     let user = format!(
         "<<VOLUME_SYNOPSIS_JP: {instruction}>>\n\
          {raw}\n\
@@ -71,7 +86,7 @@ pub async fn translate_synopsis(
     Ok((translated, usage))
 }
 
-/// Translate a novel title into one Thai line.
+/// Translate a novel title into one target-language line.
 pub async fn translate_title(
     client: &dyn LlmClient,
     model: &str,
@@ -79,14 +94,7 @@ pub async fn translate_title(
     raw: &str,
     temperature: f32,
 ) -> Result<(String, Usage)> {
-    let instruction = match target_language {
-        TargetLanguage::Thai => {
-            "นี่คือชื่อเรื่องของไลท์โนเวล แปลเป็นชื่อภาษาไทยที่เป็นธรรมชาติและน่าสนใจ คงความหมายและอารมณ์ของต้นฉบับ ตอบเป็นชื่อเรื่องบรรทัดเดียว ไม่ต้องอธิบาย"
-        }
-        _ => {
-            "Translate this light-novel title into one natural, appealing English title that preserves the meaning, hook, and tone; return the title only"
-        }
-    };
+    let instruction = title_instruction(target_language);
     let user = format!(
         "<<NOVEL_TITLE_JP: {instruction}>>\n\
          {raw}\n\
@@ -164,5 +172,45 @@ mod tests {
         .unwrap();
         assert_eq!(translated, "เรื่องย่อภาษาไทย");
         assert!(usage.total_tokens > 0);
+    }
+
+    /// TH/EN instructions byte-identical to the pre-renderer match arms;
+    /// DE/FR/generic name their own target (U2, P1 analog).
+    #[test]
+    fn synopsis_and_title_instructions_name_actual_target() {
+        assert_eq!(
+            synopsis_instruction(TargetLanguage::Thai),
+            "นี่คือเรื่องย่อของทั้งเล่ม แปลเป็นภาษาไทยที่สละสลวยและเป็นธรรมชาติ คงสาระให้ครบถ้วน"
+        );
+        assert_eq!(
+            synopsis_instruction(TargetLanguage::English),
+            "Translate this volume synopsis into concise, polished, natural English for light-novel readers while preserving every material plot point"
+        );
+        assert_eq!(
+            title_instruction(TargetLanguage::Thai),
+            "นี่คือชื่อเรื่องของไลท์โนเวล แปลเป็นชื่อภาษาไทยที่เป็นธรรมชาติและน่าสนใจ คงความหมายและอารมณ์ของต้นฉบับ ตอบเป็นชื่อเรื่องบรรทัดเดียว ไม่ต้องอธิบาย"
+        );
+        assert_eq!(
+            title_instruction(TargetLanguage::English),
+            "Translate this light-novel title into one natural, appealing English title that preserves the meaning, hook, and tone; return the title only"
+        );
+        for (target, label) in [
+            (TargetLanguage::German, "German"),
+            (TargetLanguage::French, "French"),
+        ] {
+            let syn = synopsis_instruction(target);
+            assert!(
+                syn.contains(label) && !syn.contains("English"),
+                "{target:?}: {syn}"
+            );
+            let title = title_instruction(target);
+            assert!(
+                title.contains(label) && !title.contains("English"),
+                "{target:?}: {title}"
+            );
+        }
+        let generic = TargetLanguage::new(crate::model::LanguageCode::new("xx").unwrap());
+        assert!(synopsis_instruction(generic).contains("natural xx"));
+        assert!(title_instruction(generic).contains("appealing xx title"));
     }
 }

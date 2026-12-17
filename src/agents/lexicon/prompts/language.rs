@@ -101,6 +101,41 @@ where
     compose(core, &pack, rules(&pack))
 }
 
+/// Fill `{KEY}` placeholders in a profile template (U2 renderer helper).
+pub(crate) fn fill(template: &str, args: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (key, value) in args {
+        out = out.replace(key, value);
+    }
+    out
+}
+
+/// Registry profile for `code`, warning once per generic code (via
+/// [`pack_for`]) so renderers built on the registry surface the generic
+/// fallback instead of silently assuming language-specific behaviour.
+pub(crate) fn noted_profile_for(
+    code: &LanguageCode,
+) -> std::borrow::Cow<'static, crate::model::LanguageProfile> {
+    let _ = pack_for(code);
+    profile_for(code)
+}
+
+/// The `explicit` section tag, or `prefix` + uppercased primary subtag
+/// when the profile leaves the tag empty (generic profiles, U2).
+pub(crate) fn derived_tag(explicit: &str, code: &LanguageCode, prefix: &str) -> String {
+    if explicit.is_empty() {
+        format!("{prefix}{}", code.primary_subtag().to_ascii_uppercase())
+    } else {
+        explicit.to_string()
+    }
+}
+
+/// The [`UserMessageTexts`] for `code` (generic fallback warned via
+/// [`noted_profile_for`]).
+pub(crate) fn user_texts_for(code: &LanguageCode) -> &'static crate::model::UserMessageTexts {
+    noted_profile_for(code).user_texts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

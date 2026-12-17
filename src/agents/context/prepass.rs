@@ -11,6 +11,7 @@
 use serde::Deserialize;
 
 use crate::agents::context::excerpt::{StratifiedExcerpt, stratified_excerpt};
+use crate::agents::prompts::language::{fill, noted_profile_for};
 use crate::agents::prompts::{prepass_system_for_source, with_style_bible_block};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, prepass_schema};
@@ -84,6 +85,23 @@ pub struct PrepassSeeded {
     pub usage: Usage,
 }
 
+/// Sample instruction from the target profile's texts (U2): `{SOURCE}`
+/// names the detected source language and `{TARGET}` the actual target
+/// — DE previously received an instruction about "English translation".
+fn prepass_instruction(
+    target_language: TargetLanguage,
+    source: &crate::model::SourceLanguage,
+) -> String {
+    let profile = noted_profile_for(target_language.code());
+    fill(
+        profile.user_texts.prepass_instruction,
+        &[
+            ("{TARGET}", &*profile.label_en),
+            ("{SOURCE}", source.effective().label()),
+        ],
+    )
+}
+
 /// Run the extraction over `ws`'s synopsis and sampled raw chapters, then seed the
 /// project files.
 /// Returns `Ok(None)` when there is no raw source to sample (nothing to do).
@@ -98,13 +116,8 @@ pub async fn run_prepass(
         return Ok(None);
     }
 
-    let instruction = match target_language {
-        TargetLanguage::Thai => "ตัวอย่างเนื้อหาต้นฉบับภาษาญี่ปุ่นจากหลายบทของเล่มนี้ ใช้สกัดข้อมูลอ้างอิงก่อนเริ่มแปล",
-        _ => {
-            "Japanese source samples from across this volume; extract reference data before English translation begins"
-        }
-    };
     let source_language = crate::model::SourceLanguage::detect(&sample);
+    let instruction = prepass_instruction(target_language, &source_language);
     let volume_data = volume::load(ws);
     let mut user = String::new();
     push_synopsis_section(
@@ -555,5 +568,28 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// TH instruction byte-identical to the pre-renderer match arm;
+    /// EN+JP byte-identical; EN source → DE target names both correctly.
+    #[test]
+    fn prepass_instruction_names_source_and_target() {
+        use crate::model::SourceLanguage;
+        assert_eq!(
+            prepass_instruction(TargetLanguage::Thai, &SourceLanguage::Japanese),
+            "ตัวอย่างเนื้อหาต้นฉบับภาษาญี่ปุ่นจากหลายบทของเล่มนี้ ใช้สกัดข้อมูลอ้างอิงก่อนเริ่มแปล"
+        );
+        assert_eq!(
+            prepass_instruction(TargetLanguage::English, &SourceLanguage::Japanese),
+            "Japanese source samples from across this volume; extract reference data before English translation begins"
+        );
+        assert_eq!(
+            prepass_instruction(TargetLanguage::German, &SourceLanguage::English),
+            "English source samples from across this volume; extract reference data before German translation begins"
+        );
+        assert!(
+            prepass_instruction(TargetLanguage::German, &SourceLanguage::Japanese)
+                .contains("before German translation begins")
+        );
     }
 }
