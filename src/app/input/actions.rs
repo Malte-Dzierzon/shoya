@@ -454,8 +454,6 @@ impl crate::app::App {
                 bilingual_epub,
                 fallback_models,
                 extra_lanes,
-                system_one,
-                typesafe_key,
             } => {
                 self.save_settings(
                     *models,
@@ -489,8 +487,6 @@ impl crate::app::App {
                     bilingual_epub,
                     fallback_models,
                     extra_lanes,
-                    *system_one,
-                    typesafe_key,
                 );
             }
             Action::CreateSample => {

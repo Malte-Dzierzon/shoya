@@ -74,22 +74,6 @@ pub(crate) fn refine_session_title(messages: &[crate::llm::Message]) -> String {
     "(untitled)".to_string()
 }
 
-/// One-line System One summary for the activity log: the gate mode plus the
-/// judgements actually armed, or `off` when the master switch is down.
-pub(crate) fn describe_system_one(s: &crate::model::SystemOne) -> String {
-    if !s.enabled {
-        return "off".to_string();
-    }
-    let mut parts = vec![format!("gate {}", s.review_gate.label())];
-    parts.extend(
-        crate::model::SystemOneFeature::ALL
-            .into_iter()
-            .filter(|f| s.feature(*f))
-            .map(|f| f.label().to_ascii_lowercase()),
-    );
-    parts.join(" · ")
-}
-
 /// Whole-project recovery progress. Completeness comes from chunk markers on disk,
 /// not scanned status, because partial translated files can scan as done.
 pub(crate) fn project_prose_progress(project: &Project, cfg: &AppConfig) -> (usize, usize) {

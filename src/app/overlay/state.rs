@@ -746,17 +746,6 @@ pub struct SettingsState {
     pub loop_stall_secs: String,
     /// Whole-chapter re-translations allowed on a detected loop, as typed (digits).
     pub max_chapter_retranslates: String,
-    /// Working System One copy: master switch, transport, model id (edited in
-    /// place as a text field) and the per-feature toggles. Boxed because
-    /// `SettingsState` is already the largest `Overlay` variant.
-    pub system_one: Box<crate::model::SystemOne>,
-    /// Minimum confidence, typed as a whole percent (digits only). Kept apart
-    /// from `system_one.min_confidence` because the field is edited as text.
-    pub system_one_confidence: String,
-    /// TypeSafe key, editable here (masked). Only the TypeSafe transport needs it.
-    pub typesafe_key: String,
-    /// True when an env var supplies the TypeSafe key (shown read-only).
-    pub typesafe_key_env: bool,
     /// Chunk sizing, edited as text like the other numeric rows.
     pub chunk_target_tokens: String,
     pub chunk_hard_cap_tokens: String,
@@ -791,10 +780,7 @@ impl SettingsState {
             SField::PrepassExtract => self.prepass_extract,
             SField::CoherenceCheck => self.coherence_check,
             SField::BilingualEpub => self.bilingual_epub,
-            SField::SystemOneEnabled => self.system_one.enabled,
-            other => settings_defs::feature_of(other)
-                .map(|feat| self.system_one.armed(feat))
-                .unwrap_or(false),
+            _ => false,
         }
     }
 
@@ -825,10 +811,8 @@ impl SettingsState {
             SField::ServiceTierField => {
                 crate::model::ServiceTier::label(self.service_tier).to_string()
             }
-            SField::GateMode => self.system_one.review_gate.label().to_string(),
             SField::ReviewModeField => self.review_mode.label().to_string(),
             SField::OrchestratorModeField => self.orchestrator_mode.label().to_string(),
-            SField::GateProvider => self.system_one.provider.label().to_string(),
             // "Terminal (adaptive) · adaptive" says it twice and overflows the
             // stepper's value column; the name alone already carries the tone.
             SField::Theme => {
@@ -867,7 +851,6 @@ impl SettingsState {
                 self.cloudflare_api_token.clone(),
                 self.cloudflare_api_token_env,
             ),
-            SField::GateKey => (self.typesafe_key.clone(), self.typesafe_key_env),
             // Every secret row above is exhaustive: reaching here means a new
             // `SField` was added without its secret, which must trip tests.
             other => {
@@ -898,8 +881,6 @@ impl SettingsState {
             SField::ChunkHardCapTokens => self.chunk_hard_cap_tokens.clone(),
             SField::ParallelWorkers => self.parallel_workers.clone(),
             SField::WorkerStaggerMs => self.worker_stagger_ms.clone(),
-            SField::GateModel => self.system_one.model.clone(),
-            SField::GateConfidence => self.system_one_confidence.clone(),
             // Every text/number row above is exhaustive: reaching here means
             // a new `SField` was added without its contents, which must trip
             // tests instead of rendering a blank row.
@@ -908,27 +889,6 @@ impl SettingsState {
                 String::new()
             }
         }
-    }
-
-    /// Whether a row is currently inert.
-    ///
-    /// The System One block is the only case: with the master switch off, every
-    /// judgement row below it does nothing, and saying so is better than
-    /// letting someone set five toggles that have no effect.
-    pub(crate) fn settings_disabled(&self, f: SField) -> bool {
-        if matches!(f, SField::SystemOneEnabled) {
-            return false;
-        }
-        let in_block = settings_defs::feature_of(f).is_some()
-            || matches!(
-                f,
-                SField::GateMode
-                    | SField::GateProvider
-                    | SField::GateModel
-                    | SField::GateKey
-                    | SField::GateConfidence
-            );
-        in_block && !self.system_one.enabled
     }
 
     pub(super) fn from_cfg_focus(cfg: &AppConfig, field: u8) -> Self {
@@ -982,11 +942,6 @@ impl SettingsState {
             continuity_sentences: cfg.continuity_sentences.to_string(),
             loop_stall_secs: cfg.loop_stall_secs.to_string(),
             max_chapter_retranslates: cfg.max_chapter_retranslates.to_string(),
-            system_one: Box::new(cfg.system_one.clone()),
-            system_one_confidence: ((cfg.system_one.confidence_threshold() * 100.0).round() as u32)
-                .to_string(),
-            typesafe_key: cfg.typesafe_api_key.clone().unwrap_or_default(),
-            typesafe_key_env: crate::config::typesafe_key_from_env().is_some(),
             tab: SettingsTab::Agents,
             field: 0,
             cursor: 0,
@@ -1043,11 +998,8 @@ impl SettingsState {
             SField::ChunkHardCapTokens => &mut self.chunk_hard_cap_tokens,
             SField::ParallelWorkers => &mut self.parallel_workers,
             SField::WorkerStaggerMs => &mut self.worker_stagger_ms,
-            SField::GateModel => &mut self.system_one.model,
-            SField::GateKey => &mut self.typesafe_key,
             SField::FallbackModels => &mut self.fallback_models,
             SField::ExtraLanes => &mut self.extra_lanes,
-            SField::GateConfidence => &mut self.system_one_confidence,
             _ => return None,
         })
     }
@@ -1206,24 +1158,6 @@ impl SettingsState {
             SField::PrepassExtract => self.prepass_extract = !self.prepass_extract,
             SField::CoherenceCheck => self.coherence_check = !self.coherence_check,
             SField::BilingualEpub => self.bilingual_epub = !self.bilingual_epub,
-            SField::SystemOneEnabled => self.system_one.enabled = !self.system_one.enabled,
-            SField::GateMode => {
-                self.system_one.review_gate = self.system_one.review_gate.cycled(forward)
-            }
-            SField::ReviewModeField => self.review_mode = self.review_mode.cycled(forward),
-            SField::OrchestratorModeField => {
-                self.orchestrator_mode = self.orchestrator_mode.cycled(forward)
-            }
-            SField::GateProvider => {
-                let next = self.system_one.provider.cycled(forward);
-                self.system_one.switch_provider(next);
-            }
-            f if settings_defs::feature_of(f).is_some() => {
-                if let Some(feature) = settings_defs::feature_of(f) {
-                    let slot = self.system_one.feature_mut(feature);
-                    *slot = !*slot;
-                }
-            }
             SField::Theme => {
                 let i = self.theme.index();
                 let n = ALL_THEMES.len();
@@ -1243,9 +1177,7 @@ impl SettingsState {
     /// Test-only: the TUI renders choice rows through `cycle_field`.
     #[cfg(test)]
     pub(crate) fn select_domain(&self, f: SField) -> Vec<String> {
-        use crate::model::{
-            Effort, Provider, ReviewGateMode, ServiceTier, TargetLanguage, UpdateMode,
-        };
+        use crate::model::{Effort, Provider, ServiceTier, TargetLanguage, UpdateMode};
 
         match f {
             SField::OrchModel
@@ -1272,21 +1204,6 @@ impl SettingsState {
             SField::RepairProvider => {
                 let mut out = vec!["Auto".to_string()];
                 let first = Provider::default();
-                let mut p = first;
-                loop {
-                    out.push(p.label().to_string());
-                    p = p.cycled(true);
-                    if p == first {
-                        break;
-                    }
-                }
-                out
-            }
-            // The gate rides a different provider enum from the agents: a
-            // decisions backend is not a chat backend.
-            SField::GateProvider => {
-                let mut out = Vec::new();
-                let first = crate::model::DecisionsProvider::default();
                 let mut p = first;
                 loop {
                     out.push(p.label().to_string());
@@ -1326,19 +1243,6 @@ impl SettingsState {
                     out.push(l.label().to_string());
                     l = l.cycled();
                     if l == first {
-                        break;
-                    }
-                }
-                out
-            }
-            SField::GateMode => {
-                let mut out = Vec::new();
-                let first = ReviewGateMode::default();
-                let mut m = first;
-                loop {
-                    out.push(m.label().to_string());
-                    m = m.cycled(true);
-                    if m == first {
                         break;
                     }
                 }
@@ -1662,22 +1566,6 @@ impl SettingsState {
             bilingual_epub: self.bilingual_epub,
             fallback_models: crate::model::AppConfig::parse_model_csv(&self.fallback_models),
             extra_lanes: crate::model::AppConfig::parse_lanes_csv(&self.extra_lanes),
-            system_one: Box::new(self.system_one()),
-            typesafe_key: (!self.typesafe_key_env).then(|| self.typesafe_key.clone()),
-        }
-    }
-
-    /// The working System One config assembled from the edited fields.
-    pub(super) fn system_one(&self) -> crate::model::SystemOne {
-        crate::model::SystemOne {
-            min_confidence: f64::from(
-                self.system_one_confidence
-                    .trim()
-                    .parse::<u32>()
-                    .unwrap_or(80)
-                    .min(100),
-            ) / 100.0,
-            ..(*self.system_one).clone()
         }
     }
 }

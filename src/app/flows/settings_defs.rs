@@ -55,17 +55,6 @@ pub enum SField {
     PrepassExtract,
     CoherenceCheck,
     BilingualEpub,
-    SystemOneEnabled,
-    GateMode,
-    GateProvider,
-    GateModel,
-    GateKey,
-    GateConfidence,
-    FeatAudit,
-    FeatContinuity,
-    FeatEntityAlignment,
-    FeatSegmentation,
-    FeatReferenceScope,
     Theme,
     GlyphSet,
     UpdateModeField,
@@ -476,84 +465,6 @@ pub const ORDER: &[Def] = &[
         Kind::Toggle,
         "Mirror every translated paragraph with its source paragraph in EPUB exports.",
     ),
-    // --- System One: one master switch, one transport, a toggle per judgement.
-    def(
-        SField::SystemOneEnabled,
-        "System One (Jev)",
-        Group::Pipeline,
-        Kind::Toggle,
-        "Master switch. Off restores the deterministic path everywhere at once.",
-    ),
-    def(
-        SField::GateMode,
-        "Review gate",
-        Group::Pipeline,
-        Kind::Select,
-        "Off · advisory · standalone. The gate can only save a reviewer call, never block a chunk.",
-    ),
-    def(
-        SField::GateProvider,
-        "Judgement provider",
-        Group::Pipeline,
-        Kind::Select,
-        "OpenRouter's decisions endpoint, or TypeSafe directly.",
-    ),
-    def(
-        SField::GateModel,
-        "Judgement model",
-        Group::Pipeline,
-        Kind::Text,
-        "Decisions model id: typesafe/jev-1.13 via OpenRouter, jev-latest via TypeSafe.",
-    ),
-    def(
-        SField::GateKey,
-        "TypeSafe key",
-        Group::Pipeline,
-        Kind::Secret,
-        "Only needed when talking to TypeSafe directly.",
-    ),
-    def(
-        SField::GateConfidence,
-        "Min confidence",
-        Group::Pipeline,
-        Kind::Number { min: 50, max: 99 },
-        "Below this, a judgement defers to the deterministic answer.",
-    ),
-    def(
-        SField::FeatAudit,
-        "· audit checks",
-        Group::Pipeline,
-        Kind::Toggle,
-        "Decide the audit's three judgement calls instead of matching word lists.",
-    ),
-    def(
-        SField::FeatContinuity,
-        "· continuity echo",
-        Group::Pipeline,
-        Kind::Toggle,
-        "Catch reworded echoes of the previous chunk, not just verbatim ones.",
-    ),
-    def(
-        SField::FeatEntityAlignment,
-        "· character alignment",
-        Group::Pipeline,
-        Kind::Toggle,
-        "Connect a character's names, titles and nicknames by judgement rather than by spelling.",
-    ),
-    def(
-        SField::FeatSegmentation,
-        "· spine classification",
-        Group::Pipeline,
-        Kind::Toggle,
-        "Ask what each EPUB page is instead of matching per-publisher constants.",
-    ),
-    def(
-        SField::FeatReferenceScope,
-        "· reference scope",
-        Group::Pipeline,
-        Kind::Toggle,
-        "Add what the substring test missed from a chunk's reference bundle.",
-    ),
     // --- Appearance.
     def(
         SField::Theme,
@@ -596,19 +507,6 @@ pub fn index_of(f: SField) -> u8 {
 /// Index of the OpenRouter key row, derived rather than written down twice.
 pub fn key_field() -> u8 {
     index_of(SField::OpenRouterKey)
-}
-
-/// The per-feature toggle a row drives, if it is one.
-pub fn feature_of(f: SField) -> Option<crate::model::SystemOneFeature> {
-    use crate::model::SystemOneFeature as F;
-    Some(match f {
-        SField::FeatAudit => F::Audit,
-        SField::FeatContinuity => F::Continuity,
-        SField::FeatEntityAlignment => F::EntityAlignment,
-        SField::FeatSegmentation => F::Segmentation,
-        SField::FeatReferenceScope => F::ReferenceScope,
-        _ => return None,
-    })
 }
 
 impl SField {
@@ -656,16 +554,6 @@ mod tests {
     #[test]
     fn derived_indices_track_the_order_rather_than_being_written_down_twice() {
         assert_eq!(ORDER[key_field() as usize].field, SField::OpenRouterKey);
-        // Every feature toggle is contiguous from the first, which is what
-        // lets a caller walk them alongside `SystemOneFeature::ALL`.
-        let start = index_of(SField::FeatAudit) as usize;
-        for (n, _) in crate::model::SystemOneFeature::ALL.iter().enumerate() {
-            assert!(
-                feature_of(ORDER[start + n].field).is_some(),
-                "row {} is not a feature toggle",
-                start + n
-            );
-        }
     }
 
     #[test]
