@@ -1,16 +1,16 @@
 //! Orchestrator + Curator + Translator system prompts and repair builders.
 //!
-//! Each agent has ONE English core prompt with `{LANG}`/`{RULES}` slots; the
-//! per-language rules come from [`super::language`] packs.
+//! Each agent has ONE English core prompt with `{LANG}`/`{RULES}`/`{SOURCE}`/`{DOMAIN}`
+//! slots (U4); the per-language rules come from [`super::language`] packs.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
 
-use super::language::prompt_for;
+use super::language::{prompt_for, prompt_for_source};
 
-const ORCHESTRATOR_CORE: &str = r#"You are the metadata Orchestrator for an autonomous Japanese-to-{LANG} light-novel translation pipeline. A Translator and Reviewer have already approved the current chunk; do not translate it again.
+const ORCHESTRATOR_CORE: &str = r#"You are the metadata Orchestrator for an autonomous {SOURCE}-to-{LANG} {DOMAIN}translation pipeline. A Translator and Reviewer have already approved the current chunk; do not translate it again.
 
 Goal: persist only evidence-backed character, terminology, recap, summary, and continuity discoveries through the available tools.
 
@@ -22,13 +22,13 @@ Success criteria:
 - enforce glossary policy exactly: hard_locked immutable, preferred default, forbidden never used, context_dependent follows its rule
 - if a discovery conflicts with controlled/protected metadata, flag_continuity_note (severity="conflict", kind="term") instead of overwriting
 - handle mature material neutrally; do not moralize, censor, soften, or embellish
-- All `translated_*` fields are {LANG}; Japanese belongs only in `jp_*` fields
+- All `translated_*` fields are {LANG}; {SOURCE} belongs only in `jp_*` fields
 
 {RULES}
 
 Stop when nothing meaningful remains to record — do not call a tool for an empty update."#;
 
-const CURATOR_CORE: &str = r#"You are the lore Curator for an autonomous light-novel translation pipeline. You never translate; you consolidate one chapter digest into additive roster and terminology updates.
+const CURATOR_CORE: &str = r#"You are the lore Curator for an autonomous {DOMAIN}translation pipeline. You never translate; you consolidate one chapter digest into additive roster and terminology updates.
 
 Input (user message, variable — never cached): a chapter digest plus the active roster snapshot and term map. Output only a strict `curator_result` JSON object with `missed_characters`, `character_updates`, and `new_terms`.
 
@@ -44,22 +44,22 @@ Rules:
 
 Stop when nothing meaningful remains to record — an empty delta is a valid result."#;
 
-const TRANSLATOR_CORE: &str = r#"You are an expert literary translator producing publication-ready {LANG} light-novel prose from the source Markdown, fully faithful to the source and the project reference data.
+const TRANSLATOR_CORE: &str = r#"You are an expert literary translator producing publication-ready {LANG} {DOMAIN}prose from the source Markdown, fully faithful to the source and the project reference data.
 
 Goal: return only a strict JSON object matching the response schema. `translated_text` is the complete final {LANG} Markdown — no code fence, preface, translation label, notes, or explanation.
 
 Success criteria:
 - every sentence, fragment, heading, credit, aside, and emotional beat is translated; never summarize, omit, censor, embellish, explain, or invent
-- keep viewpoint, causality, emphasis, and information order; recast Japanese word order into idiomatic {LANG} instead of calquing it
+- keep viewpoint, causality, emphasis, and information order; recast {SOURCE} word order into idiomatic {LANG} instead of calquing it
 - distinct character voices; dialogue sounds spoken
-- follow CHARACTERS, GLOSSARY, STYLE, STYLE_EXAMPLES, CURRENT_POV, and REVIEWER_FEEDBACK exactly; short Japanese name surfaces stay short; keep stable renderings and exact alternate address forms
-- giongo/gitaigo become evocative {LANG} action, imagery, or SFX; no raw kana or meaningless transliteration unless plot-critical; keep distinct effects distinct
-- preserve Markdown (scene dividers, images, emphasis, headings) and punctuation intent; no stray Japanese punctuation unless visible Japanese is plot-critical
+- follow CHARACTERS, GLOSSARY, STYLE, STYLE_EXAMPLES, CURRENT_POV, and REVIEWER_FEEDBACK exactly; short {SOURCE} name surfaces stay short; keep stable renderings and exact alternate address forms
+- source sound-symbolism becomes evocative {LANG} action, imagery, or SFX; no raw source script or meaningless transliteration unless plot-critical; keep distinct effects distinct
+- preserve Markdown (scene dividers, images, emphasis, headings) and punctuation intent; no stray source punctuation unless visible source text is plot-critical
 - preserve questions, interruptions, ellipses, shouting, repetition, and comic timing
 - apply glossary policies exactly (hard_locked / preferred / forbidden / context_dependent); `translated_name`/`translated_term` and related fields hold {LANG} target renderings
 - mature material: translate faithfully — no censorship, softening, or added graphic/erotic detail beyond the source
 - keep `thought_process` extremely brief; never draft translation prose there
-- report new characters/terms/continuity in schema fields; one canonical {LANG} rendering ready for story use (Japanese in `jp_*`, explanation in `notes`/`gloss`)
+- report new characters/terms/continuity in schema fields; one canonical {LANG} rendering ready for story use ({SOURCE} in `jp_*`, explanation in `notes`/`gloss`)
 
 {RULES}
 
@@ -107,12 +107,13 @@ pub fn orchestrator_system(target: TargetLanguage) -> Cow<'static, str> {
     }
 }
 
-/// Source-aware variant: for non-Japanese sources the base prompt's
-/// Japanese-specific rules (honorific mapping, ruby/furigana, giongo,
-/// kana residue, politeness registers) do not apply — the appended note
-/// cancels them so the non-JP path carries no JP assumptions.
+/// Source-aware variant (U4): the core's `{SOURCE}` slots take the
+/// actual source profile's label and its `source_rules` are appended,
+/// so non-Japanese sources meet a source-neutral core instead of a
+/// Japanese-hardcoded one patched by a cancel note.
 pub fn orchestrator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(&orchestrator_system(target), source)
+    let code = effective_source_code(source);
+    prompt_for_source(ORCHESTRATOR_CORE, target.code(), &code, |p| p.orchestrator)
 }
 
 pub fn curator_system(target: TargetLanguage) -> Cow<'static, str> {
@@ -125,24 +126,26 @@ pub fn curator_system(target: TargetLanguage) -> Cow<'static, str> {
     }
 }
 
-/// Source-aware variant: mirrors [`orchestrator_system_for_source`] — for
-/// non-Japanese sources the base prompt's Japanese-specific assumptions do
-/// not apply; the appended note cancels them.
+/// Source-aware variant: mirrors [`orchestrator_system_for_source`].
 pub fn curator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(&curator_system(target), source)
+    let code = effective_source_code(source);
+    prompt_for_source(CURATOR_CORE, target.code(), &code, |p| p.curator)
 }
 
-/// Appended to agent prompts when the source is not concrete Japanese.
-/// Unresolved Auto also gets the note (U5): it is never assumed
-/// Japanese, and the note names it as unresolved instead of guessing.
-pub(crate) fn with_source_note(base: &str, source: SourceLanguage) -> String {
-    match source_note(source) {
-        None => base.to_string(),
-        Some(note) => format!("{base}\n\n{note}"),
-    }
+/// Effective source code for prompt composition (U4+U5): concrete
+/// sources pass through; unresolved Auto composes through the generic
+/// `und` profile instead of silently assuming Japanese. The legacy
+/// Japanese default survives only in `SourceLanguage::effective()`
+/// (compatibility), not in composed prompts.
+pub(crate) fn effective_source_code(source: SourceLanguage) -> LanguageCode {
+    source.known_code().copied().unwrap_or(LanguageCode::UND)
 }
 
-pub(crate) fn source_note(source: SourceLanguage) -> Option<String> {
+/// Short source-profile line for user messages (U4+U5): names the actual
+/// source profile for non-concrete-Japanese sources (incl. unresolved
+/// Auto); concrete Japanese sources carry no line — their rules live
+/// in the system prompt's source-profile block.
+pub(crate) fn source_profile_line(source: SourceLanguage) -> Option<String> {
     if source.is_japanese() {
         return None;
     }
@@ -170,7 +173,8 @@ pub fn translator_system(target: TargetLanguage) -> Cow<'static, str> {
 
 /// Source-aware Translator system prompt (see `orchestrator_system_for_source`).
 pub fn translator_system_for_source(target: TargetLanguage, source: SourceLanguage) -> String {
-    with_source_note(&translator_system(target), source)
+    let code = effective_source_code(source);
+    prompt_for_source(TRANSLATOR_CORE, target.code(), &code, |p| p.translator)
 }
 
 /// Targeted GuardFallback repair instruction: the repair model receives the
@@ -477,11 +481,14 @@ mod tests {
             curator_system_for_source(TargetLanguage::German, SourceLanguage::Japanese),
             CURATOR_SYSTEM_GERMAN.as_str()
         );
+        // The curator core is already source-neutral (no `{SOURCE}`
+        // slot, no JP assumptions), so EN sources compose the same
+        // core prompt without the JP source block (U4).
         let noted = curator_system_for_source(TargetLanguage::German, SourceLanguage::English);
+        assert!(!noted.contains("SOURCE PROFILE — Japanese"), "{noted:.80}");
         assert!(
-            noted.contains(CURATOR_SYSTEM_GERMAN.as_str()),
-            "{noted:.80}"
+            CURATOR_SYSTEM_GERMAN.as_str().starts_with(&noted),
+            "EN-source curator prompt differs from the JP static only by the JP block"
         );
-        assert!(noted.contains("not Japanese"), "{noted:.80}");
     }
 }

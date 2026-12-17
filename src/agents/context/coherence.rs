@@ -10,6 +10,7 @@
 use serde::Deserialize;
 
 use crate::agents::prompts::coherence_system;
+use crate::agents::prompts::language::{derived_tag, fill, noted_profile_for};
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, coherence_schema};
 use crate::llm::{ChatRequest, Message, Usage};
@@ -36,6 +37,21 @@ pub struct CoherenceIssue {
     pub resolve_jp: String,
     #[serde(default, alias = "resolve_canonical_th")]
     pub resolve_canonical_translation: String,
+}
+
+/// Section header/closer/task for the chapter block, from the target
+/// profile's texts (U2): DE/FR/generic name their own translation
+/// instead of the English block they previously fell through to.
+fn coherence_parts(target_language: TargetLanguage) -> (String, String, String) {
+    let profile = noted_profile_for(target_language.code());
+    let texts = profile.user_texts;
+    let tag = derived_tag(texts.coherence_tag, &profile.code, "CHAPTER_");
+    let open = fill(
+        texts.coherence_header,
+        &[("{TARGET}", &*profile.label_en), ("{TAG}", &tag)],
+    );
+    let close = format!("\n<<END_{tag}>>\n\n");
+    (open, close, texts.coherence_task.to_string())
 }
 
 /// Run the coherence sweep over one assembled chapter translation. `reference_ctx` is the
@@ -65,22 +81,11 @@ pub async fn coherence_sweep(
         user.push_str(rctx);
         user.push_str("\n<<END_REFERENCE>>\n\n");
     }
-    let (open, close, task) = match target_language {
-        TargetLanguage::Thai => (
-            "<<CHAPTER_TRANSLATION: the fully-assembled Thai translation of this chapter>>\n",
-            "\n<<END_CHAPTER_TRANSLATION>>\n\n",
-            "Audit this chapter for cross-chunk inconsistencies and return coherence_result.",
-        ),
-        _ => (
-            "<<CHAPTER_EN: the fully assembled English translation of this chapter>>\n",
-            "\n<<END_CHAPTER_EN>>\n\n",
-            "Audit only cross-chunk inconsistencies and return coherence_result.",
-        ),
-    };
-    user.push_str(open);
+    let (open, close, task) = coherence_parts(target_language);
+    user.push_str(&open);
     user.push_str(&body);
-    user.push_str(close);
-    user.push_str(task);
+    user.push_str(&close);
+    user.push_str(&task);
 
     let req = ChatRequest {
         model: model.model.clone(),
@@ -117,5 +122,56 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.issues[0].resolve_canonical_translation, "ริน");
+    }
+
+    /// TH/EN headers byte-identical to the pre-renderer builders; DE/FR
+    /// and generic codes name their own chapter block (U2, P1 analog).
+    #[test]
+    fn coherence_headers_name_actual_target() {
+        let (open, close, task) = coherence_parts(TargetLanguage::Thai);
+        assert_eq!(
+            open,
+            "<<CHAPTER_TRANSLATION: the fully-assembled Thai translation of this chapter>>\n"
+        );
+        assert_eq!(close, "\n<<END_CHAPTER_TRANSLATION>>\n\n");
+        assert_eq!(
+            task,
+            "Audit this chapter for cross-chunk inconsistencies and return coherence_result."
+        );
+
+        let (open, close, task) = coherence_parts(TargetLanguage::English);
+        assert_eq!(
+            open,
+            "<<CHAPTER_EN: the fully assembled English translation of this chapter>>\n"
+        );
+        assert_eq!(close, "\n<<END_CHAPTER_EN>>\n\n");
+        assert_eq!(
+            task,
+            "Audit only cross-chunk inconsistencies and return coherence_result."
+        );
+
+        for (target, tag, label) in [
+            (TargetLanguage::German, "CHAPTER_DE", "German"),
+            (TargetLanguage::French, "CHAPTER_FR", "French"),
+        ] {
+            let (open, close, _) = coherence_parts(target);
+            assert!(
+                open.contains(tag) && open.contains(label),
+                "{target:?}: {open}"
+            );
+            assert!(close.contains(tag), "{target:?}: {close}");
+            assert!(
+                !open.contains("CHAPTER_EN") && !open.contains("English"),
+                "{open}"
+            );
+        }
+
+        let generic = TargetLanguage::new(crate::model::LanguageCode::new("xx").unwrap());
+        let (open, close, _) = coherence_parts(generic);
+        assert!(
+            open.contains("CHAPTER_XX") && open.contains("xx translation"),
+            "{open}"
+        );
+        assert!(close.contains("CHAPTER_XX"), "{close}");
     }
 }

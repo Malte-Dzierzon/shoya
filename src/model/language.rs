@@ -389,6 +389,149 @@ const GENERIC_REVIEWER_RULES: &str = r#"Target-language review checks:
 /// Language-neutral prepass guidance for the generic profile.
 const GENERIC_PREPASS_RULES: &str = "- `translated_name`, `translated_term`, and style `translated_text` MUST contain target-language renderings; source text only in the source (`jp_*`) fields; no duplicate source readings in parentheses after the target rendering";
 
+/// Per-language user-message texts (U2): every fragment the data-driven
+/// renderers stitch into Translator/Reviewer/coherence/synopsis/prepass
+/// user messages and the reference-bundle section headers. Placeholders
+/// are filled by the renderers: `{TARGET}` (profile `label_en`), `{TAG}`
+/// (resolved section tag), `{COUNT}`, `{ATTEMPT}`, `{FEEDBACK}`, `{SOURCE}`.
+/// An empty tag field means "derive from the primary subtag" (generic
+/// profiles); dedicated profiles carry their explicit legacy tags so the
+/// TH/EN/DE outputs stay byte-identical to the pre-renderer builders.
+#[derive(Debug, Clone, Copy)]
+pub struct UserMessageTexts {
+    /// `<<CURRENT_POV: …>>` note (Translator user message).
+    pub pov_note: &'static str,
+    pub continuity_tag: &'static str,
+    /// Continuity header note; `{COUNT}` = previous sentence count.
+    pub continuity_note: &'static str,
+    /// Task block after `<<TASK: ` (first line carries the closing `>>`).
+    pub task: &'static str,
+    /// Full reviewer-feedback block; `{ATTEMPT}`/`{FEEDBACK}` filled in.
+    pub feedback_template: &'static str,
+    pub window_note: &'static str,
+    pub prev_tail_label: &'static str,
+    pub next_head_label: &'static str,
+    /// Reviewer `<<REFERENCE: …>>` note.
+    pub reference_note: &'static str,
+    pub audit_suffix: &'static str,
+    pub advisory_note: &'static str,
+    pub advisory_suffix: &'static str,
+    pub reviewer_continuity_tag: &'static str,
+    pub reviewer_continuity_note: &'static str,
+    pub translation_tag: &'static str,
+    pub compare_line: &'static str,
+    pub coherence_tag: &'static str,
+    pub coherence_header: &'static str,
+    pub coherence_task: &'static str,
+    pub synopsis_instruction: &'static str,
+    pub title_instruction: &'static str,
+    pub prepass_instruction: &'static str,
+    pub bundle_glossary_label: &'static str,
+    pub bundle_style_examples_label: &'static str,
+    pub bundle_synopsis_label: &'static str,
+    pub bundle_project_label: &'static str,
+    pub bundle_characters_label: &'static str,
+}
+
+const THAI_USER_TEXTS: UserMessageTexts = UserMessageTexts {
+    pov_note: "ผู้เล่า (มุมมองบุรุษที่ 1) ที่ไหลมาจากชังก์ก่อนหน้า ใช้เป็นจุดตั้งต้น แต่ถ้าในชังก์นี้มีตัวแบ่งฉากที่สลับผู้เล่า ให้ยึดตามเนื้อความ",
+    continuity_tag: "CONTINUITY",
+    continuity_note: "ประโยคแปลล่าสุด {COUNT} ประโยคก่อนหน้า (ห้ามแปลซ้ำ ใช้เพื่อความต่อเนื่องเท่านั้น)",
+    task: "แปลเฉพาะ SOURCE_JP เป็น Markdown ไทยฉบับสุดท้ายตาม system prompt>>\n- CONTINUITY / SOURCE_WINDOW / REFERENCE / REVIEWER_FEEDBACK เป็นบริบท — ห้ามคัดลอกลง translated_text\n- ถ้ามี REVIEWER_FEEDBACK ให้ถือเป็นเงื่อนไขผ่าน/ตกของรอบนี้: แก้ทุกข้อที่ถูกตีกลับจริง ห้ามย้อนรูปที่เพิ่งถูกบอกว่าผิด\n- ก่อนตอบ เทียบ SOURCE_JP กับ translated_text ครบทุกบรรทัด; บันทึกผู้เล่าท้ายชังก์ใน `pov`",
+    feedback_template: "<<REVIEWER_FEEDBACK: RETRY {ATTEMPT} — ต้องแก้ให้ครบก่อนตอบ JSON>>\nข้อความนี้เป็นเงื่อนไขบังคับของ translated_text รอบนี้ ไม่ใช่คำแนะนำเสริม\n- ทำ checklist จากทุกบรรทัดของ feedback แล้วแก้ในคำแปลฉบับเต็ม\n- อ่าน SOURCE_JP ที่เกี่ยวข้องใหม่ ห้ามแก้จากความจำหรือแค่แทนคำแบบเดาสุ่ม\n- Feedback ล่าสุดมีน้ำหนักเหนือ CONTINUITY/คำแปลรอบก่อนในจุดที่ถูกตีกลับ แต่ห้ามละเมิด REFERENCE/CHARACTERS/GLOSSARY\n- ถ้า feedback เดิมอยู่ในประวัติ ให้ตรวจซ้ำว่าไม่มีความผิดเดิมหลงเหลือ\n\n{FEEDBACK}\n<<END_REVIEWER_FEEDBACK>>\n\n",
+    window_note: "บริบทต้นฉบับรอบชังก์นี้ — อ่านเพื่อแก้สรรพนาม/ทิศเรื่องเท่านั้น ห้ามแปลหรือคัดลอก",
+    prev_tail_label: "PREV_TAIL (ท้ายชังก์ก่อน — ห้ามแปลซ้ำ):",
+    next_head_label: "NEXT_HEAD (ต้นชังก์ถัดไป — ห้ามแปลล่วงหน้า):",
+    reference_note: "terminology policies / character pronouns / style to enforce",
+    audit_suffix: "If any item above is still true, status MUST be reject and feedback must include the required correction.",
+    advisory_note: "heuristic flags that MAY be false positives — verify each against the source",
+    advisory_suffix: "These are hints, not verdicts: a number may be legitimately spelled out in Thai, Thai length varies, and a name may contain the same syllables as a flagged particle. For exact `วะ/ว่ะ`, reject only when it is an ordinary casual particle; do not treat `หว่า/หวา` realization/self-question endings such as `นี่หว่า`, `อะไรหว่า`, `ทำไมหว่า`, `ยังไงหว่า`, or `งั้นเหรอหว่า` as banned `วะ/ว่ะ`. Do not reject `ฉัน` solely because SOURCE uses `俺`; for reciprocal-bond hints, reject only when Thai has actually made the relation one-way or gift-like.",
+    reviewer_continuity_tag: "CONTINUITY_TARGET",
+    reviewer_continuity_note: "previous approved {TARGET}, for flow only; must not be repeated in the current translation",
+    translation_tag: "TARGET",
+    compare_line: "Compare the {TARGET} translation against the Japanese source per your verification checklist and return the review_result.",
+    coherence_tag: "CHAPTER_TRANSLATION",
+    coherence_header: "<<CHAPTER_TRANSLATION: the fully-assembled {TARGET} translation of this chapter>>\n",
+    coherence_task: "Audit this chapter for cross-chunk inconsistencies and return coherence_result.",
+    synopsis_instruction: "นี่คือเรื่องย่อของทั้งเล่ม แปลเป็นภาษาไทยที่สละสลวยและเป็นธรรมชาติ คงสาระให้ครบถ้วน",
+    title_instruction: "นี่คือชื่อเรื่องของไลท์โนเวล แปลเป็นชื่อภาษาไทยที่เป็นธรรมชาติและน่าสนใจ คงความหมายและอารมณ์ของต้นฉบับ ตอบเป็นชื่อเรื่องบรรทัดเดียว ไม่ต้องอธิบาย",
+    prepass_instruction: "ตัวอย่างเนื้อหาต้นฉบับภาษาญี่ปุ่นจากหลายบทของเล่มนี้ ใช้สกัดข้อมูลอ้างอิงก่อนเริ่มแปล",
+    bundle_glossary_label: "<<GLOSSARY: นโยบายคำศัพท์ (hard lock / preferred / forbidden / context)>>",
+    bundle_style_examples_label: "<<STYLE_EXAMPLES: ตัวอย่างคู่ ญี่ปุ่น→ไทย ใช้เป็นแนวสำนวน/น้ำเสียงที่ต้องการ ห้ามคัดลอกลงคำแปล>>",
+    bundle_synopsis_label: "<<VOLUME_SYNOPSIS: เรื่องย่อของเล่มนี้ ใช้เป็นบริบทภาพรวม>>",
+    bundle_project_label: "<<PROJECT: บริบท/โครงเรื่องโดยรวม>>",
+    bundle_characters_label: "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
+};
+
+const ENGLISH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
+    pov_note: "narrator carried from the previous chunk; use as the opening anchor, but follow any clear POV switch in this chunk",
+    continuity_tag: "CONTINUITY_EN",
+    continuity_note: "previous {COUNT} translated sentence(s), for voice and flow only; DO NOT repeat them",
+    task: "translate only SOURCE_JP into final {TARGET} Markdown per the system prompt>>\n- Use REFERENCE, CONTINUITY, SOURCE_WINDOW, CURRENT_POV, and REVIEWER_FEEDBACK as constraints, never as text to copy.\n- Before responding, compare SOURCE_JP and translated_text line by line; save the narrator at chunk end in `pov`.",
+    feedback_template: "<<REVIEWER_FEEDBACK: RETRY {ATTEMPT} — every item is mandatory>>\nRe-read the relevant SOURCE_JP, revise the complete translation, fix every rejected point, and do not reintroduce an earlier error. REFERENCE remains authoritative.\n\n{FEEDBACK}\n<<END_REVIEWER_FEEDBACK>>\n\n",
+    window_note: "read-only source neighbourhood — resolve pronouns and direction from it, translate ONLY <<SOURCE_JP>>, never this block",
+    prev_tail_label: "PREV_TAIL (previous chunk tail — do not re-translate):",
+    next_head_label: "NEXT_HEAD (next chunk head — do not translate ahead):",
+    reference_note: "terminology, character voice, names, POV, and style to enforce",
+    audit_suffix: "If any finding remains true, reject and include its correction.",
+    advisory_note: "heuristics to verify against the source, not automatic failures",
+    advisory_suffix: "A number may be spelled out and a retained Japanese name may be intentional; reject only when the source confirms a real error.",
+    reviewer_continuity_tag: "CONTINUITY_EN",
+    reviewer_continuity_note: "previous approved {TARGET} for flow only; it must not be repeated",
+    translation_tag: "EN",
+    compare_line: "Compare the {TARGET} translation with SOURCE and return review_result.",
+    coherence_tag: "CHAPTER_EN",
+    coherence_header: "<<{TAG}: the fully assembled {TARGET} translation of this chapter>>\n",
+    coherence_task: "Audit only cross-chunk inconsistencies and return coherence_result.",
+    synopsis_instruction: "Translate this volume synopsis into concise, polished, natural {TARGET} for light-novel readers while preserving every material plot point",
+    title_instruction: "Translate this light-novel title into one natural, appealing {TARGET} title that preserves the meaning, hook, and tone; return the title only",
+    prepass_instruction: "{SOURCE} source samples from across this volume; extract reference data before {TARGET} translation begins",
+    bundle_glossary_label: "<<GLOSSARY: target terminology policies (hard lock / preferred / forbidden / context)>>",
+    bundle_style_examples_label: "<<STYLE_EXAMPLES: Japanese→{TARGET} examples defining the desired voice; imitate the style, never copy their text>>",
+    bundle_synopsis_label: "<<VOLUME_SYNOPSIS: translated volume synopsis for high-level context>>",
+    bundle_project_label: "<<PROJECT: project-wide story context>>",
+    bundle_characters_label: "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>",
+};
+
+/// German texts: the English instruction shapes with `{TARGET}` = German
+/// (the P1 fix — German no longer receives the English task text), German
+/// section tags, and the German-specific reviewer/reference wording that
+/// the pre-renderer DE builders carried.
+const GERMAN_USER_TEXTS: UserMessageTexts = UserMessageTexts {
+    continuity_tag: "CONTINUITY_DE",
+    reviewer_continuity_tag: "CONTINUITY_DE",
+    translation_tag: "DE",
+    coherence_tag: "CHAPTER_DE",
+    reference_note: "terminology, character voice, names, Sie/Du forms, POV, and style to enforce",
+    advisory_suffix: "These are hints, not verdicts: a retained Japanese name may be intentional, a spelled-out number may be legitimate German style, and proper nouns or Protected:yes terms may legitimately stay foreign — including English-looking names. But running prose must be German: reject an almost-entirely-English chunk unless the source confirms it. Do not reject Sie/Du, „…“/‚…‘, or ß/ä/ö/ü themselves; reject only wrong forms.",
+    bundle_style_examples_label: "<<STYLE_EXAMPLES: Japanisch→Deutsch-Beispiele für die gewünschte Erzählstimme; Stil übernehmen, Text nie übernehmen>>",
+    ..ENGLISH_USER_TEXTS
+};
+
+const FRENCH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
+    continuity_tag: "CONTINUITY_FR",
+    reviewer_continuity_tag: "CONTINUITY_FR",
+    translation_tag: "FR",
+    coherence_tag: "CHAPTER_FR",
+    advisory_suffix: "A number may be spelled out and a retained source name may be intentional; reject only when the source confirms a real error.",
+    ..ENGLISH_USER_TEXTS
+};
+
+/// Generic-profile texts: the English instruction shapes, tags derived
+/// from the code by the renderers, `{TARGET}` = the code itself.
+const GENERIC_USER_TEXTS: UserMessageTexts = UserMessageTexts {
+    continuity_tag: "",
+    reviewer_continuity_tag: "",
+    translation_tag: "",
+    coherence_tag: "",
+    advisory_suffix: "A number may be spelled out and a retained source name may be intentional; reject only when the source confirms a real error.",
+    ..ENGLISH_USER_TEXTS
+};
+
+/// Japanese source-profile rules (U4): the conventions the agent cores
+/// previously hardcoded for every source, now scoped to JP sources.
+const JP_SOURCE_RULES: &str = "SOURCE PROFILE — Japanese source text: honorific mapping (san/kun/titles) and politeness registers follow the project mappings and are conveyed through target-language address and voice; ruby/furigana readings render as the base text without residue; giongo/gitaigo become evocative target-language action, imagery, or SFX — no raw kana or meaningless transliteration unless plot-critical; no stray Japanese punctuation or kana/kanji residue in ordinary target prose unless visible Japanese is plot-critical.";
+
 /// All static per-language data for one language (U3 registry entry).
 ///
 /// The pack slots mirror the per-agent rule layers the prompt composer
@@ -410,6 +553,14 @@ pub struct LanguageProfile {
     pub reviewer_rules: &'static str,
     pub prepass_rules: &'static str,
     pub coherence_rules: &'static str,
+    /// User-message template fragments for the data-driven renderers (U2).
+    pub user_texts: &'static UserMessageTexts,
+    /// Source-side rules that apply only when this language is the
+    /// SOURCE text (U4): appended to the system prompts by the composer
+    /// for that source profile. Empty for languages whose text needs no
+    /// source-specific rules; Japanese carries the honorific/ruby/
+    /// giongo/kana conventions the cores used to assume for every source.
+    pub source_rules: &'static str,
     pub script: ScriptClass,
     pub sentence_terminators: &'static [char],
     pub closers: &'static [char],
@@ -448,6 +599,8 @@ const THAI_PROFILE: LanguageProfile = LanguageProfile {
     code: LanguageCode::TH,
     label_en: Cow::Borrowed("Thai"),
     label_native: Cow::Borrowed("ไทย"),
+    user_texts: &THAI_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"Thai target: polished, natural Thai light-novel prose for Thai readers.
 
 Thai constraints (invariants):
@@ -508,6 +661,8 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     code: LanguageCode::EN,
     label_en: Cow::Borrowed("English"),
     label_native: Cow::Borrowed("English"),
+    user_texts: &ENGLISH_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"English target: publication-ready English light-novel prose for native English-language light-novel readers.
 - idiomatic, commercially published English over Japanese word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
 - clean narration with varied rhythm and natural contractions; avoid translationese ("as expected," "that fellow," over-explicit subjects, mechanical connectives)
@@ -516,7 +671,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     orchestrator_rules: "",
     curator_rules: "",
     reviewer_rules: r#"English-specific review checks:
-- This is a Japanese-to-English light-novel translation: approve only publication-ready work that reads like professionally published English prose for native light-novel readers.
+- This is a {SOURCE}-to-English light-novel translation: approve only publication-ready work that reads like professionally published English prose for native light-novel readers.
 - Natural English: polished prose, spoken character-specific dialogue, confident rhythm, sensible contractions, idiomatic collocations; reject literal translationese or flattened tone/subtext.
 - Cultural judgment: preserve Japanese setting, relationships, food, institutions, jokes, and forms of address without gratuitous Westernization or intrusive explanation; honorifics follow project style and exact mappings; rough Japanese voice does not auto-license stronger English profanity.
 - Reader polish: reject stiff calques, repeated explicit subjects, robotic connective prose, generic voices, stock Japanese calques in English, and unnecessary explanatory parentheses; preserve deliberate repetition, fragments, ellipses, interruptions, comic timing, and intensity.
@@ -542,6 +697,8 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     code: LanguageCode::DE,
     label_en: Cow::Borrowed("German"),
     label_native: Cow::Borrowed("Deutsch"),
+    user_texts: &GERMAN_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"German target: publication-ready German light-novel prose for native German readers, in whatever genre and setting this book has.
 - register: natural, fluent literary German suited to this book's genre and setting; no modern slang where it breaks the setting, no anglicisms where a German word exists, no translationese (no word-for-word calques from Japanese, English, or Chinese intermediary readings — no calqued sentence rhythm or connectives)
 - Sie/Du strictly per CHARACTERS address forms: strangers, superiors, and formal settings take Sie; intimates, family, and subordinates take du/ihr where the period setting and relationship allow; never mix forms for one relationship without source evidence
@@ -578,6 +735,8 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     code: LanguageCode::FR,
     label_en: Cow::Borrowed("French"),
     label_native: Cow::Borrowed("Français"),
+    user_texts: &FRENCH_USER_TEXTS,
+    source_rules: "",
     pack_rules: r#"French target: publication-ready French prose for native French readers.
 - idiomatic, commercially published French over source word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
 - clean narration with varied rhythm and natural contractions; avoid translationese (calqued sentence rhythm, mechanical connectives, over-explicit subjects)
@@ -611,6 +770,8 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     code: LanguageCode::JA,
     label_en: Cow::Borrowed("Japanese"),
     label_native: Cow::Borrowed("日本語"),
+    user_texts: &GENERIC_USER_TEXTS,
+    source_rules: JP_SOURCE_RULES,
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
     curator_rules: "",
@@ -636,6 +797,8 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     code: LanguageCode::ZH,
     label_en: Cow::Borrowed("Chinese"),
     label_native: Cow::Borrowed("中文"),
+    user_texts: &GENERIC_USER_TEXTS,
+    source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
     curator_rules: "",
@@ -661,6 +824,8 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     code: LanguageCode::KO,
     label_en: Cow::Borrowed("Korean"),
     label_native: Cow::Borrowed("한국어"),
+    user_texts: &GENERIC_USER_TEXTS,
+    source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
     curator_rules: "",
@@ -716,6 +881,8 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         code,
         label_en: label.clone(),
         label_native: label,
+        user_texts: &GENERIC_USER_TEXTS,
+        source_rules: "",
         pack_rules: GENERIC_PACK_RULES,
         orchestrator_rules: "",
         curator_rules: "",
@@ -874,11 +1041,15 @@ mod tests {
         );
         check("en.curator", en.curator_rules, 0, 0xcbf2_9ce4_8422_2325);
         check("en.translator", en.pack_rules, 881, 0xab75_dbe3_c9d3_4a68);
+        // U4 delta: "Japanese-to-English" became "{SOURCE}-to-English"
+        // (same length); JP→EN composed prompts are byte-identical via
+        // the composer's {SOURCE} substitution, other sources now name
+        // their actual source instead of Japanese.
         check(
             "en.reviewer",
             en.reviewer_rules,
             1119,
-            0xf6c5_8c19_db00_29fe,
+            0xa00b_d36a_5953_f1ea,
         );
         check("en.prepass", en.prepass_rules, 197, 0x8347_f4bd_1111_7a59);
         check("en.coherence", en.coherence_rules, 0, 0xcbf2_9ce4_8422_2325);

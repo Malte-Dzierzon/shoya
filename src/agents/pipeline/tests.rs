@@ -4259,7 +4259,10 @@ async fn english_pipeline_uses_english_prompts_and_commits_english() {
             ..AppConfig::default()
         },
         target_language: TargetLanguage::English,
-        source_language: SourceLanguage::Auto,
+        // Concrete Japanese (U5): an undetected Auto source now composes
+        // through the generic `und` profile, so legacy JP projects are
+        // modelled with their persisted concrete `ja` source.
+        source_language: SourceLanguage::Japanese,
         tx: EventTx(tx),
         ctl: RunControl::new(),
         queue: ChapterQueue::new(vec![]),
