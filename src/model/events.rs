@@ -21,9 +21,6 @@ pub enum RefineSubagentStatus {
 /// input is NOT here (crossterm::Event isn't Serialize); it's matched in the select! arm.
 #[derive(Debug, Clone)]
 pub enum AppEvent {
-    ChapterQueued {
-        chapter: u32,
-    },
     /// Coalesced signal that the live queue mirror should refresh.
     QueueChanged,
     ChapterStarted {
