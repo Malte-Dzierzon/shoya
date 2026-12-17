@@ -7837,6 +7837,60 @@ fn dispatcher_stall_guard_couples_to_stream_activity_and_off_switch() {
 }
 
 #[test]
+fn metadata_hold_budget_bounds_an_eternal_outage() {
+    // Mirrors the transport cap (`retry::MAX_INFRA_HOLDS` = 12): twelve
+    // consecutive holds are allowed, the thirteenth fault surfaces.
+    assert!(!metadata_hold_exhausted(0));
+    assert!(!metadata_hold_exhausted(12));
+    assert!(metadata_hold_exhausted(13));
+    // Simulated eternal metadata hold: every turn fails with an infra
+    // fault. The production loop decision (increment, then exhausted
+    // check) must terminate at the limit — end state asserted by
+    // counter, no sleeps involved.
+    let mut hold_failures = 0u32;
+    let mut turns = 0u32;
+    loop {
+        turns += 1;
+        assert!(
+            turns < 10_000,
+            "metadata hold loop must terminate at the limit"
+        );
+        hold_failures += 1;
+        if metadata_hold_exhausted(hold_failures) {
+            break;
+        }
+    }
+    assert_eq!(hold_failures, 13);
+    assert_eq!(turns, 13);
+}
+
+#[test]
+fn metadata_ping_budget_bounds_a_wedged_turn() {
+    assert!(!metadata_ping_exhausted(0));
+    assert!(!metadata_ping_exhausted(1499));
+    assert!(metadata_ping_exhausted(1500));
+    assert!(metadata_ping_exhausted(u32::MAX));
+    // Wedged-turn simulation: the tick counter reaches the budget and
+    // the loop stops pinging instead of holding the watchdog calm
+    // forever (1499 pings, break on tick 1500 — production order).
+    let mut ticks = 0u32;
+    let mut pings = 0u32;
+    loop {
+        ticks += 1;
+        assert!(
+            ticks < 10_000,
+            "wedged metadata turn must stop pinging at the budget"
+        );
+        if metadata_ping_exhausted(ticks) {
+            break;
+        }
+        pings += 1;
+    }
+    assert_eq!(ticks, 1500);
+    assert_eq!(pings, 1499);
+}
+
+#[test]
 fn pool_abort_clean_committed_adopts_only_hash_verified_chunks() {
     let lang = TargetLanguage::German;
     let key = |idx: u32| translation::ChunkResumeKey {
