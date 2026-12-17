@@ -219,7 +219,7 @@ async fn run(
                         let write_path = w.translated(c.number);
                         // Crash-safe write on a blocking thread; the file is the resume substrate.
                         match tokio::task::spawn_blocking(move || {
-                            crate::workspace::data_block::atomic_write(&write_path, &updated)
+                            crate::workspace::io::data_block::atomic_write(&write_path, &updated)
                         })
                         .await
                         {

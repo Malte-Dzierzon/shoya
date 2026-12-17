@@ -28,7 +28,7 @@ use crate::llm::{ChatRequest, Message};
 use crate::model::{CanonTier, MemoryMeta, ModelSet, Provenance};
 
 use crate::workspace::Workspace;
-use crate::workspace::data_block;
+use crate::workspace::io::data_block;
 
 /// Max lines of the written `VOLUME_BIBLE.md`.
 const BIBLE_MAX_LINES: usize = 40;

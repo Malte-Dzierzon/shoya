@@ -4,7 +4,7 @@ use super::{Acc, PipelineCtx};
 use crate::agents::continuity;
 use crate::llm::{ChatRequest, Message};
 use crate::model::{AppEvent, LogLevel, TargetLanguage};
-use crate::workspace::{Workspace, data_block, translation};
+use crate::workspace::{Workspace, io::data_block, translation};
 
 /// Complete STYLE.md for the SYSTEM prompt: rules plus the whole style guide
 /// up front; the user-side reference_ctx carries no STYLE.md (see above).

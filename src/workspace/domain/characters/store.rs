@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{CanonTier, Character, MemoryMeta, Provenance, Relationship};
 use crate::workspace::Workspace;
-use crate::workspace::data_block;
 use crate::workspace::domain::lexicon_lock;
+use crate::workspace::io::data_block;
 use crate::workspace::volume_bible;
 
 use super::matching::{

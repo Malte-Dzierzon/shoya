@@ -8,7 +8,7 @@ use super::markers::{
 };
 use crate::model::TargetLanguage;
 use crate::workspace::Workspace;
-use crate::workspace::data_block::atomic_write;
+use crate::workspace::io::data_block::atomic_write;
 
 /// Drop chunk blocks that a shrinking `total` orphaned: index >= `total` can
 /// no longer belong to the current chunking. Only hash-bound blocks are
@@ -53,7 +53,7 @@ pub async fn record_total_chunks(ws: &Workspace, chapter: u32, total: u32) -> st
         Some(n) if n == total => {
             if cleaned != existing {
                 // Crash-safe write; this file is the resume substrate.
-                crate::workspace::data_block::atomic_write(&path, &cleaned)
+                crate::workspace::io::data_block::atomic_write(&path, &cleaned)
             } else {
                 Ok(())
             }
@@ -75,7 +75,7 @@ pub async fn record_total_chunks(ws: &Workspace, chapter: u32, total: u32) -> st
                 out.push('\n');
             }
             // Crash-safe write; this file is the resume substrate.
-            crate::workspace::data_block::atomic_write(&path, &out)
+            crate::workspace::io::data_block::atomic_write(&path, &out)
         }
         None => {
             // Crash-safe create-or-append: read-modify-atomic_write instead of
@@ -86,7 +86,7 @@ pub async fn record_total_chunks(ws: &Workspace, chapter: u32, total: u32) -> st
             let mut block = total_marker(total);
             block.push_str("\n\n");
             out.push_str(&block);
-            crate::workspace::data_block::atomic_write(&path, &out)
+            crate::workspace::io::data_block::atomic_write(&path, &out)
         }
     }
 }
@@ -109,14 +109,14 @@ pub fn write_review_reason(
 ) -> std::io::Result<()> {
     let path = review_reasons_path(ws, chapter);
     let mut map: std::collections::BTreeMap<String, String> =
-        crate::workspace::data_block::read_json_or_default(&path);
+        crate::workspace::io::data_block::read_json_or_default(&path);
     map.insert(chunk_idx.to_string(), reason.to_string());
-    crate::workspace::data_block::atomic_write_json(&path, &map)
+    crate::workspace::io::data_block::atomic_write_json(&path, &map)
 }
 
 /// Sidecar counterpart to `chunk_review_reason_in`: `""` when absent.
 pub fn read_review_reason(ws: &Workspace, chapter: u32, chunk_idx: u32) -> String {
-    crate::workspace::data_block::read_json_or_default::<
+    crate::workspace::io::data_block::read_json_or_default::<
         std::collections::BTreeMap<String, String>,
     >(&review_reasons_path(ws, chapter))
     .get(&chunk_idx.to_string())
@@ -416,7 +416,7 @@ mod tests {
 
         // Simulate the crash: temp sibling written, rename never happened.
         let path = ws.translated(3);
-        let tmp = crate::workspace::data_block::temp_sibling(&path);
+        let tmp = crate::workspace::io::data_block::temp_sibling(&path);
         std::fs::write(&tmp, "torn tail {{{").unwrap();
 
         let n = append_chunk(&ws, 3, 0, "new text").await.unwrap();

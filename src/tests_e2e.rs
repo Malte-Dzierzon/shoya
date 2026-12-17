@@ -1156,10 +1156,11 @@ fn resume_uses_the_projects_language_not_the_current_preference() {
     )
     .unwrap();
     let project_md = legacy_dir.join("PROJECT.md");
-    let body = crate::workspace::data_block::read_body(&project_md);
-    let mut data: serde_json::Value = crate::workspace::data_block::read_data_block(&project_md);
+    let body = crate::workspace::io::data_block::read_body(&project_md);
+    let mut data: serde_json::Value =
+        crate::workspace::io::data_block::read_data_block(&project_md);
     data.as_object_mut().unwrap().remove("target_language");
-    crate::workspace::data_block::write_with_data(&project_md, &body, &data).unwrap();
+    crate::workspace::io::data_block::write_with_data(&project_md, &body, &data).unwrap();
     session::save(&SessionCheckpoint::new(
         legacy_dir,
         "legacy-project".to_string(),

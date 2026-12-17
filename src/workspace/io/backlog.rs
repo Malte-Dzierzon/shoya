@@ -3,7 +3,7 @@
 //! these entries with their reason; the chapter's translated file stays clean.
 
 use crate::workspace::Workspace;
-use crate::workspace::data_block;
+use crate::workspace::io::data_block;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 

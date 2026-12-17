@@ -406,7 +406,7 @@ fn write_path_a(
     // Chapters actually patched in (distinct chapters with a replaced href).
     let chapters = patched_chapters.len();
     let assets = entries.iter().filter(|(n, _, _)| is_asset_name(n)).count();
-    crate::workspace::data_block::atomic_write_with(out_path, |file| {
+    crate::workspace::io::data_block::atomic_write_with(out_path, |file| {
         let mut zip = ZipWriter::new(file);
         let mut ordered: Vec<usize> = (0..entries.len()).collect();
         ordered.sort_by_key(|&i| (entries[i].0 != "mimetype", i));
@@ -443,7 +443,7 @@ fn write_path_a(
 // ---------------------------------------------------------------------------
 
 fn write_path_b(book: &ExportBook, out_path: &Path) -> io::Result<EpubTelemetry> {
-    crate::workspace::data_block::atomic_write_with(out_path, |file| {
+    crate::workspace::io::data_block::atomic_write_with(out_path, |file| {
         let mut zip = ZipWriter::new(file);
 
         // mimetype MUST be the first entry and stored uncompressed (OCF spec).

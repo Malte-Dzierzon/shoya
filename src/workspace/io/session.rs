@@ -397,7 +397,7 @@ fn migrate_legacy_session_file() {
 fn save_at(path: &Path, cp: &SessionCheckpoint) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(cp)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    crate::workspace::data_block::atomic_write(path, &json)
+    crate::workspace::io::data_block::atomic_write(path, &json)
 }
 
 fn load_at(path: &Path) -> Option<SessionCheckpoint> {
