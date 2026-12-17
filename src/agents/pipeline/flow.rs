@@ -15,7 +15,8 @@ use super::lookahead::{
 };
 use super::pool::SharedChapterPool;
 use super::presync::{
-    PresyncOutcome, fold_presync_outcome, run_chapter_presync, spawn_next_chapter_presync,
+    PresyncOutcome, chunk_proper_nouns_covered, fold_presync_outcome, run_chapter_presync,
+    spawn_next_chapter_presync,
 };
 use super::review::run_coherence_sweep;
 use super::snapshot::ChapterContextSnapshot;
@@ -1197,7 +1198,22 @@ pub(super) async fn process_chapter(
     maybe_refine_style(ctx, acc, chapter).await;
     // Spawn this chapter's lore curator beside the next chapter's chunks;
     // it is joined at the end of N+1 before that chapter returns.
-    *next_curator = spawn_curator(ctx, chapter, &snapshot, &raw);
+    // R8 prefilter (single-chunk chapters only): when every proper noun in
+    // the chapter is already indexed, spawning the curator would only
+    // restate the roster, so skip the call. Multi-chunk chapters keep the
+    // curator unconditionally: beyond seeding names it also files implicit
+    // register/relationship updates for already-known characters, which
+    // the name prefilter cannot see.
+    if total == 1 && chunk_proper_nouns_covered(&ctx.ws, &raw) {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: lore curator skipped: all names already indexed - 0 calls"
+            ),
+        });
+    } else {
+        *next_curator = spawn_curator(ctx, chapter, &snapshot, &raw);
+    }
 
     let any_needs_review = translation::read_translated(&ctx.ws, chapter)
         .await
