@@ -83,6 +83,9 @@ fn m3_source_edit_invalidates_only_that_chunk() {
         translator_model: "model-a",
         style_fingerprint: "style-a",
         target_language: lang,
+        source_code: "ja",
+        effort: "",
+        prompt_version: "prompt-a",
     };
     let h0 = source_chunk_hash("s0", &key(0));
     let h1 = source_chunk_hash("s1", &key(1));
@@ -98,6 +101,9 @@ fn m3_source_edit_invalidates_only_that_chunk() {
         "model-a",
         "style-a",
         lang,
+        "ja",
+        "",
+        "prompt-a",
     );
     assert_eq!(clean, std::collections::BTreeSet::from([0]));
 }

@@ -193,6 +193,9 @@ fn exercise_parsers(text: &str) {
             translator_model: "fuzz-model",
             style_fingerprint: "",
             target_language: TargetLanguage::German,
+            source_code: "ja",
+            effort: "",
+            prompt_version: "",
         },
     );
 }

@@ -232,11 +232,7 @@ pub(crate) fn replace_review_needed_block(
 /// flagged, or hash-stale) with `block`. Used when a retranslation lands over
 /// an already-committed chunk — e.g. a source edit invalidated its hash, so
 /// the marker idempotency guard must give way to the fresh block.
-pub(crate) fn replace_marker_block(
-    existing: &str,
-    marker: &str,
-    block: &str,
-) -> Option<String> {
+pub(crate) fn replace_marker_block(existing: &str, marker: &str, block: &str) -> Option<String> {
     for (_, start, end) in chunk_block_ranges(existing) {
         if existing[start..].starts_with(marker) {
             let mut replaced = String::with_capacity(existing.len() - (end - start) + block.len());

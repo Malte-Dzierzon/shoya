@@ -73,12 +73,32 @@ pub fn chunk_source_hashes_in(text: &str) -> BTreeMap<u32, String> {
 /// even where the realized slices are unchanged. A translator-model or
 /// style switch, by contrast, must invalidate: silently resuming chunks
 /// written by another model or under another style stand is data loss.
+///
+/// Bound (U6): source language (effective code), translator effort and
+/// the prompt/schema version — the same discriminator values the TM
+/// exact key uses, so a language, effort or prompt-pack switch cannot
+/// hide behind resume. Deliberately NOT bound (OQ5): the volume bible,
+/// glossary/characters, continuity and POV. Those change constantly
+/// while a volume is being learned; binding them would invalidate every
+/// committed chunk on the next run (invalidation flood) for context a
+/// clean chunk already absorbed. The TM exact key remains the stricter
+/// path for chunks that are actually re-dispatched.
+///
+/// Adding the U6 fields changes every hash: pre-U6 stored hashes (which
+/// covered fewer fields) never match a recomputed key, so legacy marker
+/// files retranslate their chunks instead of silently skipping them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkResumeKey<'a> {
     pub chunk_index: u32,
     pub translator_model: &'a str,
     pub style_fingerprint: &'a str,
     pub target_language: TargetLanguage,
+    /// Effective source-language code (`source_language.effective()`).
+    pub source_code: &'a str,
+    /// Translator effort discriminator (`""` when unset).
+    pub effort: &'a str,
+    /// `llm::translation_memory::prompt_version(system, schema)` value.
+    pub prompt_version: &'a str,
 }
 
 /// SHA-256 fingerprint of a STYLE.md stand (empty input = no style file).
@@ -95,7 +115,8 @@ pub fn style_fingerprint(style_text: &str) -> String {
 
 /// Hash binding one chunk slice to its [`ChunkResumeKey`]: exact source
 /// text (the realized boundaries), index, translator model, style
-/// fingerprint and target language. Any of those changing must invalidate
+/// fingerprint, target language, effective source language, translator
+/// effort and prompt version. Any of those changing must invalidate
 /// the stored chunk on resume.
 pub fn source_chunk_hash(source_text: &str, key: &ChunkResumeKey<'_>) -> String {
     use sha2::{Digest, Sha256};
@@ -109,6 +130,12 @@ pub fn source_chunk_hash(source_text: &str, key: &ChunkResumeKey<'_>) -> String 
     hasher.update(key.style_fingerprint.as_bytes());
     hasher.update([0x00]);
     hasher.update(key.target_language.code().as_bytes());
+    hasher.update([0x00]);
+    hasher.update(key.source_code.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(key.effort.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(key.prompt_version.as_bytes());
     hasher
         .finalize()
         .iter()
@@ -117,17 +144,21 @@ pub fn source_chunk_hash(source_text: &str, key: &ChunkResumeKey<'_>) -> String 
 }
 
 /// Committed, review-clean chunks whose stored source hash still matches
-/// the current sources under the current translator model and style
-/// stand. Hash-absent entries (legacy files), mismatches (edited source,
-/// shifted boundaries, model or style change, changed target language)
-/// and indices with no current source all drop out, so the next run
-/// retranslates exactly those.
+/// the current sources under the current translator model, style stand,
+/// languages, effort and prompt version. Hash-absent entries (legacy
+/// files), mismatches (edited source, shifted boundaries, model/style/
+/// language/effort/prompt change) and indices with no current source
+/// all drop out, so the next run retranslates exactly those.
+#[allow(clippy::too_many_arguments)]
 pub fn hash_verified_clean_indices(
     text: &str,
     sources: &[(u32, &str)],
     translator_model: &str,
     style_fp: &str,
     target_language: TargetLanguage,
+    source_code: &str,
+    effort: &str,
+    prompt_version: &str,
 ) -> BTreeSet<u32> {
     let committed = committed_chunk_indices_in(text);
     let needs_review = review_needed_chunk_indices_in(text);
@@ -145,6 +176,9 @@ pub fn hash_verified_clean_indices(
                 translator_model,
                 style_fingerprint: style_fp,
                 target_language,
+                source_code,
+                effort,
+                prompt_version,
             };
             hex == &source_chunk_hash(source, &key)
         })
@@ -347,7 +381,20 @@ mod tests {
             translator_model: model,
             style_fingerprint: style,
             target_language: lang,
+            source_code: "ja",
+            effort: "",
+            prompt_version: "prompt-a",
         }
+    }
+
+    fn clean(
+        text: &str,
+        sources: &[(u32, &str)],
+        model: &str,
+        style: &str,
+        lang: TargetLanguage,
+    ) -> BTreeSet<u32> {
+        hash_verified_clean_indices(text, sources, model, style, lang, "ja", "", "prompt-a")
     }
 
     #[test]
@@ -392,6 +439,84 @@ mod tests {
     }
 
     #[test]
+    fn source_chunk_hash_binds_source_effort_and_prompt_version() {
+        use crate::model::TargetLanguage;
+        let de = TargetLanguage::German;
+        let base_key = key(0, "model-a", "style-a", de);
+        let base = source_chunk_hash("source", &base_key);
+        for changed in [
+            ChunkResumeKey {
+                source_code: "en",
+                ..base_key
+            },
+            ChunkResumeKey {
+                source_code: "ko",
+                ..base_key
+            },
+            ChunkResumeKey {
+                effort: "high",
+                ..base_key
+            },
+            ChunkResumeKey {
+                prompt_version: "prompt-b",
+                ..base_key
+            },
+        ] {
+            assert_ne!(
+                source_chunk_hash("source", &changed),
+                base,
+                "changed key field must invalidate: {changed:?}"
+            );
+        }
+        assert_eq!(
+            source_chunk_hash("source", &base_key),
+            base,
+            "identical key stays clean"
+        );
+    }
+
+    #[test]
+    fn pre_u6_hash_without_new_fields_never_verifies() {
+        // Pre-U6 stored hashes covered only index/text/model/style/
+        // target. Recomputed U6 keys append source/effort/prompt, so a
+        // legacy hash can never match — the chunk retranslates once
+        // instead of being silently skipped.
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(0u32.to_le_bytes());
+        hasher.update([0x00]);
+        hasher.update(b"source");
+        hasher.update([0x00]);
+        hasher.update(b"model-a");
+        hasher.update([0x00]);
+        hasher.update(b"style-a");
+        hasher.update([0x00]);
+        hasher.update(TargetLanguage::German.code().as_bytes());
+        let legacy: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let text = format!(
+            "{}\n{}\n{}",
+            chunk_marker(0),
+            source_hash_marker(0, &legacy),
+            "t0"
+        );
+        assert!(
+            clean(
+                &text,
+                &[(0, "source")],
+                "model-a",
+                "style-a",
+                TargetLanguage::German
+            )
+            .is_empty(),
+            "pre-U6 hash must not verify under the U6 key"
+        );
+    }
+
+    #[test]
     fn b10_resume_identity_ignores_chunking_soft_target() {
         // B10: the key carries no configured/learned soft target at all —
         // the realized slice (index + exact text) is the identity, so a
@@ -405,15 +530,37 @@ mod tests {
             m0 = chunk_marker(0),
             h = source_hash_marker(0, &stored),
         );
-        let clean =
-            hash_verified_clean_indices(&text, &[(0, "source")], "model-a", "style-a", lang);
-        assert_eq!(clean, BTreeSet::from([0]), "identical slice stays clean");
-        let clean =
-            hash_verified_clean_indices(&text, &[(0, "source")], "model-b", "style-a", lang);
-        assert!(clean.is_empty(), "model switch drops the chunk");
-        let clean =
-            hash_verified_clean_indices(&text, &[(0, "source")], "model-a", "style-b", lang);
-        assert!(clean.is_empty(), "style switch drops the chunk");
+        let clean_set = clean(&text, &[(0, "source")], "model-a", "style-a", lang);
+        assert_eq!(
+            clean_set,
+            BTreeSet::from([0]),
+            "identical slice stays clean"
+        );
+        let clean_set = clean(&text, &[(0, "source")], "model-b", "style-a", lang);
+        assert!(clean_set.is_empty(), "model switch drops the chunk");
+        let clean_set = clean(&text, &[(0, "source")], "model-a", "style-b", lang);
+        assert!(clean_set.is_empty(), "style switch drops the chunk");
+        // U6: source-language, effort and prompt-version switches drop it too.
+        for (src_code, effort, prompt) in [
+            ("en", "", "prompt-a"),
+            ("ja", "high", "prompt-a"),
+            ("ja", "", "prompt-b"),
+        ] {
+            assert!(
+                hash_verified_clean_indices(
+                    &text,
+                    &[(0, "source")],
+                    "model-a",
+                    "style-a",
+                    lang,
+                    src_code,
+                    effort,
+                    prompt
+                )
+                .is_empty(),
+                "switch {src_code}/{effort}/{prompt} drops the chunk"
+            );
+        }
     }
 
     #[test]
@@ -432,13 +579,13 @@ mod tests {
             m2 = chunk_marker(2),
         );
         // Chunk 0 matches, chunk 1 source edited, chunk 2 hash-absent.
-        let clean = hash_verified_clean_indices(
+        let clean_set = clean(
             &text,
             &[(0, "s0"), (1, "s1 edited"), (2, "s2")],
             "model-a",
             "style-a",
             lang,
         );
-        assert_eq!(clean, BTreeSet::from([0]));
+        assert_eq!(clean_set, BTreeSet::from([0]));
     }
 }

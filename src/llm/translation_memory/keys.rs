@@ -62,7 +62,10 @@ pub fn context_version(
 pub fn prompt_version(system_prompt: &str, schema: &str) -> String {
     hash_fields(&["shoya-tm-prompt-v1", system_prompt, schema])
 }
-fn source_code(source: SourceLanguage) -> String {
+/// Effective source-language code for a [`SourceLanguage`] (`Auto`
+/// resolves through `effective()`). Single source for the TM exact
+/// key, the fuzzy binding and the resume key — do not re-map elsewhere.
+pub(crate) fn source_code(source: SourceLanguage) -> String {
     match source.effective().known_code() {
         Some(code) => code.as_str().to_owned(),
         None => "ja".to_owned(),

@@ -4,9 +4,7 @@ use std::collections::BTreeSet;
 
 use std::time::Duration;
 
-use super::super::commit::{
-    PoolOutcome, process_chapter_parallel, resume_style_fingerprint, translator_model_id,
-};
+use super::super::commit::{PoolOutcome, ResumeBinding, process_chapter_parallel};
 use super::super::curator::{CuratorHandle, join_and_apply_curator, spawn_curator};
 use super::super::lookahead::{
     LookaheadOwner, LookaheadState, PreparedLookahead, abort_owned_lookahead,
@@ -37,11 +35,19 @@ use super::volume::SharedBudgetManager;
 pub(in crate::agents::pipeline) fn clean_committed_after_pool_abort(
     on_disk: &str,
     sources: &[(u32, &str)],
-    translator_model: &str,
-    style_fp: &str,
+    binding: &ResumeBinding,
     lang: TargetLanguage,
 ) -> BTreeSet<u32> {
-    translation::hash_verified_clean_indices(on_disk, sources, translator_model, style_fp, lang)
+    translation::hash_verified_clean_indices(
+        on_disk,
+        sources,
+        &binding.translator_model,
+        &binding.style_fingerprint,
+        lang,
+        binding.source_code,
+        binding.effort,
+        &binding.prompt_version,
+    )
 }
 
 /// What `process_chapter` does after a pool pass returns `Partial`
@@ -210,8 +216,7 @@ struct ChapterResume {
     existing: String,
     committed: BTreeSet<u32>,
     clean_committed: BTreeSet<u32>,
-    translator_model_id: String,
-    style_fp: String,
+    binding: ResumeBinding,
     skipped: usize,
 }
 
@@ -304,9 +309,9 @@ async fn prepare_chapter(
     // Resume support: translated files are append-only, chunk-marked logs. If a
     // previous run failed after committing chunk N, a re-run should start at the
     // next missing marker instead of re-spending tokens on chunks already on disk.
-    // A chunk is only skipped when its stored resume hash still matches the
-    // current slice, translator model, style stand and target language:
-    // edited sources, shifted boundaries or a model/style switch
+    // current slice, translator model, transformed style stand,
+    // languages, effort and prompt version: edited sources, shifted
+    // boundaries or a model/style/language/effort/prompt switch
     // retranslate exactly the affected chunks. Entries without a stored
     // hash (pre-hash files) are never silently trusted.
     let existing = translation::read_translated(&ctx.ws, chapter).await;
@@ -316,14 +321,19 @@ async fn prepare_chapter(
         .iter()
         .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
         .collect();
-    let translator_model_id = translator_model_id(&ctx.models.translator);
-    let style_fp = resume_style_fingerprint(&ctx.ws);
+    // Binding once per chapter (transformed style stand reads the
+    // snapshot/TM Fassung); the pool-abort re-derivation below reuses
+    // this same binding instead of re-reading anything.
+    let binding = ResumeBinding::from_ctx(ctx);
     let clean_committed: BTreeSet<u32> = translation::hash_verified_clean_indices(
         &existing,
         &sources,
-        &translator_model_id,
-        &style_fp,
+        &binding.translator_model,
+        &binding.style_fingerprint,
         ctx.target_language,
+        binding.source_code,
+        binding.effort,
+        &binding.prompt_version,
     );
     let stale = committed
         .difference(&needs_review)
@@ -368,8 +378,7 @@ async fn prepare_chapter(
             existing,
             committed,
             clean_committed,
-            translator_model_id,
-            style_fp,
+            binding,
             skipped,
         },
     )))
@@ -434,8 +443,7 @@ async fn run_pool_phase(
                 resume.clean_committed = clean_committed_after_pool_abort(
                     &on_disk,
                     &sources,
-                    &resume.translator_model_id,
-                    &resume.style_fp,
+                    &resume.binding,
                     ctx.target_language,
                 );
                 let committed_after = translation::committed_chunk_indices_in(&on_disk);
