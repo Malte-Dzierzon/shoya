@@ -29,6 +29,12 @@ const MAX_CHAPTERS: usize = 4;
 const DEFAULT_CHAPTERS: u32 = 2;
 const BUS_POLL_MS: u64 = 500;
 const BUS_FILE: &str = "debug-bus.jsonl";
+/// A raw chapter counts as prose for bench selection at >= 800 bytes of
+/// Markdown. Cover/image-only chapters are tiny (a single `![...](...)`
+/// line, tens of bytes) or empty; real chapters are kilobytes. The
+/// threshold only *selects* bench chapters — after truncation the
+/// volume-wide prepass/scan sees nothing else anyway.
+const PROSE_MIN_BYTES: u64 = 800;
 
 const HELP: &str = "\
 pipeline_bench — run a small EPUB through the real shoya CLI pipeline and report metrics
@@ -41,9 +47,13 @@ ARGUMENTS
                           in benches/bookes/ next to the repo root.
 
 OPTIONS
-  --chapters <N|LIST>     Chapter count (1..=4, default 2 → chapters 1..N) or an
-                          explicit CSV list (max 4 entries, e.g. 1,2 or 10,11).
-                          More than 4 chapters is rejected before anything starts.
+  --chapters <N|LIST>     Chapter count (1..=4, default 2): after import the
+                          volume is truncated to the first N prose chapters
+                          (>= 800 bytes in raw/ch_NNN.md) so the volume-wide
+                          bible prepass/scan only reads those. An explicit CSV
+                          list (max 4, e.g. 1,2 or 10,11) or --chapter keeps
+                          exactly those chapter numbers instead. More than 4
+                          chapters is rejected before anything starts.
   --volume <N>            Volume to translate (default 1; import always writes Vol_01).
   --chapter <N>           Single explicit chapter number (e.g. 3 when ch_001 is a cover).
   --plan                  Import only and print the plan; no headless run, no LLM calls.
@@ -58,8 +68,10 @@ BEHAVIOUR
   The shoya binary is resolved in this order: $CARGO_BIN_EXE_shoya (when Cargo
   provides it), $SHOYA_BIN, <repo>/target/release/shoya,
   <repo>/target/debug/shoya. The import and headless runs happen in
-  $TMPDIR/shoya-bench-<pid>-<ts> as cwd. While the headless run goes, the
-  debug bus (<config-dir>/debug-bus.jsonl) is polled for new llm_finished
+  $TMPDIR/shoya-bench-<pid>-<ts> as cwd. After import, the volume inside
+  that temp project is truncated to the bench chapters (see --chapters)
+  before the headless run starts. While the run goes, the debug bus
+  (<config-dir>/debug-bus.jsonl) is polled for new llm_finished
   records (ts_ms >= run start) and printed live; the child's stdout is
   passed through prefixed with '| '. A JSON report (bus aggregation per
   agent, slowest calls, errors, per-chapter quality signals, parsed
@@ -84,6 +96,11 @@ struct Opts {
     /// Distinguishes a real (release) default run from the `cargo test`
     /// smoke run of this binary.
     explicit: bool,
+    /// True for an explicit CSV list or `--chapter N`: those chapter
+    /// numbers are kept verbatim by the post-import truncation. False for
+    /// the count form (`--chapters 2`) and the default, where the first
+    /// `chapters.len()` prose chapters of the volume are kept.
+    chapters_explicit: bool,
 }
 
 fn parse_u32_flag(name: &str, raw: &str) -> Result<u32, String> {
@@ -150,6 +167,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
         help: false,
         self_test: false,
         explicit: false,
+        chapters_explicit: false,
     };
     let mut chapters_raw: Option<String> = None;
     let mut chapter_single: Option<u32> = None;
@@ -230,6 +248,8 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     if chapter_single.is_some() && chapters_raw.is_some() {
         return Err("--chapter and --chapters are mutually exclusive".to_string());
     }
+    opts.chapters_explicit =
+        chapter_single.is_some() || chapters_raw.as_deref().is_some_and(|raw| raw.contains(','));
     opts.chapters = match chapter_single {
         Some(n) => vec![n],
         None => resolve_chapters(chapters_raw.as_deref())?,
@@ -531,6 +551,108 @@ fn list_raw_chapters(project_dir: &Path) -> (Vec<u32>, Option<PathBuf>) {
     chapters.sort_unstable();
     chapters.dedup();
     (chapters, Some(vol_dir))
+}
+
+/// `(chapter_number, byte_len)` for every `raw/ch_NNN.md` in one volume
+/// dir, ascending by chapter number. Missing dir → empty.
+fn raw_chapter_sizes(vol_dir: &Path) -> Vec<(u32, u64)> {
+    let mut out: Vec<(u32, u64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(vol_dir.join("raw")) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if p.extension().and_then(|x| x.to_str()) != Some("md") {
+                continue;
+            }
+            if let Some(num) = stem.strip_prefix("ch_")
+                && let Ok(n) = num.parse::<u32>()
+                && let Ok(meta) = e.metadata()
+            {
+                out.push((n, meta.len()));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Prose chapter numbers (size >= [`PROSE_MIN_BYTES`]), ascending.
+fn prose_chapters(files: &[(u32, u64)]) -> Vec<u32> {
+    files
+        .iter()
+        .filter(|(_, len)| *len >= PROSE_MIN_BYTES)
+        .map(|(n, _)| *n)
+        .collect()
+}
+
+/// Pure bench chapter selection over `(number, bytes)` pairs.
+///
+/// Count form (`explicit == None`): the first `count` prose chapters —
+/// leading cover/image-only chapters are skipped, so `--chapters 2` on a
+/// book whose ch_001 is a cover keeps chapters 3 and 4. Explicit form
+/// (`Some(list)`): exactly the listed numbers that exist as raw files,
+/// in list order (deduplicated). Returns `(kept, prose_total)`.
+fn select_bench_chapters(
+    files: &[(u32, u64)],
+    explicit: Option<&[u32]>,
+    count: usize,
+) -> (Vec<u32>, usize) {
+    let prose = prose_chapters(files);
+    let prose_total = prose.len();
+    let kept = match explicit {
+        Some(list) => {
+            let mut out: Vec<u32> = Vec::new();
+            for n in list {
+                if files.iter().any(|(num, _)| num == n) && !out.contains(n) {
+                    out.push(*n);
+                }
+            }
+            out
+        }
+        None => prose.into_iter().take(count).collect(),
+    };
+    (kept, prose_total)
+}
+
+/// Delete every `raw/ch_NNN.md` in `vol_dir` whose number is not in
+/// `kept`, plus the matching `translated/ch_NNN.md` stub (the importer
+/// writes translated stubs for image-only chapters). Only files matching
+/// `ch_<number>.md` inside this bench project's own volume dirs are
+/// touched. Returns `(deleted_raw_files, deleted_translated_stubs)`.
+fn truncate_volume(vol_dir: &Path, kept: &[u32]) -> Result<(usize, usize), String> {
+    let mut deleted_raw = 0usize;
+    let mut deleted_translated = 0usize;
+    let raw_dir = vol_dir.join("raw");
+    let Ok(entries) = std::fs::read_dir(&raw_dir) else {
+        return Err(format!("cannot read raw chapter dir {}", raw_dir.display()));
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if p.extension().and_then(|x| x.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(num) = stem.strip_prefix("ch_").and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if kept.contains(&num) {
+            continue;
+        }
+        std::fs::remove_file(&p).map_err(|e| format!("cannot delete {}: {e}", p.display()))?;
+        deleted_raw += 1;
+        let stub = vol_dir.join("translated").join(format!("ch_{num:03}.md"));
+        if stub.is_file() {
+            std::fs::remove_file(&stub)
+                .map_err(|e| format!("cannot delete {}: {e}", stub.display()))?;
+            deleted_translated += 1;
+        }
+    }
+    Ok((deleted_raw, deleted_translated))
 }
 
 // ------------------------------------------------------------- bus records
@@ -1225,6 +1347,12 @@ fn base_report(
         "binary": bin.display().to_string(),
         "volume": opts.volume,
         "chapters": opts.chapters,
+        "imported_chapters_total": serde_json::Value::Null,
+        "prose_chapters_total": serde_json::Value::Null,
+        "bench_chapters": [],
+        "volume_truncated": false,
+        "truncated_chapters": 0,
+        "translated_stubs_removed": 0,
         "keep": opts.keep,
         "config_dir": config_dir.display().to_string(),
         "config_dir_override": opts.config_dir.as_ref().map(|p| p.display().to_string()),
@@ -1235,6 +1363,18 @@ fn base_report(
     })
 }
 
+/// Report status for a headless run: the child exits 0 even when the queue
+/// stopped with failed chapters (observed in the Faceless live smoke:
+/// exit 0 with `finished: 0 done, 2 failed (stopped)`), so a bench run is
+/// only "ok" when the child succeeded *and* no chapter failed/stopped.
+fn run_status(exit_code: i32, finished: Option<&FinishedSummary>) -> &'static str {
+    let finished_failed = matches!(finished, Some(f) if f.failed > 0 || f.stopped);
+    if exit_code != 0 || finished_failed {
+        "failed"
+    } else {
+        "ok"
+    }
+}
 fn print_summary(report: &serde_json::Value) {
     let wall = report
         .get("wall_time_s")
@@ -1260,6 +1400,36 @@ fn print_summary(report: &serde_json::Value) {
         println!("headless exit code: {code}");
     }
     println!("llm calls: {calls} · weighted {tps:.1} tok/s · cost ${cost:.6}");
+    if report
+        .get("volume_truncated")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        println!(
+            "volume truncated: kept bench chapters {:?} ({} imported, {} prose, {} raw files deleted)",
+            report
+                .get("bench_chapters")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_u64)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            report
+                .get("imported_chapters_total")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            report
+                .get("prose_chapters_total")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            report
+                .get("truncated_chapters")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+    }
     if let Some(report_path) = report
         .get("report_path")
         .and_then(serde_json::Value::as_str)
@@ -1412,14 +1582,120 @@ fn run_pipeline(opts: &Opts) -> i32 {
         return finish(opts, &manifest, base, &workdir, 1);
     }
 
+    // ---- truncate volume to bench chapters ---------------------------
+    // The volume-wide bible prepass/scan reads every raw/ch_*.md of the
+    // imported volume, so --chapters alone would not bound cost/time on a
+    // 273-chapter book. Keep only the selected bench chapters in this temp
+    // project (the source EPUB under benches/bookes/ is never touched).
+    let vol_dir = project_dir.join(format!("Vol_{:02}", opts.volume));
+    let sizes = raw_chapter_sizes(&vol_dir);
+    let imported_total = sizes.len();
+    let explicit_arg: Option<&[u32]> = if opts.chapters_explicit {
+        Some(&opts.chapters)
+    } else {
+        None
+    };
+    let (bench_chapters, prose_total) =
+        select_bench_chapters(&sizes, explicit_arg, opts.chapters.len());
+    let mut trunc_notes: Vec<String> = Vec::new();
+    if opts.chapters_explicit {
+        for n in &opts.chapters {
+            if !sizes.iter().any(|(num, _)| num == n) {
+                trunc_notes.push(format!(
+                    "explicitly requested chapter {n} not present in {}",
+                    vol_dir.join("raw").display()
+                ));
+            }
+        }
+    } else if bench_chapters.len() < opts.chapters.len() {
+        trunc_notes.push(format!(
+            "only {} prose chapters (>= {PROSE_MIN_BYTES} bytes) in volume, requested {}",
+            bench_chapters.len(),
+            opts.chapters.len()
+        ));
+    }
+    if bench_chapters.is_empty() {
+        let msg = format!(
+            "no bench chapters selectable in {} ({} raw chapters imported, {} prose >= {PROSE_MIN_BYTES} bytes; import writes Vol_01, so --volume must match an imported volume)",
+            vol_dir.display(),
+            imported_total,
+            prose_total
+        );
+        eprintln!("pipeline_bench: {msg} (see report)");
+        trunc_notes.push(msg);
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert(
+                "status".into(),
+                serde_json::json!(if opts.plan { "plan" } else { "failed" }),
+            );
+            obj.insert("exit_code".into(), serde_json::Value::Null);
+            obj.insert("wall_time_s".into(), serde_json::Value::Null);
+            obj.insert(
+                "imported_chapters_total".into(),
+                serde_json::json!(imported_total),
+            );
+            obj.insert(
+                "prose_chapters_total".into(),
+                serde_json::json!(prose_total),
+            );
+            obj.insert("bench_chapters".into(), serde_json::json!([] as [u32; 0]));
+            obj.insert("notes".into(), serde_json::json!(trunc_notes));
+        }
+        return finish(
+            opts,
+            &manifest,
+            base,
+            &workdir,
+            if opts.plan { 0 } else { 1 },
+        );
+    }
+    let (deleted_raw, deleted_stubs) = match truncate_volume(&vol_dir, &bench_chapters) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("pipeline_bench: truncation failed: {e} (see report)");
+            trunc_notes.push(format!("truncation failed: {e}"));
+            if let Some(obj) = base.as_object_mut() {
+                obj.insert("status".into(), serde_json::json!("failed"));
+                obj.insert("exit_code".into(), serde_json::Value::Null);
+                obj.insert("wall_time_s".into(), serde_json::Value::Null);
+                obj.insert(
+                    "imported_chapters_total".into(),
+                    serde_json::json!(imported_total),
+                );
+                obj.insert(
+                    "prose_chapters_total".into(),
+                    serde_json::json!(prose_total),
+                );
+                obj.insert("bench_chapters".into(), serde_json::json!(bench_chapters));
+                obj.insert("notes".into(), serde_json::json!(trunc_notes));
+            }
+            return finish(opts, &manifest, base, &workdir, 1);
+        }
+    };
+    println!(
+        "truncation: {} raw chapters imported, {} prose (>= {PROSE_MIN_BYTES} bytes), keeping bench chapters {:?}, deleted {} raw files + {} translated stubs",
+        imported_total, prose_total, bench_chapters, deleted_raw, deleted_stubs
+    );
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert(
+            "imported_chapters_total".into(),
+            serde_json::json!(imported_total),
+        );
+        obj.insert(
+            "prose_chapters_total".into(),
+            serde_json::json!(prose_total),
+        );
+        obj.insert("bench_chapters".into(), serde_json::json!(bench_chapters));
+        obj.insert("volume_truncated".into(), serde_json::json!(true));
+        obj.insert("truncated_chapters".into(), serde_json::json!(deleted_raw));
+        obj.insert(
+            "translated_stubs_removed".into(),
+            serde_json::json!(deleted_stubs),
+        );
+    }
+
     // ---- plan mode ----------------------------------------------------
     if opts.plan {
-        let requested_available: Vec<u32> = opts
-            .chapters
-            .iter()
-            .filter(|c| available.contains(c))
-            .copied()
-            .collect();
         let missing: Vec<u32> = opts
             .chapters
             .iter()
@@ -1427,11 +1703,8 @@ fn run_pipeline(opts: &Opts) -> i32 {
             .copied()
             .collect();
         println!(
-            "plan: import done, {} chapters available; requested {:?} (available subset {:?}, missing {:?})",
-            available.len(),
-            opts.chapters,
-            requested_available,
-            missing
+            "plan: import done, {imported_total} raw chapters imported, {prose_total} prose (>= {PROSE_MIN_BYTES} bytes); bench chapters kept: {bench_chapters:?} (deleted {deleted_raw} raw files + {deleted_stubs} translated stubs); requested {:?} (explicit={}, missing {:?})",
+            opts.chapters, opts.chapters_explicit, missing
         );
         println!("plan: no headless run, no LLM calls made");
         if let Some(obj) = base.as_object_mut() {
@@ -1442,19 +1715,19 @@ fn run_pipeline(opts: &Opts) -> i32 {
                 "plan".into(),
                 serde_json::json!({
                     "requested_chapters": opts.chapters,
+                    "chapters_explicit": opts.chapters_explicit,
                     "available_chapters": available,
-                    "requested_available": requested_available,
+                    "bench_chapters": bench_chapters,
                     "missing_chapters": missing,
                 }),
             );
-            obj.insert(
-                "notes".into(),
-                serde_json::json!(["plan mode: import only, no LLM calls made"]),
-            );
+            let mut plan_notes = vec!["plan mode: import only, no LLM calls made".to_string()];
+            plan_notes.extend(trunc_notes.iter().cloned());
+            obj.insert("notes".into(), serde_json::json!(plan_notes));
             obj.insert(
                 "quality".into(),
                 serde_json::json!({
-                    "chapters": opts.chapters.iter()
+                    "chapters": bench_chapters.iter()
                         .map(|ch| chapter_quality(&project_dir, opts.volume, *ch))
                         .collect::<Vec<_>>(),
                     "characters": metadata_file_report(&project_dir.join("CHARACTERS.md"), "characters"),
@@ -1471,8 +1744,7 @@ fn run_pipeline(opts: &Opts) -> i32 {
     let config_dir = effective_config_dir(opts.config_dir.as_deref(), &|n| std::env::var(n).ok());
     let bus_path = config_dir.join(BUS_FILE);
     let start_ts_ms = now_ms();
-    let chapters_csv = opts
-        .chapters
+    let chapters_csv = bench_chapters
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
@@ -1587,12 +1859,14 @@ fn run_pipeline(opts: &Opts) -> i32 {
         .map(|(name, recs)| (name.clone(), agg_of(recs).to_json()))
         .collect();
     let finished = parse_finished(&stdout_lines);
-    let notes = footer
-        .as_ref()
-        .map(|f| cross_check_notes(f, &total, wall_s))
-        .unwrap_or_default();
-    let quality_chapters: Vec<serde_json::Value> = opts
-        .chapters
+    let mut notes = trunc_notes.clone();
+    notes.extend(
+        footer
+            .as_ref()
+            .map(|f| cross_check_notes(f, &total, wall_s))
+            .unwrap_or_default(),
+    );
+    let quality_chapters: Vec<serde_json::Value> = bench_chapters
         .iter()
         .map(|ch| chapter_quality(&project_dir, opts.volume, *ch))
         .collect();
@@ -1600,7 +1874,7 @@ fn run_pipeline(opts: &Opts) -> i32 {
     if let Some(obj) = base.as_object_mut() {
         obj.insert(
             "status".into(),
-            serde_json::json!(if exit_code == 0 { "ok" } else { "failed" }),
+            serde_json::json!(run_status(exit_code, finished.as_ref())),
         );
         obj.insert("exit_code".into(), serde_json::json!(exit_code));
         obj.insert("wall_time_s".into(), serde_json::json!(wall_s));
@@ -1622,7 +1896,7 @@ fn run_pipeline(opts: &Opts) -> i32 {
         obj.insert("errors".into(), serde_json::json!(error_list(&collected)));
         obj.insert(
             "per_chapter".into(),
-            serde_json::json!(per_chapter_report(&collected, &opts.chapters)),
+            serde_json::json!(per_chapter_report(&collected, &bench_chapters)),
         );
         obj.insert(
             "quality".into(),
@@ -2043,9 +2317,104 @@ fn test_config_dir_precedence() -> Result<(), String> {
     )
 }
 
+fn test_truncation_selection() -> Result<(), String> {
+    // Faceless-like shape: leading cover (44 B) + title page (101 B) are
+    // not prose; chapters 3..5 are real prose; chapter 6 is another stub.
+    let files: [(u32, u64); 6] = [
+        (1, 44),
+        (2, 101),
+        (3, 11_595),
+        (4, 13_297),
+        (5, 11_772),
+        (6, 12),
+    ];
+    check(
+        prose_chapters(&files) == [3, 4, 5],
+        format!("prose chapters {:?} want [3,4,5]", prose_chapters(&files)),
+    )?;
+    let (kept, prose_total) = select_bench_chapters(&files, None, 2);
+    check(
+        kept == [3, 4] && prose_total == 3,
+        format!("count=2 kept {kept:?} prose_total {prose_total} want [3,4]/3"),
+    )?;
+    let (kept, _) = select_bench_chapters(&files, None, 4);
+    check(
+        kept == [3, 4, 5],
+        format!("count=4 with only 3 prose chapters kept {kept:?} want [3,4,5]"),
+    )?;
+    let (kept, prose_total) = select_bench_chapters(&files, Some(&[5]), 1);
+    check(
+        kept == [5] && prose_total == 3,
+        format!("explicit [5] kept {kept:?} want [5]"),
+    )?;
+    let (kept, _) = select_bench_chapters(&files, Some(&[1, 99]), 2);
+    check(
+        kept == [1],
+        format!("explicit [1,99] kept {kept:?} want [1] (99 does not exist)"),
+    )?;
+    // Threshold boundary: exactly 800 bytes counts as prose, 799 does not.
+    let edge: [(u32, u64); 2] = [(1, PROSE_MIN_BYTES), (2, PROSE_MIN_BYTES - 1)];
+    check(
+        prose_chapters(&edge) == [1],
+        format!("threshold edge {:?} want [1]", prose_chapters(&edge)),
+    )?;
+    // Arg-parser side: count form is not explicit, comma form and
+    // --chapter are.
+    check(
+        parse_args(&["--chapters".into(), "2".into()])
+            .is_ok_and(|o| !o.chapters_explicit && o.chapters == [1, 2]),
+        "--chapters 2 must be the count form (not explicit)",
+    )?;
+    check(
+        parse_args(&["--chapters".into(), "10,11".into()])
+            .is_ok_and(|o| o.chapters_explicit && o.chapters == [10, 11]),
+        "--chapters 10,11 must be explicit",
+    )?;
+    check(
+        parse_args(&["--chapter".into(), "3".into()])
+            .is_ok_and(|o| o.chapters_explicit && o.chapters == [3]),
+        "--chapter 3 must be explicit",
+    )
+}
+
+fn test_run_status_semantics() -> Result<(), String> {
+    let ok_finished = FinishedSummary {
+        done: 2,
+        failed: 0,
+        need_review: 0,
+        stopped: false,
+    };
+    let failed_finished = FinishedSummary {
+        done: 0,
+        failed: 2,
+        need_review: 0,
+        stopped: true,
+    };
+    check(
+        run_status(0, Some(&ok_finished)) == "ok",
+        "clean run must be ok",
+    )?;
+    check(
+        run_status(0, None) == "ok",
+        "exit 0 without finished line stays ok",
+    )?;
+    check(
+        run_status(0, Some(&failed_finished)) == "failed",
+        "exit 0 with 0 done / 2 failed (stopped) must be failed, not ok",
+    )?;
+    check(
+        run_status(1, Some(&ok_finished)) == "failed",
+        "child exit 1 must be failed",
+    )?;
+    check(
+        run_status(1, None) == "failed",
+        "child exit 1 without finished line must be failed",
+    )
+}
+
 fn run_self_tests() -> i32 {
     type SelfTest = fn() -> Result<(), String>;
-    let tests: [(&str, SelfTest); 9] = [
+    let tests: [(&str, SelfTest); 11] = [
         ("parse_filter_ts", test_filter_ts),
         (
             "aggregation_sums_percentiles_weighted_tps",
@@ -2058,6 +2427,11 @@ fn run_self_tests() -> i32 {
         ("binary_resolution_order", test_binary_resolution_order),
         ("llm_live_format", test_live_format),
         ("config_dir_precedence", test_config_dir_precedence),
+        (
+            "truncation_selects_first_n_prose",
+            test_truncation_selection,
+        ),
+        ("run_status_failed_on_stopped", test_run_status_semantics),
     ];
     let mut failures = 0;
     for (name, f) in tests {
@@ -2070,7 +2444,7 @@ fn run_self_tests() -> i32 {
         }
     }
     if failures == 0 {
-        println!("self-tests: 9/9 passed");
+        println!("self-tests: {}/{} passed", tests.len(), tests.len());
         0
     } else {
         eprintln!("self-tests: {failures} FAILED");
