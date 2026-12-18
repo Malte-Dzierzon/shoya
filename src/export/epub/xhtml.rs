@@ -67,6 +67,11 @@ pub(crate) fn front_xhtml(book: &ExportBook) -> String {
 
 pub(crate) fn nav_xhtml(book: &ExportBook) -> String {
     let lang = book.language.as_str();
+    let toc_title = if lang == "th" {
+        "สารบัญ"
+    } else {
+        "Contents"
+    };
     let mut items = String::new();
     items.push_str(&format!(
         "      <li><a href=\"front.xhtml\">{}</a></li>\n",
@@ -83,16 +88,17 @@ pub(crate) fn nav_xhtml(book: &ExportBook) -> String {
         r#"<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{lang}" lang="{lang}">
-<head><meta charset="utf-8"/><title>สารบัญ</title></head>
+<head><meta charset="utf-8"/><title>{toc_title}</title></head>
 <body>
 <nav epub:type="toc" id="toc">
-  <h1>สารบัญ</h1>
+  <h1>{toc_title}</h1>
   <ol>
 {items}  </ol>
 </nav>
 </body>
 </html>"#,
         lang = patch::escape_xml(&book.language),
+        toc_title = toc_title,
         items = items,
     )
 }
