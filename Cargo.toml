@@ -91,3 +91,6 @@ harness = false
 [[bench]]
 name = "lpt_dispatch_sim"
 harness = false
+[[bench]]
+name = "pipeline_bench"
+harness = false
