@@ -75,7 +75,9 @@ pub async fn chat_structured<T: DeserializeOwned>(
         let resp = client.chat(&req).await?;
         match decode_choice(&resp, schema_name) {
             Ok(pair) => return Ok(pair),
-            Err(err) if matches!(err, LlmError::EmptyChoices) => return Err(err),
+            Err(err) if matches!(err, LlmError::EmptyChoices) || err.is_length_truncation() => {
+                return Err(err);
+            }
             Err(err) => {
                 last_err = Some(err);
             }
@@ -136,7 +138,9 @@ where
         let resp = client.chat_stream(&req, &mut raw_delta).await?;
         match decode_choice(&resp, schema_name) {
             Ok((value, usage)) => return Ok((value, usage, streamed_any)),
-            Err(err) if matches!(err, LlmError::EmptyChoices) => return Err(err),
+            Err(err) if matches!(err, LlmError::EmptyChoices) || err.is_length_truncation() => {
+                return Err(err);
+            }
             Err(err) => {
                 last_err = Some(err);
             }
@@ -636,6 +640,29 @@ mod tests {
         }
     }
 
+    /// Counts logical calls so retry behavior is observable.
+    struct CountingClient {
+        inner: OneShotClient,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for CountingClient {
+        async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.chat(req).await
+        }
+
+        async fn chat_stream(
+            &self,
+            req: &ChatRequest,
+            on_delta: &mut (dyn for<'a> FnMut(StreamDelta<'a>) + Send),
+        ) -> Result<ChatResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.chat_stream(req, on_delta).await
+        }
+    }
+
     fn message(content: Option<&str>, tool_calls: Option<Vec<ToolCall>>) -> ResponseMessage {
         ResponseMessage {
             role: Some("assistant".to_string()),
@@ -719,6 +746,102 @@ mod tests {
             }
             other => panic!("expected EmptyContent, got {other:?}"),
         }
+    }
+
+    /// A length-truncated empty reply must not be replayed verbatim by
+    /// the structured drivers: the model burned its token budget (on
+    /// hidden reasoning) before any content, so the identical request
+    /// fails the same way — the pipeline layer retries those with
+    /// tightened feedback instead. Parse failures keep their retries.
+    #[tokio::test]
+    async fn length_empty_content_is_not_replayed_but_parse_failure_is() {
+        use std::sync::atomic::Ordering;
+        let length_empty = CountingClient {
+            inner: OneShotClient {
+                message: message(None, None),
+                finish_reason: Some("length".to_string()),
+                reasoning: None,
+            },
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = chat_structured::<Dummy>(
+            &length_empty,
+            ChatRequest::new("m", vec![]),
+            "review_result",
+            serde_json::json!({}),
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LlmError::EmptyContent {
+                    ref finish_reason,
+                    ..
+                } if finish_reason == "length"
+            ),
+            "expected length EmptyContent, got {err}"
+        );
+        assert_eq!(
+            length_empty.calls.load(Ordering::SeqCst),
+            1,
+            "length-truncated empty replies must not burn verbatim replays"
+        );
+
+        let stream_empty = CountingClient {
+            inner: OneShotClient {
+                message: message(None, None),
+                finish_reason: Some("length".to_string()),
+                reasoning: None,
+            },
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut sink = |_d: StructuredStreamDelta<'_>| {};
+        let err = chat_structured_stream_fields::<Dummy, _>(
+            &stream_empty,
+            ChatRequest::new("m", vec![]),
+            "translation_result",
+            serde_json::json!({}),
+            2,
+            &["translated_text"],
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.is_length_truncation(),
+            "expected length truncation, got {err}"
+        );
+        assert_eq!(
+            stream_empty.calls.load(Ordering::SeqCst),
+            1,
+            "streaming driver must not replay length-truncated empties either"
+        );
+
+        let garbage = CountingClient {
+            inner: OneShotClient {
+                message: message(Some("not json"), None),
+                finish_reason: Some("stop".to_string()),
+                reasoning: None,
+            },
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let err = chat_structured::<Dummy>(
+            &garbage,
+            ChatRequest::new("m", vec![]),
+            "review_result",
+            serde_json::json!({}),
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, LlmError::Parse { .. }), "got {err}");
+        assert_eq!(
+            garbage.calls.load(Ordering::SeqCst),
+            3,
+            "parse failures keep their 1 + retries attempts"
+        );
     }
 
     #[tokio::test]

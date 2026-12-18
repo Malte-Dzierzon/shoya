@@ -141,7 +141,7 @@ pub fn log_stream_stall(
         return;
     }
     append(&format!(
-        "✕ {provider} {url} status={status} stream stalled: no chunk for {idle_secs}s after {total} bytes; headers: {}",
+        "✕ {provider} {url} status={status} stream stalled: no content for {idle_secs}s after {total} bytes; headers: {}",
         headers_summary(headers),
     ));
 }
