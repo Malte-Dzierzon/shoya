@@ -103,8 +103,9 @@ impl Glyph {
         match glyph_set() {
             GlyphSet::Unicode => self.unicode,
             GlyphSet::Ascii => self.ascii,
-            GlyphSet::Nerd => super::glyphs_nerd::nerd_for_unicode(self.unicode)
-                .unwrap_or(self.unicode),
+            GlyphSet::Nerd => {
+                super::glyphs_nerd::nerd_for_unicode(self.unicode).unwrap_or(self.unicode)
+            }
         }
     }
 
@@ -126,6 +127,16 @@ impl From<Glyph> for String {
         g.as_str().to_string()
     }
 }
+
+/// The gap between an icon and the text or symbol that follows it: exactly
+/// one space, everywhere an icon leads a label or a count (`● 3`, `◉ on`).
+/// Row-leading gutters that align a list (the shelf's project glyph, the
+/// chapter checkbox) are layout, not icon gaps, and keep their wider
+/// spacing. Width math uses [`ICON_GAP_COLS`] so a printed tally and its
+/// measured width cannot drift apart.
+pub const ICON_GAP: &str = " ";
+/// Columns [`ICON_GAP`] occupies.
+pub const ICON_GAP_COLS: u16 = ICON_GAP.len() as u16;
 
 // ---------------------------------------------------------------------------
 // Chapter status — a waxing moon from untouched to done.
@@ -465,11 +476,7 @@ mod tests {
 
     #[test]
     fn glyph_choice_round_trips_to_the_persisted_id() {
-        for set in [
-            GlyphSet::Unicode,
-            GlyphSet::Ascii,
-            GlyphSet::Nerd,
-        ] {
+        for set in [GlyphSet::Unicode, GlyphSet::Ascii, GlyphSet::Nerd] {
             assert_eq!(GlyphSet::from_choice(set.choice()), set);
         }
     }

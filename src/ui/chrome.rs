@@ -259,7 +259,7 @@ fn render_header_right(ui: &mut Ui, row: Rect, tally: &StatusTally) -> u16 {
         }
         let (glyph, _) = tally_look(*slot, ui.theme);
         let n = tally.count(*slot);
-        widths.push((*slot, glyph.cols() + digits(n)));
+        widths.push((*slot, glyph.cols() + glyphs::ICON_GAP_COLS + digits(n)));
     }
 
     let gap: u16 = if narrow { 1 } else { 2 };
@@ -568,7 +568,7 @@ mod tests {
             render_header(ui, area, &cs, &tally());
         });
         assert!(
-            lines[0].contains("~1"),
+            lines[0].contains("~ 1"),
             "working slot must be single-cell ASCII: {:?}",
             lines[0]
         );
@@ -616,7 +616,14 @@ mod tests {
         let (lines, _) = paint(200, 1, |ui, area| {
             render_tabbar(ui, area, Screen::Shelf, false, AgentRole::Translator);
         });
-        for tab in ["Shelf", "Project", "Translate", "Reader", "Lexicon", "Refine"] {
+        for tab in [
+            "Shelf",
+            "Project",
+            "Translate",
+            "Reader",
+            "Lexicon",
+            "Refine",
+        ] {
             assert!(lines[0].contains(tab), "missing {tab}: {:?}", lines[0]);
         }
     }
@@ -756,7 +763,7 @@ mod tests {
         let (lines, zones) = paint(60, 1, |ui, area| {
             render_header(ui, area, &cs, &tally());
         });
-        assert!(lines[0].contains("~1"), "working survives: {:?}", lines[0]);
+        assert!(lines[0].contains("~ 1"), "working survives: {:?}", lines[0]);
         assert!(
             !zones.contains(ZoneId::tally(TallySlot::Failed)),
             "zero failed shed at 60"

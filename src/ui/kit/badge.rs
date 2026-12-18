@@ -49,7 +49,7 @@ impl StatusDot {
     }
 
     pub fn width(&self) -> u16 {
-        self.glyph.cols() + count_cols(self.count)
+        self.glyph.cols() + glyphs::ICON_GAP_COLS + count_cols(self.count)
     }
 
     pub fn render(&self, ui: &mut Ui, area: Rect) {
@@ -79,7 +79,7 @@ impl StatusDot {
         ui.line(
             rect,
             Line::from(vec![Span::styled(
-                format!("{}{}", self.glyph.as_str(), self.count),
+                format!("{}{}{}", self.glyph.as_str(), glyphs::ICON_GAP, self.count),
                 sty,
             )]),
             sty,
@@ -219,7 +219,12 @@ mod tests {
         for count in [0u32, 7, 42, 1234] {
             let dot = StatusDot::new(glyphs::MOON_FULL, count, Color::Green).id(ZoneId::row(0));
             let (text, zones) = paint(20, |ui, area| dot.render(ui, area));
-            let printed = format!("{}{}", glyphs::MOON_FULL.as_str(), count);
+            let printed = format!(
+                "{}{}{}",
+                glyphs::MOON_FULL.as_str(),
+                glyphs::ICON_GAP,
+                count
+            );
             assert!(text.contains(&printed), "got {text:?}");
             let r = zones.rect_of(ZoneId::row(0)).expect("registered");
             assert_eq!(

@@ -1124,14 +1124,18 @@ fn volume_row(v: &Volume, collapsed: bool, width: u16, theme: &Theme) -> Line<'s
         None => format!("Vol.{:02}", v.number),
     };
     let tally_str = format!(
-        "{}{} {}{} {}{} {}{}",
+        "{}{}{} {}{}{} {}{}{} {}{}{}",
         glyphs::MOON_FULL,
+        glyphs::ICON_GAP,
         tally.0,
         glyphs::MOON_FIRST_QUARTER,
+        glyphs::ICON_GAP,
         tally.1,
         glyphs::MOON_NEW,
+        glyphs::ICON_GAP,
         tally.2,
         glyphs::CROSS,
+        glyphs::ICON_GAP,
         tally.3
     );
     let used = col_width(&format!("{caret} {label}  ")) + col_width(&tally_str);
