@@ -7161,6 +7161,50 @@ async fn scanner_e2_chapter_presync_scanner_only_when_structured_inactive() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// E2 volume window budget: a synthetic volume past
+/// `SCANNER_VOLUME_MAX_WINDOWS` windows spends at most the budget in
+/// window calls, counts the surplus as `windows_deferred` (never
+/// silent loss), still seeds from the called windows, and chapter 1
+/// proceeds with the partial outcome.
+#[tokio::test]
+async fn scanner_e2_volume_window_budget_defers_surplus_windows() {
+    let (dir, ws) = temp_ws("scanner_e2_window_budget");
+    // ~70 windows worth of one repeated sentence (6000 chars/window).
+    let raw = "Иван вошёл в дом и сел у окна. ".repeat(14_000);
+    write_raw_fixture(&ws, 1, &raw);
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        window_responses: vec![e1_window_payload(&[("Иван", "Иван")])],
+        scanner_response: "{}".to_string(),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    let budget = super::presync_structured::scanner::SCANNER_VOLUME_MAX_WINDOWS;
+    assert_eq!(
+        outcome.windows, budget,
+        "window calls capped at the volume budget: {outcome:?}"
+    );
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst) as usize,
+        budget,
+        "mock saw exactly the budget of window calls"
+    );
+    assert!(
+        outcome.windows_deferred > 0,
+        "surplus windows counted as deferred, never silently dropped: {outcome:?}"
+    );
+    assert!(!outcome.failed, "partial budget outcome is not a failure");
+    assert!(
+        characters::load(&ws).iter().any(|c| c.jp_name == "Иван"),
+        "entries from the called windows are seeded; chapter 1 proceeds"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Scanner-E1 mock: counts `window_scan` / `scanner_delta` /
 /// `presync_delta` calls; window answers come from the queued
 /// payloads (index clamped), scanner answers from one fixed body.

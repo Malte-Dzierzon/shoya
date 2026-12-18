@@ -43,6 +43,12 @@ pub(in crate::agents::pipeline) const SCANNER_MAX_BATCHES: usize = 3;
 /// up by the per-chapter presync re-scan) instead of spending unbounded
 /// calls before chapter 1.
 pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_BATCHES: usize = 13;
+/// Primary windows for the volume-first window scan (E2): 50 × 6000 chars
+/// ≈ 300k chars of extraction before chapter 1 — the window analogue of
+/// [`SCANNER_VOLUME_MAX_BATCHES`]. Windows past the budget are never
+/// called; they count as `windows_deferred` and re-enter when their
+/// chapter's presync window-scans it again (batch-deferred semantics).
+pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_WINDOWS: usize = 50;
 /// Evidence snippets forwarded per candidate (the scanner keeps ≤3).
 const SCANNER_EVIDENCE_PER_CANDIDATE: usize = 2;
 
@@ -92,6 +98,8 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     pub truncated: usize,
     /// Window-scan windows processed (E1 paths only).
     pub windows: usize,
+    /// Window-scan windows past the volume budget, never called (E2).
+    pub windows_deferred: usize,
     /// Window-scan windows that failed after their one retry.
     pub failed_windows: usize,
     /// SHA-256 hex of each processed window text (E1 cache-ready).
