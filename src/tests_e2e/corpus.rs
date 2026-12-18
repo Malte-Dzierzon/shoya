@@ -464,7 +464,7 @@ async fn run_resume_case(
             SourceLanguage::Known(source_code),
             ctx.literary_profile(),
         ),
-        &crate::llm::structured::translator_schema_for(ctx.literary_profile()).to_string(),
+        &crate::llm::structured::translator_schema_for(ctx.literary_profile(), target).to_string(),
     );
     let h0 = translation::source_chunk_hash(
         &chunks[0].text,

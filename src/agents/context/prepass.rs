@@ -326,7 +326,7 @@ fn sample_volume_raw(ws: &Workspace) -> String {
     let fair_share = (SAMPLE_BUDGET_CHARS / chapters.len()).max(1);
     let floor = PER_CHAPTER_MIN.min(fair_share);
     let per_chapter = fair_share.clamp(floor, PER_CHAPTER_MAX);
-    let mut out = String::new();
+    let mut samples: Vec<(u32, String)> = Vec::new();
     let mut used = 0usize;
     for ch in chapters {
         if used >= SAMPLE_BUDGET_CHARS {
@@ -342,7 +342,29 @@ fn sample_volume_raw(ws: &Workspace) -> String {
         let take = per_chapter.min(SAMPLE_BUDGET_CHARS - used);
         let sample = sample_chapter(raw, take);
         used += sample.text.chars().count();
-        out.push_str(&format!("\n## บท {ch}\n{}\n", sample.text));
+        samples.push((ch, sample.text));
+    }
+    if samples.is_empty() {
+        return String::new();
+    }
+
+    // The heading word follows the detected source language (Kat3):
+    // detected over the sampled texts themselves (no headings yet),
+    // rendered through the source profile's `chapter_heading`
+    // template; undecidable sources keep the neutral `## {ch}` form.
+    // A Thai source therefore still yields `## บท {ch}` byte-for-byte.
+    let mut combined = String::new();
+    for (_, text) in &samples {
+        combined.push_str(text);
+    }
+    let source = crate::model::SourceLanguage::detect(&combined);
+    let mut out = String::new();
+    for (ch, text) in &samples {
+        let heading = source.known_code().map_or_else(
+            || format!("## {ch}"),
+            |code| crate::model::chapter_heading_for(code, *ch),
+        );
+        out.push_str(&format!("\n{heading}\n{text}\n"));
     }
     out
 }
@@ -563,11 +585,53 @@ mod tests {
         let sample = sample_volume_raw(&ws);
         for ch in [1u32, 32, 33, 40] {
             assert!(
-                sample.contains(&format!("\n## บท {ch}\n")),
+                sample.contains(&format!("\n## 第{ch}章\n")),
                 "chapter {ch} must be sampled"
             );
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Kat3: the sampled-chapter heading follows the detected source
+    /// language — Thai sources keep the legacy `## บท {ch}` form
+    /// byte-for-byte, English sources use their chapter word, and an
+    /// undecidable source falls back to the neutral `## {ch}` form.
+    #[test]
+    fn sample_volume_raw_heading_follows_source_language() {
+        let pid = std::process::id();
+        let cases: [(&str, String, &str); 3] = [
+            (
+                "kat3_heading_th",
+                "ชายคนนั้นเดินเข้าไปในหมู่บ้านและบอกว่าเขาจะไม่กลับมาอีกแล้ว ".repeat(20),
+                "\n## บท 1\n",
+            ),
+            (
+                "kat3_heading_en",
+                "He said that he would go to the village and that the man had \
+                 already told him the story before. She looked at him and said \
+                 that she did not know what to do. "
+                    .repeat(20),
+                "\n## Chapter 1\n",
+            ),
+            (
+                "kat3_heading_und",
+                "12345 67890 !!! ??? ".repeat(20),
+                "\n## 1\n",
+            ),
+        ];
+        for (tag, raw, heading) in cases {
+            let base = std::env::temp_dir().join(format!("shoya_{tag}_{pid}"));
+            let _ = std::fs::remove_dir_all(&base);
+            let ws = Workspace::new(base.clone(), 1);
+            crate::workspace::translation::write_raw(&ws, 1, &raw).unwrap();
+            let sample = sample_volume_raw(&ws);
+            assert!(
+                sample.contains(heading),
+                "{tag}: expected heading {heading:?} in sample head {:?}",
+                &sample[..sample.len().min(120)]
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     /// TH instruction byte-identical to the pre-renderer match arm;

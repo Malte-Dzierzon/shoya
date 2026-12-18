@@ -471,6 +471,66 @@ pub struct UserMessageTexts {
     pub bundle_synopsis_label: &'static str,
     pub bundle_project_label: &'static str,
     pub bundle_characters_label: &'static str,
+    /// Retry-feedback templates for the pipeline retry contract
+    /// (Kat3): intro/warning/history/round fragments plus the
+    /// preserving-reviews intro. `{RETRY_NO}`/`{LATEST}`/`{ROUND}`/
+    /// `{FEEDBACK}`/`{REASON}` are filled by the renderer; `None`
+    /// means no dedicated translation yet — the English fallback
+    /// (the `retry_*` accessors below) applies.
+    pub retry_intro_template: Option<&'static str>,
+    pub retry_warning_text: Option<&'static str>,
+    pub retry_history_header_text: Option<&'static str>,
+    pub retry_round_template: Option<&'static str>,
+    pub retry_preserving_template: Option<&'static str>,
+    /// `pov` field description for the `translation_result` schema
+    /// (Kat3, model-facing): the target language's example form, or
+    /// `None` for the neutral English fallback description.
+    pub pov_schema_description: Option<&'static str>,
+}
+
+/// English retry-feedback fallback templates (Kat3): used by every
+/// profile without a dedicated translation of its own.
+const EN_RETRY_INTRO_TEMPLATE: &str = "Next is retry #{RETRY_NO}: the previous translation was rejected by the Reviewer; fix every item below before sending new JSON\nDo not guess or rewrite blindly and introduce new errors; fix the rejected points and keep what is correct\nCheck the feedback against SOURCE_JP/REFERENCE before editing: if the feedback says a point is not wrong, correct, fine, no problem, or acceptable, treat that point as a non-issue and fix only the remaining actionable items\n\n[Latest items to fix]\n{LATEST}\n";
+const EN_RETRY_WARNING_TEXT: &str = "\nWarning: this chunk has been rejected several rounds already; before answering, self-check against SOURCE_JP line by line, especially names, pronouns, POV, speakers, terminology, and the final sentence of the chunk\n";
+const EN_RETRY_HISTORY_HEADER: &str =
+    "\n[Recent feedback history — do not repeat these mistakes]\n";
+const EN_RETRY_ROUND_TEMPLATE: &str = "[Round {ROUND}]\n{FEEDBACK}\n\n";
+const EN_RETRY_PRESERVING_TEMPLATE: &str = "The next round must fix the latest issue and still satisfy the outstanding Reviewer feedback before sending new JSON\n\n[Latest issue]\n{REASON}\n\n[Reviewer feedback still to fix — do not repeat]\nCheck the feedback against SOURCE_JP/REFERENCE before editing: parts that say something is not wrong, correct, fine, no problem, or acceptable are non-issues; do not change those points\n";
+/// Neutral English `pov` schema description (Kat3 fallback) with the
+/// English example form.
+const EN_POV_SCHEMA_DESCRIPTION: &str = "Narrator at the END of this chunk: first-person POV character + their self-pronoun (e.g. 'Hikari (first person, self-pronoun=I)'), or 'third person' for third-person narration. Empty if unknown.";
+
+impl UserMessageTexts {
+    /// Resolved retry-feedback fragments: the profile's own text, or
+    /// the English fallback when the profile carries none (Kat3).
+    pub fn retry_intro(&self) -> &'static str {
+        self.retry_intro_template.unwrap_or(EN_RETRY_INTRO_TEMPLATE)
+    }
+
+    pub fn retry_warning(&self) -> &'static str {
+        self.retry_warning_text.unwrap_or(EN_RETRY_WARNING_TEXT)
+    }
+
+    pub fn retry_history_header(&self) -> &'static str {
+        self.retry_history_header_text
+            .unwrap_or(EN_RETRY_HISTORY_HEADER)
+    }
+
+    pub fn retry_round(&self) -> &'static str {
+        self.retry_round_template.unwrap_or(EN_RETRY_ROUND_TEMPLATE)
+    }
+
+    pub fn retry_preserving_intro(&self) -> &'static str {
+        self.retry_preserving_template
+            .unwrap_or(EN_RETRY_PRESERVING_TEMPLATE)
+    }
+
+    /// Resolved `pov` schema description: the profile's own text, or
+    /// the neutral English fallback when the profile carries none.
+    pub fn pov_schema_description_text(&self) -> &'static str {
+        self.pov_schema_description
+            .unwrap_or(EN_POV_SCHEMA_DESCRIPTION)
+    }
 }
 
 const THAI_USER_TEXTS: UserMessageTexts = UserMessageTexts {
@@ -501,6 +561,20 @@ const THAI_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     bundle_synopsis_label: "<<VOLUME_SYNOPSIS: เรื่องย่อของเล่มนี้ ใช้เป็นบริบทภาพรวม>>",
     bundle_project_label: "<<PROJECT: บริบท/โครงเรื่องโดยรวม>>",
     bundle_characters_label: "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
+    retry_intro_template: Some(
+        "รอบถัดไปคือ retry #{RETRY_NO}: คำแปลก่อนหน้าถูก Reviewer ตีกลับ ต้องแก้ทุกข้อด้านล่างก่อนส่ง JSON ใหม่\nห้ามแก้แบบเดาสุ่มหรือ rewrite จนเกิดข้อผิดพลาดใหม่ ให้แก้จุดที่ถูกตีกลับและรักษาส่วนที่ถูกต้องไว้\nตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ถ้า feedback ระบุว่าจุดหนึ่งไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ ให้ถือจุดนั้นเป็น non-issue และแก้เฉพาะข้อ actionable ที่เหลือ\n\n[ข้อที่ต้องแก้ล่าสุด]\n{LATEST}\n",
+    ),
+    retry_warning_text: Some(
+        "\nคำเตือน: ชังก์นี้ถูกตีกลับหลายรอบแล้ว ก่อนตอบให้ทำ self-check กับ SOURCE_JP ทีละบรรทัด โดยเฉพาะชื่อ สรรพนาม POV ผู้พูด คำศัพท์ และประโยคท้ายชังก์\n",
+    ),
+    retry_history_header_text: Some("\n[ประวัติ feedback ล่าสุด ห้ามทำผิดซ้ำ]\n"),
+    retry_round_template: Some("[รอบที่ {ROUND}]\n{FEEDBACK}\n\n"),
+    retry_preserving_template: Some(
+        "รอบถัดไปต้องแก้ปัญหารอบล่าสุดและยังต้องทำตาม Reviewer feedback ที่ค้างอยู่ก่อนส่ง JSON ใหม่\n\n[ปัญหารอบล่าสุด]\n{REASON}\n\n[Reviewer feedback ที่ยังต้องแก้ ห้ามทำผิดซ้ำ]\nตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ส่วนที่บอกว่าไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ เป็น non-issue ไม่ต้องเปลี่ยนตามจุดนั้น\n",
+    ),
+    pov_schema_description: Some(
+        "Narrator at the END of this chunk: first-person POV character + their Thai self-pronoun (e.g. 'ฮิคาริ (บุรุษที่ 1, สรรพนามตัวเอง=ฉัน)'), or 'บุรุษที่ 3' for third-person. Empty if unknown.",
+    ),
 };
 
 const ENGLISH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
@@ -531,6 +605,12 @@ const ENGLISH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     bundle_synopsis_label: "<<VOLUME_SYNOPSIS: translated volume synopsis for high-level context>>",
     bundle_project_label: "<<PROJECT: project-wide story context>>",
     bundle_characters_label: "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>",
+    retry_intro_template: Some(EN_RETRY_INTRO_TEMPLATE),
+    retry_warning_text: Some(EN_RETRY_WARNING_TEXT),
+    retry_history_header_text: Some(EN_RETRY_HISTORY_HEADER),
+    retry_round_template: Some(EN_RETRY_ROUND_TEMPLATE),
+    retry_preserving_template: Some(EN_RETRY_PRESERVING_TEMPLATE),
+    pov_schema_description: Some(EN_POV_SCHEMA_DESCRIPTION),
 };
 
 /// German texts: the English instruction shapes with `{TARGET}` = German
@@ -545,6 +625,20 @@ const GERMAN_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     reference_note: "terminology, character voice, names, Sie/Du forms, POV, and style to enforce",
     advisory_suffix: "These are hints, not verdicts: a retained Japanese name may be intentional, a spelled-out number may be legitimate German style, and proper nouns or Protected:yes terms may legitimately stay foreign — including English-looking names. But running prose must be German: reject an almost-entirely-English chunk unless the source confirms it. Do not reject Sie/Du, „…“/‚…‘, or ß/ä/ö/ü themselves; reject only wrong forms.",
     bundle_style_examples_label: "<<STYLE_EXAMPLES: Japanisch→Deutsch-Beispiele für die gewünschte Erzählstimme; Stil übernehmen, Text nie übernehmen>>",
+    retry_intro_template: Some(
+        "Nächster Versuch ist Retry #{RETRY_NO}: Die vorherige Übersetzung wurde vom Reviewer zurückgewiesen; behebe alle Punkte unten, bevor du neues JSON sendest\nKorrigiere nicht blind oder schreibe neu und erzeuge neue Fehler; behebe die zurückgewiesenen Punkte und behalte das Korrekte bei\nPrüfe das Feedback gegen SOURCE_JP/REFERENCE, bevor du änderst: Wenn das Feedback sagt, ein Punkt sei nicht falsch, korrekt, in Ordnung, kein Problem oder akzeptabel, gilt der Punkt als non-issue und nur die übrigen actionable Punkte werden behoben\n\n[Aktuell zu behebende Punkte]\n{LATEST}\n",
+    ),
+    retry_warning_text: Some(
+        "\nWarnung: Dieser Chunk wurde bereits mehrfach zurückgewiesen; mache vor dem Antworten eine Selbstprüfung gegen SOURCE_JP Zeile für Zeile, besonders Namen, Pronomen, POV, Sprecher, Terminologie und den letzten Satz des Chunks\n",
+    ),
+    retry_history_header_text: Some("\n[Neueste Feedback-Historie — Fehler nicht wiederholen]\n"),
+    retry_round_template: Some("[Runde {ROUND}]\n{FEEDBACK}\n\n"),
+    retry_preserving_template: Some(
+        "Die nächste Runde muss das aktuelle Problem beheben und weiterhin das ausstehende Reviewer-Feedback erfüllen, bevor neues JSON gesendet wird\n\n[Aktuelles Problem]\n{REASON}\n\n[Noch zu behebendes Reviewer-Feedback — Fehler nicht wiederholen]\nPrüfe das Feedback gegen SOURCE_JP/REFERENCE, bevor du änderst: Teile, die sagen, etwas sei nicht falsch, korrekt, in Ordnung, kein Problem oder akzeptabel, sind non-issues; ändere diese Punkte nicht\n",
+    ),
+    pov_schema_description: Some(
+        "Narrator at the END of this chunk: first-person POV character + their self-pronoun in the target language (e.g. 'Hikari (first person, self-pronoun=ich)'), or 'third person' for third-person narration. Empty if unknown.",
+    ),
     ..ENGLISH_USER_TEXTS
 };
 
@@ -554,6 +648,12 @@ const FRENCH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     translation_tag: "FR",
     coherence_tag: "CHAPTER_FR",
     advisory_suffix: "A number may be spelled out and a retained source name may be intentional; reject only when the source confirms a real error.",
+    retry_intro_template: None,
+    retry_warning_text: None,
+    retry_history_header_text: None,
+    retry_round_template: None,
+    retry_preserving_template: None,
+    pov_schema_description: None,
     ..ENGLISH_USER_TEXTS
 };
 
@@ -565,6 +665,12 @@ const GENERIC_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     translation_tag: "",
     coherence_tag: "",
     advisory_suffix: "A number may be spelled out and a retained source name may be intentional; reject only when the source confirms a real error.",
+    retry_intro_template: None,
+    retry_warning_text: None,
+    retry_history_header_text: None,
+    retry_round_template: None,
+    retry_preserving_template: None,
+    pov_schema_description: None,
     ..ENGLISH_USER_TEXTS
 };
 
@@ -601,6 +707,12 @@ pub struct LanguageProfile {
     /// source-specific rules; Japanese carries the honorific/ruby/
     /// giongo/kana conventions the cores used to assume for every source.
     pub source_rules: &'static str,
+    /// Sampled-chapter heading template for the volume prepass
+    /// (Kat3): the full heading line with `{CH}` as the chapter
+    /// number, in the source language's own chapter-word form
+    /// (`## บท {CH}`, `## 第{CH}章`, …). `None` (generic profiles)
+    /// falls back to the neutral `## {CH}` form.
+    pub chapter_heading: Option<&'static str>,
     pub script: ScriptClass,
     pub sentence_terminators: &'static [char],
     pub closers: &'static [char],
@@ -641,6 +753,7 @@ const THAI_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Thai"),
     label_native: Cow::Borrowed("ไทย"),
     user_texts: &THAI_USER_TEXTS,
+    chapter_heading: Some("## บท {CH}"),
     source_rules: "",
     pack_rules: r#"Thai target: polished, natural Thai light-novel prose for Thai readers.
 
@@ -703,6 +816,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("English"),
     label_native: Cow::Borrowed("English"),
     user_texts: &ENGLISH_USER_TEXTS,
+    chapter_heading: Some("## Chapter {CH}"),
     source_rules: "",
     pack_rules: r#"English target: publication-ready English light-novel prose for native English-language light-novel readers.
 - idiomatic, commercially published English over Japanese word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
@@ -739,6 +853,7 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("German"),
     label_native: Cow::Borrowed("Deutsch"),
     user_texts: &GERMAN_USER_TEXTS,
+    chapter_heading: Some("## Kapitel {CH}"),
     source_rules: "",
     pack_rules: r#"German target: publication-ready German light-novel prose for native German readers, in whatever genre and setting this book has.
 - register: natural, fluent literary German suited to this book's genre and setting; no modern slang where it breaks the setting, no anglicisms where a German word exists, no translationese (no word-for-word calques from Japanese, English, or Chinese intermediary readings — no calqued sentence rhythm or connectives)
@@ -777,6 +892,7 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("French"),
     label_native: Cow::Borrowed("Français"),
     user_texts: &FRENCH_USER_TEXTS,
+    chapter_heading: Some("## Chapitre {CH}"),
     source_rules: "",
     pack_rules: r#"French target: publication-ready French prose for native French readers.
 - idiomatic, commercially published French over source word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
@@ -812,6 +928,7 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Japanese"),
     label_native: Cow::Borrowed("日本語"),
     user_texts: &GENERIC_USER_TEXTS,
+    chapter_heading: Some("## 第{CH}章"),
     source_rules: JP_SOURCE_RULES,
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -839,6 +956,7 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Chinese"),
     label_native: Cow::Borrowed("中文"),
     user_texts: &GENERIC_USER_TEXTS,
+    chapter_heading: Some("## 第{CH}章"),
     source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -866,6 +984,7 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Korean"),
     label_native: Cow::Borrowed("한국어"),
     user_texts: &GENERIC_USER_TEXTS,
+    chapter_heading: Some("## 제{CH}장"),
     source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -923,6 +1042,7 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         label_en: label.clone(),
         label_native: label,
         user_texts: &GENERIC_USER_TEXTS,
+        chapter_heading: None,
         source_rules: "",
         pack_rules: GENERIC_PACK_RULES,
         orchestrator_rules: "",
@@ -959,6 +1079,16 @@ pub fn profile_label_en(code: &LanguageCode) -> &str {
         Some(profile) => &profile.label_en,
         None => code.as_str(),
     }
+}
+
+/// Heading line for one sampled source chapter (Kat3): the source
+/// profile's `chapter_heading` template with `{CH}` filled, or the
+/// neutral `## {CH}` when the profile carries no chapter word.
+pub fn chapter_heading_for(code: &LanguageCode, chapter: u32) -> String {
+    profile_for(code)
+        .chapter_heading
+        .unwrap_or("## {CH}")
+        .replace("{CH}", &chapter.to_string())
 }
 
 #[cfg(test)]

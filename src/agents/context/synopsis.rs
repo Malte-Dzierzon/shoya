@@ -5,7 +5,7 @@
 use crate::agents::prompts::language::{fill, noted_profile_for};
 use crate::agents::prompts::translator_system_for_source;
 use crate::llm::client::{LlmClient, LlmError, Result};
-use crate::llm::structured::{chat_structured, translator_schema};
+use crate::llm::structured::{chat_structured, translator_schema_for};
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::SourceLanguage;
 use crate::model::{TargetLanguage, TranslatorOut};
@@ -72,7 +72,13 @@ pub async fn translate_synopsis(
 
     let (out, usage) = crate::debug::calls::with_scope(
         Some(crate::debug::bus::DebugScope::new("synopsis")),
-        chat_structured::<TranslatorOut>(client, req, "translation_result", translator_schema(), 2),
+        chat_structured::<TranslatorOut>(
+            client,
+            req,
+            "translation_result",
+            translator_schema_for(true, target_language),
+            2,
+        ),
     )
     .await?;
     // Treat cut-off or empty completions as failures.
@@ -117,7 +123,13 @@ pub async fn translate_title(
 
     let (out, usage) = crate::debug::calls::with_scope(
         Some(crate::debug::bus::DebugScope::new("synopsis")),
-        chat_structured::<TranslatorOut>(client, req, "translation_result", translator_schema(), 2),
+        chat_structured::<TranslatorOut>(
+            client,
+            req,
+            "translation_result",
+            translator_schema_for(true, target_language),
+            2,
+        ),
     )
     .await?;
     let translated = out

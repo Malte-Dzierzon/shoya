@@ -73,7 +73,8 @@ pub(crate) fn resume_prompt_version(
             source_language,
             literary_profile,
         ),
-        &crate::llm::structured::translator_schema_for(literary_profile).to_string(),
+        &crate::llm::structured::translator_schema_for(literary_profile, target_language)
+            .to_string(),
     )
 }
 

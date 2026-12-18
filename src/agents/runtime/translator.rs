@@ -166,7 +166,7 @@ where
             client,
             req,
             "translation_result",
-            translator_schema_for(input.literary_profile),
+            translator_schema_for(input.literary_profile, input.target_language),
             0,
             &["scene_analysis", "glossary_check", "translated_text"],
             &mut relay_delta,
@@ -231,7 +231,7 @@ fn tm_versions_for_input(input: &TranslatorInput) -> (String, String) {
             input.source_language,
             input.literary_profile,
         ),
-        &translator_schema_for(input.literary_profile).to_string(),
+        &translator_schema_for(input.literary_profile, input.target_language).to_string(),
     );
     (version, prompt_version)
 }
@@ -324,7 +324,7 @@ pub fn input_cache_tags(
     let fingerprint = crate::llm::metering::prefix_fingerprint(&[Message::system(system)]);
     let version = crate::llm::translation_memory::prompt_version(
         &base,
-        &translator_schema_for(input.literary_profile).to_string(),
+        &translator_schema_for(input.literary_profile, input.target_language).to_string(),
     );
     (fingerprint, version)
 }
