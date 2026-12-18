@@ -546,6 +546,12 @@ fn covered_candidates(ws: &Workspace, candidates: &[String]) -> bool {
 pub struct PresyncOutcome {
     pub(super) chapter: u32,
     pub(super) spent: bool,
+    /// Settled resolution for this chapter (G5 covered gate passed
+    /// or G8 structured fallback applied): a foreground repeat after
+    /// a joined background pre-sync would only re-spend the same
+    /// calls, so the chapter drivers skip it. Uncovered/idle exits
+    /// keep the foreground pass (transient failures may recover).
+    pub(super) covered: bool,
     pub(super) usage: Usage,
 }
 
@@ -620,6 +626,7 @@ pub(super) fn spawn_chapter_presync(
             chapter: next,
             spent: false,
             usage: Usage::default(),
+            covered: false,
         };
         if task_ctx.ctl.is_stopped() {
             return idle();
@@ -646,12 +653,14 @@ pub(super) fn spawn_chapter_presync(
 /// total (never a chapter meter). A lost join only logs — the chapter's
 /// foreground pre-sync covers it, so a scanner failure never blocks or
 /// fails the chapter that was waiting on it.
+/// Returns true when the warmed chapter settled covered, so the
+/// caller can skip the foreground repeat for it.
 pub(super) async fn join_presync_outcome(
     ctx: &PipelineCtx,
     acc: &mut Acc,
     handle: tokio::task::JoinHandle<PresyncOutcome>,
     chapter: u32,
-) {
+) -> bool {
     match handle.await {
         Ok(outcome) => {
             if outcome.chapter != chapter {
@@ -663,7 +672,9 @@ pub(super) async fn join_presync_outcome(
                     ),
                 });
             }
+            let covered = outcome.covered && outcome.chapter == chapter;
             fold_presync_outcome(ctx, acc, outcome);
+            covered
         }
         Err(e) => {
             ctx.tx.send(AppEvent::Log {
@@ -672,6 +683,7 @@ pub(super) async fn join_presync_outcome(
                     "chapter {chapter}: background pre-sync lost ({e}); foreground pre-sync covers it"
                 ),
             });
+            false
         }
     }
 }
@@ -686,6 +698,7 @@ async fn run_chapter_presync_inner(
         chapter,
         spent: false,
         usage: Usage::default(),
+        covered: false,
     };
     if ctx.ctl.is_stopped() {
         return idle();
@@ -797,9 +810,13 @@ async fn run_chapter_presync_inner(
                 chapter,
                 spent: true,
                 usage: std::mem::take(&mut scanner_outcome.usage),
+                covered: true,
             };
         }
-        return idle();
+        return PresyncOutcome {
+            covered: true,
+            ..idle()
+        };
     }
     if candidates.is_empty() {
         ctx.tx.send(AppEvent::Log {
@@ -850,6 +867,7 @@ async fn run_chapter_presync_inner(
                         chapter,
                         spent: true,
                         usage: std::mem::take(&mut scanner_outcome.usage),
+                        covered: false,
                     };
                 }
                 return idle();
@@ -875,6 +893,7 @@ async fn run_chapter_presync_inner(
             chapter,
             spent: true,
             usage: std::mem::take(&mut scanner_outcome.usage),
+            covered: false,
         };
     }
     idle()

@@ -398,6 +398,7 @@ pub(super) async fn run_structured_presync(
         chapter,
         spent: true,
         usage,
+        covered: true,
     })
 }
 

@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use futures::{StreamExt, stream};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
@@ -36,6 +37,12 @@ pub(in crate::agents::pipeline) const WINDOW_MAX_CHARS: usize = 6000;
 /// Maximum entries accepted from one window call; the surplus is
 /// counted as truncated, never silently dropped.
 pub(in crate::agents::pipeline) const WINDOW_MAX_ENTRIES: usize = 64;
+/// In-flight cap for parallel window extraction: window calls are
+/// latency-bound (a tiny output can still take the full request
+/// timeout), so overlapping up to three keeps the slowest window —
+/// not the sum — on the critical path. The cap stays low because
+/// parallel calls raise the per-call timeout odds on free tiers.
+const WINDOW_PARALLELISM: usize = 3;
 /// Evidence spans kept per merged lemma.
 const WINDOW_EVIDENCE_PER_ENTRY: usize = 3;
 
@@ -454,6 +461,10 @@ fn to_new_term(m: &MergedEntry) -> NewTerm {
     }
 }
 
+/// One collected window outcome: (chapter, window text, payload on
+/// success; `None` after the window's retry also failed).
+type WindowCollectResult = (u32, String, Option<(WindowPayload, Usage)>);
+
 /// Extraction core over chapter texts (client injected, like the
 /// scanner enrichment core): window each chapter, extract per window
 /// (one retry per window, then the window counts failed and the run
@@ -461,6 +472,9 @@ fn to_new_term(m: &MergedEntry) -> NewTerm {
 /// against roster/glossary, and apply through
 /// `apply_delta_detailed` grouped by first-seen chapter so the apply
 /// path stamps each entry with its own first chapter.
+/// Extraction calls for distinct windows overlap (bounded by
+/// [`WINDOW_PARALLELISM`]); reconciliation/merge/apply stay in
+/// window order, so results match the serial loop exactly.
 pub(super) async fn extract_and_apply(
     client: &dyn LlmClient,
     model: &AgentModel,
@@ -473,55 +487,79 @@ pub(super) async fn extract_and_apply(
     let mut outcome = ScannerOutcome::default();
     let mut merged: Vec<MergedEntry> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
+    // Phase 1 (plan): window every chapter in order, applying the E2
+    // volume budget exactly as the serial loop did — past the cap a
+    // window counts as deferred, never called. Hashes are collected
+    // here so the outcome does not depend on completion order.
+    let mut jobs: Vec<(u32, String)> = Vec::new();
     for &(chapter, text) in chapters {
         for window in window_texts(text, WINDOW_MAX_CHARS) {
-            // E2 volume budget: past the cap the window is counted as
-            // deferred, never called (its chapter re-scans at presync).
             if max_windows.is_some_and(|budget| outcome.windows >= budget) {
                 outcome.windows_deferred += 1;
                 continue;
             }
             outcome.windows += 1;
             outcome.window_hashes.push(window_hash(&window));
-            let (payload, usage) =
+            jobs.push((chapter, window));
+        }
+    }
+    // Phase 2 (collect): extraction calls overlap at up to
+    // [`WINDOW_PARALLELISM`]; each window keeps its one retry (a
+    // second failure resolves to `None` and never disturbs the
+    // others). `buffered` yields results in window order, so phase
+    // 3 below consumes exactly the sequence the serial loop did.
+    let job_count = jobs.len();
+    let mut collected: Vec<WindowCollectResult> = Vec::with_capacity(job_count);
+    let mut pending = stream::iter(jobs)
+        .map(|(chapter, window)| async move {
+            let result =
                 match extract_window(client, model, system, chapter, &window, timeout).await {
-                    Ok(pair) => pair,
-                    Err(()) => {
-                        match extract_window(client, model, system, chapter, &window, timeout).await
-                        {
-                            Ok(pair) => pair,
-                            Err(()) => {
-                                outcome.failed_windows += 1;
-                                continue;
-                            }
-                        }
-                    }
+                    Ok(pair) => Some(pair),
+                    Err(()) => extract_window(client, model, system, chapter, &window, timeout)
+                        .await
+                        .ok(),
                 };
-            outcome.calls += 1;
-            outcome.usage.add(&usage);
-            let entries = payload.entries;
-            if entries.len() > WINDOW_MAX_ENTRIES {
-                outcome.truncated += entries.len() - WINDOW_MAX_ENTRIES;
+            (chapter, window, result)
+        })
+        .buffered(WINDOW_PARALLELISM);
+    while let Some(item) = pending.next().await {
+        collected.push(item);
+    }
+    // Phase 3 (apply): reconcile, merge and count in window order —
+    // unchanged from the serial loop, so first-seen/representative
+    // tie-breaks and write order stay deterministic.
+    for (chapter, window, result) in collected {
+        let (payload, usage) = match result {
+            Some(pair) => pair,
+            None => {
+                outcome.failed_windows += 1;
+                continue;
             }
-            let haystack = nfc(&window);
-            for entry in entries.into_iter().take(WINDOW_MAX_ENTRIES) {
-                let span = entry.span.trim();
-                // Verbatim reconciliation: NFC on both sides; the
-                // lemma is never checked against the text.
-                if span.is_empty() || !haystack.contains(&nfc(span)) {
-                    outcome.dropped_hallucinated += 1;
-                    continue;
-                }
-                if entry.lemma.trim().is_empty() {
-                    outcome.dropped_invalid += 1;
-                    continue;
-                }
-                // E3 union: remember every verbatim-accepted span +
-                // lemma (NFC-casefolded) for candidate reconciliation.
-                outcome.window_surfaces.push(dedup_key(span));
-                outcome.window_surfaces.push(dedup_key(&entry.lemma));
-                merge_entry(&mut merged, &mut index, entry, chapter);
+        };
+        outcome.calls += 1;
+        outcome.usage.add(&usage);
+        let entries = payload.entries;
+        if entries.len() > WINDOW_MAX_ENTRIES {
+            outcome.truncated += entries.len() - WINDOW_MAX_ENTRIES;
+        }
+        let haystack = nfc(&window);
+        for entry in entries.into_iter().take(WINDOW_MAX_ENTRIES) {
+            let span = entry.span.trim();
+            // Verbatim reconciliation: NFC on both sides; the
+            // lemma is never checked against the text.
+            if span.is_empty() || !haystack.contains(&nfc(span)) {
+                outcome.dropped_hallucinated += 1;
+                continue;
             }
+            if entry.lemma.trim().is_empty() {
+                outcome.dropped_invalid += 1;
+                continue;
+            }
+            // E3 union: remember every verbatim-accepted span +
+            // lemma (NFC-casefolded) for candidate reconciliation.
+            outcome.window_surfaces.push(dedup_key(span));
+            outcome.window_surfaces.push(dedup_key(&entry.lemma));
+            merge_entry(&mut merged, &mut index, entry, chapter);
         }
     }
     outcome.failed = outcome.windows > 0 && outcome.failed_windows == outcome.windows;
@@ -985,5 +1023,127 @@ mod tests {
         assert_eq!(second.deduped, 1, "already-known lemma skipped at apply");
         assert_eq!(roster_names(&ws), ["Анна"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Content-dispatched window mock for the parallel-collect test:
+    /// the first window sleeps longest, so completion order differs
+    /// from window order; in-flight overlap is tracked so the test
+    /// proves concurrency by counter, not by wall-clock timing.
+    struct SlowFirstWindow {
+        calls: AtomicU32,
+        inflight: AtomicU32,
+        max_inflight: AtomicU32,
+    }
+
+    #[async_trait]
+    impl LlmClient for SlowFirstWindow {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            let schema = match &req.response_format {
+                Some(ResponseFormat::JsonSchema { json_schema }) => json_schema.name.as_str(),
+                _ => "",
+            };
+            if schema != "window_scan" {
+                return Ok(response("{}"));
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let prompt = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            // Window segments are monotonic (Альфа, then Бета, then
+            // Гамма), so the latest marker present names the window.
+            let (kind, body) = if prompt.contains("Гамма") {
+                (
+                    2,
+                    payload(vec![
+                        entry_named("Анна", "Анна", "AnnaThird"),
+                        entry_named("Гришу", "Гриша", "Grisha"),
+                    ]),
+                )
+            } else if prompt.contains("Бета") {
+                (
+                    1,
+                    payload(vec![
+                        entry_named("Анна", "Анна", "AnnaSecond"),
+                        entry_named("Веру", "Вера", "Vera"),
+                    ]),
+                )
+            } else {
+                (
+                    0,
+                    payload(vec![
+                        entry_named("Анна", "Анна", "AnnaFirst"),
+                        entry_named("Бориса", "Борис", "Boris"),
+                    ]),
+                )
+            };
+            let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_inflight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(if kind == 0 { 300 } else { 30 })).await;
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            Ok(response(&body))
+        }
+    }
+
+    fn entry_named(span: &str, lemma: &str, translated: &str) -> serde_json::Value {
+        serde_json::json!({
+            "span": span, "lemma": lemma, "kind": "character",
+            "translated_name": translated, "translated_term": translated,
+            "attrs": {"gender": "female", "aliases": [], "honorific": "", "speech_style": "", "romaji": ""},
+            "notes": "", "gloss": "", "confidence": 0.9
+        })
+    }
+
+    #[tokio::test]
+    async fn parallel_collect_preserves_window_order_and_dedup() {
+        let (dir, ws) = temp_ws("parallel_order");
+        // Three >6000-char segments => several windows; Анна appears
+        // in every window with equal confidence, so the first
+        // window's entry must win the representative tie-break even
+        // though its (slowest) call completes last.
+        let text = format!(
+            "{}{}{}",
+            "Анна встретила Бориса Альфа. ".repeat(250),
+            "Анна встретила Веру Бета. ".repeat(250),
+            "Анна встретила Гришу Гамма. ".repeat(250),
+        );
+        let client = SlowFirstWindow {
+            calls: AtomicU32::new(0),
+            inflight: AtomicU32::new(0),
+            max_inflight: AtomicU32::new(0),
+        };
+        let outcome = run_core(&client, &ws, &[(1, &text)]).await;
+        assert!(outcome.windows >= 3, "fixture spans windows: {outcome:?}");
+        assert_eq!(outcome.failed_windows, 0);
+        assert_eq!(outcome.dropped_hallucinated, 0);
+        assert_eq!(
+            outcome.calls, outcome.windows,
+            "every window landed first try"
+        );
+        assert_eq!(outcome.applied, 4, "{outcome:?}");
+        assert_eq!(roster_names(&ws), ["Анна", "Борис", "Вера", "Гриша"]);
+        let roster = characters::load(&ws);
+        let anna = roster
+            .iter()
+            .find(|c| c.jp_name == "Анна")
+            .expect("one merged Анна");
+        assert_eq!(
+            anna.translated_name, "AnnaFirst",
+            "representative tie-break follows window order, not completion order"
+        );
+        assert_eq!(anna.first_seen_chapter, Some(1));
+        let max_inflight = client.max_inflight.load(Ordering::SeqCst);
+        assert!(
+            (2..=WINDOW_PARALLELISM as u32).contains(&max_inflight),
+            "window calls overlapped within the bound (max_inflight={max_inflight})"
+        );
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst) as usize,
+            outcome.windows,
+            "no retries: counters match the sequential shape"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

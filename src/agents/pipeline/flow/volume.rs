@@ -284,6 +284,7 @@ pub(in crate::agents::pipeline) async fn run_volume_chapters(
         // drained — fold that spend now, before this chapter spends anything.
         // Block only when the warm-up is still in flight (slower than a whole
         // chapter drain); a queue move under us still folds, it just notes it.
+        let mut bg_presync_covered = false;
         if let Some(handle) = next_presync.take() {
             match handle.await {
                 Ok(outcome) => {
@@ -296,6 +297,7 @@ pub(in crate::agents::pipeline) async fn run_volume_chapters(
                             ),
                         });
                     }
+                    bg_presync_covered = outcome.covered && outcome.chapter == chapter;
                     fold_presync_outcome(ctx, acc, outcome);
                 }
                 Err(e) => {
@@ -325,6 +327,7 @@ pub(in crate::agents::pipeline) async fn run_volume_chapters(
             Some(shared_pool.clone()),
             &budget,
             true,
+            bg_presync_covered,
         )
         .await;
 
@@ -601,10 +604,11 @@ async fn run_volume_chapters_parallel(
             if ctx.ctl.is_stopped() {
                 break;
             }
+            let mut bg_presync_covered = false;
             if ahead_presync.as_ref().is_some_and(|(c, _)| *c == chapter)
                 && let Some((_, handle)) = ahead_presync.take()
             {
-                join_presync_outcome(ctx, acc, handle, chapter).await;
+                bg_presync_covered = join_presync_outcome(ctx, acc, handle, chapter).await;
             }
             ctx.tx.send(AppEvent::ChapterStarted { chapter });
             ctx.tx.send(AppEvent::ChapterStateChanged {
@@ -633,6 +637,7 @@ async fn run_volume_chapters_parallel(
                     Some(task_pool),
                     &task_budget,
                     false,
+                    bg_presync_covered,
                 )
                 .await;
                 ChapterTaskResult {
