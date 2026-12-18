@@ -565,6 +565,23 @@ pub(super) fn spawn_next_chapter_presync(
     }))
 }
 
+/// Scanner A S1 shadow wiring: run the algorithmic entity scan over this
+/// chapter and log count + top surfaces ONLY. No writes, no behavior
+/// change. Slice B replaces this log-only call with LLM enrichment.
+fn shadow_entity_scan_log(ctx: &PipelineCtx, chapter: u32, raw: &str) {
+    let scanned =
+        crate::agents::context::entity_scan::scan_chapter(raw, ctx.source_language, chapter);
+    let top: Vec<&str> = scanned.iter().take(8).map(|c| c.surface.as_str()).collect();
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: entity-scan shadow (S1): {} candidate(s): {}",
+            scanned.len(),
+            top.join(", ")
+        ),
+    });
+}
+
 async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -> PresyncOutcome {
     let idle = || PresyncOutcome {
         chapter,
@@ -579,6 +596,7 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // lines below. Counting only — no behavior change beyond the G5 order.
     let candidates = proper_noun_candidates_for_source(raw, ctx.source_language);
     let roster_empty_before = crate::agents::context::prepass::roster_is_empty(&ctx.ws);
+    shadow_entity_scan_log(ctx, chapter, raw);
     // New-project guard FIRST (G5 ordering fix, Scanner A): an empty roster
     // must seed from the head-sample prepass even when the candidate list is
     // vacuously covered (script-blind profile, empty roster => covered=true),
