@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -24,6 +25,54 @@ pub struct LaneClient {
     pub client: Arc<dyn LlmClient>,
     /// Models this lane serves; empty means every model.
     pub models: Vec<String>,
+}
+/// Hard total deadline around one provider client: every wait inside the
+/// call (connect, body/chunk waits, retry holds) counts against the one
+/// configured `request_timeout_secs` budget. Wired *inside* [`DebugClient`]
+/// (`ClientSet::provider_client`), so a deadline expiry finishes the debug
+/// record as a normal `ok=false` error instead of an abandoned drop, and
+/// below [`FailoverClient`], so each lane/fallback attempt gets its own
+/// budget. A zero timeout disables the deadline (test helpers only).
+pub struct DeadlineClient {
+    inner: Arc<dyn LlmClient>,
+    timeout: Duration,
+}
+
+impl DeadlineClient {
+    pub fn wrap(inner: Arc<dyn LlmClient>, timeout: Duration) -> Arc<dyn LlmClient> {
+        Arc::new(Self { inner, timeout }) as Arc<dyn LlmClient>
+    }
+
+    async fn within<T: Send>(&self, fut: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        if self.timeout.is_zero() {
+            return fut.await;
+        }
+        match tokio::time::timeout(self.timeout, fut).await {
+            Ok(resp) => resp,
+            Err(_) => Err(super::LlmError::DeadlineExceeded {
+                timeout: self.timeout,
+            }),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmClient for DeadlineClient {
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        self.within(self.inner.chat(req)).await
+    }
+
+    fn scheduler_key(&self) -> String {
+        self.inner.scheduler_key()
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &ChatRequest,
+        on_delta: &mut (dyn for<'a> FnMut(StreamDelta<'a>) + Send),
+    ) -> Result<ChatResponse> {
+        self.within(self.inner.chat_stream(req, on_delta)).await
+    }
 }
 /// Failover wrapper around a primary provider client: when a call surfaces
 /// an upstream-shared-pool 429 (`is_failover_route`, no hold taken at the
@@ -184,7 +233,10 @@ impl ClientSet {
                 )?)
             }
         };
-        Ok(Some(DebugClient::wrap(client, spec.debug_label)))
+        Ok(Some(DebugClient::wrap(
+            DeadlineClient::wrap(client, cfg.timeout()),
+            spec.debug_label,
+        )))
     }
 
     /// Wrap a provider client in [`FailoverClient`] when lanes or fallback
@@ -237,7 +289,10 @@ impl ClientSet {
                     ));
                     lanes.push(LaneClient {
                         client: DebugClient::wrap(
-                            Arc::new(client) as Arc<dyn LlmClient>,
+                            DeadlineClient::wrap(
+                                Arc::new(client) as Arc<dyn LlmClient>,
+                                cfg.timeout(),
+                            ),
                             "openrouter",
                         ),
                         models: lane.models.clone(),

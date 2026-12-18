@@ -616,3 +616,186 @@ fn endpoint_config_carries_first_token_and_idle_budgets() {
     assert_eq!(cc.first_token, Duration::from_secs(35));
     assert_eq!(cc.stream_idle, Duration::from_secs(90));
 }
+
+/// Recorder wired like the production stack for the deadline tests
+/// (DebugClient outside, so finishes land in this feed).
+fn deadline_test_recorder(tag: &str) -> crate::debug::bus::Recorder {
+    let dir = std::env::temp_dir().join(format!("shoya-deadline-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    crate::debug::bus::Recorder::with_paths(
+        dir.join(crate::debug::bus::FEED_FILE),
+        dir.join(crate::debug::bus::SNAPSHOT_FILE),
+    )
+}
+
+/// The production layering for one provider client: DebugClient over the
+/// hard-deadline decorator over the transport (`ClientSet::provider_client`).
+fn deadline_wrapped(
+    raw: OpenRouterClient,
+    timeout: std::time::Duration,
+    recorder: crate::debug::bus::Recorder,
+) -> Arc<dyn LlmClient> {
+    let inner = DeadlineClient::wrap(Arc::new(raw), timeout);
+    crate::debug::calls::DebugClient::wrap_with(inner, "opencode-go", recorder)
+}
+
+fn assert_deadline_finish(recorder: &crate::debug::bus::Recorder, elapsed: std::time::Duration) {
+    let lines = recorder.feed_lines();
+    let finish: crate::debug::bus::DebugRecord =
+        serde_json::from_str(lines.last().expect("finish line")).unwrap();
+    match &finish {
+        crate::debug::bus::DebugRecord::LlmFinished {
+            ok,
+            duration_ms,
+            error,
+            ..
+        } => {
+            assert!(!ok, "deadline must finish ok=false: {finish:?}");
+            let error = error.as_deref().unwrap_or_default();
+            assert!(
+                error.contains("deadline") && !error.contains("abandoned"),
+                "deadline finish must be a normal error, not a drop: {error}"
+            );
+            assert!(
+                *duration_ms >= 300 && *duration_ms < 3_000,
+                "finish at deadline, got {duration_ms}ms after {elapsed:?}"
+            );
+        }
+        other => panic!("expected LlmFinished, got {other:?}"),
+    }
+    assert!(
+        recorder.snapshot().active_calls.is_empty(),
+        "finish clears the live row"
+    );
+}
+
+/// A stream whose chunks keep arriving (every gap far below the idle
+/// watchdog) must still break at the hard total deadline, as a normal
+/// transport error recorded ok=false — never as an abandoned drop.
+#[tokio::test]
+async fn slow_trickle_stream_breaks_at_total_deadline() {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if !admit_chat_post(&mut sock).await {
+                continue;
+            }
+            tokio::spawn(async move {
+                if sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                for i in 0..60u8 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let payload = format!("data: {{\"c\":{i}}}\n\n");
+                    let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let cfg = AppConfig::default();
+    let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+    cc.timeout = std::time::Duration::from_millis(400);
+    cc.stream_idle = std::time::Duration::from_secs(10);
+    cc.first_token = std::time::Duration::from_secs(10);
+    let recorder = deadline_test_recorder("stream");
+    let client = deadline_wrapped(
+        OpenRouterClient::new(cc).unwrap(),
+        std::time::Duration::from_millis(400),
+        recorder.clone(),
+    );
+    let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    let mut sink = |_d: crate::llm::StreamDelta| {};
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.chat_stream(&req, &mut sink),
+    )
+    .await
+    .expect("deadline must break the trickle, not hang")
+    .expect_err("trickle past the deadline must fail");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, LlmError::DeadlineExceeded { .. }),
+        "expected DeadlineExceeded, got: {err}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(350)
+            && elapsed < std::time::Duration::from_secs(3),
+        "abort at ≈deadline, got {elapsed:?}"
+    );
+    assert_deadline_finish(&recorder, elapsed);
+}
+
+/// The prepass shape: a non-stream structured call whose body trickles.
+/// Per-attempt reqwest timeouts must not multiply through the infra-hold
+/// loop into a half-hour logical call — the total deadline caps it.
+#[tokio::test]
+async fn slow_trickle_body_breaks_at_total_deadline() {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if !admit_chat_post(&mut sock).await {
+                continue;
+            }
+            tokio::spawn(async move {
+                if sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                for _ in 0..60 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if sock.write_all(b"8\r\n{\"choice\r\n").await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let cfg = AppConfig::default();
+    let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+    cc.timeout = std::time::Duration::from_millis(400);
+    let recorder = deadline_test_recorder("body");
+    let client = deadline_wrapped(
+        OpenRouterClient::new(cc).unwrap(),
+        std::time::Duration::from_millis(400),
+        recorder.clone(),
+    );
+    let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), client.chat(&req))
+        .await
+        .expect("deadline must break the trickle body, not hang")
+        .expect_err("trickle body past the deadline must fail");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, LlmError::DeadlineExceeded { .. }),
+        "expected DeadlineExceeded, got: {err}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(350)
+            && elapsed < std::time::Duration::from_secs(3),
+        "abort at ≈deadline, got {elapsed:?}"
+    );
+    assert_deadline_finish(&recorder, elapsed);
+}
