@@ -8198,6 +8198,241 @@ async fn parallel_commit_runs_metadata_turn_on_explicit_need() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// G11 routing decision: scanner active + ChapterPreSync applies directly;
+/// kill switch off discards as before; PerChunk never routes here (the
+/// metadata turn owns it — `should_skip_orchestrator_turn` is false there).
+#[test]
+fn g11_discovery_route_gates_on_mode_and_scanner_kill_switch() {
+    use super::presync::{ApprovedDiscoveryRoute, approved_discovery_route};
+    use crate::model::OrchestratorMode;
+    assert_eq!(
+        approved_discovery_route(OrchestratorMode::ChapterPreSync, true),
+        ApprovedDiscoveryRoute::ApplyDirectly
+    );
+    assert_eq!(
+        approved_discovery_route(OrchestratorMode::ChapterPreSync, false),
+        ApprovedDiscoveryRoute::Discard,
+        "kill switch off: discard like before Scanner C"
+    );
+    assert_eq!(
+        approved_discovery_route(OrchestratorMode::PerChunk, true),
+        ApprovedDiscoveryRoute::Discard,
+        "PerChunk unchanged: its metadata turn owns discoveries"
+    );
+    assert_eq!(
+        approved_discovery_route(OrchestratorMode::PerChunk, false),
+        ApprovedDiscoveryRoute::Discard
+    );
+}
+
+/// G11 kill switch off: explicit discard — lexicon untouched, discard log,
+/// and still no LLM call spent on the routing.
+#[tokio::test]
+async fn g11_kill_switch_off_discards_discoveries_like_before() {
+    let (dir, ws) = temp_ws("g11_discard");
+    let client = Arc::new(RepairMockClient {
+        translator_calls: AtomicU32::new(0),
+        other_calls: AtomicU32::new(0),
+        bad: "unused".to_string(),
+        good: "unused".to_string(),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let out = TranslatorOut {
+        new_characters: vec![crate::model::NewCharacter {
+            jp_name: "ヒカリ".to_string(),
+            translated_name: "Hikari".to_string(),
+            gender: "female".to_string(),
+            notes: "watchman".to_string(),
+        }],
+        new_terms: vec![crate::model::NewTerm {
+            jp_term: "夜鷹".to_string(),
+            translated_term: "Nachtschwinge".to_string(),
+            category: "creature".to_string(),
+            gloss: "night bird".to_string(),
+            policy: None,
+            forbidden_translations: Vec::new(),
+            context_rule: None,
+            do_not_translate: None,
+        }],
+        ..Default::default()
+    };
+    let report = super::presync::route_and_apply_approved_discoveries(&ctx, 1, 0, &out, false);
+    assert_eq!(report, super::presync::DiscoveryApplyReport::default());
+    assert!(
+        characters::load(&ws).is_empty(),
+        "kill switch off: roster untouched (discard)"
+    );
+    assert!(
+        glossary::load(&ws).is_empty(),
+        "kill switch off: glossary untouched (discard)"
+    );
+    assert_eq!(
+        client.other_calls.load(Ordering::SeqCst),
+        0,
+        "no LLM call spent on discarded discoveries"
+    );
+    let mut saw_discard_log = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::Log { msg, .. } = ev
+            && msg.contains("discovery-discard")
+        {
+            saw_discard_log = true;
+        }
+    }
+    assert!(saw_discard_log, "Scanner-A discard counter log preserved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// G11 scanner active: an approved chunk's discoveries land in the lexicon
+/// through the zero-call commit path — no metadata LLM call, applied-counter
+/// log, and re-applying dedups instead of duplicating rows.
+#[tokio::test]
+async fn g11_approved_chunk_discoveries_applied_without_llm_call() {
+    let (base, ws) = temp_ws("g11_applied");
+    std::fs::create_dir_all(&ws.vol_dir).unwrap();
+    let client = Arc::new(RepairMockClient {
+        translator_calls: AtomicU32::new(0),
+        other_calls: AtomicU32::new(0),
+        bad: "unused".to_string(),
+        good: "unused".to_string(),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let mut acc = Acc::default();
+    let wd = Watchdog::new(&cfg);
+    let out = TranslatorOut {
+        translated_text: "Die Nachtschwinge tanzte hoch am dunklen Himmel.".to_string(),
+        new_characters: vec![crate::model::NewCharacter {
+            jp_name: "ヒカリ".to_string(),
+            translated_name: "Hikari".to_string(),
+            gender: "female".to_string(),
+            notes: "watchman".to_string(),
+        }],
+        new_terms: vec![crate::model::NewTerm {
+            jp_term: "夜鷹".to_string(),
+            translated_term: "Nachtschwinge".to_string(),
+            category: "creature".to_string(),
+            gloss: "night bird".to_string(),
+            policy: None,
+            forbidden_translations: Vec::new(),
+            context_rule: None,
+            do_not_translate: None,
+        }],
+        ..Default::default()
+    };
+    let res = ParallelChunkResult {
+        chunk: std::sync::Arc::new(Chunk {
+            index: 0,
+            text: "夜鷹が暗い夜空を高く舞っていた。".to_string(),
+            est_tokens: 20,
+            start: Default::default(),
+        }),
+        out: Some(out.clone()),
+        usage: Usage::default(),
+        translator_model: ctx.models.translator.clone(),
+        guard_errors: Vec::new(),
+        aborted: None,
+        pressure: None,
+    };
+    let outcome = commit_parallel_chunk(
+        &ctx,
+        &super::commit::ResumeBinding::from_ctx_with_source_code(
+            &ctx,
+            ctx.source_language.code_or_undetermined(),
+        ),
+        &mut acc,
+        1,
+        &res,
+        &wd,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, ChunkOutcome::Committed),
+        "approved chunk commits"
+    );
+    assert_eq!(
+        client.other_calls.load(Ordering::SeqCst),
+        0,
+        "discoveries applied with no metadata LLM call"
+    );
+    let roster = characters::load(&ws);
+    let c = roster
+        .iter()
+        .find(|c| c.jp_name == "ヒカリ")
+        .expect("translator character discovery in the roster");
+    assert_eq!(c.translated_name, "Hikari");
+    assert_eq!(c.gender.as_deref(), Some("female"));
+    assert!(
+        glossary::load(&ws)
+            .iter()
+            .any(|t| t.jp_term == "夜鷹" && t.translated_term == "Nachtschwinge"),
+        "translator term discovery in the glossary"
+    );
+    let mut saw_applied_log = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::Log { msg, .. } = ev
+            && msg.contains("discovery-applied")
+            && msg.contains("characters=1")
+            && msg.contains("terms=1")
+        {
+            saw_applied_log = true;
+        }
+    }
+    assert!(
+        saw_applied_log,
+        "discard counter became the applied counter"
+    );
+    // Dedup is built into the upserts: a second apply merges, never dupes.
+    let report = super::presync::apply_translator_discoveries(&ctx, 1, &out);
+    assert_eq!(report.characters, 1);
+    assert_eq!(
+        characters::load(&ws)
+            .iter()
+            .filter(|c| c.jp_name == "ヒカリ")
+            .count(),
+        1,
+        "re-apply merges instead of duplicating the character"
+    );
+    assert_eq!(
+        glossary::load(&ws)
+            .iter()
+            .filter(|t| t.jp_term == "夜鷹")
+            .count(),
+        1,
+        "re-apply merges instead of duplicating the term"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // Benchmark harness, not a product path: one sleep-per-call mock, a
 // 4-chunk chapter, parallel wall-clock versus a serial loop over the same
 // worker + guard path.
