@@ -31,6 +31,9 @@ use crate::workspace::{Workspace, characters, glossary};
 /// Scanner-B enrichment submodule (keeps this file under the LOC cap):
 /// dedup/batching/reconciliation for `entity_scan` candidates.
 pub(super) mod scanner;
+/// Scanner-E1 window extraction submodule: LLM spans for scannerless
+/// source languages, written through the same apply path as enrichment.
+pub(super) mod window_scan;
 /// Kill switch for the single-shot path: default on, disabled only when
 /// With it off, `presync.rs` skips seeding this chapter entirely — neither
 /// the structured pre-sync nor scanner enrichment runs (Scanner B).
