@@ -109,6 +109,15 @@ pub enum LlmError {
         total_bytes: usize,
         idle_secs: u64,
     },
+    /// The call exceeded its hard total deadline (`ClientConfig::timeout`,
+    /// i.e. `request_timeout_secs`): every wait inside the call — chunk
+    /// waits, holds and retries — counts against this one budget, so a
+    /// slow-but-steady stream (or a per-attempt timeout multiplied through
+    /// the infra-hold loop) fails at the deadline instead of running on.
+    /// Retryable on a verbatim replay, but deliberately not an infra hold:
+    /// the endpoint answered, the model was too slow for the budget.
+    #[error("request deadline exceeded after {timeout:?}")]
+    DeadlineExceeded { timeout: Duration },
 
     /// A choice came back with empty/`null` content — usually a reasoning model
     /// hitting `finish_reason=length` (its whole token budget went to hidden
@@ -301,7 +310,8 @@ impl LlmError {
             LlmError::RateLimited { .. }
             | LlmError::Transport(_)
             | LlmError::BodyDecode { .. }
-            | LlmError::StreamStall { .. } => true,
+            | LlmError::StreamStall { .. }
+            | LlmError::DeadlineExceeded { .. } => true,
             LlmError::Api { status: 0, .. } => self.is_transient_stream_error(),
             LlmError::Api { status, .. } => {
                 matches!(
@@ -404,7 +414,7 @@ impl ClientConfig {
 mod client_set;
 mod openrouter;
 
-pub use client_set::ClientSet;
+pub use client_set::{ClientSet, DeadlineClient};
 pub use openrouter::OpenRouterClient;
 
 /// Error text for a failed HTTP status: the endpoint's `"message"` extracted
