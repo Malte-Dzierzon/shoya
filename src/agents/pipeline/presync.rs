@@ -3,7 +3,9 @@
 
 use super::attempt::target_glossary_terms;
 use super::style_refine::style_block_for;
-use super::{Acc, PipelineCtx, bible_for, emit_usage, note_served_tier, stats_from_usage};
+use super::{
+    Acc, PipelineCtx, Watchdog, bible_for, emit_usage, note_served_tier, stats_from_usage,
+};
 use crate::agents::context::entity_scan::{ScannedCandidate, scan_chapter};
 use crate::agents::entity_candidates;
 use crate::agents::prompts::{
@@ -547,8 +549,14 @@ pub struct PresyncOutcome {
     pub(super) usage: Usage,
 }
 
-pub(super) async fn run_chapter_presync(ctx: &PipelineCtx, acc: &mut Acc, chapter: u32, raw: &str) {
-    let outcome = run_chapter_presync_inner(ctx, chapter, raw).await;
+pub(super) async fn run_chapter_presync(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    chapter: u32,
+    raw: &str,
+    wd: Option<&Watchdog>,
+) {
+    let outcome = run_chapter_presync_inner(ctx, chapter, raw, wd).await;
     fold_presync_outcome(ctx, acc, outcome);
 }
 
@@ -630,7 +638,7 @@ pub(super) fn spawn_chapter_presync(
         if raw.trim().is_empty() || cleanse::is_image_only(&raw) {
             return idle();
         }
-        run_chapter_presync_inner(&task_ctx, next, &raw).await
+        run_chapter_presync_inner(&task_ctx, next, &raw, None).await
     }))
 }
 
@@ -668,7 +676,12 @@ pub(super) async fn join_presync_outcome(
     }
 }
 
-async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -> PresyncOutcome {
+async fn run_chapter_presync_inner(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    raw: &str,
+    wd: Option<&Watchdog>,
+) -> PresyncOutcome {
     let idle = || PresyncOutcome {
         chapter,
         spent: false,
@@ -677,6 +690,11 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     if ctx.ctl.is_stopped() {
         return idle();
     }
+    // Stall-fix: hold the chapter watchdog's external-wait guard for the
+    // whole presync (foreground). The counter nests safely with the pool
+    // pass's own guard. Background presyncs pass `None` (no chapter watch
+    // races them; they join before the next watched attempt starts).
+    let _guard = wd.map(|w| w.external_wait());
     // E2: structured seeding (new-project seed + G8 fallback) keeps its
     // ChapterPreSync + literary gate; the scanner below runs on the kill
     // switch alone, so a mode/profile-inactive run is scanner-only.
