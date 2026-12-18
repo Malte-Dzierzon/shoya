@@ -115,7 +115,6 @@ fn every_registered_zone_is_inside_the_frame_and_hittable() {
             Screen::Translate,
             Screen::Reader,
             Screen::Lexicon,
-            Screen::Refine,
         ] {
             let mut app = app();
             app.screen = screen;

@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::export::ExportFormat;
-use crate::model::{AppConfig, GlyphId, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode};
+use crate::model::{
+    AppConfig, GlyphId, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode,
+};
 use crate::theme::ALL_THEMES;
 use crate::ui::input::{self, EditOpts, Edited};
 use crate::ui::kit::picker::{self, PickerState};
@@ -654,7 +656,7 @@ pub(super) fn provider_model_fallback(
 /// A constant because tests pin it to [`settings_defs::key_field`] so
 /// inserting a row above it cannot quietly point this somewhere else.
 #[cfg(test)]
-pub const SETTINGS_KEY_FIELD: u8 = 15;
+pub const SETTINGS_KEY_FIELD: u8 = 12;
 
 /// Number of focusable settings rows.
 pub(super) fn settings_fields() -> u8 {
@@ -790,7 +792,6 @@ impl SettingsState {
             SField::OrchProvider => self.models.orchestrator.provider.label().to_string(),
             SField::TransProvider => self.models.translator.provider.label().to_string(),
             SField::ReviewProvider => self.models.reviewer.provider.label().to_string(),
-            SField::RefineProvider => self.models.refine.provider.label().to_string(),
             SField::RepairProvider => self
                 .repair_provider
                 .map_or_else(|| "Auto".to_string(), |p| p.label().to_string()),
@@ -802,9 +803,6 @@ impl SettingsState {
             }
             SField::ReviewEffort => {
                 crate::model::Effort::label(self.models.reviewer.effort).to_string()
-            }
-            SField::RefineEffort => {
-                crate::model::Effort::label(self.models.refine.effort).to_string()
             }
             SField::RepairEffort => crate::model::Effort::label(self.repair_effort).to_string(),
             SField::PreferredLanguageField => self.preferred_language.label().to_string(),
@@ -826,11 +824,9 @@ impl SettingsState {
             SField::GlyphSet => self.glyph_set.label().to_string(),
             SField::UpdateModeField => self.update_mode.label().to_string(),
             // A model row has a current value like any other choice row.
-            SField::OrchModel
-            | SField::TransModel
-            | SField::ReviewModel
-            | SField::RefineModel
-            | SField::RepairModel => self.agent_model_of(f).unwrap_or_default().to_string(),
+            SField::OrchModel | SField::TransModel | SField::ReviewModel | SField::RepairModel => {
+                self.agent_model_of(f).unwrap_or_default().to_string()
+            }
             // Every choice row above is exhaustive: reaching here means a new
             // `SField` was added without its label, which must trip tests.
             other => {
@@ -866,7 +862,6 @@ impl SettingsState {
             SField::OrchModel => self.models.orchestrator.model.clone(),
             SField::TransModel => self.models.translator.model.clone(),
             SField::ReviewModel => self.models.reviewer.model.clone(),
-            SField::RefineModel => self.models.refine.model.clone(),
             SField::RepairModel => self.repair_model.clone(),
             SField::CloudflareAccount => self.cloudflare_account_id.clone(),
             SField::FallbackModels => self.fallback_models.clone(),
@@ -980,7 +975,6 @@ impl SettingsState {
             SField::OrchModel => &mut self.models.orchestrator.model,
             SField::TransModel => &mut self.models.translator.model,
             SField::ReviewModel => &mut self.models.reviewer.model,
-            SField::RefineModel => &mut self.models.refine.model,
             SField::RepairModel => &mut self.repair_model,
             SField::OpenRouterKey => &mut self.openrouter_key,
             SField::TokenrouterKey => &mut self.tokenrouter_key,
@@ -1016,9 +1010,6 @@ impl SettingsState {
             SField::ReviewProvider | SField::ReviewModel | SField::ReviewEffort => {
                 &mut self.models.reviewer
             }
-            SField::RefineProvider | SField::RefineModel | SField::RefineEffort => {
-                &mut self.models.refine
-            }
             _ => return None,
         })
     }
@@ -1034,9 +1025,6 @@ impl SettingsState {
             }
             SField::ReviewProvider | SField::ReviewModel | SField::ReviewEffort => {
                 self.models.reviewer.model.as_str()
-            }
-            SField::RefineProvider | SField::RefineModel | SField::RefineEffort => {
-                self.models.refine.model.as_str()
             }
             SField::RepairProvider | SField::RepairModel | SField::RepairEffort => {
                 self.repair_model.as_str()
@@ -1062,10 +1050,7 @@ impl SettingsState {
     /// [`Self::set_select`] is written in terms of it.
     pub(crate) fn cycle_field(&mut self, cur: SField, forward: bool) {
         match cur {
-            SField::OrchProvider
-            | SField::TransProvider
-            | SField::ReviewProvider
-            | SField::RefineProvider => {
+            SField::OrchProvider | SField::TransProvider | SField::ReviewProvider => {
                 if let Some(a) = self.agent_for(cur) {
                     let current = a.provider;
                     let next = a.provider.cycled(forward);
@@ -1116,10 +1101,7 @@ impl SettingsState {
                     }
                 }
             }
-            SField::OrchEffort
-            | SField::TransEffort
-            | SField::ReviewEffort
-            | SField::RefineEffort => {
+            SField::OrchEffort | SField::TransEffort | SField::ReviewEffort => {
                 const E: [Option<crate::model::Effort>; 6] = [
                     None,
                     Some(crate::model::Effort::Minimal),
@@ -1180,15 +1162,10 @@ impl SettingsState {
         use crate::model::{Effort, Provider, ServiceTier, TargetLanguage, UpdateMode};
 
         match f {
-            SField::OrchModel
-            | SField::TransModel
-            | SField::ReviewModel
-            | SField::RefineModel
-            | SField::RepairModel => Vec::new(),
-            SField::OrchProvider
-            | SField::TransProvider
-            | SField::ReviewProvider
-            | SField::RefineProvider => {
+            SField::OrchModel | SField::TransModel | SField::ReviewModel | SField::RepairModel => {
+                Vec::new()
+            }
+            SField::OrchProvider | SField::TransProvider | SField::ReviewProvider => {
                 let mut out = Vec::new();
                 let first = Provider::default();
                 let mut p = first;
@@ -1217,7 +1194,6 @@ impl SettingsState {
             SField::OrchEffort
             | SField::TransEffort
             | SField::ReviewEffort
-            | SField::RefineEffort
             | SField::RepairEffort => [
                 None,
                 Some(Effort::Minimal),
@@ -1648,10 +1624,6 @@ impl PaletteState {
                 action: Action::Goto(Screen::Lexicon),
             },
             PaletteItem {
-                label: "Go: Refine".to_string(),
-                action: Action::Goto(Screen::Refine),
-            },
-            PaletteItem {
                 label: "Settings".to_string(),
                 action: Action::show_overlay(Overlay::settings_placeholder()),
             },
@@ -1685,7 +1657,7 @@ impl PaletteState {
     /// Indices of items matching the current query, best match first.
     ///
     /// Subsequence-matched rather than substring, so "gorf" reaches
-    /// "Go: Refine" — which is the difference between the command bar being a
+    /// "Go: Lexicon" — which is the difference between the command bar being a
     /// filter and being something you can actually aim.
     pub fn matches(&self) -> Vec<usize> {
         picker::filter(&self.picker.query, &self.picker_items())

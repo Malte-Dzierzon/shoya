@@ -18,15 +18,15 @@ pub use flows::{import_flow, progress, qa, settings_defs};
 pub use input::{action_table, actions, bindings, keys};
 #[allow(unused_imports)]
 pub use screens::{
-    lexicon, lexicon_defs, project, projects, reader, refine_blocks, shelf, translate,
-    translate_batch, translation,
+    lexicon, lexicon_defs, project, projects, reader, shelf, translate, translate_batch,
+    translation,
 };
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -53,12 +53,10 @@ use self::overlay::{JumpKind, JumpTarget, Overlay};
 use self::progress::{
     chapter_complete_on_disk, chapter_ids_list_preview, chapter_list_preview,
     done_recovery_chapters, glossary_delta, glossary_map, need_review_recovery_chapters,
-    project_prose_progress, recovery_body, refine_session_title, refine_session_to_markdown,
-    run_history_status, slugify, status_tag, working_root,
+    project_prose_progress, recovery_body, run_history_status, slugify, status_tag, working_root,
 };
 use self::project::ProjectScreen;
 use self::reader::ReaderScreen;
-use self::refine::RefineScreen;
 use self::shelf::ShelfScreen;
 use self::translate::{QueueRow, TranslateScreen};
 
@@ -70,7 +68,6 @@ pub enum Screen {
     Translate,
     Reader,
     Lexicon,
-    Refine,
 }
 
 impl Screen {
@@ -81,7 +78,6 @@ impl Screen {
             '3' => Some(Screen::Translate),
             '4' => Some(Screen::Reader),
             '5' => Some(Screen::Lexicon),
-            '6' => Some(Screen::Refine),
             _ => None,
         }
     }
@@ -241,16 +237,6 @@ pub enum Action {
     },
     ReaderStepChapter {
         forward: bool,
-    },
-    /// Put one transcript block on the clipboard. OSC-52 gives no success
-    /// signal, so the toast is the only confirmation there is.
-    RefineCopyBlock {
-        text: String,
-    },
-    /// Stop one running sub-agent. It stops at its next round boundary and
-    /// keeps its checkpoint, so the work can be resumed.
-    RefineCancelSubagent {
-        id: String,
     },
     /// Run one of the active screen's declared commands by id — what the
     /// palette carries, since a screen command is resolved, not precomputed.
@@ -428,37 +414,6 @@ pub enum Action {
         provider: Provider,
         forced: bool,
     },
-    RefineSubmit {
-        text: String,
-    },
-    RefineCancel,
-    RefineClear,
-    RefineOpenSessions,
-    RefineNewSession,
-    RefineSwitchSession {
-        id: String,
-    },
-    RefineDeleteSession {
-        id: String,
-    },
-    RefineRenameSession {
-        title: String,
-    },
-    /// Empty `model` reports the current one.
-    RefineSetModel {
-        model: String,
-    },
-    RefineUndo,
-    RefineOpenDiff,
-    RefineCompact,
-    RefineExport,
-    /// Cycle the refine edit-approval mode (always-approve → ask → auto) — Ctrl+Tab.
-    RefineCycleApprovalMode,
-    /// The user's answer to a blocking refine prompt (approval / ask_user).
-    RefineRespondInteraction {
-        id: u64,
-        answer: String,
-    },
     /// Boxed to break the `Action → Overlay → Dialog → Action` size cycle.
     ShowOverlay(Box<Overlay>),
     CloseOverlay,
@@ -533,7 +488,6 @@ pub struct App {
     pub translate: TranslateScreen,
     pub reader: ReaderScreen,
     pub lexicon: LexiconScreen,
-    pub refine: RefineScreen,
     pub toast: Option<Toast>,
     /// Text a front end should put on the system clipboard, taken once on the
     /// next drain. The mechanism is front-end specific — the terminal writes
@@ -600,30 +554,12 @@ pub struct App {
     /// The zone under the pointer. Separate from `focus` on purpose: moving the
     /// mouse must never move the keyboard's place in a form.
     hover: crate::ui::kit::Hover,
-    /// Set when a settings change has outdated the running refine agent's
-    /// captured model or client, so the next turn respawns it.
-    refine_stale: bool,
     /// Where the keyboard is within the current surface.
     focus: crate::ui::kit::Focus,
     /// An open context menu over the active screen. Not an `Overlay`: it holds
     /// nothing but a selection, every entry is already declared in the screen's
     /// action table, and it closes the moment a real overlay opens.
     menu: Option<crate::app::action_table::OpenMenu>,
-
-    /// Long-lived Refine agent task, spawned lazily on first submit.
-    refine_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::agents::refine::RefineControl>>,
-    refine_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
-    refine_steering: Option<Arc<Mutex<VecDeque<crate::agents::refine::UserTurn>>>>,
-    /// Every sub-agent the live Refine session has started. Shared with the
-    /// agent task, so cancelling one from the tasks pane reaches it mid-turn.
-    refine_subagents: crate::agents::subagent::SubagentRegistry,
-    /// Shared approval/ask_user channel for Refine.
-    refine_interact: crate::agents::refine::RefineInteract,
-    pub(crate) refine_sessions: Vec<crate::workspace::refine_session::SessionMeta>,
-    pub(crate) refine_session_id: String,
-    /// Last Refine-edited chapter `(vol, ch)`, for `/undo` and `/diff`.
-    refine_last_edit: Option<(u32, u32)>,
-    refine_dirty: bool,
 }
 
 /// Accumulates one chapter's run facts between `ChapterStarted` and its terminal
@@ -673,7 +609,6 @@ impl App {
             translate: TranslateScreen::new(),
             reader,
             lexicon: LexiconScreen::new(),
-            refine: RefineScreen::new(),
             toast: None,
             clipboard_request: None,
             run_active: false,
@@ -696,18 +631,8 @@ impl App {
             quit_armed_at: None,
             zones: crate::ui::kit::Zones::new(),
             hover: crate::ui::kit::Hover::default(),
-            refine_stale: false,
             focus: crate::ui::kit::Focus::new(),
             menu: None,
-            refine_tx: None,
-            refine_cancel: None,
-            refine_steering: None,
-            refine_interact: crate::agents::refine::RefineInteract::default(),
-            refine_subagents: crate::agents::subagent::SubagentRegistry::default(),
-            refine_sessions: Vec::new(),
-            refine_session_id: String::new(),
-            refine_last_edit: None,
-            refine_dirty: false,
         }
     }
 
@@ -864,7 +789,6 @@ impl App {
         crate::debug::bus::global().record_app_event(&ev);
         // Translate screen observes everything so its live panel stays current off-tab.
         self.translate.on_app_event(&ev);
-        self.refine.on_app_event(&ev);
 
         match &ev {
             AppEvent::ChapterStarted { chapter } => {
@@ -1264,448 +1188,7 @@ impl App {
                     );
                 }
             }
-            AppEvent::RefineThreadUpdated { session, messages } => {
-                self.persist_refine_thread(session.clone(), messages.clone());
-            }
-            AppEvent::RefineEditApplied { kind, summary } => {
-                self.push_log(LogLevel::Info, format!("refine {kind}: {summary}"));
-                if kind == "style" {
-                    self.toast = Some(Toast::info("STYLE.md updated"));
-                }
-            }
-            AppEvent::RefineChapterEdited { vol, ch } => {
-                self.refine_last_edit = Some((*vol, *ch));
-                self.refine_dirty = true;
-                self.refresh_active_project();
-                if matches!(self.screen, Screen::Reader)
-                    && self.active.as_ref().map(|a| a.vol) == Some(*vol)
-                {
-                    let ws = Workspace::new(self.refine_root().unwrap_or_default(), *vol);
-                    self.reader.reload_if_showing(&ws, *ch);
-                }
-            }
-            AppEvent::RefineMessageDone if self.refine_dirty => {
-                self.refine_dirty = false;
-                self.refresh_active_project();
-            }
-            AppEvent::RefineRequest(req) => {
-                self.handle_refine_request(req.clone());
-            }
             _ => {}
-        }
-    }
-
-    /// Forward a submitted chat message, spawning the agent lazily.
-    fn refine_submit(&mut self, text: String) {
-        if self.active.is_none() {
-            self.toast = Some(Toast::warn("open a project first to use Refine"));
-            return;
-        }
-        // Refine and the pipeline write the same data blocks; concurrent turns lose updates.
-        if self.run_active {
-            self.toast = Some(Toast::warn(
-                "a translation run is active — pause or stop it before using Refine",
-            ));
-            return;
-        }
-        if !self.ensure_refine_agent() {
-            return;
-        }
-        if self.refine.is_in_flight() {
-            if let Some(steering) = &self.refine_steering
-                && let Ok(mut queue) = steering.lock()
-            {
-                queue.push_back(crate::agents::refine::UserTurn { text, from: None });
-                self.toast = Some(Toast::info(
-                    "steering queued for the running Refine turn".to_string(),
-                ));
-            }
-            return;
-        }
-        if let Some(tx) = &self.refine_tx {
-            let _ = tx.send(crate::agents::refine::RefineControl::Submit(
-                crate::agents::refine::UserTurn { text, from: None },
-            ));
-            self.refine.begin_turn();
-        }
-    }
-
-    fn ensure_refine_agent(&mut self) -> bool {
-        if self.refine_tx.is_some() {
-            // Mid-turn is the wrong moment to swap the client out from under
-            // the agent; the flag survives, so the next turn picks it up.
-            if !self.refine_stale || self.refine.is_in_flight() {
-                return true;
-            }
-            self.shutdown_refine_worker();
-        }
-        self.refine_stale = false;
-        let Some(clients) = self.ensure_active_clients() else {
-            self.toast = Some(Toast::warn(
-                "no API key — add one in Settings (Ctrl-,) to use Refine",
-            ));
-            return false;
-        };
-        let Some(active) = self.active.as_ref() else {
-            return false;
-        };
-        let refine_model = active.models.refine.clone();
-        let Some(client) = clients.for_agent(&refine_model) else {
-            self.toast = Some(Toast::warn(format!(
-                "no API key for {} — add one in Settings (Ctrl-,) to use Refine",
-                refine_model.provider.label()
-            )));
-            return false;
-        };
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let steering = Arc::new(Mutex::new(VecDeque::new()));
-        let registry = crate::agents::subagent::SubagentRegistry::default();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx_max = crate::agents::refine::model_max_context(&refine_model.model);
-        let ctx = crate::agents::refine::RefineCtx {
-            client,
-            root: active.project.dir.clone(),
-            default_vol: active.vol,
-            model: refine_model,
-            target_language: active.project.target_language,
-            tx: self.tx.clone(),
-            cancel: cancel.clone(),
-            session_id: self.refine_session_id.clone(),
-            interact: self.refine_interact.clone(),
-            steering: steering.clone(),
-            registry: registry.clone(),
-        };
-        tokio::spawn(async move {
-            crate::agents::refine::run_refine_agent(ctx, rx).await;
-        });
-        self.refine.set_context_max(ctx_max);
-        self.refine_tx = Some(tx);
-        self.refine_cancel = Some(cancel);
-        self.refine_steering = Some(steering);
-        self.refine_subagents = registry;
-        true
-    }
-
-    fn refine_cancel(&mut self) {
-        if let Some(c) = &self.refine_cancel {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.refine_interact.cancel_all();
-        self.clear_refine_steering();
-        self.refine.cancel();
-    }
-
-    /// Reset the conversation and stop any in-flight turn at the next round.
-    fn refine_clear(&mut self) {
-        if let Some(c) = &self.refine_cancel {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.clear_refine_steering();
-        self.refine.clear();
-        if let Some(tx) = &self.refine_tx {
-            let _ = tx.send(crate::agents::refine::RefineControl::Clear);
-        }
-    }
-
-    /// Tear down the agent; late thread updates are session-guarded.
-    /// Stop the refine worker but keep the transcript and session list. The
-    /// next turn respawns it, which is how a changed model, provider or key
-    /// reaches an agent that captured its client when it started.
-    fn shutdown_refine_worker(&mut self) {
-        if let Some(c) = &self.refine_cancel {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(tx) = self.refine_tx.take() {
-            let _ = tx.send(crate::agents::refine::RefineControl::Shutdown);
-        }
-        self.refine_cancel = None;
-        self.clear_refine_steering();
-        self.refine_steering = None;
-    }
-
-    fn teardown_refine(&mut self) {
-        self.shutdown_refine_worker();
-        self.refine.clear();
-        self.refine_sessions.clear();
-        self.refine_session_id.clear();
-    }
-
-    fn clear_refine_steering(&mut self) {
-        if let Some(steering) = &self.refine_steering
-            && let Ok(mut queue) = steering.lock()
-        {
-            queue.clear();
-        }
-    }
-
-    fn refine_root(&self) -> Option<PathBuf> {
-        self.active.as_ref().map(|a| a.project.dir.clone())
-    }
-
-    /// Load the most recent session without spawning the agent.
-    fn load_refine_sessions(&mut self) {
-        let Some(root) = self.refine_root() else {
-            return;
-        };
-        let sessions = crate::workspace::refine_session::list(&root);
-        let id = sessions
-            .first()
-            .map(|s| s.id.clone())
-            .unwrap_or_else(crate::workspace::refine_session::new_id);
-        let loaded = crate::workspace::refine_session::load(&root, &id);
-        let turns = loaded
-            .as_ref()
-            .map(|s| refine::display_blocks(&s.messages, refine::COMPACT_SUMMARY_PREFIX))
-            .unwrap_or_default();
-        let plan = loaded.map(|s| s.plan).unwrap_or_default();
-        self.refine.load_blocks(turns, id.clone());
-        self.refine.set_plan(plan);
-        self.refine_session_id = id;
-        self.refine_sessions = sessions;
-    }
-
-    fn refresh_refine_sessions(&mut self) {
-        if let Some(root) = self.refine_root() {
-            self.refine_sessions = crate::workspace::refine_session::list(&root);
-        }
-    }
-
-    /// Drop stale updates so switched sessions cannot be overwritten.
-    fn persist_refine_thread(&mut self, session: String, messages: Vec<crate::llm::Message>) {
-        use crate::workspace::refine_session::{self as rs, RefineSession};
-        if session.is_empty() || session != self.refine_session_id {
-            return;
-        }
-        let Some(root) = self.refine_root() else {
-            return;
-        };
-        let model = self
-            .active
-            .as_ref()
-            .map(|a| a.models.refine.model.clone())
-            .unwrap_or_default();
-        let mut saved = rs::load(&root, &session)
-            .unwrap_or_else(|| RefineSession::new(session.clone(), model.clone()));
-        saved.messages = messages;
-        saved.model = model;
-        saved.plan = self.refine.plan().to_vec();
-        saved.updated = chrono::Utc::now();
-        if saved.title.trim().is_empty() {
-            saved.title = refine_session_title(&saved.messages);
-        }
-        if let Err(e) = rs::save(&root, &saved) {
-            self.push_log(
-                LogLevel::Warn,
-                format!("could not save refine session: {e}"),
-            );
-        }
-        // Avoid a directory scan on every streamed turn; the picker refreshes lazily.
-    }
-
-    fn refine_new_session(&mut self) {
-        let id = crate::workspace::refine_session::new_id();
-        self.clear_refine_steering();
-        self.refine.load_blocks(Vec::new(), id.clone());
-        self.refine_session_id = id.clone();
-        if let Some(tx) = &self.refine_tx {
-            let _ = tx.send(crate::agents::refine::RefineControl::SwitchSession(id));
-        }
-        self.refresh_refine_sessions();
-    }
-
-    fn refine_switch_session(&mut self, id: String) {
-        let Some(root) = self.refine_root() else {
-            return;
-        };
-        let session = crate::workspace::refine_session::load(&root, &id);
-        let turns = session
-            .as_ref()
-            .map(|s| refine::display_blocks(&s.messages, refine::COMPACT_SUMMARY_PREFIX))
-            .unwrap_or_default();
-        let plan = session.map(|s| s.plan).unwrap_or_default();
-        self.clear_refine_steering();
-        self.refine.load_blocks(turns, id.clone());
-        self.refine.set_plan(plan);
-        self.refine_session_id = id.clone();
-        if let Some(tx) = &self.refine_tx {
-            let _ = tx.send(crate::agents::refine::RefineControl::SwitchSession(id));
-        }
-    }
-
-    fn refine_delete_session(&mut self, id: String) {
-        let Some(root) = self.refine_root() else {
-            return;
-        };
-        if id.is_empty() {
-            return;
-        }
-        let _ = crate::workspace::refine_session::delete(&root, &id);
-        if id == self.refine_session_id {
-            let next = crate::workspace::refine_session::list(&root)
-                .into_iter()
-                .find(|s| s.id != id)
-                .map(|s| s.id);
-            match next {
-                Some(next_id) => self.refine_switch_session(next_id),
-                None => self.refine_new_session(),
-            }
-        }
-        self.refresh_refine_sessions();
-        if self.refine.picker_open() {
-            self.refine
-                .open_picker(self.refine_sessions.clone(), self.refine_session_id.clone());
-        }
-    }
-
-    fn refine_rename_session(&mut self, title: String) {
-        use crate::workspace::refine_session::{self as rs, RefineSession};
-        let Some(root) = self.refine_root() else {
-            return;
-        };
-        let id = self.refine_session_id.clone();
-        let model = self
-            .active
-            .as_ref()
-            .map(|a| a.models.refine.model.clone())
-            .unwrap_or_default();
-        let mut session =
-            rs::load(&root, &id).unwrap_or_else(|| RefineSession::new(id.clone(), model));
-        session.title = title;
-        session.updated = chrono::Utc::now();
-        if let Err(e) = rs::save(&root, &session) {
-            self.push_log(
-                LogLevel::Warn,
-                format!("could not rename refine session: {e}"),
-            );
-        }
-        self.refresh_refine_sessions();
-    }
-
-    fn refine_set_model(&mut self, model: String) {
-        let model = model.trim().to_string();
-        if model.is_empty() {
-            let cur = self
-                .active
-                .as_ref()
-                .map(|a| a.models.refine.model.clone())
-                .unwrap_or_else(|| self.cfg.models.refine.model.clone());
-            self.toast = Some(Toast::info(format!("refine model: {cur}")));
-            return;
-        }
-        if let Some(active) = self.active.as_mut() {
-            active.models.refine.set_model(model.clone());
-        }
-        self.cfg.models.refine.set_model(model.clone());
-        self.refine
-            .set_context_max(crate::agents::refine::model_max_context(&model));
-        if let Err(e) = crate::config::save(&self.cfg) {
-            self.push_log(
-                LogLevel::Warn,
-                format!("could not persist refine model: {e}"),
-            );
-        }
-        if let Some(tx) = &self.refine_tx {
-            let _ = tx.send(crate::agents::refine::RefineControl::SetModel(
-                model.clone(),
-            ));
-        }
-        self.toast = Some(Toast::info(format!("refine model set to {model}")));
-    }
-
-    /// Restore the latest archived prior version from `reruns/`.
-    /// Export the active refine conversation to a markdown file at the project root.
-    fn refine_export(&mut self) {
-        let Some(root) = self.refine_root() else {
-            self.toast = Some(Toast::warn("no active refine session"));
-            return;
-        };
-        let id = self.refine_session_id.clone();
-        let Some(session) = crate::workspace::refine_session::load(&root, &id) else {
-            self.toast = Some(Toast::warn("session not found"));
-            return;
-        };
-        let md = refine_session_to_markdown(&session);
-        let path = root.join(format!("refine-{id}.md"));
-        match std::fs::write(&path, md) {
-            Ok(()) => self.toast = Some(Toast::info(format!("exported to {}", path.display()))),
-            Err(e) => self.toast = Some(Toast::error(format!("export failed: {e}"))),
-        }
-    }
-
-    fn refine_undo(&mut self) {
-        let Some((vol, ch)) = self.refine_last_edit else {
-            self.toast = Some(Toast::warn("nothing to undo"));
-            return;
-        };
-        let Some(root) = self.refine_root() else {
-            return;
-        };
-        let ws = Workspace::new(root, vol);
-        let newest = crate::workspace::volume::chapter_runs(&ws, ch)
-            .into_iter()
-            .filter_map(|r| r.archived)
-            .max();
-        let Some(rel) = newest else {
-            self.toast = Some(Toast::warn("no archived version to restore"));
-            return;
-        };
-        match std::fs::read_to_string(ws.vol_rel(&rel)) {
-            Ok(content) => {
-                if let Err(e) =
-                    crate::workspace::io::data_block::atomic_write(&ws.translated(ch), &content)
-                {
-                    self.toast = Some(Toast::error(format!("undo failed: {e}")));
-                    return;
-                }
-                self.refine_last_edit = None;
-                self.refresh_active_project();
-                if matches!(self.screen, Screen::Reader) {
-                    let __src = self
-                        .active
-                        .as_ref()
-                        .map(|a| a.project.source_language)
-                        .unwrap_or(crate::model::SourceLanguage::Auto);
-                    self.reader.load(&ws, ch, __src);
-                }
-                self.toast = Some(Toast::info(format!(
-                    "restored the previous version of vol {vol} ch {ch}"
-                )));
-            }
-            Err(e) => self.toast = Some(Toast::error(format!("undo failed: {e}"))),
-        }
-    }
-
-    fn refine_open_diff(&mut self) {
-        let Some((vol, ch)) = self.refine_last_edit else {
-            self.toast = Some(Toast::warn("no recent edit to diff"));
-            return;
-        };
-        self.set_active_volume(vol);
-        self.apply(Action::OpenChapter { chapter: ch });
-        self.reader.enter_diff();
-    }
-
-    /// Keep heavier spawns in `App`; the agent only emits requests.
-    fn handle_refine_request(&mut self, req: crate::model::RefineRequest) {
-        use crate::model::RefineRequest as R;
-        match req {
-            R::Retranslate { vol, chapters } => {
-                self.set_active_volume(vol);
-                self.apply(Action::RestartTranslation { chapters });
-            }
-            R::RefineChapter { vol, ch, feedback } => {
-                if let Some(active) = self.active.as_ref() {
-                    let ws = Workspace::new(active.project.dir.clone(), vol);
-                    if let Err(e) = crate::workspace::style::append_note(&ws, &feedback) {
-                        self.push_log(
-                            LogLevel::Warn,
-                            format!("could not record refine feedback: {e}"),
-                        );
-                    }
-                }
-                self.set_active_volume(vol);
-                self.apply(Action::RestartTranslation { chapters: vec![ch] });
-            }
         }
     }
 
@@ -2254,8 +1737,6 @@ impl App {
                 self.lexicon
                     .handle_mouse(m, zone, self.active.as_ref().map(|a| &a.workspace))
             }
-            Screen::Refine if self.active.is_none() => Action::None,
-            Screen::Refine => self.refine.handle_mouse(m, zone),
         }
     }
 
@@ -2268,24 +1749,6 @@ impl App {
 
     /// Decide what a key means given the current overlay / screen / focus state.
     fn route_key(&mut self, k: KeyEvent) -> Action {
-        if k.modifiers.contains(KeyModifiers::CONTROL)
-            && k.code == KeyCode::Char('c')
-            && matches!(self.overlay, Overlay::None)
-            && matches!(self.screen, Screen::Refine)
-            && self.refine.is_in_flight()
-        {
-            return self.route_to_screen(k);
-        }
-
-        if k.modifiers.contains(KeyModifiers::CONTROL)
-            && k.code == KeyCode::Char('r')
-            && matches!(self.overlay, Overlay::None)
-            && matches!(self.screen, Screen::Refine)
-            && self.active.is_some()
-        {
-            return self.route_to_screen(k);
-        }
-
         // First Ctrl-C arms; a second inside the window quits.
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             if self.quit_armed() {
@@ -2409,16 +1872,12 @@ impl App {
 
     /// True when a focused screen text field should swallow single-letter globals.
     fn screen_is_capturing(&self) -> bool {
-        (matches!(self.screen, Screen::Lexicon) && self.lexicon.is_capturing())
-            // Refine only captures (and only works) when a project is open.
-            || (matches!(self.screen, Screen::Refine)
-                && self.active.is_some()
-                && self.refine.is_capturing())
+        matches!(self.screen, Screen::Lexicon) && self.lexicon.is_capturing()
     }
 
     /// The active screen's action table, availability resolved for right now.
     ///
-    /// One call site for all six screens: the key router, the toolbar, the
+    /// One call site for all five screens: the key router, the toolbar, the
     /// context menu, the footer and the help overlay all read this, which is
     /// what stops any two of them disagreeing about what a key does.
     ///
@@ -2435,11 +1894,6 @@ impl App {
             Screen::Lexicon => self
                 .lexicon
                 .actions(self.active.as_ref().map(|a| &a.workspace)),
-            // Refine is per-project: it offers nothing until one is open.
-            Screen::Refine if self.active.is_none() => Vec::new(),
-            Screen::Refine => self
-                .refine
-                .actions(self.active.as_ref().map(|a| &a.project)),
         };
         self.bindings.apply(self.screen, &mut acts);
         acts
@@ -2528,21 +1982,6 @@ impl App {
             }
         }
 
-        for s in &self.refine_sessions {
-            let title = s.title.trim();
-            extra.push(PaletteItem::new(
-                format!(
-                    "Refine {}",
-                    if title.is_empty() {
-                        s.id.as_str()
-                    } else {
-                        title
-                    }
-                ),
-                Action::RefineSwitchSession { id: s.id.clone() },
-            ));
-        }
-
         st.extend(extra);
         Overlay::Palette(st)
     }
@@ -2567,13 +2006,6 @@ impl App {
             Screen::Lexicon => {
                 let active = self.active.take();
                 let out = self.lexicon.run(id, active.as_ref().map(|a| &a.workspace));
-                self.active = active;
-                out
-            }
-            Screen::Refine if self.active.is_none() => None,
-            Screen::Refine => {
-                let active = self.active.take();
-                let out = self.refine.run(id, active.as_ref().map(|a| &a.project));
                 self.active = active;
                 out
             }
@@ -2728,12 +2160,6 @@ impl App {
                 self.lexicon
                     .handle_key(k, self.active.as_ref().map(|a| &a.workspace), &acts)
             }
-            // Refine is per-project: ignore keys until a project is open.
-            Screen::Refine if self.active.is_none() => Action::None,
-            Screen::Refine => {
-                self.refine
-                    .handle_key(k, self.active.as_ref().map(|a| &a.project), &acts)
-            }
         }
     }
 
@@ -2743,19 +2169,17 @@ impl App {
             Screen::Project => Screen::Translate,
             Screen::Translate => Screen::Reader,
             Screen::Reader => Screen::Lexicon,
-            Screen::Lexicon => Screen::Refine,
-            Screen::Refine => Screen::Shelf,
+            Screen::Lexicon => Screen::Shelf,
         }
     }
 
     fn prev_screen(&self) -> Screen {
         match self.screen {
-            Screen::Shelf => Screen::Refine,
+            Screen::Shelf => Screen::Lexicon,
             Screen::Project => Screen::Shelf,
             Screen::Translate => Screen::Project,
             Screen::Reader => Screen::Translate,
             Screen::Lexicon => Screen::Reader,
-            Screen::Refine => Screen::Lexicon,
         }
     }
 
@@ -3166,19 +2590,16 @@ impl App {
             self.cfg.cloudflare_api_token = next;
         }
         // Propagate the working model set to the active project so an in-flight
-        // session's next chapter / refine turn uses the new selection.
+        // session's next chapter uses the new selection.
         if let Some(active) = self.active.as_mut() {
             active.models = models;
         }
         // Rebuild the active clients so changed keys, providers, or service tier
         // (snapshotted into ClientConfig) take hold without reopening.
-        if keys_changed || tier_changed || models_changed || retry_changed || lanes_changed {
-            if let Some(active) = self.active.as_mut() {
-                active.clients = crate::build_clients(&self.cfg).ok();
-            }
-            // The refine agent captured its client and model when it started,
-            // so rebuilding the set is not enough to reach it.
-            self.refine_stale = true;
+        if (keys_changed || tier_changed || models_changed || retry_changed || lanes_changed)
+            && let Some(active) = self.active.as_mut()
+        {
+            active.clients = crate::build_clients(&self.cfg).ok();
         }
         match crate::config::save(&self.cfg) {
             Ok(()) => self.toast = Some(Toast::info("settings saved")),
@@ -3701,9 +3122,6 @@ impl App {
                 self.active.as_ref().map(|a| &a.workspace),
                 &acts,
             ),
-            Screen::Refine => self
-                .refine
-                .render(&mut ui, body, self.active.is_some(), &acts),
         }
     }
 
@@ -3780,7 +3198,6 @@ impl App {
             Screen::Translate => self.translate.hints(),
             Screen::Reader => self.reader.hints(),
             Screen::Lexicon => self.lexicon.hints(),
-            Screen::Refine => self.refine.hints(),
         };
         let mut hints = hints_from(screen);
         hints.extend_from_slice(chrome::global_hints());

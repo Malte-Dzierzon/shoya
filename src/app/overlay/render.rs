@@ -164,7 +164,14 @@ impl Overlay {
 
         let frame = ui.frame_count;
         let title = thai_display_safe("About");
-        let f = modal_frame(ui, area, &title, Sizing::small(), Some(env!("CARGO_PKG_VERSION")), 0);
+        let f = modal_frame(
+            ui,
+            area,
+            &title,
+            Sizing::small(),
+            Some(env!("CARGO_PKG_VERSION")),
+            0,
+        );
 
         let bg = ui.theme.bg_elevated;
         let dim = Style::default().fg(ui.theme.ink_faint).bg(bg);
@@ -566,7 +573,7 @@ impl Overlay {
             ),
         ] {
             summary.push(Span::styled(
-                format!("{}{count}", glyph.as_str()),
+                format!("{}{}{count}", glyph.as_str(), crate::ui::glyphs::ICON_GAP),
                 Style::default()
                     .fg(if count == 0 {
                         ui.theme.ink_faint

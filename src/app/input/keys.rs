@@ -130,7 +130,6 @@ pub fn screen_slug(screen: Screen) -> &'static str {
         Screen::Translate => "translate",
         Screen::Reader => "reader",
         Screen::Lexicon => "lexicon",
-        Screen::Refine => "refine",
     }
 }
 
@@ -258,8 +257,8 @@ mod tests {
     fn a_command_is_named_by_its_screen_and_its_label() {
         let a = act("undo last chapter edit", Accel::ctrl('u'));
         assert_eq!(
-            command_id(Screen::Refine, &a),
-            "refine.undo-last-chapter-edit"
+            command_id(Screen::Lexicon, &a),
+            "lexicon.undo-last-chapter-edit"
         );
         assert_eq!(slug("copy selected block"), "copy-selected-block");
         assert_eq!(slug("QA  ·  findings"), "qa-findings");
@@ -281,32 +280,32 @@ mod tests {
 
     #[test]
     fn a_user_binding_moves_the_key_on_the_declaration() {
-        let mut acts = vec![act("sub-agent tasks", Accel::ctrl('g'))];
+        let mut acts = vec![act("find term", Accel::ctrl('g'))];
         let b = Bindings::from_rules(vec![Rule {
             key: "ctrl+j".into(),
-            command: "refine.sub-agent-tasks".into(),
+            command: "lexicon.find-term".into(),
             when: None,
         }]);
-        b.apply(Screen::Refine, &mut acts);
+        b.apply(Screen::Lexicon, &mut acts);
         assert_eq!(acts[0].accel, Accel::ctrl('j'));
     }
 
     #[test]
     fn the_last_matching_rule_wins() {
-        let mut acts = vec![act("sub-agent tasks", Accel::ctrl('g'))];
+        let mut acts = vec![act("find term", Accel::ctrl('g'))];
         let b = Bindings::from_rules(vec![
             Rule {
                 key: "ctrl+j".into(),
-                command: "refine.sub-agent-tasks".into(),
+                command: "lexicon.find-term".into(),
                 when: None,
             },
             Rule {
                 key: "ctrl+k".into(),
-                command: "refine.sub-agent-tasks".into(),
+                command: "lexicon.find-term".into(),
                 when: None,
             },
         ]);
-        b.apply(Screen::Refine, &mut acts);
+        b.apply(Screen::Lexicon, &mut acts);
         assert_eq!(
             acts[0].accel,
             Accel::ctrl('k'),
@@ -378,7 +377,6 @@ mod tests {
             Screen::Translate,
             Screen::Reader,
             Screen::Lexicon,
-            Screen::Refine,
         ] {
             let mut seen = HashSet::new();
             for a in crate::app::bindings::commands_for(screen) {

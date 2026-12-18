@@ -21,7 +21,7 @@ impl crate::app::App {
 
     /// Switch active volume without resetting screens.
     pub(crate) fn set_active_volume(&mut self, vol: u32) {
-        // Refine is cross-volume, so cursor-following must not wipe the chat.
+        // Volume switches keep screen state (Reader scroll, Lexicon filter).
         if let Some(active) = self.active.as_mut()
             && active.vol != vol
             && active.project.volumes.iter().any(|v| v.number == vol)
@@ -133,14 +133,7 @@ impl crate::app::App {
         self.run_active = true;
         self.toast = Some(Toast::info(format!("updating Vol.{vol:02} images …")));
         tokio::spawn(async move {
-            match import_flow::run_volume_image_refresh(
-                source,
-                project_dir,
-                vol,
-                &tx,
-            )
-            .await
-            {
+            match import_flow::run_volume_image_refresh(source, project_dir, vol, &tx).await {
                 Ok(report) => tx.send(AppEvent::VolumeImagesUpdated {
                     project_id,
                     vol,
@@ -294,8 +287,6 @@ impl crate::app::App {
     /// Open `project` on `vol`, reset per-project screens, and land on Project.
     /// Missing keys disable translation only; browsing still works.
     pub(crate) fn activate_project(&mut self, project: Project, vol: u32) -> bool {
-        // The refine agent is bound to the previous project root + volume.
-        self.teardown_refine();
         let models = project
             .models
             .clone()
@@ -314,7 +305,6 @@ impl crate::app::App {
         });
         self.lexicon.reset();
         self.project = ProjectScreen::new();
-        self.load_refine_sessions();
         self.screen = Screen::Project;
         // Clear stale "draft" status from projects finished in another session.
         self.persist_project_status();

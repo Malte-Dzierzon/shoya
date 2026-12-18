@@ -57,11 +57,11 @@ impl ModelPickerState {
     }
 }
 
-/// True for the four agent model rows the picker serves.
+/// True for the three agent model rows the picker serves.
 pub fn is_model_row(field: SField) -> bool {
     matches!(
         field,
-        SField::OrchModel | SField::TransModel | SField::ReviewModel | SField::RefineModel
+        SField::OrchModel | SField::TransModel | SField::ReviewModel
     )
 }
 
@@ -70,7 +70,7 @@ fn agent_label(field: SField) -> &'static str {
         SField::OrchModel => "Orchestrator",
         SField::TransModel => "Translator",
         SField::ReviewModel => "Reviewer",
-        _ => "Refine",
+        _ => "Agent",
     }
 }
 
@@ -89,7 +89,6 @@ fn agent_ref(st: &SettingsState, field: SField) -> Option<&AgentModel> {
         SField::OrchModel => &st.models.orchestrator,
         SField::TransModel => &st.models.translator,
         SField::ReviewModel => &st.models.reviewer,
-        SField::RefineModel => &st.models.refine,
         _ => return None,
     })
 }

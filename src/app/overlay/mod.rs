@@ -11,7 +11,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::export::ExportFormat;
-use crate::model::{AppConfig, GlyphId, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode};
+use crate::model::{
+    AppConfig, GlyphId, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode,
+};
 use crate::theme::{ALL_THEMES, Theme};
 use crate::ui::input::{self, EditOpts, Edited};
 use crate::ui::kit::picker::PickerState;
@@ -69,17 +71,11 @@ pub enum Overlay {
     Export(ExportState),
 }
 
-
 /// Shared scroll-or-close handling for the read-only scrollable overlays
 /// (Log, Help). `close` lists the dismiss keys; `j`/Down either increases
 /// the offset (Help, reading downward) or decreases it (Log, whose offset
 /// counts back from the newest entry).
-fn scroll_or_close(
-    code: KeyCode,
-    off: &mut u16,
-    close: &[KeyCode],
-    j_increases: bool,
-) -> Action {
+fn scroll_or_close(code: KeyCode, off: &mut u16, close: &[KeyCode], j_increases: bool) -> Action {
     if close.contains(&code) {
         return Action::CloseOverlay;
     }
@@ -2353,11 +2349,11 @@ mod tests {
         );
         assert_eq!(st.items[hits[0]].label, "Translate whole project");
 
-        // Every screen is reachable by name, including the sixth.
-        st.picker.query = "refine".into();
+        // Every screen is reachable by name.
+        st.picker.query = "lexicon".into();
         let hits = st.matches();
         assert!(
-            hits.iter().any(|&i| st.items[i].label == "Go: Refine"),
+            hits.iter().any(|&i| st.items[i].label == "Go: Lexicon"),
             "the command bar should be able to reach every tab"
         );
 
@@ -2793,7 +2789,6 @@ mod tests {
             "Translate",
             "Reader",
             "Lexicon",
-            "Refine",
         ] {
             assert!(
                 sections.iter().any(|s| s.contains(needle)),

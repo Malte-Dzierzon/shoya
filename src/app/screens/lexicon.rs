@@ -765,6 +765,7 @@ impl LexiconScreen {
             return Action::None;
         };
         let Some(ws) = ws else { return Action::None };
+        let source = project_source(ws);
         // Whatever was half-typed on a list row is part of the entry the user
         // is looking at, so saving has to take it.
         form.commit_chip();
@@ -778,7 +779,12 @@ impl LexiconScreen {
                     });
                     return Action::Notify {
                         level: LogLevel::Warn,
-                        msg: "a character needs a JP name".to_string(),
+                        msg: match source {
+                            SourceLanguage::Auto => "a character needs a source name".to_string(),
+                            SourceLanguage::Known(_) => {
+                                format!("a character needs a {} name", source.label())
+                            }
+                        },
                     };
                 }
                 (
@@ -794,7 +800,14 @@ impl LexiconScreen {
                     });
                     return Action::Notify {
                         level: LogLevel::Warn,
-                        msg: "a glossary entry needs a JP term".to_string(),
+                        msg: match source {
+                            SourceLanguage::Auto => {
+                                "a glossary entry needs a source term".to_string()
+                            }
+                            SourceLanguage::Known(_) => {
+                                format!("a glossary entry needs a {} term", source.label())
+                            }
+                        },
                     };
                 }
                 (
@@ -1169,6 +1182,7 @@ impl LexiconScreen {
         let Some(form) = self.editing.as_ref() else {
             return Vec::new();
         };
+        let source = ws.map(project_source).unwrap_or(SourceLanguage::Auto);
         form.rows()
             .filter_map(|f| lexicon_defs::at(f).map(|d| (f, d)))
             .map(|(index, d)| {
@@ -1223,7 +1237,8 @@ impl LexiconScreen {
                         cursor,
                     },
                 };
-                kit::Field::new(d.label, kind).help(d.help)
+                kit::Field::new(lexicon_defs::display_label(d.field, source), kind)
+                    .help(lexicon_defs::display_help(d.field, source))
             })
             .collect()
     }
@@ -1398,8 +1413,9 @@ impl LexiconScreen {
 
 /// The source-language column header follows the project, not the code: a
 /// German project lists a "German term", the way the Reader's pane header
-/// already says "German (Source)" via [`SourceLanguage::raw_label`]. Legacy
-/// `Auto` projects read as Japanese, their effective source.
+/// already says "German (Source)" via [`SourceLanguage::raw_label`]. An
+/// unresolved `Auto` project stays neutral ("Source term") — the detected
+/// language is shown once it is known, never assumed to be Japanese.
 fn project_source(ws: &Workspace) -> SourceLanguage {
     crate::workspace::scaffold::read_source_language(&ws.root)
 }
@@ -1410,7 +1426,7 @@ fn project_source(ws: &Workspace) -> SourceLanguage {
 fn glossary_columns(theme: &Theme, source: SourceLanguage) -> Vec<Column> {
     vec![
         Column::new(
-            format!("{} term", source.effective().label()),
+            lexicon_defs::display_label(LexField::GJpTerm, source),
             Width::Flex { min: 8, weight: 2 },
         )
         .priority(200)
@@ -1443,7 +1459,7 @@ fn glossary_cells(t: &GlossaryTerm) -> Vec<String> {
 fn character_table_columns(theme: &Theme, source: SourceLanguage) -> Vec<Column> {
     vec![
         Column::new(
-            format!("{} name", source.effective().label()),
+            lexicon_defs::display_label(LexField::CJpName, source),
             Width::Flex { min: 8, weight: 2 },
         )
         .priority(200)
@@ -1617,7 +1633,7 @@ fn term_note(t: &GlossaryTerm) -> String {
     parts.join(" · ")
 }
 
-/// A stable id derived from a JP name (mirrors the workspace's slugify-jp rule:
+/// A stable id derived from a source name (mirrors the workspace's slugify rule:
 /// non-ASCII preserved, ASCII lowered, separators collapsed).
 #[cfg(test)]
 mod tests {
@@ -1727,9 +1743,20 @@ mod tests {
         let gloss = glossary_columns(&theme, crate::model::SourceLanguage::German);
         assert_eq!(gloss[0].title, "German term");
         assert_eq!(gloss[1].title, "Target term");
-        // Legacy `Auto` reads as Japanese, its effective source.
+        // `Auto` (unresolved) stays neutral — never assumed Japanese.
         let auto = glossary_columns(&theme, crate::model::SourceLanguage::Auto);
-        assert_eq!(auto[0].title, "Japanese term");
+        assert_eq!(auto[0].title, "Source term");
+        // A Thai-source project names Thai, in both tables.
+        let th_term = glossary_columns(
+            &theme,
+            crate::model::SourceLanguage::known(crate::model::LanguageCode::TH),
+        );
+        assert_eq!(th_term[0].title, "Thai term");
+        let th_name = character_table_columns(
+            &theme,
+            crate::model::SourceLanguage::known(crate::model::LanguageCode::TH),
+        );
+        assert_eq!(th_name[0].title, "Thai name");
     }
 
     /// `Cat` fits "organization" (12 cols) with room, and the glossary still

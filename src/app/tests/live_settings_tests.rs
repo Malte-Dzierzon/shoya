@@ -61,37 +61,6 @@ impl Drop for PinnedHome {
     }
 }
 
-/// The refine agent captures its model and client when it starts, so
-/// changing either in Settings has to mark it for a respawn. Without this
-/// the change only landed when the project was reopened.
-#[test]
-fn changing_a_model_outdates_the_running_refine_agent() {
-    let _home = PinnedHome::pin();
-    let mut app = app();
-    assert!(!app.refine_stale);
-
-    let mut st = form(&app);
-    st.models.refine.set_model("a-different-model".to_string());
-    app.apply(st.save_action());
-
-    assert!(
-        app.refine_stale,
-        "a changed refine model must reach the agent already running"
-    );
-    assert_eq!(app.cfg.models.refine.model, "a-different-model");
-}
-
-/// Saving an unchanged form must not tear the agent down underneath a
-/// conversation that is going fine.
-#[test]
-fn saving_an_unchanged_form_leaves_the_agent_alone() {
-    let _home = PinnedHome::pin();
-    let mut app = app();
-    let st = form(&app);
-    app.apply(st.save_action());
-    assert!(!app.refine_stale);
-}
-
 /// The palette's glyph entry cycles the repertoire, applies it live, and
 /// persists it — without touching the pipeline.
 #[test]
@@ -118,22 +87,6 @@ fn cycling_glyphs_from_the_palette_applies_and_persists() {
     app.apply(Action::CycleGlyphs);
     assert_eq!(app.cfg.glyph_set, GlyphId::Nerd);
     crate::ui::glyphs::set_glyph_set(prior);
-}
-
-/// A new key changes which client the agent should be holding, even though
-/// the model is untouched.
-#[test]
-fn a_new_key_outdates_it_too() {
-    let _home = PinnedHome::pin();
-    let mut app = app();
-    let mut st = form(&app);
-    st.api_key_env = false;
-    st.openrouter_key = "sk-something-new".into();
-    app.apply(st.save_action());
-    assert!(
-        app.refine_stale,
-        "the agent holds a client built from the key"
-    );
 }
 
 /// An untouched provider key must survive a Settings save (in memory and

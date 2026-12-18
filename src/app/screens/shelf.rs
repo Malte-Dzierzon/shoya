@@ -550,14 +550,18 @@ fn project_cells(p: &Project, name_w: usize, foreign_busy: bool, theme: &Theme) 
         ),
         vol: format!("Vol.{}  ", p.volumes.first().map(|v| v.number).unwrap_or(1)),
         tally: format!(
-            "{}{} {}{} {}{} {}{}  ",
+            "{}{}{} {}{}{} {}{}{} {}{}{}  ",
             glyphs::MOON_FULL,
+            glyphs::ICON_GAP,
             tally.0,
             glyphs::MOON_FIRST_QUARTER,
+            glyphs::ICON_GAP,
             tally.1,
             glyphs::MOON_NEW,
+            glyphs::ICON_GAP,
             tally.2,
             glyphs::CROSS,
+            glyphs::ICON_GAP,
             tally.3
         ),
         touched: if foreign_busy {

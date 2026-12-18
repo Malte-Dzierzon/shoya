@@ -10,7 +10,7 @@
 //! **Declaration order is the on-screen order.** Every index other code needs is
 //! derived from [`ORDER`].
 
-use crate::model::{AltName, Character, GlossaryTerm, TermPolicy};
+use crate::model::{AltName, Character, GlossaryTerm, SourceLanguage, TermPolicy};
 
 /// One focusable row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,10 +120,10 @@ pub const ORDER: &[Def] = &[
     // --- Glossary.
     def(
         LexField::GJpTerm,
-        "JP term",
+        "Source term",
         EntryKind::Glossary,
         Kind::Text,
-        "The Japanese surface this entry controls. It is the key.",
+        "The source-language surface this entry controls. It is the key.",
     ),
     def(
         LexField::GTargetTerm,
@@ -134,7 +134,7 @@ pub const ORDER: &[Def] = &[
     ),
     def(
         LexField::GRomaji,
-        "Romaji",
+        "Reading",
         EntryKind::Glossary,
         Kind::Text,
         "Optional reading, for terms whose pronunciation is not obvious.",
@@ -158,7 +158,7 @@ pub const ORDER: &[Def] = &[
         "Do not translate",
         EntryKind::Glossary,
         Kind::Toggle,
-        "Leave the Japanese as it stands rather than rendering it.",
+        "Leave the source term as it stands rather than rendering it.",
     ),
     def(
         LexField::GForbidden,
@@ -191,10 +191,10 @@ pub const ORDER: &[Def] = &[
     // --- Character.
     def(
         LexField::CJpName,
-        "JP name",
+        "Source name",
         EntryKind::Character,
         Kind::Text,
-        "The fullest known Japanese name. It seeds the id for a new character.",
+        "The fullest known source name. It seeds the id for a new character.",
     ),
     def(
         LexField::CTargetName,
@@ -205,17 +205,17 @@ pub const ORDER: &[Def] = &[
     ),
     def(
         LexField::CRomaji,
-        "Romaji",
+        "Reading",
         EntryKind::Character,
         Kind::Text,
-        "Optional reading of the Japanese name.",
+        "Optional reading of the source name.",
     ),
     def(
         LexField::CAliases,
         "Aliases",
         EntryKind::Character,
         Kind::Chips,
-        "Other Japanese surfaces that mean this same character.",
+        "Other source-language surfaces that mean this same character.",
     ),
     def(
         LexField::CAlsoCalled,
@@ -261,13 +261,89 @@ pub const ORDER: &[Def] = &[
     ),
 ];
 
+/// The project's source-language name for display, or `None` for `Auto`
+/// (unresolved — shown as plain "source", never assumed to be Japanese).
+fn source_name(source: SourceLanguage) -> Option<String> {
+    match source {
+        SourceLanguage::Auto => None,
+        SourceLanguage::Known(code) => Some(crate::model::profile_label_en(&code).to_string()),
+    }
+}
+
+fn static_def(field: LexField) -> &'static Def {
+    ORDER
+        .iter()
+        .find(|d| d.field == field)
+        .expect("every LexField is declared in ORDER")
+}
+
+/// A row's label under the project's source language: the source term/name
+/// rows name that language (`Thai term`, `Japanese name`), `Auto` stays
+/// neutral ("Source term"), and only a Japanese source calls its reading
+/// row "Romaji". Every other row keeps its declared label.
+pub fn display_label(field: LexField, source: SourceLanguage) -> String {
+    match field {
+        LexField::GJpTerm => match source_name(source) {
+            Some(lang) => format!("{lang} term"),
+            None => "Source term".to_string(),
+        },
+        LexField::CJpName => match source_name(source) {
+            Some(lang) => format!("{lang} name"),
+            None => "Source name".to_string(),
+        },
+        LexField::GRomaji | LexField::CRomaji => {
+            if source.is_japanese() {
+                "Romaji".to_string()
+            } else {
+                "Reading".to_string()
+            }
+        }
+        _ => static_def(field).label.to_string(),
+    }
+}
+
+/// A row's help text under the project's source language, following
+/// [`display_label`]'s rule: name the language when it is known, stay
+/// neutral for `Auto`.
+pub fn display_help(field: LexField, source: SourceLanguage) -> String {
+    let lang = source_name(source);
+    match field {
+        LexField::GJpTerm => match lang {
+            Some(l) => format!("The {l} surface this entry controls. It is the key."),
+            None => "The source-language surface this entry controls. It is the key.".to_string(),
+        },
+        LexField::GDoNotTranslate => match lang {
+            Some(l) => format!("Leave the {l} as it stands rather than rendering it."),
+            None => "Leave the source term as it stands rather than rendering it.".to_string(),
+        },
+        LexField::CJpName => match lang {
+            Some(l) => {
+                format!("The fullest known {l} name. It seeds the id for a new character.")
+            }
+            None => {
+                "The fullest known source name. It seeds the id for a new character.".to_string()
+            }
+        },
+        LexField::CRomaji => match lang {
+            Some(_) if source.is_japanese() => "Optional reading of the Japanese name.".to_string(),
+            Some(l) => format!("Optional reading of the {l} name."),
+            None => "Optional reading of the source name.".to_string(),
+        },
+        LexField::CAliases => match lang {
+            Some(l) => format!("Other {l} surfaces that mean this same character."),
+            None => "Other source-language surfaces that mean this same character.".to_string(),
+        },
+        _ => static_def(field).help.to_string(),
+    }
+}
+
 /// Model fields deliberately given no row, so that an omission has to be a
 /// decision. Both are carried through an edit untouched.
 ///
 /// `relationships` is a graph of `target_id` references with no sane
 /// single-entry form. `protected` is not independent: it follows `policy`,
 /// because it is what stops an automatic Orchestrator upsert rewriting a term a
-/// human controls. `id` is the key, seeded from the JP name for a new entry.
+/// human controls. `id` is the key, seeded from the source name for a new entry.
 #[cfg(test)]
 pub const CARRIED: &[&str] = &["relationships", "protected", "id"];
 
@@ -610,5 +686,53 @@ mod tests {
             unreachable!()
         };
         assert_eq!(g.protected, None, "a preferred term is not a human control");
+    }
+
+    /// Labels and help name the project's source language; `Auto` stays
+    /// generic instead of claiming Japanese, and only a Japanese source
+    /// calls its reading row "Romaji".
+    #[test]
+    fn labels_follow_the_source_language() {
+        use crate::model::LanguageCode;
+        let th = SourceLanguage::known(LanguageCode::TH);
+        assert_eq!(display_label(LexField::GJpTerm, th), "Thai term");
+        assert_eq!(display_label(LexField::CJpName, th), "Thai name");
+        assert_eq!(display_label(LexField::GRomaji, th), "Reading");
+        assert_eq!(display_label(LexField::CRomaji, th), "Reading");
+        assert_eq!(
+            display_help(LexField::CJpName, th),
+            "The fullest known Thai name. It seeds the id for a new character."
+        );
+        assert_eq!(
+            display_help(LexField::CRomaji, th),
+            "Optional reading of the Thai name."
+        );
+        assert_eq!(
+            display_label(LexField::GJpTerm, SourceLanguage::Japanese),
+            "Japanese term"
+        );
+        assert_eq!(
+            display_label(LexField::CRomaji, SourceLanguage::Japanese),
+            "Romaji"
+        );
+        assert_eq!(
+            display_help(LexField::CRomaji, SourceLanguage::Japanese),
+            "Optional reading of the Japanese name."
+        );
+        assert_eq!(
+            display_label(LexField::GJpTerm, SourceLanguage::Auto),
+            "Source term"
+        );
+        assert_eq!(
+            display_label(LexField::CJpName, SourceLanguage::Auto),
+            "Source name"
+        );
+        assert_eq!(
+            display_label(LexField::CRomaji, SourceLanguage::Auto),
+            "Reading"
+        );
+        assert!(display_help(LexField::GJpTerm, SourceLanguage::Auto).contains("source-language"));
+        // Unaffected rows keep their declared text.
+        assert_eq!(display_label(LexField::GTargetTerm, th), "Target term");
     }
 }

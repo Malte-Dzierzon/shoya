@@ -103,8 +103,9 @@ impl Glyph {
         match glyph_set() {
             GlyphSet::Unicode => self.unicode,
             GlyphSet::Ascii => self.ascii,
-            GlyphSet::Nerd => super::glyphs_nerd::nerd_for_unicode(self.unicode)
-                .unwrap_or(self.unicode),
+            GlyphSet::Nerd => {
+                super::glyphs_nerd::nerd_for_unicode(self.unicode).unwrap_or(self.unicode)
+            }
         }
     }
 
@@ -126,6 +127,16 @@ impl From<Glyph> for String {
         g.as_str().to_string()
     }
 }
+
+/// The gap between an icon and the text or symbol that follows it: exactly
+/// one space, everywhere an icon leads a label or a count (`● 3`, `◉ on`).
+/// Row-leading gutters that align a list (the shelf's project glyph, the
+/// chapter checkbox) are layout, not icon gaps, and keep their wider
+/// spacing. Width math uses [`ICON_GAP_COLS`] so a printed tally and its
+/// measured width cannot drift apart.
+pub const ICON_GAP: &str = " ";
+/// Columns [`ICON_GAP`] occupies.
+pub const ICON_GAP_COLS: u16 = ICON_GAP.len() as u16;
 
 // ---------------------------------------------------------------------------
 // Chapter status — a waxing moon from untouched to done.
@@ -273,14 +284,6 @@ pub const SPINNER_REVIEWER: [Glyph; 4] = [
     Glyph::new("◱", "-", 1),
 ];
 
-/// The Refine agent's quarter-arc, sweeping like a hand polishing the text.
-pub const SPINNER_REFINE: [Glyph; 4] = [
-    Glyph::new("◜", "`", 1),
-    Glyph::new("◝", "'", 1),
-    Glyph::new("◞", ".", 1),
-    Glyph::new("◟", ",", 1),
-];
-
 /// Pick the frame for `frame` from any animation set.
 pub fn frame_of<const N: usize>(set: &[Glyph; N], frame: u64) -> Glyph {
     set[(frame as usize) % N]
@@ -340,7 +343,6 @@ mod tests {
             ("SPINNER_ORCHESTRATOR", &SPINNER_ORCHESTRATOR[..]),
             ("SPINNER_TRANSLATOR", &SPINNER_TRANSLATOR[..]),
             ("SPINNER_REVIEWER", &SPINNER_REVIEWER[..]),
-            ("SPINNER_REFINE", &SPINNER_REFINE[..]),
         ] {
             v.extend(set.iter().map(|g| (name, *g)));
         }
@@ -391,7 +393,6 @@ mod tests {
                 ("SPINNER_ORCHESTRATOR", &SPINNER_ORCHESTRATOR[..]),
                 ("SPINNER_TRANSLATOR", &SPINNER_TRANSLATOR[..]),
                 ("SPINNER_REVIEWER", &SPINNER_REVIEWER[..]),
-                ("SPINNER_REFINE", &SPINNER_REFINE[..]),
             ] {
                 for g in frames {
                     assert_eq!(g.as_str().width() as u16, g.cols(), "{name} under {set:?}");
@@ -409,7 +410,6 @@ mod tests {
             ("SPINNER_ORCHESTRATOR", &SPINNER_ORCHESTRATOR[..]),
             ("SPINNER_TRANSLATOR", &SPINNER_TRANSLATOR[..]),
             ("SPINNER_REVIEWER", &SPINNER_REVIEWER[..]),
-            ("SPINNER_REFINE", &SPINNER_REFINE[..]),
         ] {
             for g in set {
                 assert_eq!(g.cols(), 1, "{name}: {:?} is not one column", g.unicode);
@@ -465,11 +465,7 @@ mod tests {
 
     #[test]
     fn glyph_choice_round_trips_to_the_persisted_id() {
-        for set in [
-            GlyphSet::Unicode,
-            GlyphSet::Ascii,
-            GlyphSet::Nerd,
-        ] {
+        for set in [GlyphSet::Unicode, GlyphSet::Ascii, GlyphSet::Nerd] {
             assert_eq!(GlyphSet::from_choice(set.choice()), set);
         }
     }

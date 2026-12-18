@@ -8,7 +8,6 @@ mod live;
 mod pipeline;
 mod qa;
 mod recovery;
-mod refine;
 mod settings_ui;
 mod shelf;
 

@@ -99,71 +99,6 @@ impl crate::app::App {
                 }
                 self.overlay = Overlay::None;
             }
-            Action::RefineSubmit { text } => {
-                self.refine_submit(text);
-            }
-            Action::RefineCancel => {
-                self.refine_cancel();
-            }
-            Action::RefineClear => {
-                self.refine_clear();
-            }
-            Action::RefineOpenSessions => {
-                self.refresh_refine_sessions();
-                self.refine
-                    .open_picker(self.refine_sessions.clone(), self.refine_session_id.clone());
-            }
-            Action::RefineNewSession => {
-                self.refine_new_session();
-            }
-            Action::RefineSwitchSession { id } => {
-                self.refine_switch_session(id);
-            }
-            Action::RefineDeleteSession { id } => {
-                self.refine_delete_session(id);
-            }
-            Action::RefineRenameSession { title } => {
-                self.refine_rename_session(title);
-            }
-            Action::RefineSetModel { model } => {
-                self.refine_set_model(model);
-            }
-            Action::RefineUndo => {
-                self.refine_undo();
-            }
-            Action::RefineOpenDiff => {
-                self.refine_open_diff();
-            }
-            Action::RefineCompact => {
-                if let Some(tx) = &self.refine_tx {
-                    let _ = tx.send(crate::agents::refine::RefineControl::Compact);
-                    self.toast = Some(Toast::info("compacting refine conversation…".to_string()));
-                } else {
-                    self.toast = Some(Toast::warn("no active refine session".to_string()));
-                }
-            }
-            Action::RefineExport => {
-                self.refine_export();
-            }
-            Action::RefineCycleApprovalMode => {
-                let mode = self.refine_interact.cycle_mode();
-                self.refine.set_approval_mode(mode);
-                let detail = match mode {
-                    crate::agents::refine::ApprovalMode::Auto => {
-                        "auto — the model asks before edits you might not want"
-                    }
-                    crate::agents::refine::ApprovalMode::Ask => {
-                        "ask — every edit pauses for your accept/reject"
-                    }
-                    crate::agents::refine::ApprovalMode::Always => {
-                        "always-approve — edits apply directly"
-                    }
-                };
-                self.toast = Some(Toast::info(format!("approval mode: {detail}")));
-            }
-            Action::RefineRespondInteraction { id, answer } => {
-                self.refine_interact.resolve(id, answer);
-            }
             Action::OpenProject(id) => {
                 self.open_project(id);
             }
@@ -549,16 +484,6 @@ impl crate::app::App {
             Action::RunScreenCommand { id } => {
                 let next = self.run_screen_action(id);
                 self.apply(next);
-            }
-            Action::RefineCancelSubagent { id } => {
-                if self.refine_subagents.cancel(&id) {
-                    self.toast = Some(Toast::info(format!("stopping sub-agent · {id}")));
-                } else {
-                    self.toast = Some(Toast::warn("that sub-agent is not running"));
-                }
-            }
-            Action::RefineCopyBlock { text } => {
-                self.request_copy(text, "copied block".to_string());
             }
             Action::ReaderCopy { text, lines } => {
                 self.request_copy(text, format!("copied {lines} translated lines"));
