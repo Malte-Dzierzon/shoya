@@ -461,6 +461,10 @@ fn to_new_term(m: &MergedEntry) -> NewTerm {
     }
 }
 
+/// One collected window outcome: (chapter, window text, payload on
+/// success; `None` after the window's retry also failed).
+type WindowCollectResult = (u32, String, Option<(WindowPayload, Usage)>);
+
 /// Extraction core over chapter texts (client injected, like the
 /// scanner enrichment core): window each chapter, extract per window
 /// (one retry per window, then the window counts failed and the run
@@ -505,8 +509,7 @@ pub(super) async fn extract_and_apply(
     // others). `buffered` yields results in window order, so phase
     // 3 below consumes exactly the sequence the serial loop did.
     let job_count = jobs.len();
-    let mut collected: Vec<(u32, String, Option<(WindowPayload, Usage)>)> =
-        Vec::with_capacity(job_count);
+    let mut collected: Vec<WindowCollectResult> = Vec::with_capacity(job_count);
     let mut pending = stream::iter(jobs)
         .map(|(chapter, window)| async move {
             let result =
