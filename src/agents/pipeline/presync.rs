@@ -4,6 +4,7 @@
 use super::attempt::target_glossary_terms;
 use super::style_refine::style_block_for;
 use super::{Acc, PipelineCtx, bible_for, emit_usage, note_served_tier, stats_from_usage};
+use crate::agents::context::entity_scan::{ScannedCandidate, scan_chapter};
 use crate::agents::entity_candidates;
 use crate::agents::prompts::{
     build_orchestrator_metadata_msg, orchestrator_system_for_source_domain, with_style_bible_block,
@@ -443,25 +444,72 @@ fn is_noise_for(token: &str, words: &str) -> bool {
 fn is_speech_for(token: &str, profile: &PresyncProfile) -> bool {
     in_word_list(profile.speech_verbs, &token.to_lowercase())
 }
-/// True when every proper-noun candidate in the chunk already matches a known
-/// glossary term or character (case-insensitive, inflection-tolerant), so an
-/// Orchestrator turn would only restate the index. Generic-profile entry
-/// point kept for existing callers; source-aware callers use
-/// [`chunk_proper_nouns_covered_for_source`].
+/// True when every scanner candidate in the text already matches a known
+/// glossary term or character (case-insensitive, inflection-tolerant).
+/// Scanner-sourced since S5: the chapter-level covered check and the
+/// curator skip (R8) read exactly the candidates the scanner/enrichment
+/// pipeline produces — vacuous coverage now means the scanner truly
+/// found nothing, not that a script-blind legacy profile did. The
+/// per-chunk metadata turn keeps its legacy prefilter below, unchanged.
 #[allow(dead_code)]
 pub fn chunk_proper_nouns_covered(ws: &Workspace, text: &str) -> bool {
-    covered_candidates(ws, &proper_noun_candidates(text))
+    let surfaces: Vec<String> = scan_chapter(text, SourceLanguage::Auto, 0)
+        .into_iter()
+        .map(|c| c.surface)
+        .collect();
+    covered_candidates(ws, &surfaces)
 }
 
-/// [`chunk_proper_nouns_covered`] under the effective source language's
-/// profile (U9): a German chunk's article-bound nouns no longer force a
-/// metadata turn on their own.
+/// [`chunk_proper_nouns_covered`] under the effective source language:
+/// the scanner's per-script candidate extraction for `text`.
 pub(super) fn chunk_proper_nouns_covered_for_source(
     ws: &Workspace,
     text: &str,
     source: SourceLanguage,
 ) -> bool {
+    let surfaces: Vec<String> = scan_chapter(text, source, 0)
+        .into_iter()
+        .map(|c| c.surface)
+        .collect();
+    covered_candidates(ws, &surfaces)
+}
+
+/// Legacy covered check (generic profile) retained for the per-chunk
+/// metadata-turn prefilter tests; production metadata-turn callers use
+/// [`chunk_proper_nouns_covered_legacy_for_source`].
+#[cfg(test)]
+pub(super) fn chunk_proper_nouns_covered_legacy(ws: &Workspace, text: &str) -> bool {
+    covered_candidates(ws, &proper_noun_candidates(text))
+}
+
+/// Legacy covered check under the effective source profile (U9) — the
+/// per-chunk metadata turn's prefilter, byte-identical to the pre-S5
+/// `chunk_proper_nouns_covered_for_source` (guarantee #6 path: stopword
+/// prefilter semantics and the 2-round cap are untouched by S5).
+pub(super) fn chunk_proper_nouns_covered_legacy_for_source(
+    ws: &Workspace,
+    text: &str,
+    source: SourceLanguage,
+) -> bool {
     covered_candidates(ws, &proper_noun_candidates_for_source(text, source))
+}
+
+/// Scanner covered gate for the chapter presync (S5): every scanner
+/// candidate is either already known or was adjudicated by this run's
+/// enrichment (returned, or discarded after its re-batch — surfaces in
+/// `adjudicated`, lowercased). Deferred/failed candidates stay
+/// unresolved and keep the gate open for the structured fallback.
+fn scanner_candidates_covered(
+    ws: &Workspace,
+    candidates: &[ScannedCandidate],
+    adjudicated: &[String],
+) -> bool {
+    let unresolved: Vec<String> = candidates
+        .iter()
+        .map(|c| c.surface.trim().to_lowercase())
+        .filter(|s| !adjudicated.iter().any(|a| a == s))
+        .collect();
+    covered_candidates(ws, &unresolved)
 }
 
 fn covered_candidates(ws: &Workspace, candidates: &[String]) -> bool {
@@ -630,10 +678,11 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     if ctx.ctl.is_stopped() {
         return idle();
     }
-    // S0 gate counters (Scanner A): the text-derived candidate list is
-    // computed once and feeds both the G5 covered gate and the counter
-    // lines below. Counting only — no behavior change beyond the G5 order.
-    let candidates = proper_noun_candidates_for_source(raw, ctx.source_language);
+    // S5: the scanner candidate list is computed once and feeds the
+    // enrichment, the G5 covered gate, and the counter lines below —
+    // the legacy prefilter no longer sources the covered check (it
+    // survives only in the per-chunk metadata-turn prefilter).
+    let candidates = scan_chapter(raw, ctx.source_language, chapter);
     let roster_empty_before = crate::agents::context::prepass::roster_is_empty(&ctx.ws);
     // (Scanner B: the S1 shadow log is replaced by LLM enrichment below,
     // after the new-project seed — see the scanner block after G6.)
@@ -660,14 +709,20 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // covered gate so a legacy-vacuous chapter (e.g. TH, G5) still gets
     // its scanner candidates enriched. Behind the same kill switch as
     // the structured pre-sync: off = neither path runs (G7 below).
-    let mut scanner_outcome = super::presync_structured::run_scanner_enrichment(
+    let mut scanner_outcome = super::presync_structured::scanner::run_scanner_enrichment_for(
         ctx,
         chapter,
-        raw,
+        &candidates,
         super::presync_structured::structured_presync_enabled(),
     )
     .await;
-    let covered = covered_candidates(&ctx.ws, &candidates);
+    // S5 covered gate: scanner-sourced. Covered means every candidate is
+    // known or was adjudicated by this run's enrichment. An empty
+    // candidate list is NOT covered here — the scanner found nothing,
+    // so the G8 structured fallback below gets its chance (its schema
+    // carries kind/notes since Scanner B; it stays as fallback only).
+    let covered = !candidates.is_empty()
+        && scanner_candidates_covered(&ctx.ws, &candidates, &scanner_outcome.adjudicated_surfaces);
     if covered {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
@@ -686,13 +741,22 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
         }
         return idle();
     }
-    ctx.tx.send(AppEvent::Log {
-        level: LogLevel::Info,
-        msg: format!(
-            "chapter {chapter}: presync gate G5 uncovered: candidates={}",
-            candidates.len()
-        ),
-    });
+    if candidates.is_empty() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: presync gate G5 scanner-empty: candidates=0 structured-presync fallback"
+            ),
+        });
+    } else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: presync gate G5 uncovered: candidates={}",
+                candidates.len()
+            ),
+        });
+    }
     // Single-shot JSON is the only path (default on): one strict-schema
     // call, endpoint-adapted idle window. Every non-applied outcome
     // resolves to Idle — no seeding this chapter; the per-chunk metadata
@@ -781,10 +845,13 @@ pub(super) async fn run_orchestrator_metadata_turn(
 ) -> anyhow::Result<(Usage, usize)> {
     // Local prefilter before the paid call: no discoveries and every name-like
     // token already indexed means the turn could only restate the index.
+    // S5: this per-chunk prefilter intentionally keeps the LEGACY
+    // candidate source (guarantee #6 path) — only the chapter-level
+    // covered check moved to the scanner.
     if out.new_characters.is_empty()
         && out.new_terms.is_empty()
         && out.continuity_notes.is_empty()
-        && chunk_proper_nouns_covered_for_source(&ctx.ws, chunk_text, ctx.source_language)
+        && chunk_proper_nouns_covered_legacy_for_source(&ctx.ws, chunk_text, ctx.source_language)
     {
         return Ok((Usage::default(), 0));
     }

@@ -92,12 +92,24 @@ fn invalidate_stale_memory(ctx: &PipelineCtx, vol: u32) {
     }
 }
 
+// S4 volume-first scan hook lives in the scanner module
+// (`presync_structured::scanner::maybe_run_volume_scan`, LOC seam);
+// `maybe_run_prepass` invokes it at its top — see there.
 /// Run the per-volume pre-extraction pass once, seeding CHARACTERS.md / GLOSSARY.md
 /// and a few style exemplars before chunk 1 so early chapters get the same context
 /// depth as late ones. Idempotent via `VolumeData.prepass_done`; best-effort (a
 /// failure logs and the run proceeds). Its spend folds into the run total only — it
 /// is not a chapter's cost.
 pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, acc: &mut Acc) {
+    // S4: the volume scan anchors here (before every prepass gate):
+    // `prepass_done=true` must not block it, and the volume scan must
+    // not set `prepass_done` either — both paths stay independent.
+    let _ = super::super::presync_structured::scanner::maybe_run_volume_scan(
+        ctx,
+        acc,
+        super::super::presync_structured::structured_presync_enabled(),
+    )
+    .await;
     if !ctx.cfg.prepass_extract || !ctx.literary_profile() || ctx.ctl.is_stopped() {
         return;
     }

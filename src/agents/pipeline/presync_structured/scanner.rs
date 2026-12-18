@@ -2,12 +2,15 @@
 //! adjudicated and attributed by one structured call per batch, then written
 //! through the single presync apply path (`super::apply_delta_detailed`).
 //!
-//! Budget (this slice): at most [`SCANNER_MAX_BATCHES`] primary batches of
-//! [`SCANNER_BATCH_SIZE`] candidates per chapter, each batch at most one
-//! re-batch of its missing candidates. Candidates past the cap stay
-//! deferred — the next presync run for the chapter re-scans and re-dedups
-//! them (counted in the log, never silently dropped; a global volume-level
-//! dedup replaces this per-chapter cap in S4).
+//! Budget: at most [`SCANNER_MAX_BATCHES`] primary batches of
+//! [`SCANNER_BATCH_SIZE`] candidates per chapter, and at most
+//! [`SCANNER_VOLUME_MAX_BATCHES`] volume-wide for the S4 volume-first scan
+//! (see [`run_volume_scan`]), each batch at most one re-batch of its
+//! missing candidates. Candidates past a cap stay deferred — counted in
+//! the log (never silently dropped) and picked up by the next presync
+//! run that re-scans their chapter: the chapter presync re-scans its raw
+//! text, so a volume-deferred surface re-enters enrichment at its own
+//! chapter's presync (at the latest).
 //!
 //! Failure discipline mirrors the structured pre-sync: an LLM error or a
 //! window lapse aborts enrichment (`failed`), logs, and resolves idle — no
@@ -21,7 +24,7 @@ use std::time::Duration;
 use super::super::style_refine::style_block_for;
 use super::super::{PipelineCtx, bible_for};
 use super::{PreSyncDelta, apply_delta_detailed, presync_schema};
-use crate::agents::context::entity_scan::{ScannedCandidate, scan_chapter};
+use crate::agents::context::entity_scan::{ScannedCandidate, aggregate_volume, scan_chapter};
 use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
 use crate::llm::client::LlmClient;
 use crate::llm::structured::chat_structured;
@@ -31,8 +34,15 @@ use crate::workspace::{Workspace, characters, glossary};
 
 /// Candidates per scanner LLM call.
 pub(in crate::agents::pipeline) const SCANNER_BATCH_SIZE: usize = 40;
-/// Primary batches per chapter in this slice (S4 lifts the cap).
+/// Primary batches per chapter (S4: the per-chapter scanner keeps its
+/// 40×3 ceiling for late arrivals the volume scan did not see).
 pub(in crate::agents::pipeline) const SCANNER_MAX_BATCHES: usize = 3;
+/// Primary batches for the volume-wide S4 scan: 13 × 40 = 520 candidates
+/// (~500) per volume. A typical volume's unique name surface stays well
+/// below that; volumes past it defer the surplus (counted, then picked
+/// up by the per-chapter presync re-scan) instead of spending unbounded
+/// calls before chapter 1.
+pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_BATCHES: usize = 13;
 /// Evidence snippets forwarded per candidate (the scanner keeps ≤3).
 const SCANNER_EVIDENCE_PER_CANDIDATE: usize = 2;
 
@@ -62,8 +72,15 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     pub sent: usize,
     /// Candidates filtered before any LLM spend (already known surfaces).
     pub deduped: usize,
-    /// Unknown candidates past the 3-batch budget, left for the next run.
+    /// Unknown candidates past the batch budget, left for the next run.
     pub deferred: usize,
+    /// Lowercased surfaces the LLM resolved this run (returned in a
+    /// batch, applied or below the confidence threshold, or still
+    /// missing after the single re-batch): resolved for the covered
+    /// gate, unlike deferred/failed candidates which stay unresolved.
+    /// Applied surfaces are also known via the roster; listing them is
+    /// harmless.
+    pub adjudicated_surfaces: Vec<String>,
     pub below_confidence: usize,
     pub rebached: usize,
     pub discarded: usize,
@@ -183,9 +200,12 @@ fn missing_candidates<'a>(
 
 /// Enrichment core over already-scanned candidates (client injected, like
 /// the prepass mock pattern): dedup against the workspace surfaces first,
-/// then ≤3 primary batches of ≤40 with one reconciliation re-batch each.
+/// then primary batches of ≤40 (at most `max_batches`) with one
+/// reconciliation re-batch each. Batches never mix `first_chapter`
+/// values, so the apply path stamps each entry with its own first-seen
+/// chapter (the volume scan feeds mixed chapters in one run).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn enrich_candidates(
+pub(super) async fn enrich_candidates_capped(
     client: &dyn LlmClient,
     model: &AgentModel,
     ws: &Workspace,
@@ -193,6 +213,7 @@ pub(super) async fn enrich_candidates(
     candidates: &[ScannedCandidate],
     system: &str,
     window: Duration,
+    max_batches: usize,
 ) -> ScannerOutcome {
     let mut outcome = ScannerOutcome::default();
     let known = known_surfaces(ws);
@@ -204,21 +225,31 @@ pub(super) async fn enrich_candidates(
             unknown.push(c.clone());
         }
     }
-    let cap = SCANNER_BATCH_SIZE * SCANNER_MAX_BATCHES;
-    let to_send: Vec<ScannedCandidate> = unknown.into_iter().take(cap).collect();
-    outcome.deferred = candidates
-        .len()
-        .saturating_sub(outcome.deduped)
-        .saturating_sub(to_send.len());
-    outcome.sent = to_send.len();
+    let unknown_total = unknown.len();
+    // Group consecutive candidates by first-seen chapter into ≤40
+    // batches (candidates arrive ordered by first chapter from
+    // `aggregate_volume`, or single-chapter from a chapter scan).
+    let mut batches: Vec<(u32, Vec<ScannedCandidate>)> = Vec::new();
+    for cand in unknown {
+        let ch = cand.first_chapter.unwrap_or(chapter);
+        match batches.last_mut() {
+            Some((last_ch, group)) if *last_ch == ch && group.len() < SCANNER_BATCH_SIZE => {
+                group.push(cand);
+            }
+            _ => batches.push((ch, vec![cand])),
+        }
+    }
+    batches.truncate(max_batches);
+    outcome.sent = batches.iter().map(|(_, b)| b.len()).sum();
+    outcome.deferred = unknown_total.saturating_sub(outcome.sent);
 
-    for batch in to_send.chunks(SCANNER_BATCH_SIZE) {
+    for (batch_chapter, batch) in &batches {
         let mut report = BatchReport {
             sent: batch.len(),
             ..BatchReport::default()
         };
         let (applied_report, usage) =
-            match send_batch(client, model, ws, chapter, batch, system, window).await {
+            match send_batch(client, model, ws, *batch_chapter, batch, system, window).await {
                 Ok(pair) => pair,
                 Err(()) => {
                     outcome.failed = true;
@@ -237,6 +268,12 @@ pub(super) async fn enrich_candidates(
         report.below_confidence = applied_report.below_confidence;
         outcome.applied += report.applied;
         outcome.below_confidence += report.below_confidence;
+        for c in batch {
+            let lower = c.surface.trim().to_lowercase();
+            if returned.contains(&lower) {
+                outcome.adjudicated_surfaces.push(lower);
+            }
+        }
 
         // Reconciliation: candidates the LLM never returned get exactly
         // one bounded re-batch; still-missing ones are counted discarded.
@@ -247,7 +284,7 @@ pub(super) async fn enrich_candidates(
         if !missing.is_empty() {
             report.rebached = missing.len();
             outcome.rebached += report.rebached;
-            match send_batch(client, model, ws, chapter, &missing, system, window).await {
+            match send_batch(client, model, ws, *batch_chapter, &missing, system, window).await {
                 Ok((rebatch_report, usage)) => {
                     outcome.calls += 1;
                     outcome.usage.add(&usage);
@@ -257,9 +294,22 @@ pub(super) async fn enrich_candidates(
                     outcome.below_confidence += rebatch_report.below_confidence;
                     let returned2: HashSet<String> =
                         rebatch_report.returned_surfaces.iter().cloned().collect();
-                    let still_missing = missing_candidates(&missing, &returned2).len();
-                    report.returned += missing.len() - still_missing;
-                    report.discarded = still_missing;
+                    let still_missing: Vec<&ScannedCandidate> =
+                        missing_candidates(&missing, &returned2);
+                    let still_missing_len = still_missing.len();
+                    for c in &missing {
+                        let lower = c.surface.trim().to_lowercase();
+                        if returned2.contains(&lower) {
+                            outcome.adjudicated_surfaces.push(lower);
+                        }
+                    }
+                    for c in still_missing {
+                        outcome
+                            .adjudicated_surfaces
+                            .push(c.surface.trim().to_lowercase());
+                    }
+                    report.returned += missing.len() - still_missing_len;
+                    report.discarded = still_missing_len;
                     outcome.discarded += report.discarded;
                 }
                 Err(()) => {
@@ -276,15 +326,41 @@ pub(super) async fn enrich_candidates(
     outcome
 }
 
-/// Presync wiring (Scanner B): scan the chapter, enrich the unknown
-/// candidates, log per-batch + summary counters. `enabled` is the caller's
+/// Per-chapter enrichment core (40×3 ceiling, Scanner B semantics).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn enrich_candidates(
+    client: &dyn LlmClient,
+    model: &AgentModel,
+    ws: &Workspace,
+    chapter: u32,
+    candidates: &[ScannedCandidate],
+    system: &str,
+    window: Duration,
+) -> ScannerOutcome {
+    enrich_candidates_capped(
+        client,
+        model,
+        ws,
+        chapter,
+        candidates,
+        system,
+        window,
+        SCANNER_MAX_BATCHES,
+    )
+    .await
+}
+
+/// Presync wiring (Scanner B): enrich already-scanned candidates, log
+/// per-batch + summary counters. `enabled` is the caller's
 /// `structured_presync_enabled()` result — the same kill switch as the
-/// structured pre-sync, passed in so the gate is testable without mutating
-/// process env in the parallel test binary; off means zero calls.
-pub(in crate::agents::pipeline) async fn run_scanner_enrichment(
+/// structured pre-sync, passed in so the gate is testable without
+/// mutating process env in the parallel test binary; off means zero
+/// calls. The caller owns the scan so the covered gate (S5) can reuse
+/// the same candidate list instead of re-deriving it.
+pub(in crate::agents::pipeline) async fn run_scanner_enrichment_for(
     ctx: &PipelineCtx,
     chapter: u32,
-    raw: &str,
+    candidates: &[ScannedCandidate],
     enabled: bool,
 ) -> ScannerOutcome {
     if !enabled {
@@ -303,7 +379,6 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment(
             };
         }
     };
-    let candidates = scan_chapter(raw, ctx.source_language, chapter);
     let system = with_style_bible_block(
         &orchestrator_system_for_source_domain(
             ctx.target_language,
@@ -320,7 +395,7 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment(
         &ctx.models.orchestrator,
         &ctx.ws,
         chapter,
-        &candidates,
+        candidates,
         &system,
         ctx.cfg.timeout(),
     )
@@ -364,6 +439,177 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment(
             outcome.calls
         ),
     });
+    outcome
+}
+
+/// Chapter numbers with a `raw/ch_NNN.md` source in this volume, ascending.
+fn volume_raw_chapters(ws: &Workspace) -> Vec<u32> {
+    let raw_dir = ws.vol_dir.join("raw");
+    let Ok(entries) = std::fs::read_dir(&raw_dir) else {
+        return Vec::new();
+    };
+    let mut chapters: Vec<u32> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let digits = name.to_str()?.strip_prefix("ch_")?.strip_suffix(".md")?;
+            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse::<u32>().ok()
+        })
+        .collect();
+    chapters.sort_unstable();
+    chapters.dedup();
+    chapters
+}
+
+/// S4 volume-first scan: algorithmically scan every `raw/ch_*.md` of the
+/// volume (CPU-only, no sampling loss), aggregate by surface with
+/// `first_seen_chapter`, dedup against roster/glossary, then LLM-enrich
+/// the volume-unique unknown candidates under the volume-wide batch
+/// ceiling ([`SCANNER_VOLUME_MAX_BATCHES`]). Survivors past the ceiling
+/// stay deferred (counted here + in the summary log) and re-enter via
+/// their own chapter's presync re-scan. Best-effort: any failure logs
+/// and resolves to the partial outcome — the caller folds spend and
+/// chapter 1 proceeds with the existing roster. `enabled` is the
+/// caller's kill-switch result (off = zero calls, zero scan).
+pub(in crate::agents::pipeline) async fn run_volume_scan(
+    ctx: &PipelineCtx,
+    enabled: bool,
+) -> ScannerOutcome {
+    if !enabled {
+        return ScannerOutcome::default();
+    }
+    let vol = ctx.vol_number();
+    let orch_client = match ctx.client_for(&ctx.models.orchestrator) {
+        Ok(c) => c,
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("volume {vol}: volume-scan skipped: {e}"),
+            });
+            return ScannerOutcome {
+                failed: true,
+                ..ScannerOutcome::default()
+            };
+        }
+    };
+    let mut per_chapter: Vec<(u32, Vec<ScannedCandidate>)> = Vec::new();
+    for chapter in volume_raw_chapters(&ctx.ws) {
+        match std::fs::read_to_string(ctx.ws.raw(chapter)) {
+            Ok(text) => {
+                per_chapter.push((chapter, scan_chapter(&text, ctx.source_language, chapter)))
+            }
+            Err(e) => {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!(
+                        "volume {vol}: volume-scan: chapter {chapter} unreadable ({e}), skipped"
+                    ),
+                });
+            }
+        }
+    }
+    let candidates = aggregate_volume(per_chapter);
+    let system = with_style_bible_block(
+        &orchestrator_system_for_source_domain(
+            ctx.target_language,
+            ctx.source_language,
+            ctx.literary_profile(),
+        ),
+        &style_block_for(&ctx.ws, ctx.target_language),
+        &bible_for(ctx),
+    );
+    // Background lane, like the structured pre-sync: never head-blocks.
+    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    let first_chapter = candidates
+        .iter()
+        .filter_map(|c| c.first_chapter)
+        .min()
+        .unwrap_or(1);
+    let outcome = enrich_candidates_capped(
+        orch_client.as_ref(),
+        &ctx.models.orchestrator,
+        &ctx.ws,
+        first_chapter,
+        &candidates,
+        &system,
+        ctx.cfg.timeout(),
+        SCANNER_VOLUME_MAX_BATCHES,
+    )
+    .await;
+    for (i, b) in outcome.batches.iter().enumerate() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "volume {vol}: volume-scan batch {}: sent={} returned={} applied={} below_confidence={} rebached={} discarded={}",
+                i + 1,
+                b.sent,
+                b.returned,
+                b.applied,
+                b.below_confidence,
+                b.rebached,
+                b.discarded
+            ),
+        });
+    }
+    if outcome.failed {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "volume {vol}: volume-scan unusable (applied={}); chapter presync proceeds with the existing roster",
+                outcome.applied
+            ),
+        });
+    }
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "volume {vol}: volume-scan: candidates={} deduped={} sent={} applied={} below_confidence={} rebached={} discarded={} deferred={} calls={}",
+            candidates.len(),
+            outcome.deduped,
+            outcome.sent,
+            outcome.applied,
+            outcome.below_confidence,
+            outcome.rebached,
+            outcome.discarded,
+            outcome.deferred,
+            outcome.calls
+        ),
+    });
+    outcome
+}
+
+/// S4 volume-scan hook (called at the top of `flow::volume::maybe_run_prepass`,
+/// before every prepass gate — the existing volume-start anchor after
+/// bible/build setup in the pipeline callers, so both serial and
+/// concurrent drivers get it). Gating mirrors the per-chapter scanner
+/// exactly: kill switch off (`enabled` false), `PerChunk` mode, generic
+/// profile, or a stopped run all mean zero calls. Never sets
+/// `prepass_done`; `prepass_done=true` never blocks it — the prepass
+/// stays an independent fallback path and roster dedup makes any
+/// double work cheap. Spend folds into the run total only (like the
+/// prepass), never a chapter meter. Best-effort: [`run_volume_scan`]
+/// failures resolve to a partial/failed outcome and chapter 1 proceeds.
+pub(in crate::agents::pipeline) async fn maybe_run_volume_scan(
+    ctx: &PipelineCtx,
+    acc: &mut super::super::Acc,
+    enabled: bool,
+) -> ScannerOutcome {
+    if !enabled
+        || ctx.ctl.is_stopped()
+        || ctx.cfg.orchestrator_mode != crate::model::OrchestratorMode::ChapterPreSync
+        || !ctx.literary_profile()
+    {
+        return ScannerOutcome::default();
+    }
+    let outcome = run_volume_scan(ctx, enabled).await;
+    if outcome.calls > 0 && outcome.spent() {
+        acc.run.add(&super::super::stats_from_usage(&outcome.usage));
+        super::super::note_served_tier(ctx, acc, &ctx.models.orchestrator, &outcome.usage);
+        super::super::emit_usage(ctx, acc);
+    }
     outcome
 }
 
