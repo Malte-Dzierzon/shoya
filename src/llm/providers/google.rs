@@ -22,13 +22,23 @@ const API_REVISION: &str = "2026-05-20";
 
 pub struct GoogleInteractionsClient {
     http: reqwest::Client,
+    /// Stream transport without a total timeout, mirroring
+    /// `OpenRouterClient::http_stream`: chapter-scale streams legitimately
+    /// run for minutes, so they are governed by the per-chunk idle
+    /// watchdog (`stream_idle`) instead of the wall-clock `timeout`.
+    http_stream: reqwest::Client,
     cfg: ClientConfig,
 }
 
 impl GoogleInteractionsClient {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(cfg.timeout).build()?;
-        Ok(Self { http, cfg })
+        let http_stream = reqwest::Client::builder().build()?;
+        Ok(Self {
+            http,
+            http_stream,
+            cfg,
+        })
     }
 
     async fn send_once(&self, req: &ChatRequest) -> Result<ChatResponse> {
@@ -36,7 +46,7 @@ impl GoogleInteractionsClient {
         crate::llm::client::scheduler_for(&self.cfg.base_url)
             .wait_retry_gate()
             .await;
-        let resp = self.request_builder(req, false).send().await?;
+        let resp = self.request_builder(&self.http, req, false).send().await?;
         let status = resp.status();
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -76,7 +86,10 @@ impl GoogleInteractionsClient {
         crate::llm::client::scheduler_for(&self.cfg.base_url)
             .wait_retry_gate()
             .await;
-        let resp = self.request_builder(req, true).send().await?;
+        let resp = self
+            .request_builder(&self.http_stream, req, true)
+            .send()
+            .await?;
         let status = resp.status();
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -94,12 +107,37 @@ impl GoogleInteractionsClient {
             });
         }
 
+        let headers = resp.headers().clone();
         let mut bytes = resp.bytes_stream();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut stream = GoogleStreamResponse::default();
+        let mut total = 0usize;
 
-        while let Some(chunk) = bytes.next().await {
-            line_buf.extend_from_slice(&chunk?);
+        loop {
+            // Idle watchdog, mirroring the OpenRouter transport: before the
+            // first bytes the tighter first-token budget applies, afterwards
+            // the stream-idle window. Silence past either surfaces as a
+            // retryable stall instead of hanging on a dead connection.
+            let wait = if total == 0 {
+                self.cfg.first_token.min(self.cfg.stream_idle)
+            } else {
+                self.cfg.stream_idle
+            };
+            let chunk = match tokio::time::timeout(wait, bytes.next()).await {
+                Err(_) => {
+                    return Err(LlmError::StreamStall {
+                        status: status.as_u16(),
+                        headers: crate::debug::wire::headers_summary(&headers),
+                        total_bytes: total,
+                        idle_secs: wait.as_secs(),
+                    });
+                }
+                Ok(chunk) => chunk,
+            };
+            let Some(chunk) = chunk else { break };
+            let chunk = chunk?;
+            total += chunk.len();
+            line_buf.extend_from_slice(&chunk);
             let mut start = 0;
             while let Some(rel) = line_buf[start..].iter().position(|b| *b == b'\n') {
                 let end = start + rel + 1;
@@ -118,9 +156,13 @@ impl GoogleInteractionsClient {
         Ok(resp)
     }
 
-    fn request_builder(&self, req: &ChatRequest, stream: bool) -> reqwest::RequestBuilder {
-        self.http
-            .post(self.endpoint())
+    fn request_builder(
+        &self,
+        http: &reqwest::Client,
+        req: &ChatRequest,
+        stream: bool,
+    ) -> reqwest::RequestBuilder {
+        http.post(self.endpoint())
             .header("x-goog-api-key", &self.cfg.api_key)
             .header("Api-Revision", API_REVISION)
             .json(&build_body(req, self.cfg.service_tier, stream))
@@ -877,5 +919,158 @@ mod tests {
         );
         assert_eq!(chat.choices[0].finish_reason.as_deref(), Some("stop"));
         assert_eq!(chat.usage.unwrap().total_tokens, 20);
+    }
+
+    /// Read until the request head is complete; the mock serves one POST.
+    async fn admit_post(sock: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = [0u8; 1024];
+        let mut got: Vec<u8> = Vec::new();
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        matches!(admitted, Ok(true))
+    }
+
+    fn google_test_client(addr: &str) -> GoogleInteractionsClient {
+        let app = crate::model::AppConfig {
+            retry_attempts: 1,
+            ..crate::model::AppConfig::default()
+        };
+        let mut cc = ClientConfig::for_endpoint(&app, format!("http://{addr}"), "k".into());
+        // Short per-request timeout: the non-streaming client would die at
+        // 400ms, but streams run on `http_stream` (no total timeout) under
+        // the chunk-gap idle watchdog instead.
+        cc.timeout = std::time::Duration::from_millis(400);
+        cc.stream_idle = std::time::Duration::from_secs(5);
+        cc.first_token = std::time::Duration::from_millis(500);
+        GoogleInteractionsClient::new(cc).unwrap()
+    }
+
+    /// The Google stream path carries the same chunk-gap idle bound as the
+    /// OpenRouter transport: a completely silent stream stalls after the
+    /// first-token window instead of hanging forever.
+    #[tokio::test]
+    async fn silent_stream_trips_idle_watchdog() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                if !admit_post(&mut sock).await {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                        .await;
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                });
+            }
+        });
+        let client = google_test_client(&addr.to_string());
+        let req = ChatRequest::new("gemini-test", vec![Message::user("hi")]);
+        let mut sink = |_d: StreamDelta| {};
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.chat_stream(&req, &mut sink),
+        )
+        .await
+        .expect("idle watchdog must bound the silent stream, not hang")
+        .expect_err("silent stream must stall");
+        assert!(
+            matches!(err, LlmError::StreamStall { total_bytes: 0, .. }),
+            "expected idle StreamStall, got: {err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "bounded by the idle watchdog, got {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A steadily trickling Google stream runs past the 400ms per-request
+    /// timeout (the stream client carries no total timeout) and completes
+    /// with its accumulated content.
+    #[tokio::test]
+    async fn trickle_stream_completes_past_request_timeout() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                if !admit_post(&mut sock).await {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // 8 chunks x 150ms = 1.2s steady production, 3x the
+                    // 400ms per-request timeout of the non-streaming client.
+                    for i in 0..8u8 {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        let payload = format!(
+                            "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"text\",\"text\":\"x{i}\"}}}}\n\n"
+                        );
+                        let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                        if sock.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                });
+            }
+        });
+        let client = google_test_client(&addr.to_string());
+        let req = ChatRequest::new("gemini-test", vec![Message::user("hi")]);
+        let collected: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let seen = collected.clone();
+        let mut sink = move |d: StreamDelta<'_>| {
+            if let StreamDelta::Content(text) = d {
+                seen.lock().unwrap().push_str(text);
+            }
+        };
+        let started = std::time::Instant::now();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.chat_stream(&req, &mut sink),
+        )
+        .await
+        .expect("steady trickle must complete, not hang")
+        .expect("trickle past the request timeout must succeed");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "ran past the 400ms request timeout, got {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            resp.choices[0].message.content.as_deref(),
+            Some("x0x1x2x3x4x5x6x7")
+        );
+        assert_eq!(collected.lock().unwrap().as_str(), "x0x1x2x3x4x5x6x7");
     }
 }

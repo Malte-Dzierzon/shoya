@@ -109,11 +109,14 @@ pub enum LlmError {
         total_bytes: usize,
         idle_secs: u64,
     },
-    /// The call exceeded its hard total deadline (`ClientConfig::timeout`,
-    /// i.e. `request_timeout_secs`): every wait inside the call — chunk
-    /// waits, holds and retries — counts against this one budget, so a
-    /// slow-but-steady stream (or a per-attempt timeout multiplied through
-    /// the infra-hold loop) fails at the deadline instead of running on.
+    /// The non-streaming call exceeded its hard total deadline
+    /// (`ClientConfig::timeout`, i.e. `request_timeout_secs`): every wait
+    /// inside the call — body waits, holds and retries — counts against
+    /// this one budget, so a per-attempt timeout multiplied through the
+    /// infra-hold loop fails at the deadline instead of running on.
+    /// Streaming calls carry no total deadline (an actively producing
+    /// stream is progress, not a stall); the transports' chunk-gap idle
+    /// watchdog bounds those instead (`StreamStall`).
     /// Retryable on a verbatim replay, but deliberately not an infra hold:
     /// the endpoint answered, the model was too slow for the budget.
     #[error("request deadline exceeded after {timeout:?}")]

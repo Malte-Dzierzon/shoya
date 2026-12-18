@@ -7082,6 +7082,157 @@ fn volume_scan_ctx(
     }
 }
 
+/// Lane probe for the prepass-routing tests: records `(model, schema)` per
+/// call and answers `prepass_result` with one character so the real seeding
+/// path completes; scanner schemas get empty echoes (like `EchoScannerMock`).
+struct LaneProbeMock {
+    seen: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl LaneProbeMock {
+    fn new() -> Self {
+        Self {
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self) -> Vec<(String, String)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for LaneProbeMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                json_schema.name.clone()
+            }
+            _ => String::new(),
+        };
+        self.seen
+            .lock()
+            .unwrap()
+            .push((req.model.clone(), schema.clone()));
+        let content = match schema.as_str() {
+            "prepass_result" => serde_json::json!({
+                "characters": [{"jp_name": "有月勇", "translated_name": "Yuu"}],
+                "terms": [],
+                "style_examples": []
+            })
+            .to_string(),
+            "union_classification" => echo_classification_answers(req),
+            _ => r#"{"new_characters":[],"new_terms":[]}"#.to_string(),
+        };
+        Ok(NoToolOrchestrator::response(&content))
+    }
+}
+
+/// PipelineCtx with the orchestrator on OpenRouter and the translator on
+/// Tokenrouter, each served by its own probe mock, so a lane mix-up is
+/// observable as a call on the wrong mock (and the wrong model name).
+fn prepass_lane_ctx(
+    ws: Workspace,
+    orch: std::sync::Arc<LaneProbeMock>,
+    trans: std::sync::Arc<LaneProbeMock>,
+) -> PipelineCtx {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    PipelineCtx {
+        clients: ClientSet::default()
+            .with_provider(
+                crate::model::Provider::OpenRouter,
+                orch as std::sync::Arc<dyn crate::llm::client::LlmClient>,
+            )
+            .with_provider(
+                crate::model::Provider::Tokenrouter,
+                trans as std::sync::Arc<dyn crate::llm::client::LlmClient>,
+            ),
+        ws,
+        models: ModelSet {
+            orchestrator: crate::model::AgentModel::new(
+                crate::model::Provider::OpenRouter,
+                "orch-lane-model",
+                None,
+            ),
+            translator: crate::model::AgentModel::new(
+                crate::model::Provider::Tokenrouter,
+                "trans-lane-model",
+                None,
+            ),
+            ..Default::default()
+        },
+        cfg: AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            prepass_extract: true,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    }
+}
+
+/// Owner decision: the prepass extraction runs on the orchestrator lane —
+/// the translator lane timed out on it live (120s deadline). Pin both
+/// call sites: `maybe_run_prepass` (volume anchor) and the empty-roster
+/// guard `ensure_new_project_seed` must never call the translator client.
+#[tokio::test]
+async fn prepass_runs_on_orchestrator_lane_not_translator() {
+    let (dir, ws) = temp_ws("prepass_orch_lane_volume");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    let orch = std::sync::Arc::new(LaneProbeMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert!(
+        trans.seen().is_empty(),
+        "translator lane must not serve the prepass: {:?}",
+        trans.seen()
+    );
+    assert!(
+        orch.seen()
+            .iter()
+            .any(|(m, s)| m == "orch-lane-model" && s == "prepass_result"),
+        "prepass must run on the orchestrator client/model: {:?}",
+        orch.seen()
+    );
+    assert!(
+        volume::load(&ws).prepass_done,
+        "prepass seeded and flagged done"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn empty_roster_seed_runs_on_orchestrator_lane_not_translator() {
+    let (dir, ws) = temp_ws("prepass_orch_lane_seed");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    let orch = std::sync::Arc::new(LaneProbeMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
+    super::presync_structured::ensure_new_project_seed(&ctx, 1).await;
+    assert!(
+        trans.seen().is_empty(),
+        "translator lane must not serve the seed prepass: {:?}",
+        trans.seen()
+    );
+    assert!(
+        orch.seen()
+            .iter()
+            .any(|(m, s)| m == "orch-lane-model" && s == "prepass_result"),
+        "seed prepass must run on the orchestrator client/model: {:?}",
+        orch.seen()
+    );
+    assert!(volume::load(&ws).prepass_done, "seed prepass flagged done");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn scanner_d_volume_scan_seeds_ch40_name_before_chapter1() {
     let (dir, ws) = temp_ws("scanner_d_ch40");

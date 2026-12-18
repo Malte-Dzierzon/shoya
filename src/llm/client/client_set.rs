@@ -26,13 +26,19 @@ pub struct LaneClient {
     /// Models this lane serves; empty means every model.
     pub models: Vec<String>,
 }
-/// Hard total deadline around one provider client: every wait inside the
-/// call (connect, body/chunk waits, retry holds) counts against the one
-/// configured `request_timeout_secs` budget. Wired *inside* [`DebugClient`]
-/// (`ClientSet::provider_client`), so a deadline expiry finishes the debug
-/// record as a normal `ok=false` error instead of an abandoned drop, and
-/// below [`FailoverClient`], so each lane/fallback attempt gets its own
-/// budget. A zero timeout disables the deadline (test helpers only).
+/// Hard total deadline around one provider client for **non-streaming**
+/// calls: every wait inside the call (connect, body waits, retry holds)
+/// counts against the one configured `request_timeout_secs` budget.
+/// Wired *inside* [`DebugClient`] (`ClientSet::provider_client`), so a
+/// deadline expiry finishes the debug record as a normal `ok=false` error
+/// instead of an abandoned drop, and below [`FailoverClient`], so each
+/// lane/fallback attempt gets its own budget. A zero timeout disables the
+/// deadline (test helpers only).
+///
+/// Streaming calls are deliberately exempt (see `chat_stream`): an actively
+/// producing stream is progress, not a stall, and chapter-scale output
+/// legitimately runs for minutes past any sane total budget. The transports'
+/// per-chunk idle watchdog owns the "silent stream" case instead.
 pub struct DeadlineClient {
     inner: Arc<dyn LlmClient>,
     timeout: Duration,
@@ -71,7 +77,14 @@ impl LlmClient for DeadlineClient {
         req: &ChatRequest,
         on_delta: &mut (dyn for<'a> FnMut(StreamDelta<'a>) + Send),
     ) -> Result<ChatResponse> {
-        self.within(self.inner.chat_stream(req, on_delta)).await
+        // No total deadline here — differentiated on purpose: a stream that
+        // keeps producing chunks is making progress, and total wall time is
+        // not a stall signal for long translations (live bench: steady
+        // translator streams died at the 120s cap while actively feeding
+        // the chapter watchdog). Hanging streams are bounded by the
+        // transports' chunk-gap idle watchdog (`stream_idle` /
+        // `first_token`), not by a total-time cap reintroduced here.
+        self.inner.chat_stream(req, on_delta).await
     }
 }
 /// Failover wrapper around a primary provider client: when a call surfaces
