@@ -31,6 +31,10 @@ use crate::workspace::{Workspace, characters, glossary};
 /// Scanner-B enrichment submodule (keeps this file under the LOC cap):
 /// dedup/batching/reconciliation for `entity_scan` candidates.
 pub(super) mod scanner;
+/// Scanner-E3 union submodule: window extraction + algorithmic
+/// candidates for scanner languages, reconciled and screened by the
+/// neutral classification stage before enrichment.
+pub(super) mod union_scan;
 /// Scanner-E1 window extraction submodule: LLM spans for scannerless
 /// source languages, written through the same apply path as enrichment.
 pub(super) mod window_scan;

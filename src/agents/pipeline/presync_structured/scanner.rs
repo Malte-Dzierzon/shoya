@@ -102,6 +102,21 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     pub windows_deferred: usize,
     /// Window-scan windows that failed after their one retry.
     pub failed_windows: usize,
+    /// NFC-casefolded keys of every accepted extraction span + lemma
+    /// (E3 union reconciliation set; duplicates possible).
+    pub window_surfaces: Vec<String>,
+    /// Algorithmic candidates the extraction already delivered (E3).
+    pub union_confirmed: usize,
+    /// Neutral classification calls made (E3, subset of `calls`).
+    pub classification_calls: usize,
+    /// Candidates the classification accepted into enrichment (E3).
+    pub classification_accepted: usize,
+    /// Candidates dropped by classification: `entity=false`, missing
+    /// answer, or a span failing the verbatim check (E3).
+    pub dropped_classification: usize,
+    /// Candidates past the classification batch budget (E3); also
+    /// folded into `deferred`.
+    pub classification_deferred: usize,
     /// SHA-256 hex of each processed window text (E1 cache-ready).
     pub window_hashes: Vec<String>,
     /// LLM calls made (primary + re-batches).
@@ -348,6 +363,7 @@ pub(super) async fn enrich_candidates_capped(
 
 /// Per-chapter enrichment core (40×3 ceiling, Scanner B semantics).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // E3: production goes through the union; tests pin this core.
 pub(super) async fn enrich_candidates(
     client: &dyn LlmClient,
     model: &AgentModel,
@@ -369,6 +385,25 @@ pub(super) async fn enrich_candidates(
     )
     .await
 }
+/// Per-batch reconciliation counter lines shared by the enrichment,
+/// union and volume wrappers (`{prefix} batch N: ...`).
+pub(super) fn log_batch_reports(ctx: &PipelineCtx, prefix: &str, batches: &[BatchReport]) {
+    for (i, b) in batches.iter().enumerate() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "{prefix} batch {}: sent={} returned={} applied={} below_confidence={} rebached={} discarded={}",
+                i + 1,
+                b.sent,
+                b.returned,
+                b.applied,
+                b.below_confidence,
+                b.rebached,
+                b.discarded
+            ),
+        });
+    }
+}
 
 /// Presync wiring (Scanner B): enrich already-scanned candidates, log
 /// per-batch + summary counters. `enabled` is the caller's
@@ -377,6 +412,7 @@ pub(super) async fn enrich_candidates(
 /// mutating process env in the parallel test binary; off means zero
 /// calls. The caller owns the scan so the covered gate (S5) can reuse
 /// the same candidate list instead of re-deriving it.
+#[allow(dead_code)] // E3: production goes through the union; tests pin this wiring.
 pub(in crate::agents::pipeline) async fn run_scanner_enrichment_for(
     ctx: &PipelineCtx,
     chapter: u32,
@@ -420,21 +456,11 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment_for(
         ctx.cfg.timeout(),
     )
     .await;
-    for (i, b) in outcome.batches.iter().enumerate() {
-        ctx.tx.send(AppEvent::Log {
-            level: LogLevel::Info,
-            msg: format!(
-                "chapter {chapter}: scanner-enrichment batch {}: sent={} returned={} applied={} below_confidence={} rebached={} discarded={}",
-                i + 1,
-                b.sent,
-                b.returned,
-                b.applied,
-                b.below_confidence,
-                b.rebached,
-                b.discarded
-            ),
-        });
-    }
+    log_batch_reports(
+        ctx,
+        &format!("chapter {chapter}: scanner-enrichment"),
+        &outcome.batches,
+    );
     if outcome.failed {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Warn,
@@ -563,6 +589,18 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         &style_block_for(&ctx.ws, ctx.target_language),
         &bible_for(ctx),
     );
+    // E3: scanner languages run the union — window extraction over
+    // every raw text (E2 window budget), algorithmic candidates
+    // reconciled against it, unconfirmed candidates screened by the
+    // neutral classification (volume batch ceiling), accepted ones
+    // enriched below. Scannerless languages returned above.
+    let window_system = match texts.first() {
+        Some((_, text)) => {
+            let code = ctx.source_language.resolve_for_text(text);
+            super::window_scan::window_system_prompt(&code, ctx.target_language.label())
+        }
+        None => String::new(),
+    };
     // Background lane, like the structured pre-sync: never head-blocks.
     let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
     let first_chapter = candidates
@@ -570,32 +608,23 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         .filter_map(|c| c.first_chapter)
         .min()
         .unwrap_or(1);
-    let outcome = enrich_candidates_capped(
+    let refs: Vec<(u32, &str)> = texts.iter().map(|(ch, t)| (*ch, t.as_str())).collect();
+    let outcome = super::union_scan::union_scan_capped(
         orch_client.as_ref(),
         &ctx.models.orchestrator,
         &ctx.ws,
         first_chapter,
+        &refs,
         &candidates,
+        &window_system,
         &system,
         ctx.cfg.timeout(),
+        Some(SCANNER_VOLUME_MAX_WINDOWS),
+        SCANNER_VOLUME_MAX_BATCHES,
         SCANNER_VOLUME_MAX_BATCHES,
     )
     .await;
-    for (i, b) in outcome.batches.iter().enumerate() {
-        ctx.tx.send(AppEvent::Log {
-            level: LogLevel::Info,
-            msg: format!(
-                "volume {vol}: volume-scan batch {}: sent={} returned={} applied={} below_confidence={} rebached={} discarded={}",
-                i + 1,
-                b.sent,
-                b.returned,
-                b.applied,
-                b.below_confidence,
-                b.rebached,
-                b.discarded
-            ),
-        });
-    }
+    log_batch_reports(ctx, &format!("volume {vol}: volume-scan"), &outcome.batches);
     if outcome.failed {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Warn,
@@ -608,7 +637,7 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "volume {vol}: volume-scan: candidates={} deduped={} sent={} applied={} below_confidence={} rebached={} discarded={} deferred={} calls={}",
+            "volume {vol}: volume-scan: candidates={} deduped={} sent={} applied={} below_confidence={} rebached={} discarded={} deferred={} calls={} windows={} windows_deferred={} confirmed={} classification_calls={} dropped_classification={} classification_deferred={}",
             candidates.len(),
             outcome.deduped,
             outcome.sent,
@@ -617,7 +646,13 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             outcome.rebached,
             outcome.discarded,
             outcome.deferred,
-            outcome.calls
+            outcome.calls,
+            outcome.windows,
+            outcome.windows_deferred,
+            outcome.union_confirmed,
+            outcome.classification_calls,
+            outcome.dropped_classification,
+            outcome.classification_deferred
         ),
     });
     outcome

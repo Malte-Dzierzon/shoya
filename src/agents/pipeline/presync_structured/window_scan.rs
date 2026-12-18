@@ -65,7 +65,7 @@ fn is_closer(c: char) -> bool {
 /// Sentence byte ranges of `text`: a sentence ends after a sentence
 /// terminator plus any following closers; a trailing fragment without
 /// a terminator is one range. Whitespace-only ranges are dropped.
-fn sentence_ranges(text: &str) -> Vec<(usize, usize)> {
+pub(super) fn sentence_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut start = 0usize;
     for (i, ch) in text.char_indices() {
@@ -157,18 +157,25 @@ fn window_hash(text: &str) -> String {
         .collect()
 }
 
-fn nfc(s: &str) -> String {
+pub(super) fn nfc(s: &str) -> String {
     s.chars().nfc().collect()
 }
 
 /// Dedup key: NFC-normalized, case-folded lemma (case folding is a
 /// no-op on caseless scripts).
-fn dedup_key(lemma: &str) -> String {
+pub(super) fn dedup_key(lemma: &str) -> String {
     nfc(lemma.trim()).to_lowercase()
 }
 
 fn source_language_label(code: &LanguageCode) -> String {
     let label = match code.primary_subtag() {
+        "ja" => "Japanese",
+        "zh" => "Chinese",
+        "ko" => "Korean",
+        "th" => "Thai",
+        "de" => "German",
+        "en" => "English",
+        "fr" => "French",
         "ru" => "Russian",
         "uk" => "Ukrainian",
         "bg" => "Bulgarian",
@@ -509,6 +516,10 @@ pub(super) async fn extract_and_apply(
                     outcome.dropped_invalid += 1;
                     continue;
                 }
+                // E3 union: remember every verbatim-accepted span +
+                // lemma (NFC-casefolded) for candidate reconciliation.
+                outcome.window_surfaces.push(dedup_key(span));
+                outcome.window_surfaces.push(dedup_key(&entry.lemma));
                 merge_entry(&mut merged, &mut index, entry, chapter);
             }
         }

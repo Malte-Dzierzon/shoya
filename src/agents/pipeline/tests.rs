@@ -4862,8 +4862,22 @@ struct HangingClient;
 impl crate::llm::client::LlmClient for HangingClient {
     async fn chat(
         &self,
-        _req: &crate::llm::ChatRequest,
+        req: &crate::llm::ChatRequest,
     ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        // E3: structured presync-path calls (window extraction,
+        // classification, enrichment, structured pre-sync) answer
+        // instantly with an empty payload — the union window call now
+        // precedes the chunk phase even for covered chapters. Only the
+        // translator's `translation_result` calls hang.
+        let schema_name = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        if matches!(schema_name, Some(name) if name != "translation_result") {
+            return Ok(NoToolOrchestrator::response("{}"));
+        }
         // Far longer than the test's stall window; the watchdog cancels it.
         tokio::time::sleep(Duration::from_secs(30)).await;
         Err(crate::llm::client::LlmError::EmptyChoices)
@@ -4873,13 +4887,11 @@ impl crate::llm::client::LlmClient for HangingClient {
 #[tokio::test]
 async fn watchdog_retries_stuck_chunk_before_chapter_retranslate() {
     let (base, ws) = temp_ws("watchdog_chunk_stall");
-    // S5: the chapter text carries one scanner candidate (アリス) that is
-    // already indexed, so the presync covered gate passes with 0 calls —
-    // the S5 replacement for the pre-S5 vacuous-covered pin (a
-    // scanner-empty chapter now falls through to the G8 structured
-    // call, which would hang on this client before the chunk stall
-    // machinery ever runs). This test targets chunk-level stall
-    // recovery, not presync ordering.
+    // S5/E3: the chapter text carries one scanner candidate (アリス) that
+    // is already indexed; the union's structured presync calls answer
+    // instantly on this client (see HangingClient), so no presync call
+    // hangs before the chunk stall machinery runs. This test targets
+    // chunk-level stall recovery, not presync ordering.
     translation::write_raw(&ws, 1, "# 第一章\n\nこれは短い章です。アリスが来た。").unwrap();
     characters::upsert(&ws, character("alice", "アリス", "Alice")).unwrap();
 
@@ -6520,9 +6532,12 @@ async fn background_presync_spend_folds_when_next_chapter_starts() {
     );
     assert!(live_acc.chapter.is_zero(), "chapter meter stays clean");
     let calls = client.calls.load(std::sync::atomic::Ordering::SeqCst);
+    // E3 union bound: empty-roster seed attempt + window extraction +
+    // classification + enrichment/structured — still a bounded handful,
+    // never a call storm. (Was 1..=4 before the union added its calls.)
     assert!(
-        (1..=4).contains(&calls),
-        "bounded background calls (empty-roster seed attempt + structured), got {calls}"
+        (1..=8).contains(&calls),
+        "bounded background calls (seed + window + classification + enrichment), got {calls}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6555,6 +6570,30 @@ fn background_presync_spawns_only_for_a_real_next_chapter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// E3 echo classification: answers every prompted candidate.
+/// E3 echo classification: answers `true` with `span = candidate` for
+/// every prompted candidate (the span is verbatim in the excerpt by
+/// construction, since the excerpt contains the candidate's sentence).
+fn echo_classification_answers(req: &crate::llm::ChatRequest) -> String {
+    let body = req
+        .messages
+        .iter()
+        .filter_map(|m| m.content.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let candidates: Vec<&str> = body
+        .split("candidate=\"")
+        .skip(1)
+        .map(|tail| tail.split('"').next().unwrap_or(""))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let answers: Vec<_> = candidates
+        .iter()
+        .map(|s| serde_json::json!({"candidate": s, "entity": true, "span": s}))
+        .collect();
+    serde_json::json!({ "answers": answers }).to_string()
+}
+
 /// Scanner-B mock: counts `scanner_delta` / `presync_delta` calls and
 /// answers both with one evidenced character entry.
 struct ScannerPresyncMock {
@@ -6574,18 +6613,19 @@ impl crate::llm::client::LlmClient for ScannerPresyncMock {
             }
             _ => None,
         };
-        let content = match schema {
+        let content: String = match schema {
             Some("scanner_delta") => {
                 self.scanner_calls.fetch_add(1, Ordering::SeqCst);
-                r#"{"new_characters":[{"name":"アリステア","translated_name":"Aristea","aliases":[],"register":"unknown","kind":"character","gender":"female","romaji":"Aristea","honorific":"","speech_style":"","notes":"test note","confidence":0.9}],"new_terms":[]}"#
+                r#"{"new_characters":[{"name":"アリステア","translated_name":"Aristea","aliases":[],"register":"unknown","kind":"character","gender":"female","romaji":"Aristea","honorific":"","speech_style":"","notes":"test note","confidence":0.9}],"new_terms":[]}"#.to_string()
             }
             Some("presync_delta") => {
                 self.presync_calls.fetch_add(1, Ordering::SeqCst);
-                r#"{"new_characters":[{"name":"アリステア","aliases":[],"register":"unknown"}],"new_terms":[]}"#
+                r#"{"new_characters":[{"name":"アリステア","aliases":[],"register":"unknown"}],"new_terms":[]}"#.to_string()
             }
-            _ => "{}",
+            Some("union_classification") => echo_classification_answers(req),
+            _ => "{}".to_string(),
         };
-        Ok(NoToolOrchestrator::response(content))
+        Ok(NoToolOrchestrator::response(&content))
     }
 }
 
@@ -6810,6 +6850,11 @@ impl crate::llm::client::LlmClient for EchoScannerMock {
             }
             _ => None,
         };
+        if schema == Some("union_classification") {
+            return Ok(NoToolOrchestrator::response(&echo_classification_answers(
+                req,
+            )));
+        }
         if schema != Some("scanner_delta") {
             return Ok(NoToolOrchestrator::response(
                 r#"{"new_characters":[],"new_terms":[]}"#,
@@ -6861,6 +6906,11 @@ impl crate::llm::client::LlmClient for FailScannerMock {
             }
             _ => None,
         };
+        if schema == Some("union_classification") {
+            return Ok(NoToolOrchestrator::response(&echo_classification_answers(
+                req,
+            )));
+        }
         if schema == Some("scanner_delta") {
             self.scanner_calls.fetch_add(1, Ordering::SeqCst);
             return Err(crate::llm::client::LlmError::Api {
@@ -7141,6 +7191,8 @@ async fn scanner_e2_chapter_presync_scanner_only_when_structured_inactive() {
         window_calls: AtomicU32::new(0),
         scanner_calls: AtomicU32::new(0),
         presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
         window_responses: vec![r#"{"entries":[]}"#.to_string()],
         scanner_response: "{}".to_string(),
     });
@@ -7176,6 +7228,8 @@ async fn scanner_e2_volume_window_budget_defers_surplus_windows() {
         window_calls: AtomicU32::new(0),
         scanner_calls: AtomicU32::new(0),
         presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
         window_responses: vec![e1_window_payload(&[("Иван", "Иван")])],
         scanner_response: "{}".to_string(),
     });
@@ -7212,8 +7266,11 @@ struct WindowQueueMock {
     window_calls: AtomicU32,
     scanner_calls: AtomicU32,
     presync_calls: AtomicU32,
+    classification_calls: AtomicU32,
     window_responses: Vec<String>,
     scanner_response: String,
+    /// Fixed classification body; empty means echo-true per candidate.
+    classification_response: String,
 }
 
 #[async_trait::async_trait]
@@ -7243,6 +7300,14 @@ impl crate::llm::client::LlmClient for WindowQueueMock {
             Some("presync_delta") => {
                 self.presync_calls.fetch_add(1, Ordering::SeqCst);
                 r#"{"new_characters":[],"new_terms":[]}"#.to_string()
+            }
+            Some("union_classification") => {
+                self.classification_calls.fetch_add(1, Ordering::SeqCst);
+                if self.classification_response.is_empty() {
+                    echo_classification_answers(req)
+                } else {
+                    self.classification_response.clone()
+                }
             }
             _ => "{}".to_string(),
         };
@@ -7281,6 +7346,8 @@ async fn scanner_e1_ru_chapter_presync_seeds_lemmas_via_window() {
         window_calls: AtomicU32::new(0),
         scanner_calls: AtomicU32::new(0),
         presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
         window_responses: vec![e1_window_payload(&[
             ("Иван", "Иван"),
             ("Ивана", "Иван"),
@@ -7305,6 +7372,11 @@ async fn scanner_e1_ru_chapter_presync_seeds_lemmas_via_window() {
         client.scanner_calls.load(Ordering::SeqCst),
         0,
         "no algorithmic enrichment on the RU path"
+    );
+    assert_eq!(
+        client.classification_calls.load(Ordering::SeqCst),
+        0,
+        "scannerless RU keeps the E1 window-only path: no classification"
     );
     assert_eq!(
         client.presync_calls.load(Ordering::SeqCst),
@@ -7346,6 +7418,8 @@ async fn scanner_e1_ru_volume_scan_seeds_before_chapter1() {
         window_calls: AtomicU32::new(0),
         scanner_calls: AtomicU32::new(0),
         presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
         window_responses: vec![
             e1_window_payload(&[("Иван", "Иван")]),
             e1_window_payload(&[("Ивана", "Иван"), ("Анна", "Анна"), ("Ольга", "Ольга")]),
@@ -7390,7 +7464,7 @@ async fn scanner_e1_ru_volume_scan_seeds_before_chapter1() {
 }
 
 #[tokio::test]
-async fn scanner_e1_en_de_chapters_never_call_window_extraction() {
+async fn scanner_e3_en_de_chapters_also_call_window_extraction() {
     let cases = [
         (
             "en",
@@ -7412,6 +7486,8 @@ async fn scanner_e1_en_de_chapters_never_call_window_extraction() {
             window_calls: AtomicU32::new(0),
             scanner_calls: AtomicU32::new(0),
             presync_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            classification_response: String::new(),
             window_responses: vec![r#"{"entries":[]}"#.to_string()],
             scanner_response: e1_scanner_char(surface),
         });
@@ -7419,10 +7495,18 @@ async fn scanner_e1_en_de_chapters_never_call_window_extraction() {
         ctx.source_language = source;
         let mut acc = Acc::default();
         run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+        // E3 design change (was E1: never window for scanner languages):
+        // the union runs window extraction first for EN/DE too; the
+        // empty window payload leaves the candidate unconfirmed, the
+        // echo classification accepts it, enrichment seeds it.
         assert_eq!(
             client.window_calls.load(Ordering::SeqCst),
-            0,
-            "{tag}: window extraction must not run for scanner languages"
+            1,
+            "{tag}: window extraction now also runs for scanner languages (E3 union)"
+        );
+        assert!(
+            client.classification_calls.load(Ordering::SeqCst) >= 1,
+            "{tag}: unconfirmed candidate went through classification"
         );
         assert!(
             client.scanner_calls.load(Ordering::SeqCst) >= 1,
@@ -7443,6 +7527,8 @@ async fn scanner_e1_kill_switch_off_makes_zero_window_calls_both_paths() {
         window_calls: AtomicU32::new(0),
         scanner_calls: AtomicU32::new(0),
         presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
         window_responses: vec![e1_window_payload(&[("Иван", "Иван")])],
         scanner_response: "{}".to_string(),
     });
@@ -7459,6 +7545,19 @@ async fn scanner_e1_kill_switch_off_makes_zero_window_calls_both_paths() {
     )
     .await;
     assert_eq!(volume_outcome.calls, 0);
+    // E3 union chapter path is gated by the same kill switch.
+    let jp_raw = "鈴木花子は笑った。鈴木花子は歩いた。";
+    let jp_candidates =
+        crate::agents::context::entity_scan::scan_chapter(jp_raw, ctx.source_language, 1);
+    let union_outcome = super::presync_structured::union_scan::run_union_scan_for_chapter(
+        &ctx,
+        1,
+        jp_raw,
+        &jp_candidates,
+        false,
+    )
+    .await;
+    assert_eq!(union_outcome.calls, 0);
     assert_eq!(
         client.window_calls.load(Ordering::SeqCst),
         0,
@@ -7466,6 +7565,11 @@ async fn scanner_e1_kill_switch_off_makes_zero_window_calls_both_paths() {
     );
     assert_eq!(client.scanner_calls.load(Ordering::SeqCst), 0);
     assert_eq!(client.presync_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        client.classification_calls.load(Ordering::SeqCst),
+        0,
+        "kill switch off: zero classification calls on every path"
+    );
     assert!(
         characters::load(&ws).is_empty(),
         "nothing seeded with the gate off"
