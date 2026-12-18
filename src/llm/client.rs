@@ -350,13 +350,15 @@ pub struct ClientConfig {
     /// Per-request timeout.
     pub timeout: Duration,
     /// A stream may run past `timeout` (chapter-scale output takes minutes),
-    /// but it must never go silent longer than this: silence trips a
-    /// retryable stall instead of hanging on a dead connection. Fixed 90 s —
-    /// the pipeline loop watchdog stays on `AppConfig::loop_stall_secs`.
+    /// but it must never go without content longer than this: keep-alive
+    /// bytes alone do not reset the window (see `IdleGate`), and content-free
+    /// silence trips a retryable stall instead of hanging on a dead
+    /// connection. Fixed 90 s — the pipeline loop watchdog stays on
+    /// `AppConfig::loop_stall_secs`.
     pub stream_idle: Duration,
-    /// First-token watchdog: a stream that yields no bytes within this window
-    /// after the request is sent trips a retryable stall. Configurable via
-    /// `AppConfig::first_token_timeout_secs` (35 s default).
+    /// First-token watchdog: a stream that yields no content within this
+    /// window after the request is sent trips a retryable stall.
+    /// Configurable via `AppConfig::first_token_timeout_secs` (35 s default).
     pub first_token: Duration,
     /// Zen Go routing session (`ses_` + 32 hex). `Some` only for opencode.ai
     /// endpoints — `OpenRouterClient::request_builder_with` stamps the header from
