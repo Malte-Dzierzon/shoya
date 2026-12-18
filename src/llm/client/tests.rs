@@ -389,7 +389,8 @@ async fn slow_steady_stream_is_not_a_stall() {
         sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n").await.unwrap();
         for i in 0..4u8 {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            let payload = format!("data: {{\"c\":{i}}}\n\n");
+            let payload =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"x{i}\" }} }}]}}\n\n");
             let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
             if sock.write_all(chunk.as_bytes()).await.is_err() {
                 return;
@@ -812,6 +813,184 @@ async fn silent_stream_stalls_on_idle_not_total_deadline() {
         elapsed < std::time::Duration::from_secs(5),
         "bounded by the idle watchdog, got {elapsed:?}"
     );
+}
+
+/// Keep-alive trickle: a role chunk, then only SSE comments and empty
+/// content deltas every 200 ms — every gap far below the idle window,
+/// but no content ever arrives. The content-gated idle watchdog must
+/// still trip at ≈ the idle threshold (2 s here, first-token and
+/// stream-idle set equal) as a retryable `StreamStall`, instead of the
+/// keep-alives holding the stream open until the chapter watchdog
+/// kills it silently.
+#[tokio::test]
+async fn keepalive_trickle_trips_idle_watchdog() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if !admit_chat_post(&mut sock).await {
+                continue;
+            }
+            tokio::spawn(async move {
+                if sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // Role announcement first (the one Start signal), then
+                // 15 s of content-free trickle the client must not wait out.
+                let role = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+                let chunk = format!("{:x}\r\n{}\r\n", role.len(), role);
+                if sock.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+                for i in 0..75 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let payload = if i % 2 == 0 {
+                        ": keep-alive\n\n".to_string()
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n".to_string()
+                    };
+                    let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    let cfg = AppConfig {
+        retry_attempts: 1,
+        ..AppConfig::default()
+    };
+    let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+    cc.first_token = std::time::Duration::from_secs(2);
+    cc.stream_idle = std::time::Duration::from_secs(2);
+    let client = OpenRouterClient::new(cc).unwrap();
+    let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    let deltas = AtomicUsize::new(0);
+    let mut sink = |_d: crate::llm::StreamDelta<'_>| {
+        deltas.fetch_add(1, Ordering::SeqCst);
+    };
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.chat_stream(&req, &mut sink),
+    )
+    .await
+    .expect("idle watchdog must trip the keep-alive trickle, not hang")
+    .expect_err("keep-alive-only stream must stall on idle");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            err,
+            LlmError::StreamStall {
+                total_bytes,
+                idle_secs: 2,
+                ..
+            } if total_bytes > 0
+        ),
+        "expected idle StreamStall after keep-alive bytes, got: {err}"
+    );
+    assert!(
+        err.is_retryable(),
+        "idle stall must stay retryable, got: {err}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1_800)
+            && elapsed < std::time::Duration::from_secs(6),
+        "trip at ≈ the 2s idle threshold, got {elapsed:?}"
+    );
+    assert_eq!(
+        deltas.load(Ordering::SeqCst),
+        0,
+        "no content delta may escape a keep-alive-only stream"
+    );
+}
+
+/// Content trickle: small real content deltas every 200 ms against an
+/// 800 ms idle window, total run 2.8 s — well past the threshold, yet
+/// every gap is below it, so the watchdog must never trip: content
+/// resets the idle clock.
+#[tokio::test]
+async fn content_trickle_resets_idle_past_threshold() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if !admit_chat_post(&mut sock).await {
+                continue;
+            }
+            tokio::spawn(async move {
+                if sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                for i in 0..14u8 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let payload = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"x{i};\"}}}}]}}\n\n"
+                    );
+                    let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    let cfg = AppConfig {
+        retry_attempts: 1,
+        ..AppConfig::default()
+    };
+    let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+    cc.first_token = std::time::Duration::from_millis(800);
+    cc.stream_idle = std::time::Duration::from_millis(800);
+    let client = OpenRouterClient::new(cc).unwrap();
+    let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    let collected: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let seen = collected.clone();
+    let mut sink = move |d: crate::llm::StreamDelta<'_>| {
+        if let crate::llm::StreamDelta::Content(text) = d {
+            seen.lock().unwrap().push_str(text);
+        }
+    };
+    let started = std::time::Instant::now();
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.chat_stream(&req, &mut sink),
+    )
+    .await
+    .expect("content trickle must complete, not hang")
+    .expect("content trickle past the idle threshold must not trip");
+    let expected: String = (0..14u8).map(|i| format!("x{i};")).collect();
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(2),
+        "ran past the 800ms idle threshold on steady content, got {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        resp.choices[0].message.content.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(collected.lock().unwrap().as_str(), expected.as_str());
 }
 
 /// The prepass shape: a non-stream structured call whose body trickles.

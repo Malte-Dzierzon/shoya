@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use crate::model::{Effort, ServiceTier};
 
 use crate::llm::client::{
-    ClientConfig, LlmClient, LlmError, Result, StreamDelta, delta_sink, parse_retry_after, tracking,
+    ClientConfig, IdleGate, LlmClient, LlmError, Result, SseProgress, StreamDelta, delta_sink,
+    parse_retry_after, tracking,
 };
 use crate::llm::{
     ChatRequest, ChatResponse, Choice, FunctionCall, Message, ResponseFormat, ResponseMessage,
@@ -112,24 +113,22 @@ impl GoogleInteractionsClient {
         let mut line_buf: Vec<u8> = Vec::new();
         let mut stream = GoogleStreamResponse::default();
         let mut total = 0usize;
-
+        // Content-gated idle watchdog, mirroring the OpenRouter
+        // transport (`IdleGate`): text/thought deltas reset the clock,
+        // keep-alive comments and empty deltas do not, and a bare
+        // `step.start` counts once as the start signal. Silence past
+        // the budget surfaces as a retryable stall instead of hanging
+        // on a dead connection.
+        let mut idle = IdleGate::new(self.cfg.first_token, self.cfg.stream_idle);
         loop {
-            // Idle watchdog, mirroring the OpenRouter transport: before the
-            // first bytes the tighter first-token budget applies, afterwards
-            // the stream-idle window. Silence past either surfaces as a
-            // retryable stall instead of hanging on a dead connection.
-            let wait = if total == 0 {
-                self.cfg.first_token.min(self.cfg.stream_idle)
-            } else {
-                self.cfg.stream_idle
-            };
+            let wait = idle.remaining().unwrap_or(std::time::Duration::ZERO);
             let chunk = match tokio::time::timeout(wait, bytes.next()).await {
                 Err(_) => {
                     return Err(LlmError::StreamStall {
                         status: status.as_u16(),
                         headers: crate::debug::wire::headers_summary(&headers),
                         total_bytes: total,
-                        idle_secs: wait.as_secs(),
+                        idle_secs: idle.idle_secs(),
                     });
                 }
                 Ok(chunk) => chunk,
@@ -141,7 +140,11 @@ impl GoogleInteractionsClient {
             let mut start = 0;
             while let Some(rel) = line_buf[start..].iter().position(|b| *b == b'\n') {
                 let end = start + rel + 1;
-                handle_sse_line(&line_buf[start..end], on_delta, &mut stream)?;
+                match handle_sse_line(&line_buf[start..end], on_delta, &mut stream)? {
+                    SseProgress::Content => idle.on_content(),
+                    SseProgress::Start => idle.on_start(),
+                    SseProgress::None => {}
+                }
                 start = end;
             }
             line_buf.drain(..start);
@@ -573,15 +576,15 @@ fn handle_sse_line(
     line: &[u8],
     on_delta: &mut (dyn for<'a> FnMut(StreamDelta<'a>) + Send),
     stream: &mut GoogleStreamResponse,
-) -> Result<()> {
+) -> Result<SseProgress> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim();
     let Some(data) = line.strip_prefix("data:") else {
-        return Ok(());
+        return Ok(SseProgress::None);
     };
     let data = data.trim();
     if data.is_empty() || data == "[DONE]" {
-        return Ok(());
+        return Ok(SseProgress::None);
     }
 
     let event: Value = serde_json::from_str(data).map_err(|source| LlmError::Parse {
@@ -590,6 +593,7 @@ fn handle_sse_line(
         raw: data.to_string(),
     })?;
 
+    let mut progress = SseProgress::None;
     match event.get("event_type").and_then(Value::as_str) {
         Some("error") => {
             let message = event
@@ -608,19 +612,29 @@ fn handle_sse_line(
                     .and_then(Value::as_str)
             {
                 stream.step_types.insert(index as u32, kind.to_string());
+                // A bare step.start is the start signal (the role-only
+                // first chunk of the OpenAI-compat shape); text it
+                // carries upgrades it to content.
+                progress = SseProgress::Start;
+                let mut emitted = false;
                 match kind {
                     "model_output" => {
                         emit_text_blocks(step.and_then(|value| value.get("content")), |text| {
+                            emitted = true;
                             stream.content.push_str(text);
                             on_delta(StreamDelta::Content(text));
                         })
                     }
                     "thought" => {
                         emit_text_blocks(step.and_then(|value| value.get("summary")), |text| {
+                            emitted = true;
                             on_delta(StreamDelta::Reasoning(text))
                         })
                     }
                     _ => {}
+                }
+                if emitted {
+                    progress = SseProgress::Content;
                 }
             }
         }
@@ -634,12 +648,14 @@ fn handle_sse_line(
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text") if step_kind.is_none_or(|kind| kind == "model_output") => {
                         if let Some(text) = delta_text(delta) {
+                            progress = SseProgress::Content;
                             stream.content.push_str(text);
                             on_delta(StreamDelta::Content(text));
                         }
                     }
                     Some("thought_summary" | "thought") => {
                         if let Some(text) = delta_text(delta) {
+                            progress = SseProgress::Content;
                             on_delta(StreamDelta::Reasoning(text));
                         }
                     }
@@ -661,7 +677,7 @@ fn handle_sse_line(
         stream.latest_interaction = Some(parsed);
     }
 
-    Ok(())
+    Ok(progress)
 }
 
 fn emit_text_blocks(blocks: Option<&Value>, mut emit: impl FnMut(&str)) {
@@ -944,6 +960,18 @@ mod tests {
     }
 
     fn google_test_client(addr: &str) -> GoogleInteractionsClient {
+        google_test_client_with_idle(
+            addr,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(5),
+        )
+    }
+
+    fn google_test_client_with_idle(
+        addr: &str,
+        first_token: std::time::Duration,
+        stream_idle: std::time::Duration,
+    ) -> GoogleInteractionsClient {
         let app = crate::model::AppConfig {
             retry_attempts: 1,
             ..crate::model::AppConfig::default()
@@ -951,10 +979,10 @@ mod tests {
         let mut cc = ClientConfig::for_endpoint(&app, format!("http://{addr}"), "k".into());
         // Short per-request timeout: the non-streaming client would die at
         // 400ms, but streams run on `http_stream` (no total timeout) under
-        // the chunk-gap idle watchdog instead.
+        // the content-gated idle watchdog instead.
         cc.timeout = std::time::Duration::from_millis(400);
-        cc.stream_idle = std::time::Duration::from_secs(5);
-        cc.first_token = std::time::Duration::from_millis(500);
+        cc.stream_idle = stream_idle;
+        cc.first_token = first_token;
         GoogleInteractionsClient::new(cc).unwrap()
     }
 
@@ -1072,5 +1100,174 @@ mod tests {
             Some("x0x1x2x3x4x5x6x7")
         );
         assert_eq!(collected.lock().unwrap().as_str(), "x0x1x2x3x4x5x6x7");
+    }
+
+    /// Keep-alive trickle: a bare `step.start`, then only SSE comments
+    /// and empty text deltas every 200 ms — no content ever arrives.
+    /// The content-gated idle watchdog must trip at ≈ the idle
+    /// threshold (2 s here) as a retryable `StreamStall` instead of the
+    /// keep-alives holding the stream open indefinitely.
+    #[tokio::test]
+    async fn keepalive_trickle_trips_idle_watchdog() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                if !admit_post(&mut sock).await {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Bare step.start first (the one Start signal), then
+                    // 15 s of content-free trickle not to be waited out.
+                    let start = "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n";
+                    let chunk = format!("{:x}\r\n{}\r\n", start.len(), start);
+                    if sock.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for i in 0..75 {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        let payload = if i % 2 == 0 {
+                            ": keep-alive\n\n".to_string()
+                        } else {
+                            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"\"}}\n\n".to_string()
+                        };
+                        let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                        if sock.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                });
+            }
+        });
+        let client = google_test_client_with_idle(
+            &addr.to_string(),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
+        let req = ChatRequest::new("gemini-test", vec![Message::user("hi")]);
+        let deltas = AtomicUsize::new(0);
+        let mut sink = |_d: StreamDelta<'_>| {
+            deltas.fetch_add(1, Ordering::SeqCst);
+        };
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.chat_stream(&req, &mut sink),
+        )
+        .await
+        .expect("idle watchdog must trip the keep-alive trickle, not hang")
+        .expect_err("keep-alive-only stream must stall on idle");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                err,
+                LlmError::StreamStall {
+                    total_bytes,
+                    idle_secs: 2,
+                    ..
+                } if total_bytes > 0
+            ),
+            "expected idle StreamStall after keep-alive bytes, got: {err}"
+        );
+        assert!(
+            err.is_retryable(),
+            "idle stall must stay retryable, got: {err}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1_800)
+                && elapsed < std::time::Duration::from_secs(6),
+            "trip at ≈ the 2s idle threshold, got {elapsed:?}"
+        );
+        assert_eq!(
+            deltas.load(Ordering::SeqCst),
+            0,
+            "no content delta may escape a keep-alive-only stream"
+        );
+    }
+
+    /// Content trickle: real text deltas every 200 ms against an 800 ms
+    /// idle window, total run 2.4 s — past the threshold, yet every gap
+    /// below it, so content must keep resetting the idle clock.
+    #[tokio::test]
+    async fn content_trickle_resets_idle_past_threshold() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                if !admit_post(&mut sock).await {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    for i in 0..12u8 {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        let payload = format!(
+                            "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"text\",\"text\":\"x{i};\"}}}}\n\n"
+                        );
+                        let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                        if sock.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                });
+            }
+        });
+        let client = google_test_client_with_idle(
+            &addr.to_string(),
+            std::time::Duration::from_millis(800),
+            std::time::Duration::from_millis(800),
+        );
+        let req = ChatRequest::new("gemini-test", vec![Message::user("hi")]);
+        let collected: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let seen = collected.clone();
+        let mut sink = move |d: StreamDelta<'_>| {
+            if let StreamDelta::Content(text) = d {
+                seen.lock().unwrap().push_str(text);
+            }
+        };
+        let started = std::time::Instant::now();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.chat_stream(&req, &mut sink),
+        )
+        .await
+        .expect("content trickle must complete, not hang")
+        .expect("content trickle past the idle threshold must not trip");
+        let expected: String = (0..12u8).map(|i| format!("x{i};")).collect();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(2),
+            "ran past the 800ms idle threshold on steady content, got {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            resp.choices[0].message.content.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(collected.lock().unwrap().as_str(), expected.as_str());
     }
 }

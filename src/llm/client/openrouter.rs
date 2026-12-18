@@ -7,9 +7,10 @@ use futures::StreamExt;
 use reqwest::StatusCode;
 
 use super::{
-    ClientConfig, GONE_410_HINT, LlmClient, LlmError, OPENCODE_SESSION_HEADER, RateRoute, Result,
-    StreamDelta, StreamResponse, delta_sink, handle_sse_line, normalize_opencode_go_model,
-    parse_429, parse_error_envelope, parse_retry_after_headers, tracking,
+    ClientConfig, GONE_410_HINT, IdleGate, LlmClient, LlmError, OPENCODE_SESSION_HEADER, RateRoute,
+    Result, SseProgress, StreamDelta, StreamResponse, delta_sink, handle_sse_line,
+    normalize_opencode_go_model, parse_429, parse_error_envelope, parse_retry_after_headers,
+    tracking,
 };
 use crate::llm::{ChatRequest, ChatResponse, Role};
 use crate::model::ServiceTier;
@@ -399,20 +400,17 @@ impl OpenRouterClient {
             }
             on_delta(delta);
         };
-
+        // Content-gated idle watchdog, not the wall-clock `timeout`: a
+        // stream producing content may run for minutes, but keep-alive
+        // bytes alone (SSE comments, empty deltas) do not reset it — a
+        // provider trickling only those trips here as a retryable stall
+        // instead of holding the chapter watchdog hostage. Before the
+        // first content the tighter first-token budget applies (35 s
+        // default); a role-only first chunk counts once as the start
+        // signal and switches the budget to the 90 s stream-idle window.
+        let mut idle = IdleGate::new(self.cfg.first_token, self.cfg.stream_idle);
         loop {
-            // Idle watchdog, not the wall-clock `timeout`: a silent stream is
-            // dead, a slow one is fine. Before the first bytes the tighter
-            // first-token budget applies (35 s default); afterwards the 90 s
-            // stream-idle window does. Silence past either surfaces as a
-            // retryable stall (or the pipeline's partial-stream path).
-            // shortcut: trips on first bytes, not first content token — a
-            // keep-alive-only stream disarms it; track content deltas if that bites.
-            let wait = if total == 0 {
-                self.cfg.first_token.min(self.cfg.stream_idle)
-            } else {
-                self.cfg.stream_idle
-            };
+            let wait = idle.remaining().unwrap_or(std::time::Duration::ZERO);
             let chunk = match tokio::time::timeout(wait, bytes.next()).await {
                 Err(_) => {
                     crate::debug::wire::log_stream_stall(
@@ -421,13 +419,13 @@ impl OpenRouterClient {
                         status,
                         &headers,
                         total,
-                        wait.as_secs(),
+                        idle.idle_secs(),
                     );
                     return Err(LlmError::StreamStall {
                         status: status.as_u16(),
                         headers: crate::debug::wire::headers_summary(&headers),
                         total_bytes: total,
-                        idle_secs: wait.as_secs(),
+                        idle_secs: idle.idle_secs(),
                     });
                 }
                 Ok(chunk) => chunk,
@@ -453,7 +451,11 @@ impl OpenRouterClient {
             let mut start = 0;
             while let Some(rel) = line_buf[start..].iter().position(|b| *b == b'\n') {
                 let end = start + rel + 1;
-                handle_sse_line(&line_buf[start..end], &mut timed, &mut stream_resp)?;
+                match handle_sse_line(&line_buf[start..end], &mut timed, &mut stream_resp)? {
+                    SseProgress::Content => idle.on_content(),
+                    SseProgress::Start => idle.on_start(),
+                    SseProgress::None => {}
+                }
                 start = end;
             }
             line_buf.drain(..start);

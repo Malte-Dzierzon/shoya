@@ -48,6 +48,89 @@ pub enum StreamDelta<'a> {
     Reasoning(&'a str),
 }
 
+/// What one handled SSE line contributed to stream progress.
+///
+/// Only [`SseProgress::Content`] (and the one-time
+/// [`SseProgress::Start`]) may reset the transports' idle watchdog:
+/// SSE comments (`:` keep-alives), empty deltas, role-only repeats,
+/// usage-only and ping-shaped events prove the connection is alive but
+/// not that the model is producing — a provider trickling only those
+/// must trip the idle watchdog instead of holding the stream open
+/// forever (the keep-alive-only stall that used to surface as a silent
+/// chapter-watchdog death long past the idle window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseProgress {
+    /// No payload: comment, empty/`[DONE]` data, empty delta, or a
+    /// metadata-only event (usage, finish reason, ping).
+    None,
+    /// Stream-start signal without content (role announcement, a bare
+    /// `step.start`): the upstream has begun generating. Counted once
+    /// per stream by [`IdleGate`]; repeats reset nothing.
+    Start,
+    /// Real payload: a non-empty content or reasoning delta, or a
+    /// tool-call fragment carrying an id, name or arguments.
+    Content,
+}
+
+/// Content-gated idle watchdog shared by both stream transports.
+///
+/// Before the first content the tighter first-token budget applies;
+/// a single [`SseProgress::Start`] signal (the usual role-only first
+/// chunk) is accepted once as proof generation began and switches the
+/// budget to `stream_idle`, but only content resets the clock from
+/// then on (`on_start` after content, or a second start, is a no-op).
+pub struct IdleGate {
+    first_token: std::time::Duration,
+    stream_idle: std::time::Duration,
+    last_progress: std::time::Instant,
+    started: bool,
+    saw_content: bool,
+}
+
+impl IdleGate {
+    pub fn new(first_token: std::time::Duration, stream_idle: std::time::Duration) -> Self {
+        Self {
+            first_token,
+            stream_idle,
+            last_progress: std::time::Instant::now(),
+            started: false,
+            saw_content: false,
+        }
+    }
+
+    fn budget(&self) -> std::time::Duration {
+        if self.started || self.saw_content {
+            self.stream_idle
+        } else {
+            self.first_token.min(self.stream_idle)
+        }
+    }
+
+    /// Silence still tolerated before the watchdog trips.
+    pub fn remaining(&self) -> Option<std::time::Duration> {
+        self.budget().checked_sub(self.last_progress.elapsed())
+    }
+
+    /// The budget a trip reports as `idle_secs`.
+    pub fn idle_secs(&self) -> u64 {
+        self.budget().as_secs()
+    }
+
+    /// Record a stream-start signal; only the first one counts.
+    pub fn on_start(&mut self) {
+        if !self.started && !self.saw_content {
+            self.started = true;
+            self.last_progress = std::time::Instant::now();
+        }
+    }
+
+    /// Record a content payload: resets the idle clock.
+    pub fn on_content(&mut self) {
+        self.saw_content = true;
+        self.last_progress = std::time::Instant::now();
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatStreamChunk {
     #[serde(default)]
@@ -188,15 +271,15 @@ pub fn handle_sse_line(
     line: &[u8],
     on_delta: &mut (dyn for<'a> FnMut(StreamDelta<'a>) + Send),
     stream_resp: &mut StreamResponse,
-) -> Result<()> {
+) -> Result<SseProgress> {
     let line = String::from_utf8_lossy(line);
     let line = line.trim_end_matches(['\r', '\n']);
     let Some(payload) = line.strip_prefix("data:") else {
-        return Ok(());
+        return Ok(SseProgress::None);
     };
     let payload = payload.trim_start();
     if payload.is_empty() || payload == "[DONE]" {
-        return Ok(());
+        return Ok(SseProgress::None);
     }
 
     let chunk: ChatStreamChunk = serde_json::from_str(payload).map_err(|source| LlmError::Api {
@@ -227,10 +310,14 @@ pub fn handle_sse_line(
         stream_resp.service_tier = chunk.service_tier;
     }
 
+    let mut progress = SseProgress::None;
     for choice in chunk.choices {
         let _ = choice.index;
         if let Some(next_role) = choice.delta.role {
             stream_resp.role = Some(next_role);
+            if progress == SseProgress::None {
+                progress = SseProgress::Start;
+            }
         }
         if let Some(next_finish_reason) = choice.finish_reason {
             if next_finish_reason == "error" {
@@ -244,11 +331,13 @@ pub fn handle_sse_line(
         if let Some(reasoning) = choice.delta.reasoning
             && !reasoning.is_empty()
         {
+            progress = SseProgress::Content;
             on_delta(StreamDelta::Reasoning(&reasoning));
         }
         if let Some(delta) = choice.delta.content
             && !delta.is_empty()
         {
+            progress = SseProgress::Content;
             stream_resp.content.push_str(&delta);
             on_delta(StreamDelta::Content(&delta));
         }
@@ -261,13 +350,18 @@ pub fn handle_sse_line(
                 }
                 let acc = &mut stream_resp.tool_calls[tc.index];
                 if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
+                    progress = SseProgress::Content;
                     acc.id = id;
                 }
                 if let Some(f) = tc.function {
                     if let Some(name) = f.name.filter(|s| !s.is_empty()) {
+                        progress = SseProgress::Content;
                         acc.name = name;
                     }
                     if let Some(args) = f.arguments {
+                        if !args.is_empty() {
+                            progress = SseProgress::Content;
+                        }
                         acc.arguments.push_str(&args);
                     }
                 }
@@ -275,7 +369,7 @@ pub fn handle_sse_line(
         }
     }
 
-    Ok(())
+    Ok(progress)
 }
 
 /// Detect an OpenRouter error envelope (`{"error": {"message", "code", …}}`)

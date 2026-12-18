@@ -42,8 +42,8 @@ pub use self::retry::{FLEX_EXTRA_ATTEMPTS, retry_jitter};
 /// The one 60 s hold ceiling every gate shares (see `retry::HOLD_MAX_SECS`).
 pub use self::retry::{HOLD_MAX_SECS, NETWORK_HOLD_MAX};
 pub(super) use self::sse::{
-    StreamResponse, delta_sink, handle_sse_line, parse_error_envelope, parse_retry_after,
-    parse_retry_after_headers, tracking,
+    IdleGate, SseProgress, StreamResponse, delta_sink, handle_sse_line, parse_error_envelope,
+    parse_retry_after, parse_retry_after_headers, tracking,
 };
 pub(crate) use self::wire_flags::{normalize_opencode_go_model, opencode_session_for_url};
 
@@ -95,13 +95,14 @@ pub enum LlmError {
         source: reqwest::Error,
     },
 
-    /// A stream went silent past `stream_idle`: no chunk arrived in time.
-    /// Retryable while nothing escaped; otherwise the pipeline resumes from
-    /// its partial-stream path. The idle watchdog (not the wall-clock
-    /// `timeout`) governs streams, because chapter-scale output legitimately
-    /// takes minutes.
+    /// A stream produced no content past `stream_idle`: keep-alive bytes
+    /// alone do not count as progress (see `IdleGate`). Retryable while
+    /// nothing escaped; otherwise the pipeline resumes from its
+    /// partial-stream path. The content-gated idle watchdog (not the
+    /// wall-clock `timeout`) governs streams, because chapter-scale
+    /// output legitimately takes minutes.
     #[error(
-        "stream stalled: no chunk for {idle_secs}s after {total_bytes} bytes (status {status}); headers: {headers}"
+        "stream stalled: no content for {idle_secs}s after {total_bytes} bytes (status {status}); headers: {headers}"
     )]
     StreamStall {
         status: u16,
