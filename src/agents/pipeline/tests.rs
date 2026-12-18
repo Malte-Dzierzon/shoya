@@ -4825,6 +4825,12 @@ impl crate::llm::client::LlmClient for HangingClient {
 async fn watchdog_retries_stuck_chunk_before_chapter_retranslate() {
     let (base, ws) = temp_ws("watchdog_chunk_stall");
     translation::write_raw(&ws, 1, "# 第一章\n\nこれは短い章です。").unwrap();
+    // Seed already done: since the G5 ordering fix (Scanner A) the new-project
+    // seed prepass runs BEFORE the covered check, and this chapter's text is
+    // vacuously covered on an empty roster — without this pin the seed would
+    // call the hanging client first. This test targets chunk-level stall
+    // recovery, not presync ordering.
+    volume::set_prepass_done(&ws, true).unwrap();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = PipelineCtx {

@@ -574,6 +574,11 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     if ctx.ctl.is_stopped() {
         return idle();
     }
+    // New-project guard FIRST (G5 ordering fix, Scanner A): an empty roster
+    // must seed from the head-sample prepass even when the candidate list is
+    // vacuously covered (script-blind profile, empty roster => covered=true),
+    // otherwise the seed prepass is unreachable for such chapters.
+    super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
     if chunk_proper_nouns_covered_for_source(&ctx.ws, raw, ctx.source_language) {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
@@ -581,9 +586,6 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
         });
         return idle();
     }
-    // New-project guard: an empty roster seeds from the head-sample prepass
-    // first, so chapter 1 is never translated blind.
-    super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
     // Single-shot JSON is the only path (default on): one strict-schema
     // call, endpoint-adapted idle window. Every non-applied outcome
     // resolves to Idle — no seeding this chapter; the per-chunk metadata
