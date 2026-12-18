@@ -12,10 +12,13 @@ use super::telemetry::ChunkSpan;
 use super::watchdog::Watchdog;
 use super::{Acc, ChunkOutcome, PipelineCtx, ReviewerAttemptRun, emit_usage, note_served_tier};
 use crate::agents::chunk::Chunk;
+use crate::agents::prompts::language::{fill, noted_profile_for};
 use crate::agents::reviewer::{review_chunk, reviewer_findings};
 use crate::agents::{audit, coherence};
 use crate::llm::Usage;
-use crate::model::{AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut};
+use crate::model::{
+    AppEvent, ChunkState, ContinuityNote, GlossaryTerm, LogLevel, ReviewerOut, TargetLanguage,
+};
 use crate::workspace::{Workspace, characters, glossary, translation, volume};
 
 /// What the audit makes of one draft, before anyone acts on it.
@@ -85,27 +88,36 @@ const REVIEW_FEEDBACK_HISTORY_LIMIT: usize = 3;
 
 /// Package reviewer rejections as a retry contract. The latest verdict comes
 /// first; recent history is capped so long retry loops do not drown the fix.
-pub(super) fn combine_review_feedback(past: &[String], latest: &str) -> String {
+pub(super) fn combine_review_feedback(
+    past: &[String],
+    latest: &str,
+    target_language: TargetLanguage,
+) -> String {
+    let texts = noted_profile_for(target_language.code());
     let retry_no = past.len() + 2;
-    let mut s = format!(
-        "รอบถัดไปคือ retry #{retry_no}: คำแปลก่อนหน้าถูก Reviewer ตีกลับ ต้องแก้ทุกข้อด้านล่างก่อนส่ง JSON ใหม่\n\
-         ห้ามแก้แบบเดาสุ่มหรือ rewrite จนเกิดข้อผิดพลาดใหม่ ให้แก้จุดที่ถูกตีกลับและรักษาส่วนที่ถูกต้องไว้\n\
-         ตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ถ้า feedback ระบุว่าจุดหนึ่งไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ ให้ถือจุดนั้นเป็น non-issue และแก้เฉพาะข้อ actionable ที่เหลือ\n\n\
-         [ข้อที่ต้องแก้ล่าสุด]\n{}\n",
-        latest.trim()
+    let mut s = fill(
+        texts.user_texts.retry_intro(),
+        &[
+            ("{RETRY_NO}", &retry_no.to_string()),
+            ("{LATEST}", latest.trim()),
+        ],
     );
 
     if retry_no >= 4 {
-        s.push_str(
-            "\nคำเตือน: ชังก์นี้ถูกตีกลับหลายรอบแล้ว ก่อนตอบให้ทำ self-check กับ SOURCE_JP ทีละบรรทัด โดยเฉพาะชื่อ สรรพนาม POV ผู้พูด คำศัพท์ และประโยคท้ายชังก์\n",
-        );
+        s.push_str(texts.user_texts.retry_warning());
     }
 
     if !past.is_empty() {
-        s.push_str("\n[ประวัติ feedback ล่าสุด ห้ามทำผิดซ้ำ]\n");
+        s.push_str(texts.user_texts.retry_history_header());
         let start = past.len().saturating_sub(REVIEW_FEEDBACK_HISTORY_LIMIT);
         for (idx, fb) in past.iter().enumerate().skip(start) {
-            s.push_str(&format!("[รอบที่ {}]\n{}\n\n", idx + 1, fb.trim()));
+            s.push_str(&fill(
+                texts.user_texts.retry_round(),
+                &[
+                    ("{ROUND}", &(idx + 1).to_string()),
+                    ("{FEEDBACK}", fb.trim()),
+                ],
+            ));
         }
     }
     s
@@ -114,23 +126,29 @@ pub(super) fn combine_review_feedback(past: &[String], latest: &str) -> String {
 pub(super) fn retry_feedback_preserving_reviews(
     past_reviews: &[String],
     retry_reason: &str,
+    target_language: TargetLanguage,
 ) -> String {
     let reason = retry_reason.trim();
     if past_reviews.is_empty() {
         return reason.to_string();
     }
 
-    let mut s = format!(
-        "รอบถัดไปต้องแก้ปัญหารอบล่าสุดและยังต้องทำตาม Reviewer feedback ที่ค้างอยู่ก่อนส่ง JSON ใหม่\n\n\
-         [ปัญหารอบล่าสุด]\n{reason}\n\n\
-         [Reviewer feedback ที่ยังต้องแก้ ห้ามทำผิดซ้ำ]\n\
-         ตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ส่วนที่บอกว่าไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ เป็น non-issue ไม่ต้องเปลี่ยนตามจุดนั้น\n"
+    let texts = noted_profile_for(target_language.code());
+    let mut s = fill(
+        texts.user_texts.retry_preserving_intro(),
+        &[("{REASON}", reason)],
     );
     let start = past_reviews
         .len()
         .saturating_sub(REVIEW_FEEDBACK_HISTORY_LIMIT);
     for (idx, fb) in past_reviews.iter().enumerate().skip(start) {
-        s.push_str(&format!("[รอบที่ {}]\n{}\n\n", idx + 1, fb.trim()));
+        s.push_str(&fill(
+            texts.user_texts.retry_round(),
+            &[
+                ("{ROUND}", &(idx + 1).to_string()),
+                ("{FEEDBACK}", fb.trim()),
+            ],
+        ));
     }
     s
 }

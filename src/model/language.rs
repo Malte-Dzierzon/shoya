@@ -471,6 +471,52 @@ pub struct UserMessageTexts {
     pub bundle_synopsis_label: &'static str,
     pub bundle_project_label: &'static str,
     pub bundle_characters_label: &'static str,
+    /// Retry-feedback templates for the pipeline retry contract
+    /// (Kat3): intro/warning/history/round fragments plus the
+    /// preserving-reviews intro. `{RETRY_NO}`/`{LATEST}`/`{ROUND}`/
+    /// `{FEEDBACK}`/`{REASON}` are filled by the renderer; `None`
+    /// means no dedicated translation yet — the English fallback
+    /// (the `retry_*` accessors below) applies.
+    pub retry_intro_template: Option<&'static str>,
+    pub retry_warning_text: Option<&'static str>,
+    pub retry_history_header_text: Option<&'static str>,
+    pub retry_round_template: Option<&'static str>,
+    pub retry_preserving_template: Option<&'static str>,
+}
+
+/// English retry-feedback fallback templates (Kat3): used by every
+/// profile without a dedicated translation of its own.
+const EN_RETRY_INTRO_TEMPLATE: &str = "Next is retry #{RETRY_NO}: the previous translation was rejected by the Reviewer; fix every item below before sending new JSON\nDo not guess or rewrite blindly and introduce new errors; fix the rejected points and keep what is correct\nCheck the feedback against SOURCE_JP/REFERENCE before editing: if the feedback says a point is not wrong, correct, fine, no problem, or acceptable, treat that point as a non-issue and fix only the remaining actionable items\n\n[Latest items to fix]\n{LATEST}\n";
+const EN_RETRY_WARNING_TEXT: &str = "\nWarning: this chunk has been rejected several rounds already; before answering, self-check against SOURCE_JP line by line, especially names, pronouns, POV, speakers, terminology, and the final sentence of the chunk\n";
+const EN_RETRY_HISTORY_HEADER: &str =
+    "\n[Recent feedback history — do not repeat these mistakes]\n";
+const EN_RETRY_ROUND_TEMPLATE: &str = "[Round {ROUND}]\n{FEEDBACK}\n\n";
+const EN_RETRY_PRESERVING_TEMPLATE: &str = "The next round must fix the latest issue and still satisfy the outstanding Reviewer feedback before sending new JSON\n\n[Latest issue]\n{REASON}\n\n[Reviewer feedback still to fix — do not repeat]\nCheck the feedback against SOURCE_JP/REFERENCE before editing: parts that say something is not wrong, correct, fine, no problem, or acceptable are non-issues; do not change those points\n";
+
+impl UserMessageTexts {
+    /// Resolved retry-feedback fragments: the profile's own text, or
+    /// the English fallback when the profile carries none (Kat3).
+    pub fn retry_intro(&self) -> &'static str {
+        self.retry_intro_template.unwrap_or(EN_RETRY_INTRO_TEMPLATE)
+    }
+
+    pub fn retry_warning(&self) -> &'static str {
+        self.retry_warning_text.unwrap_or(EN_RETRY_WARNING_TEXT)
+    }
+
+    pub fn retry_history_header(&self) -> &'static str {
+        self.retry_history_header_text
+            .unwrap_or(EN_RETRY_HISTORY_HEADER)
+    }
+
+    pub fn retry_round(&self) -> &'static str {
+        self.retry_round_template.unwrap_or(EN_RETRY_ROUND_TEMPLATE)
+    }
+
+    pub fn retry_preserving_intro(&self) -> &'static str {
+        self.retry_preserving_template
+            .unwrap_or(EN_RETRY_PRESERVING_TEMPLATE)
+    }
 }
 
 const THAI_USER_TEXTS: UserMessageTexts = UserMessageTexts {
@@ -501,6 +547,17 @@ const THAI_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     bundle_synopsis_label: "<<VOLUME_SYNOPSIS: เรื่องย่อของเล่มนี้ ใช้เป็นบริบทภาพรวม>>",
     bundle_project_label: "<<PROJECT: บริบท/โครงเรื่องโดยรวม>>",
     bundle_characters_label: "<<CHARACTERS: สรรพนาม/น้ำเสียงที่กำหนด>>",
+    retry_intro_template: Some(
+        "รอบถัดไปคือ retry #{RETRY_NO}: คำแปลก่อนหน้าถูก Reviewer ตีกลับ ต้องแก้ทุกข้อด้านล่างก่อนส่ง JSON ใหม่\nห้ามแก้แบบเดาสุ่มหรือ rewrite จนเกิดข้อผิดพลาดใหม่ ให้แก้จุดที่ถูกตีกลับและรักษาส่วนที่ถูกต้องไว้\nตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ถ้า feedback ระบุว่าจุดหนึ่งไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ ให้ถือจุดนั้นเป็น non-issue และแก้เฉพาะข้อ actionable ที่เหลือ\n\n[ข้อที่ต้องแก้ล่าสุด]\n{LATEST}\n",
+    ),
+    retry_warning_text: Some(
+        "\nคำเตือน: ชังก์นี้ถูกตีกลับหลายรอบแล้ว ก่อนตอบให้ทำ self-check กับ SOURCE_JP ทีละบรรทัด โดยเฉพาะชื่อ สรรพนาม POV ผู้พูด คำศัพท์ และประโยคท้ายชังก์\n",
+    ),
+    retry_history_header_text: Some("\n[ประวัติ feedback ล่าสุด ห้ามทำผิดซ้ำ]\n"),
+    retry_round_template: Some("[รอบที่ {ROUND}]\n{FEEDBACK}\n\n"),
+    retry_preserving_template: Some(
+        "รอบถัดไปต้องแก้ปัญหารอบล่าสุดและยังต้องทำตาม Reviewer feedback ที่ค้างอยู่ก่อนส่ง JSON ใหม่\n\n[ปัญหารอบล่าสุด]\n{REASON}\n\n[Reviewer feedback ที่ยังต้องแก้ ห้ามทำผิดซ้ำ]\nตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ส่วนที่บอกว่าไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ เป็น non-issue ไม่ต้องเปลี่ยนตามจุดนั้น\n",
+    ),
 };
 
 const ENGLISH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
@@ -531,6 +588,11 @@ const ENGLISH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     bundle_synopsis_label: "<<VOLUME_SYNOPSIS: translated volume synopsis for high-level context>>",
     bundle_project_label: "<<PROJECT: project-wide story context>>",
     bundle_characters_label: "<<CHARACTERS: canonical names, address forms, voice, and POV cues>>",
+    retry_intro_template: Some(EN_RETRY_INTRO_TEMPLATE),
+    retry_warning_text: Some(EN_RETRY_WARNING_TEXT),
+    retry_history_header_text: Some(EN_RETRY_HISTORY_HEADER),
+    retry_round_template: Some(EN_RETRY_ROUND_TEMPLATE),
+    retry_preserving_template: Some(EN_RETRY_PRESERVING_TEMPLATE),
 };
 
 /// German texts: the English instruction shapes with `{TARGET}` = German
@@ -545,6 +607,17 @@ const GERMAN_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     reference_note: "terminology, character voice, names, Sie/Du forms, POV, and style to enforce",
     advisory_suffix: "These are hints, not verdicts: a retained Japanese name may be intentional, a spelled-out number may be legitimate German style, and proper nouns or Protected:yes terms may legitimately stay foreign — including English-looking names. But running prose must be German: reject an almost-entirely-English chunk unless the source confirms it. Do not reject Sie/Du, „…“/‚…‘, or ß/ä/ö/ü themselves; reject only wrong forms.",
     bundle_style_examples_label: "<<STYLE_EXAMPLES: Japanisch→Deutsch-Beispiele für die gewünschte Erzählstimme; Stil übernehmen, Text nie übernehmen>>",
+    retry_intro_template: Some(
+        "Nächster Versuch ist Retry #{RETRY_NO}: Die vorherige Übersetzung wurde vom Reviewer zurückgewiesen; behebe alle Punkte unten, bevor du neues JSON sendest\nKorrigiere nicht blind oder schreibe neu und erzeuge neue Fehler; behebe die zurückgewiesenen Punkte und behalte das Korrekte bei\nPrüfe das Feedback gegen SOURCE_JP/REFERENCE, bevor du änderst: Wenn das Feedback sagt, ein Punkt sei nicht falsch, korrekt, in Ordnung, kein Problem oder akzeptabel, gilt der Punkt als non-issue und nur die übrigen actionable Punkte werden behoben\n\n[Aktuell zu behebende Punkte]\n{LATEST}\n",
+    ),
+    retry_warning_text: Some(
+        "\nWarnung: Dieser Chunk wurde bereits mehrfach zurückgewiesen; mache vor dem Antworten eine Selbstprüfung gegen SOURCE_JP Zeile für Zeile, besonders Namen, Pronomen, POV, Sprecher, Terminologie und den letzten Satz des Chunks\n",
+    ),
+    retry_history_header_text: Some("\n[Neueste Feedback-Historie — Fehler nicht wiederholen]\n"),
+    retry_round_template: Some("[Runde {ROUND}]\n{FEEDBACK}\n\n"),
+    retry_preserving_template: Some(
+        "Die nächste Runde muss das aktuelle Problem beheben und weiterhin das ausstehende Reviewer-Feedback erfüllen, bevor neues JSON gesendet wird\n\n[Aktuelles Problem]\n{REASON}\n\n[Noch zu behebendes Reviewer-Feedback — Fehler nicht wiederholen]\nPrüfe das Feedback gegen SOURCE_JP/REFERENCE, bevor du änderst: Teile, die sagen, etwas sei nicht falsch, korrekt, in Ordnung, kein Problem oder akzeptabel, sind non-issues; ändere diese Punkte nicht\n",
+    ),
     ..ENGLISH_USER_TEXTS
 };
 
@@ -554,6 +627,11 @@ const FRENCH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     translation_tag: "FR",
     coherence_tag: "CHAPTER_FR",
     advisory_suffix: "A number may be spelled out and a retained source name may be intentional; reject only when the source confirms a real error.",
+    retry_intro_template: None,
+    retry_warning_text: None,
+    retry_history_header_text: None,
+    retry_round_template: None,
+    retry_preserving_template: None,
     ..ENGLISH_USER_TEXTS
 };
 
@@ -565,6 +643,11 @@ const GENERIC_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     translation_tag: "",
     coherence_tag: "",
     advisory_suffix: "A number may be spelled out and a retained source name may be intentional; reject only when the source confirms a real error.",
+    retry_intro_template: None,
+    retry_warning_text: None,
+    retry_history_header_text: None,
+    retry_round_template: None,
+    retry_preserving_template: None,
     ..ENGLISH_USER_TEXTS
 };
 

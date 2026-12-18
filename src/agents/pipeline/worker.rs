@@ -308,8 +308,11 @@ async fn process_chunk_with_lookahead_inner(
                         } => {
                             emit_attempt_failed_retry(ctx, chapter, chunk, attempt, max, &fb);
                             if store_feedback {
-                                feedback =
-                                    Some(retry_feedback_preserving_reviews(&past_reviews, &fb));
+                                feedback = Some(retry_feedback_preserving_reviews(
+                                    &past_reviews,
+                                    &fb,
+                                    ctx.target_language,
+                                ));
                             }
                             span.add_retry_cause(cause);
                             continue;
@@ -430,6 +433,7 @@ async fn process_chunk_with_lookahead_inner(
                     feedback = Some(retry_feedback_preserving_reviews(
                         &past_reviews,
                         REPETITION_RETRY_FEEDBACK,
+                        ctx.target_language,
                     ));
                     span.add_retry_cause("repetition");
                     continue;
@@ -484,6 +488,7 @@ async fn process_chunk_with_lookahead_inner(
                     feedback = Some(retry_feedback_preserving_reviews(
                         &past_reviews,
                         STALL_RETRY_FEEDBACK,
+                        ctx.target_language,
                     ));
                     span.add_retry_cause("stall");
                     continue;
@@ -560,7 +565,11 @@ async fn process_chunk_with_lookahead_inner(
         if let Some(fb) = refusal_feedback {
             if attempt < max {
                 emit_attempt_failed_retry(ctx, chapter, chunk, attempt, max, fb);
-                feedback = Some(retry_feedback_preserving_reviews(&past_reviews, fb));
+                feedback = Some(retry_feedback_preserving_reviews(
+                    &past_reviews,
+                    fb,
+                    ctx.target_language,
+                ));
                 continue;
             }
 
@@ -655,7 +664,11 @@ async fn process_chunk_with_lookahead_inner(
                     cause,
                 } => {
                     emit_attempt_failed_retry(ctx, chapter, chunk, attempt, max, fb);
-                    feedback = Some(retry_feedback_preserving_reviews(&past_reviews, fb));
+                    feedback = Some(retry_feedback_preserving_reviews(
+                        &past_reviews,
+                        fb,
+                        ctx.target_language,
+                    ));
                     span.add_retry_cause(cause);
                     continue 'attempts;
                 }
@@ -724,7 +737,11 @@ async fn process_chunk_with_lookahead_inner(
             }
             AttemptState::Retry { .. } => {
                 emit_attempt_failed_retry(ctx, chapter, chunk, attempt, max, &fb_text);
-                feedback = Some(combine_review_feedback(&past_reviews, &fb_text));
+                feedback = Some(combine_review_feedback(
+                    &past_reviews,
+                    &fb_text,
+                    ctx.target_language,
+                ));
                 past_reviews.push(fb_text);
             }
             AttemptState::NeedsReview { .. } => {

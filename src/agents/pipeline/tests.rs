@@ -30,12 +30,17 @@ fn strip_translation_markers_removes_wrapped_review_banner() {
 
 #[test]
 fn combine_review_feedback_wraps_first_rejection() {
-    let out = combine_review_feedback(&[], "fix tone");
+    let out = combine_review_feedback(&[], "fix tone", TargetLanguage::Thai);
     assert!(out.contains("retry #2"));
     assert!(out.contains("[ข้อที่ต้องแก้ล่าสุด]"));
     assert!(out.contains("fix tone"));
     assert!(out.contains("non-issue"));
     assert!(out.contains("SOURCE_JP/REFERENCE"));
+    // TH legacy pin: byte-identical to the pre-registry literal.
+    assert_eq!(
+        out,
+        "รอบถัดไปคือ retry #2: คำแปลก่อนหน้าถูก Reviewer ตีกลับ ต้องแก้ทุกข้อด้านล่างก่อนส่ง JSON ใหม่\nห้ามแก้แบบเดาสุ่มหรือ rewrite จนเกิดข้อผิดพลาดใหม่ ให้แก้จุดที่ถูกตีกลับและรักษาส่วนที่ถูกต้องไว้\nตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ถ้า feedback ระบุว่าจุดหนึ่งไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ ให้ถือจุดนั้นเป็น non-issue และแก้เฉพาะข้อ actionable ที่เหลือ\n\n[ข้อที่ต้องแก้ล่าสุด]\nfix tone\n"
+    );
 }
 
 #[test]
@@ -46,7 +51,7 @@ fn combine_review_feedback_prioritizes_latest_and_caps_history() {
         "round 3".into(),
         "round 4".into(),
     ];
-    let out = combine_review_feedback(&past, "still off");
+    let out = combine_review_feedback(&past, "still off", TargetLanguage::Thai);
     assert!(out.contains("retry #6"));
     assert!(out.contains("still off"));
     assert!(out.contains("round 2"));
@@ -59,7 +64,7 @@ fn combine_review_feedback_prioritizes_latest_and_caps_history() {
 #[test]
 fn generic_retry_feedback_preserves_pending_review_context() {
     assert_eq!(
-        retry_feedback_preserving_reviews(&[], LENGTH_RETRY_FEEDBACK),
+        retry_feedback_preserving_reviews(&[], LENGTH_RETRY_FEEDBACK, TargetLanguage::Thai),
         LENGTH_RETRY_FEEDBACK
     );
 
@@ -69,7 +74,8 @@ fn generic_retry_feedback_preserves_pending_review_context() {
         "round 3".into(),
         "Reviewer says use คุณอากุริ".into(),
     ];
-    let out = retry_feedback_preserving_reviews(&past, REPETITION_RETRY_FEEDBACK);
+    let out =
+        retry_feedback_preserving_reviews(&past, REPETITION_RETRY_FEEDBACK, TargetLanguage::Thai);
 
     assert!(out.contains("started repeating inside this chunk"));
     assert!(out.contains("Reviewer says use คุณอากุริ"));
@@ -77,6 +83,49 @@ fn generic_retry_feedback_preserves_pending_review_context() {
     assert!(!out.contains("round 1"));
     assert!(out.contains("ไม่ผิด"));
     assert!(out.contains("non-issue"));
+}
+
+#[test]
+fn combine_review_feedback_follows_target_language() {
+    let de = combine_review_feedback(&["round 1".into()], "fix tone", TargetLanguage::German);
+    assert!(de.contains("Retry #3"));
+    assert!(de.contains("zurückgewiesen"));
+    assert!(de.contains("[Aktuell zu behebende Punkte]"));
+    assert!(de.contains("[Runde 1]"));
+    assert!(!de.contains("รอบถัดไป"));
+    assert!(!de.contains("[ข้อที่ต้องแก้ล่าสุด]"));
+
+    let en = combine_review_feedback(&["round 1".into()], "fix tone", TargetLanguage::English);
+    assert!(en.contains("rejected by the Reviewer"));
+    assert!(en.contains("[Latest items to fix]"));
+    assert!(en.contains("[Round 1]"));
+    assert!(!en.contains("รอบถัดไป"));
+}
+
+#[test]
+fn retry_feedback_preserving_reviews_follows_target_language() {
+    let past = vec!["round 1".into()];
+    let de =
+        retry_feedback_preserving_reviews(&past, REPETITION_RETRY_FEEDBACK, TargetLanguage::German);
+    assert!(de.contains("[Aktuelles Problem]"));
+    assert!(de.contains("[Runde 1]"));
+    assert!(!de.contains("รอบถัดไป"));
+    assert!(!de.contains("ไม่ผิด"));
+
+    let en = retry_feedback_preserving_reviews(
+        &past,
+        REPETITION_RETRY_FEEDBACK,
+        TargetLanguage::English,
+    );
+    assert!(en.contains("[Latest issue]"));
+    assert!(en.contains("[Round 1]"));
+    assert!(!en.contains("รอบถัดไป"));
+
+    // No dedicated FR translation yet: English fallback, still no Thai.
+    let fr =
+        retry_feedback_preserving_reviews(&past, REPETITION_RETRY_FEEDBACK, TargetLanguage::FRENCH);
+    assert!(fr.contains("[Latest issue]"));
+    assert!(!fr.contains("รอบถัดไป"));
 }
 
 #[test]
@@ -358,7 +407,7 @@ async fn canonical_name_miss_blocks_recovers_history_and_preferred_is_advisory()
             feedback: Vec::new(),
         },
     );
-    let history = combine_review_feedback(&[], &fb);
+    let history = combine_review_feedback(&[], &fb, TargetLanguage::Thai);
     assert!(history.contains("Local audit"), "{history}");
     assert!(history.contains("ชิมิซุ ไอ"), "{history}");
 
