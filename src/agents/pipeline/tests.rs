@@ -7305,6 +7305,35 @@ fn u9_german_coverage_prefilter_skips_noun_only_text() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// S0 (Scanner A): pin the documented Ist-Zustand the G5 fix relies on —
+/// script-blind TH text yields zero legacy-profile candidates, so the
+/// covered check is vacuously true even on an empty roster (`covered`
+/// must not be read as "all names indexed"). S1's scanner is expected to
+/// surface TH candidates here; this test must then flip deliberately.
+#[test]
+fn scanner_a_vacuous_covered_th_text_empty_roster() {
+    use super::presync::{
+        chunk_proper_nouns_covered_for_source, proper_noun_candidates_for_source,
+    };
+    let (base, ws) = temp_ws("scanner_a_vacuous_th");
+    assert!(
+        crate::agents::context::prepass::roster_is_empty(&ws),
+        "precondition: empty roster"
+    );
+    let th = SourceLanguage::known(crate::model::LanguageCode::TH);
+    let text = "สมชายเดินเข้าไปในห้องแล้วนั่งลงที่โต๊ะ เขาพูดช้าๆ ว่าวันนี้อากาศดี";
+    let candidates = proper_noun_candidates_for_source(text, th);
+    assert!(
+        candidates.is_empty(),
+        "legacy profile is script-blind for TH: {candidates:?}"
+    );
+    assert!(
+        chunk_proper_nouns_covered_for_source(&ws, text, th),
+        "empty candidate list is vacuously covered on an empty roster"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn phase3_aimd_slots() {
     // Slot policy lives in `crate::agents::aimd` (unit-tested there);
