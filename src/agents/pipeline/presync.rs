@@ -682,7 +682,15 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // enrichment, the G5 covered gate, and the counter lines below —
     // the legacy prefilter no longer sources the covered check (it
     // survives only in the per-chunk metadata-turn prefilter).
-    let candidates = scan_chapter(raw, ctx.source_language, chapter);
+    // E1: scannerless languages get no algorithmic candidates; the
+    // window extraction below replaces them as the candidate source.
+    let window_mode =
+        super::presync_structured::window_scan::is_scannerless_text(ctx.source_language, raw);
+    let candidates = if window_mode {
+        Vec::new()
+    } else {
+        scan_chapter(raw, ctx.source_language, chapter)
+    };
     let roster_empty_before = crate::agents::context::prepass::roster_is_empty(&ctx.ws);
     // (Scanner B: the S1 shadow log is replaced by LLM enrichment below,
     // after the new-project seed — see the scanner block after G6.)
@@ -709,20 +717,39 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // covered gate so a legacy-vacuous chapter (e.g. TH, G5) still gets
     // its scanner candidates enriched. Behind the same kill switch as
     // the structured pre-sync: off = neither path runs (G7 below).
-    let mut scanner_outcome = super::presync_structured::scanner::run_scanner_enrichment_for(
-        ctx,
-        chapter,
-        &candidates,
-        super::presync_structured::structured_presync_enabled(),
-    )
-    .await;
+    let mut scanner_outcome = if window_mode {
+        super::presync_structured::window_scan::run_window_scan_for_chapter(
+            ctx,
+            chapter,
+            raw,
+            super::presync_structured::structured_presync_enabled(),
+        )
+        .await
+    } else {
+        super::presync_structured::scanner::run_scanner_enrichment_for(
+            ctx,
+            chapter,
+            &candidates,
+            super::presync_structured::structured_presync_enabled(),
+        )
+        .await
+    };
     // S5 covered gate: scanner-sourced. Covered means every candidate is
     // known or was adjudicated by this run's enrichment. An empty
     // candidate list is NOT covered here — the scanner found nothing,
     // so the G8 structured fallback below gets its chance (its schema
     // carries kind/notes since Scanner B; it stays as fallback only).
-    let covered = !candidates.is_empty()
-        && scanner_candidates_covered(&ctx.ws, &candidates, &scanner_outcome.adjudicated_surfaces);
+    // E1 window mode: clean extraction that seeded entries covers the
+    // chapter like a covered scanner list (no duplicate structured
+    // call); any failed window or zero applied keeps the G8 fallback.
+    let covered =
+        (window_mode && scanner_outcome.applied > 0 && scanner_outcome.failed_windows == 0)
+            || (!candidates.is_empty()
+                && scanner_candidates_covered(
+                    &ctx.ws,
+                    &candidates,
+                    &scanner_outcome.adjudicated_surfaces,
+                ));
     if covered {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,

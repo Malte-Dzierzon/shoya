@@ -84,6 +84,18 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     pub below_confidence: usize,
     pub rebached: usize,
     pub discarded: usize,
+    /// Window-scan (E1) spans rejected by verbatim reconciliation.
+    pub dropped_hallucinated: usize,
+    /// Window-scan entries with a verbatim span but an empty lemma.
+    pub dropped_invalid: usize,
+    /// Window-scan entries past the per-window cap of 64.
+    pub truncated: usize,
+    /// Window-scan windows processed (E1 paths only).
+    pub windows: usize,
+    /// Window-scan windows that failed after their one retry.
+    pub failed_windows: usize,
+    /// SHA-256 hex of each processed window text (E1 cache-ready).
+    pub window_hashes: Vec<String>,
     /// LLM calls made (primary + re-batches).
     pub calls: usize,
     pub usage: Usage,
@@ -102,7 +114,7 @@ impl ScannerOutcome {
 }
 
 /// Lowercased known surfaces: roster `jp_name`/aliases + glossary `jp_term`.
-fn known_surfaces(ws: &Workspace) -> Vec<String> {
+pub(super) fn known_surfaces(ws: &Workspace) -> Vec<String> {
     glossary::load(ws)
         .into_iter()
         .map(|t| t.jp_term)
@@ -119,7 +131,7 @@ fn known_surfaces(ws: &Workspace) -> Vec<String> {
 /// Inverted `covered_candidates` inner loop: a candidate is known when a
 /// known surface equals it (lowercased) or matches it as a chunk term
 /// (the same inflection-tolerant test the G5 gate uses).
-fn surface_known(surface: &str, known: &[String]) -> bool {
+pub(super) fn surface_known(surface: &str, known: &[String]) -> bool {
     let lower = surface.trim().to_lowercase();
     if lower.is_empty() {
         return true;
@@ -495,12 +507,10 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             };
         }
     };
-    let mut per_chapter: Vec<(u32, Vec<ScannedCandidate>)> = Vec::new();
+    let mut texts: Vec<(u32, String)> = Vec::new();
     for chapter in volume_raw_chapters(&ctx.ws) {
         match std::fs::read_to_string(ctx.ws.raw(chapter)) {
-            Ok(text) => {
-                per_chapter.push((chapter, scan_chapter(&text, ctx.source_language, chapter)))
-            }
+            Ok(text) => texts.push((chapter, text)),
             Err(e) => {
                 ctx.tx.send(AppEvent::Log {
                     level: LogLevel::Warn,
@@ -511,6 +521,30 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             }
         }
     }
+    // E1: scannerless languages have no algorithmic candidates;
+    // extract from the raw texts by LLM windows instead (the same
+    // entry point, gating and outcome shape as the scan below).
+    if texts
+        .first()
+        .is_some_and(|(_, text)| super::window_scan::is_scannerless_text(ctx.source_language, text))
+    {
+        drop(orch_client);
+        let outcome = super::window_scan::run_window_scan_volume(ctx, enabled, &texts).await;
+        if outcome.failed {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "volume {vol}: volume-scan unusable (applied={}); chapter presync proceeds with the existing roster",
+                    outcome.applied
+                ),
+            });
+        }
+        return outcome;
+    }
+    let per_chapter: Vec<(u32, Vec<ScannedCandidate>)> = texts
+        .iter()
+        .map(|(chapter, text)| (*chapter, scan_chapter(text, ctx.source_language, *chapter)))
+        .collect();
     let candidates = aggregate_volume(per_chapter);
     let system = with_style_bible_block(
         &orchestrator_system_for_source_domain(

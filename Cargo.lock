@@ -2837,6 +2837,7 @@ dependencies = [
  "termimad",
  "thiserror 2.0.18",
  "tokio",
+ "unicode-normalization",
  "unicode-segmentation",
  "unicode-width 0.2.2",
  "walkdir",

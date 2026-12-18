@@ -7053,6 +7053,274 @@ async fn scanner_d_volume_deferred_picked_up_at_chapter1_presync() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Scanner-E1 mock: counts `window_scan` / `scanner_delta` /
+/// `presync_delta` calls; window answers come from the queued
+/// payloads (index clamped), scanner answers from one fixed body.
+struct WindowQueueMock {
+    window_calls: AtomicU32,
+    scanner_calls: AtomicU32,
+    presync_calls: AtomicU32,
+    window_responses: Vec<String>,
+    scanner_response: String,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for WindowQueueMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        let content = match schema {
+            Some("window_scan") => {
+                let idx = self.window_calls.fetch_add(1, Ordering::SeqCst) as usize;
+                self.window_responses
+                    .get(idx.min(self.window_responses.len().saturating_sub(1)))
+                    .cloned()
+                    .unwrap_or_else(|| r#"{"entries":[]}"#.to_string())
+            }
+            Some("scanner_delta") => {
+                self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+                self.scanner_response.clone()
+            }
+            Some("presync_delta") => {
+                self.presync_calls.fetch_add(1, Ordering::SeqCst);
+                r#"{"new_characters":[],"new_terms":[]}"#.to_string()
+            }
+            _ => "{}".to_string(),
+        };
+        Ok(NoToolOrchestrator::response(&content))
+    }
+}
+
+fn e1_window_payload(pairs: &[(&str, &str)]) -> String {
+    let entries: Vec<_> = pairs
+        .iter()
+        .map(|(span, lemma)| {
+            serde_json::json!({
+                "span": span, "lemma": lemma, "kind": "character",
+                "translated_name": lemma, "translated_term": lemma,
+                "attrs": {"gender": "female", "aliases": [], "honorific": "", "speech_style": "", "romaji": ""},
+                "notes": "", "gloss": "", "confidence": 0.9
+            })
+        })
+        .collect();
+    serde_json::json!({ "entries": entries }).to_string()
+}
+
+fn e1_scanner_char(surface: &str) -> String {
+    serde_json::json!({
+        "new_characters": [{"name": surface, "translated_name": surface, "aliases": [], "register": "unknown", "kind": "character", "gender": "female", "romaji": "", "honorific": "", "speech_style": "", "notes": "", "confidence": 0.9}],
+        "new_terms": []
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn scanner_e1_ru_chapter_presync_seeds_lemmas_via_window() {
+    let (dir, ws) = temp_ws("scanner_e1_ru_chapter");
+    volume::set_prepass_done(&ws, true).unwrap();
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        window_responses: vec![e1_window_payload(&[
+            ("Иван", "Иван"),
+            ("Ивана", "Иван"),
+            ("Ивану", "Иван"),
+            ("Мария", "Мария"),
+            ("Марией", "Мария"),
+            ("Пётр", "Пётр"),
+        ])],
+        scanner_response: "{}".to_string(),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let raw = "Иван вошёл в дом. Мария встретила Ивана с улыбкой. Он дал письмо Ивану. \
+               Анна говорила с Марией долго. Пётр стоял у двери.";
+    let mut acc = Acc::default();
+    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        1,
+        "one window call"
+    );
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        0,
+        "no algorithmic enrichment on the RU path"
+    );
+    assert_eq!(
+        client.presync_calls.load(Ordering::SeqCst),
+        0,
+        "clean window seeding covers the chapter (no G8 duplicate)"
+    );
+    let mut names: Vec<String> = characters::load(&ws)
+        .into_iter()
+        .map(|c| c.jp_name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["Иван", "Мария", "Пётр"],
+        "inflected spans collapse to one lemma entry each"
+    );
+    let ivan = characters::load(&ws)
+        .into_iter()
+        .find(|c| c.jp_name == "Иван")
+        .expect("Иван seeded");
+    assert_eq!(ivan.first_seen_chapter, Some(1));
+    assert!(
+        acc.run.tokens.total > 0,
+        "window spend folds into the run total"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scanner_e1_ru_volume_scan_seeds_before_chapter1() {
+    let (dir, ws) = temp_ws("scanner_e1_ru_volume");
+    write_raw_fixture(&ws, 1, "Иван вошёл в дом и сел у окна.");
+    write_raw_fixture(
+        &ws,
+        3,
+        "Анна встретила Ивана у ворот. Ольга улыбнулась другу.",
+    );
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        window_responses: vec![
+            e1_window_payload(&[("Иван", "Иван")]),
+            e1_window_payload(&[("Ивана", "Иван"), ("Анна", "Анна"), ("Ольга", "Ольга")]),
+        ],
+        scanner_response: "{}".to_string(),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        2,
+        "one window per chapter"
+    );
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        0,
+        "no algorithmic enrichment on the RU path"
+    );
+    assert_eq!(outcome.applied, 3, "{outcome:?}");
+    let roster = characters::load(&ws);
+    let olga = roster
+        .iter()
+        .find(|c| c.jp_name == "Ольга")
+        .expect("ch3 name seeded before chapter 1");
+    assert_eq!(
+        olga.first_seen_chapter,
+        Some(3),
+        "volume merge stamps the earliest chapter"
+    );
+    let ivan = roster
+        .iter()
+        .find(|c| c.jp_name == "Иван")
+        .expect("merged across chapters");
+    assert_eq!(ivan.first_seen_chapter, Some(1));
+    assert!(
+        !volume::load(&ws).prepass_done,
+        "the volume scan must not set prepass_done"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scanner_e1_en_de_chapters_never_call_window_extraction() {
+    let cases = [
+        (
+            "en",
+            SourceLanguage::English,
+            "Yesterday Mary Jane Watson arrived. Nobody saw her leave. Mary Jane Watson smiled at noon.",
+            "Mary Jane Watson",
+        ),
+        (
+            "de",
+            SourceLanguage::German,
+            "Er traf Hoffmann gestern am Bahnhof. Hoffmann sagte laut kein Wort. Niemand sah weg.",
+            "Hoffmann",
+        ),
+    ];
+    for (tag, source, raw, surface) in cases {
+        let (dir, ws) = temp_ws(&format!("scanner_e1_regression_{tag}"));
+        volume::set_prepass_done(&ws, true).unwrap();
+        let client = std::sync::Arc::new(WindowQueueMock {
+            window_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            presync_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            scanner_response: e1_scanner_char(surface),
+        });
+        let mut ctx = volume_scan_ctx(ws.clone(), client.clone());
+        ctx.source_language = source;
+        let mut acc = Acc::default();
+        run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+        assert_eq!(
+            client.window_calls.load(Ordering::SeqCst),
+            0,
+            "{tag}: window extraction must not run for scanner languages"
+        );
+        assert!(
+            client.scanner_calls.load(Ordering::SeqCst) >= 1,
+            "{tag}: algorithmic scanner enrichment ran"
+        );
+        assert!(
+            characters::load(&ws).iter().any(|c| c.jp_name == surface),
+            "{tag}: scanner candidate seeded via the existing path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn scanner_e1_kill_switch_off_makes_zero_window_calls_both_paths() {
+    let (dir, ws) = temp_ws("scanner_e1_killswitch");
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        window_responses: vec![e1_window_payload(&[("Иван", "Иван")])],
+        scanner_response: "{}".to_string(),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let raw = "Иван вошёл в дом.";
+    let chapter_outcome =
+        super::presync_structured::window_scan::run_window_scan_for_chapter(&ctx, 1, raw, false)
+            .await;
+    assert_eq!(chapter_outcome.calls, 0);
+    let volume_outcome = super::presync_structured::window_scan::run_window_scan_volume(
+        &ctx,
+        false,
+        &[(1, raw.to_string())],
+    )
+    .await;
+    assert_eq!(volume_outcome.calls, 0);
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        0,
+        "kill switch off: zero window calls on both paths"
+    );
+    assert_eq!(client.scanner_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(client.presync_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        characters::load(&ws).is_empty(),
+        "nothing seeded with the gate off"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Counting mock for the repair/commit tests: the translator serves the
 /// bad draft first and the repaired text after; every other schema counts
 /// as a non-translator (metadata) call and gets benign prose.
