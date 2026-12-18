@@ -144,6 +144,7 @@ pub(super) async fn process_chapter_watched(
     shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
     budget: &SharedBudgetManager,
     overlap: bool,
+    bg_presync_covered: bool,
 ) -> anyhow::Result<Outcome> {
     let max_retranslates = ctx.cfg.max_chapter_retranslates;
     let mut retranslates = 0u32;
@@ -152,7 +153,7 @@ pub(super) async fn process_chapter_watched(
         let owner = LookaheadOwner::default();
         let run = tokio::select! {
             biased;
-            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync, next_curator, shared_pool.clone(), budget, overlap) => ChapterRun::Finished(res),
+            res = process_chapter(ctx, chapter, acc, wd, lookahead, &owner, next_presync, next_curator, shared_pool.clone(), budget, overlap, bg_presync_covered) => ChapterRun::Finished(res),
             reason = wd.watch(&ctx.ctl) => ChapterRun::Looped(reason),
         };
 
@@ -806,6 +807,7 @@ pub(super) async fn process_chapter(
     shared_pool: Option<std::sync::Arc<SharedChapterPool>>,
     budget: &SharedBudgetManager,
     overlap: bool,
+    bg_presync_covered: bool,
 ) -> anyhow::Result<Outcome> {
     let Some((raw, chunks, total, mut resume)) = prepare_chapter(ctx, chapter, budget).await?
     else {
@@ -819,8 +821,15 @@ pub(super) async fn process_chapter(
     // profile, gated only by the kill switch + stop state inside
     // `run_chapter_presync_inner`; the structured seed and G8 fallback
     // keep their ChapterPreSync + literary gate there.
-    if resume.skipped < total {
+    if resume.skipped < total && !bg_presync_covered {
         run_chapter_presync(ctx, acc, chapter, &raw, Some(wd)).await;
+    } else if bg_presync_covered && resume.skipped < total {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: background pre-sync already covered this chapter — foreground pre-sync skipped (0 calls)"
+            ),
+        });
     }
 
     // M4: the chapter snapshot is built once here, after the pre-sync sealed
