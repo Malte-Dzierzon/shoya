@@ -27,9 +27,14 @@ use crate::llm::structured::chat_structured;
 use crate::llm::{ChatRequest, Message};
 use crate::model::{AppEvent, LogLevel};
 use crate::workspace::{Workspace, characters, glossary};
+
+/// Scanner-B enrichment submodule (keeps this file under the LOC cap):
+/// dedup/batching/reconciliation for `entity_scan` candidates.
+mod scanner;
+pub(super) use scanner::run_scanner_enrichment;
 /// Kill switch for the single-shot path: default on, disabled only when
-/// `SHOYA_STRUCTURED_PRESYNC` is `0`/`false`/`off`/`no` (case-insensitive).
-/// With it off, `presync.rs` skips seeding this chapter entirely.
+/// With it off, `presync.rs` skips seeding this chapter entirely — neither
+/// the structured pre-sync nor scanner enrichment runs (Scanner B).
 pub(super) fn structured_presync_enabled() -> bool {
     !matches!(
         std::env::var("SHOYA_STRUCTURED_PRESYNC").as_deref(),
