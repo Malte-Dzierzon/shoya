@@ -47,7 +47,7 @@ pub fn scan_chapter(text: &str, source: SourceLanguage, chapter: u32) -> Vec<Sca
         "de" => scan_de(text),
         "fr" => scan_latin_title(text, entity_candidates::TITLE_BASES_FR),
         "en" => scan_latin_title(text, entity_candidates::TITLE_BASES_EN),
-        _ => scan_generic(text),
+        _ => scan_generic(text, code.primary_subtag() == "und"),
     };
     finish(occs, text, Some(chapter))
 }
@@ -672,7 +672,7 @@ fn scan_th(text: &str) -> Vec<Occ> {
     occs
 }
 
-fn scan_generic(text: &str) -> Vec<Occ> {
+fn scan_generic(text: &str, allow_uppercase_harvest: bool) -> Vec<Occ> {
     // Unknown/undetermined code: dispatch on the dominant script signal.
     let (mut kana, mut hangul, mut thai, mut han, mut latin) = (0, 0, 0, 0, 0);
     for ch in text.chars() {
@@ -698,9 +698,69 @@ fn scan_generic(text: &str) -> Vec<Occ> {
         scan_zh(text)
     } else if latin > 0 {
         scan_latin_title(text, entity_candidates::TITLE_BASES_EN)
+    } else if allow_uppercase_harvest {
+        // E2: only the UND path (no counter fired, no determined
+        // subtag) harvests cased scanner-less scripts by Lu runs.
+        // Determined RU/EL keep the E1 window extraction as sole path.
+        scan_uppercase_title(text)
     } else {
         Vec::new()
     }
+}
+
+/// UND-only harvester (E2): capitalized runs (one uppercase letter
+/// followed by lowercase letters) for cased scripts without a
+/// dedicated scanner (Cyrillic, Greek). Recall-first like the Latin
+/// path: maximal consecutive capitalized tokens join into one
+/// surface; sentence-initial singletons included — the scanner LLM
+/// adjudicates, `finish()` supplies frequency/evidence.
+fn scan_uppercase_title(text: &str) -> Vec<Occ> {
+    let words = word_spans(text, true);
+    let caps: Vec<bool> = words
+        .iter()
+        .map(|w| is_title_token(trim_word(w.text)))
+        .collect();
+    let mut occs = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if !caps[i] {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j + 1 < words.len() && caps[j + 1] {
+            let gap = &text[words[j].start + words[j].text.len()..words[j + 1].start];
+            if !gap.chars().all(|c| c.is_whitespace()) {
+                break;
+            }
+            j += 1;
+        }
+        let surface: Vec<&str> = words[i..=j]
+            .iter()
+            .map(|w| trim_word(w.text))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !surface.is_empty() {
+            occs.push(Occ {
+                surface: surface.join(" "),
+                offset: words[i].start,
+                boost: 0,
+            });
+        }
+        i = j + 1;
+    }
+    occs
+}
+
+/// Title-token shape over Unicode case: first char uppercase (Lu),
+/// every remaining char lowercase (Ll), at least two chars. ALL-CAPS
+/// and mixed-case tokens stay out (recall precision for UND).
+fn is_title_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_uppercase() && token.chars().count() >= 2 && chars.all(|c| c.is_lowercase())
 }
 
 #[cfg(test)]
@@ -857,5 +917,42 @@ mod tests {
         let m = merged.iter().find(|c| c.surface == "Klein").unwrap();
         assert_eq!(m.frequency, 10);
         assert_eq!(m.first_chapter, Some(3));
+    }
+
+    #[test]
+    fn scanner_e2_und_uppercase_harvester_cyrillic() {
+        // Auto + Russian resolves to UND (no decisive script signal):
+        // the Lu harvester in scan_generic must surface both names.
+        let out = scan_chapter("Иван пошёл к Марии.", SourceLanguage::Auto, 1);
+        let got = surfaces(&out);
+        assert!(got.contains(&"Иван"), "sentence-initial name: {got:?}");
+        assert!(got.contains(&"Марии"), "mid-sentence name: {got:?}");
+        assert!(
+            out.iter().all(|c| c.first_chapter == Some(1)),
+            "first_chapter stamped via finish(): {out:?}"
+        );
+    }
+
+    #[test]
+    fn scanner_e2_und_german_text_stays_on_latin_path() {
+        // Signal-free Latin over UND: the latin counter fires first,
+        // so behavior is the unchanged Latin-title scan (no Lu harvest).
+        let out = scan_chapter("Maria ging zu Zebulon.", SourceLanguage::Auto, 1);
+        let got = surfaces(&out);
+        assert!(got.contains(&"Maria"), "latin singleton: {got:?}");
+        assert!(got.contains(&"Zebulon"), "latin singleton: {got:?}");
+    }
+
+    #[test]
+    fn scanner_e2_determined_ru_never_harvests_uppercase() {
+        // Determined RU/EL keep E1 window extraction as the only path:
+        // scan_chapter must not Lu-harvest for a known RU source.
+        let ru = SourceLanguage::known(LanguageCode::new("ru").unwrap());
+        let out = scan_chapter("Иван пошёл к Марии.", ru, 1);
+        assert!(
+            surfaces(&out).is_empty(),
+            "known RU stays window-only, got: {:?}",
+            surfaces(&out)
+        );
     }
 }

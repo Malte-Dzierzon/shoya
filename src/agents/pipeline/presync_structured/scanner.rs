@@ -43,6 +43,12 @@ pub(in crate::agents::pipeline) const SCANNER_MAX_BATCHES: usize = 3;
 /// up by the per-chapter presync re-scan) instead of spending unbounded
 /// calls before chapter 1.
 pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_BATCHES: usize = 13;
+/// Primary windows for the volume-first window scan (E2): 50 × 6000 chars
+/// ≈ 300k chars of extraction before chapter 1 — the window analogue of
+/// [`SCANNER_VOLUME_MAX_BATCHES`]. Windows past the budget are never
+/// called; they count as `windows_deferred` and re-enter when their
+/// chapter's presync window-scans it again (batch-deferred semantics).
+pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_WINDOWS: usize = 50;
 /// Evidence snippets forwarded per candidate (the scanner keeps ≤3).
 const SCANNER_EVIDENCE_PER_CANDIDATE: usize = 2;
 
@@ -92,6 +98,8 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     pub truncated: usize,
     /// Window-scan windows processed (E1 paths only).
     pub windows: usize,
+    /// Window-scan windows past the volume budget, never called (E2).
+    pub windows_deferred: usize,
     /// Window-scan windows that failed after their one retry.
     pub failed_windows: usize,
     /// SHA-256 hex of each processed window text (E1 cache-ready).
@@ -618,9 +626,10 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
 /// S4 volume-scan hook (called at the top of `flow::volume::maybe_run_prepass`,
 /// before every prepass gate — the existing volume-start anchor after
 /// bible/build setup in the pipeline callers, so both serial and
-/// concurrent drivers get it). Gating mirrors the per-chapter scanner
-/// exactly: kill switch off (`enabled` false), `PerChunk` mode, generic
-/// profile, or a stopped run all mean zero calls. Never sets
+/// concurrent drivers get it). E2 gating: only the kill switch
+/// (`enabled` false) or a stopped run mean zero calls — orchestrator
+/// mode and literary profile no longer gate the scanner, and the
+/// anchor is reached in every mode/profile. Never sets
 /// `prepass_done`; `prepass_done=true` never blocks it — the prepass
 /// stays an independent fallback path and roster dedup makes any
 /// double work cheap. Spend folds into the run total only (like the
@@ -631,11 +640,7 @@ pub(in crate::agents::pipeline) async fn maybe_run_volume_scan(
     acc: &mut super::super::Acc,
     enabled: bool,
 ) -> ScannerOutcome {
-    if !enabled
-        || ctx.ctl.is_stopped()
-        || ctx.cfg.orchestrator_mode != crate::model::OrchestratorMode::ChapterPreSync
-        || !ctx.literary_profile()
-    {
+    if !enabled || ctx.ctl.is_stopped() {
         return ScannerOutcome::default();
     }
     let outcome = run_volume_scan(ctx, enabled).await;

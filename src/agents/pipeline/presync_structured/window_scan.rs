@@ -461,12 +461,19 @@ pub(super) async fn extract_and_apply(
     chapters: &[(u32, &str)],
     system: &str,
     timeout: Duration,
+    max_windows: Option<usize>,
 ) -> ScannerOutcome {
     let mut outcome = ScannerOutcome::default();
     let mut merged: Vec<MergedEntry> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for &(chapter, text) in chapters {
         for window in window_texts(text, WINDOW_MAX_CHARS) {
+            // E2 volume budget: past the cap the window is counted as
+            // deferred, never called (its chapter re-scans at presync).
+            if max_windows.is_some_and(|budget| outcome.windows >= budget) {
+                outcome.windows_deferred += 1;
+                continue;
+            }
             outcome.windows += 1;
             outcome.window_hashes.push(window_hash(&window));
             let (payload, usage) =
@@ -562,8 +569,9 @@ fn log_window_summary(ctx: &PipelineCtx, scope: &str, outcome: &ScannerOutcome) 
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "{scope}: window-scan: windows={} hashes={} sent={} applied={} deduped={} dropped_hallucinated={} dropped_invalid={} truncated={} below_confidence={} failed_windows={} calls={}",
+            "{scope}: window-scan: windows={} windows_deferred={} hashes={} sent={} applied={} deduped={} dropped_hallucinated={} dropped_invalid={} truncated={} below_confidence={} failed_windows={} calls={}",
             outcome.windows,
+            outcome.windows_deferred,
             outcome.window_hashes.len(),
             outcome.sent,
             outcome.applied,
@@ -613,6 +621,7 @@ pub(in crate::agents::pipeline) async fn run_window_scan_for_chapter(
         &[(chapter, raw)],
         &system,
         ctx.cfg.timeout(),
+        None,
     )
     .await;
     log_window_summary(ctx, &format!("chapter {chapter}"), &outcome);
@@ -623,7 +632,10 @@ pub(in crate::agents::pipeline) async fn run_window_scan_for_chapter(
 /// (the volume scan's scannerless branch): extraction over all
 /// chapters, merged volume-wide by lemma with each entry's earliest
 /// chapter stamped at apply time. Best-effort like the algorithmic
-/// volume scan: a failed window never blocks chapter 1.
+/// volume scan: a failed window never blocks chapter 1. E2 budget:
+/// at most [`super::scanner::SCANNER_VOLUME_MAX_WINDOWS`] windows are
+/// called; the surplus counts as `windows_deferred` and re-enters via
+/// its chapter's presync window scan.
 pub(in crate::agents::pipeline) async fn run_window_scan_volume(
     ctx: &PipelineCtx,
     enabled: bool,
@@ -657,6 +669,7 @@ pub(in crate::agents::pipeline) async fn run_window_scan_volume(
         &refs,
         &system,
         ctx.cfg.timeout(),
+        Some(super::scanner::SCANNER_VOLUME_MAX_WINDOWS),
     )
     .await;
     log_window_summary(ctx, &format!("volume {vol}"), &outcome);
@@ -758,6 +771,7 @@ mod tests {
             chapters,
             "test system",
             Duration::from_secs(5),
+            None,
         )
         .await
     }
