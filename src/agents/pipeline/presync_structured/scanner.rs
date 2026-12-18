@@ -618,9 +618,10 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
 /// S4 volume-scan hook (called at the top of `flow::volume::maybe_run_prepass`,
 /// before every prepass gate — the existing volume-start anchor after
 /// bible/build setup in the pipeline callers, so both serial and
-/// concurrent drivers get it). Gating mirrors the per-chapter scanner
-/// exactly: kill switch off (`enabled` false), `PerChunk` mode, generic
-/// profile, or a stopped run all mean zero calls. Never sets
+/// concurrent drivers get it). E2 gating: only the kill switch
+/// (`enabled` false) or a stopped run mean zero calls — orchestrator
+/// mode and literary profile no longer gate the scanner, and the
+/// anchor is reached in every mode/profile. Never sets
 /// `prepass_done`; `prepass_done=true` never blocks it — the prepass
 /// stays an independent fallback path and roster dedup makes any
 /// double work cheap. Spend folds into the run total only (like the
@@ -631,11 +632,7 @@ pub(in crate::agents::pipeline) async fn maybe_run_volume_scan(
     acc: &mut super::super::Acc,
     enabled: bool,
 ) -> ScannerOutcome {
-    if !enabled
-        || ctx.ctl.is_stopped()
-        || ctx.cfg.orchestrator_mode != crate::model::OrchestratorMode::ChapterPreSync
-        || !ctx.literary_profile()
-    {
+    if !enabled || ctx.ctl.is_stopped() {
         return ScannerOutcome::default();
     }
     let outcome = run_volume_scan(ctx, enabled).await;

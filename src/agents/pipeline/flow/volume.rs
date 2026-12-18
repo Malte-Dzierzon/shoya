@@ -650,10 +650,7 @@ async fn run_volume_chapters_parallel(
             // below before that chapter's task spawns, so scanner lexicon
             // writes stay serialized behind the commit window instead of
             // racing per-in-flight-chapter foreground presyncs.
-            if ahead_presync.is_none()
-                && ctx.cfg.orchestrator_mode == crate::model::OrchestratorMode::ChapterPreSync
-                && ctx.literary_profile()
-            {
+            if ahead_presync.is_none() {
                 let (_, pending) = ctx.queue.snapshot();
                 if let Some(next) = ahead_presync_target(&pending, vol_scope)
                     && let Some(handle) = spawn_chapter_presync(

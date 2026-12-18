@@ -815,13 +815,11 @@ pub(super) async fn process_chapter(
     // Chapter pre-sync (parallel phase 1): seed the chapter's names/terms into
     // GLOSSARY/CHARACTERS before the chunk phase, so workers translate against
     // warm files. Skipped on full resume hits.
-    // Generic profile (U13): chapter pre-sync is roster/terminology seeding
-    // for literary projects — generic runs discover terms via the
-    // translator schema instead, so both presync calls are skipped.
-    if ctx.cfg.orchestrator_mode == crate::model::OrchestratorMode::ChapterPreSync
-        && ctx.literary_profile()
-        && resume.skipped < total
-    {
+    // E2: the scanner part (algorithmic + window) runs in every mode and
+    // profile, gated only by the kill switch + stop state inside
+    // `run_chapter_presync_inner`; the structured seed and G8 fallback
+    // keep their ChapterPreSync + literary gate there.
+    if resume.skipped < total {
         run_chapter_presync(ctx, acc, chapter, &raw).await;
     }
 
@@ -840,7 +838,7 @@ pub(super) async fn process_chapter(
     // driver (`overlap == false`) disables this chaining — each chapter
     // foreground-pre-syncs itself and builds its own frozen snapshot, so no
     // chapter's discoveries can leak into a neighbour already in flight.
-    if overlap && ctx.literary_profile() && next_presync.is_none() {
+    if overlap && next_presync.is_none() {
         *next_presync = spawn_next_chapter_presync(ctx, chapter);
     }
 

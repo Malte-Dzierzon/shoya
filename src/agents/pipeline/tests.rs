@@ -7053,6 +7053,114 @@ async fn scanner_d_volume_deferred_picked_up_at_chapter1_presync() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// E2: the volume scanner no longer gates on the literary profile — a
+/// generic (non-literary) project in ChapterPreSync still gets its
+/// volume scan at the `maybe_run_prepass` anchor (the prepass itself
+/// stays literary-gated right after the anchor).
+#[tokio::test]
+async fn scanner_e2_volume_scan_runs_for_generic_profile() {
+    let (dir, _ws) = temp_ws("scanner_e2_generic_volume");
+    crate::workspace::scaffold::create_project_for_language_domain(
+        &dir,
+        "Doc",
+        &ModelSet::default(),
+        1,
+        TargetLanguage::German,
+        false,
+    )
+    .expect("generic scaffold");
+    let ws = Workspace::new(dir.clone(), 1);
+    assert!(
+        !crate::workspace::io::scaffold::read_literary_profile(&ws.root),
+        "fixture is a generic (non-literary) profile"
+    );
+    write_raw_fixture(&ws, 1, "アリステアが現れた。アリステアは笑った。");
+    let client = std::sync::Arc::new(EchoScannerMock {
+        scanner_calls: AtomicU32::new(0),
+    });
+    let mut ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.cfg.prepass_extract = false;
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert!(
+        client.scanner_calls.load(Ordering::SeqCst) >= 1,
+        "generic profile: volume scan calls the scanner LLM"
+    );
+    assert!(
+        characters::load(&ws)
+            .iter()
+            .any(|c| c.jp_name == "アリステア"),
+        "generic profile: entries seeded without a pre-existing roster file"
+    );
+    assert!(
+        !volume::load(&ws).prepass_done,
+        "volume scan must not set prepass_done"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// E2: the volume anchor is reached in PerChunk mode too —
+/// `maybe_run_prepass` calls it before every prepass gate and the
+/// scanner gate no longer excludes PerChunk, so entries land before
+/// chapter 1 even though no chapter pre-sync seeding runs there.
+#[tokio::test]
+async fn scanner_e2_volume_scan_reached_in_perchunk_mode() {
+    let (dir, ws) = temp_ws("scanner_e2_perchunk_volume");
+    write_raw_fixture(&ws, 1, "これはてすとです。アリステアが来た。");
+    write_raw_fixture(&ws, 40, "カサンドラが現れた。カサンドラは静かに笑った。");
+    let client = std::sync::Arc::new(EchoScannerMock {
+        scanner_calls: AtomicU32::new(0),
+    });
+    let mut ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.cfg.orchestrator_mode = crate::model::OrchestratorMode::PerChunk;
+    ctx.cfg.prepass_extract = false;
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert!(
+        client.scanner_calls.load(Ordering::SeqCst) >= 1,
+        "PerChunk: volume anchor reaches the scanner"
+    );
+    let roster = characters::load(&ws);
+    let cassandra = roster
+        .iter()
+        .find(|c| c.jp_name == "カサンドラ")
+        .expect("PerChunk: ch40-only name seeded before chapter 1");
+    assert_eq!(cassandra.first_seen_chapter, Some(40));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// E2 per-chapter decoupling: in PerChunk mode the chapter presync run
+/// is scanner-only — the scanner enrichment still spends its call, but
+/// the structured G8 fallback stays gated off (mode/profile), so an
+/// uncovered chapter gets no `presync_delta` call.
+#[tokio::test]
+async fn scanner_e2_chapter_presync_scanner_only_when_structured_inactive() {
+    let (dir, ws) = temp_ws("scanner_e2_scanner_only");
+    volume::set_prepass_done(&ws, true).unwrap();
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        window_responses: vec![r#"{"entries":[]}"#.to_string()],
+        scanner_response: "{}".to_string(),
+    });
+    let mut ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.cfg.orchestrator_mode = crate::model::OrchestratorMode::PerChunk;
+    let raw = "アリステアが現れた。アリステアは静かに笑った。";
+    let mut acc = Acc::default();
+    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    assert!(
+        client.scanner_calls.load(Ordering::SeqCst) >= 1,
+        "PerChunk chapter presync still runs the scanner enrichment"
+    );
+    assert_eq!(
+        client.presync_calls.load(Ordering::SeqCst),
+        0,
+        "G8 structured fallback stays gated off outside ChapterPreSync+literary"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Scanner-E1 mock: counts `window_scan` / `scanner_delta` /
 /// `presync_delta` calls; window answers come from the queued
 /// payloads (index clamped), scanner answers from one fixed body.

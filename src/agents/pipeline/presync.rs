@@ -593,7 +593,9 @@ pub(super) fn spawn_next_chapter_presync(
 /// lexicon writes from the scanner never race a second scanner/presync.
 /// `scanner_enabled` is the caller's `structured_presync_enabled()` result:
 /// kill switch off means no spawn at all (Scanner B behavior — the chapter
-/// then foreground-pre-syncs with the scanner gated off inside). A join
+/// then foreground-pre-syncs with the scanner gated off inside). E2: mode
+/// and literary profile do not gate the spawn either; when the structured
+/// pre-sync is inactive for this run, the inner run is scanner-only. A join
 /// failure resolves to idle at the caller; the chapter proceeds with its
 /// foreground pre-sync / old roster.
 pub(super) fn spawn_chapter_presync(
@@ -601,10 +603,7 @@ pub(super) fn spawn_chapter_presync(
     next: u32,
     scanner_enabled: bool,
 ) -> Option<tokio::task::JoinHandle<PresyncOutcome>> {
-    if !scanner_enabled
-        || ctx.cfg.orchestrator_mode != crate::model::OrchestratorMode::ChapterPreSync
-        || ctx.ctl.is_stopped()
-    {
+    if !scanner_enabled || ctx.ctl.is_stopped() {
         return None;
     }
     let task_ctx = ctx.clone();
@@ -678,6 +677,12 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     if ctx.ctl.is_stopped() {
         return idle();
     }
+    // E2: structured seeding (new-project seed + G8 fallback) keeps its
+    // ChapterPreSync + literary gate; the scanner below runs on the kill
+    // switch alone, so a mode/profile-inactive run is scanner-only.
+    let structured_active = ctx.cfg.orchestrator_mode
+        == crate::model::OrchestratorMode::ChapterPreSync
+        && ctx.literary_profile();
     // S5: the scanner candidate list is computed once and feeds the
     // enrichment, the G5 covered gate, and the counter lines below —
     // the legacy prefilter no longer sources the covered check (it
@@ -698,7 +703,9 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // must seed from the head-sample prepass even when the candidate list is
     // vacuously covered (script-blind profile, empty roster => covered=true),
     // otherwise the seed prepass is unreachable for such chapters.
-    super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
+    if structured_active {
+        super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
+    }
     // G6 seed gate: roster transition counts what the seed applied without
     // threading a return value through ensure_new_project_seed.
     let roster_empty_after = crate::agents::context::prepass::roster_is_empty(&ctx.ws);
@@ -788,7 +795,7 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // call, endpoint-adapted idle window. Every non-applied outcome
     // resolves to Idle — no seeding this chapter; the per-chunk metadata
     // turns catch up.
-    if super::presync_structured::structured_presync_enabled() {
+    if structured_active && super::presync_structured::structured_presync_enabled() {
         match super::presync_structured::run_structured_presync(ctx, chapter, raw).await {
             super::presync_structured::StructuredOutcome::Applied(outcome) => {
                 ctx.tx.send(AppEvent::Log {
@@ -823,14 +830,27 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
             }
         }
     }
-    // G7 dispatch gate: structured pre-sync disabled by env kill switch.
+    // G7 dispatch gate: structured pre-sync inactive here (kill switch
+    // off, or E2 mode/profile decoupling made this run scanner-only).
+    let g7_outcome = if structured_active {
+        "disabled"
+    } else {
+        "inactive"
+    };
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "chapter {chapter}: presync gate G7 structured-presync: outcome=disabled candidates={}",
+            "chapter {chapter}: presync gate G7 structured-presync: outcome={g7_outcome} candidates={}",
             candidates.len()
         ),
     });
+    if scanner_outcome.spent() {
+        return PresyncOutcome {
+            chapter,
+            spent: true,
+            usage: std::mem::take(&mut scanner_outcome.usage),
+        };
+    }
     idle()
 }
 
