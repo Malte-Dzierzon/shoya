@@ -820,7 +820,7 @@ pub(super) async fn process_chapter(
     // `run_chapter_presync_inner`; the structured seed and G8 fallback
     // keep their ChapterPreSync + literary gate there.
     if resume.skipped < total {
-        run_chapter_presync(ctx, acc, chapter, &raw).await;
+        run_chapter_presync(ctx, acc, chapter, &raw, Some(wd)).await;
     }
 
     // M4: the chapter snapshot is built once here, after the pre-sync sealed

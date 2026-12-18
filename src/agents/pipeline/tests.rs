@@ -4854,6 +4854,140 @@ async fn chapter_watchdog_ignores_active_external_call() {
     );
 }
 
+/// Stall-fix mock: every presync-path structured call (window scan,
+/// union classification, scanner enrichment, structured pre-sync)
+/// sleeps 150ms — individually short, in sum far beyond a 100ms
+/// chapter stall window. Translator/reviewer calls answer instantly.
+struct SlowPresyncMock {
+    presync_calls: AtomicU32,
+    translator_calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for SlowPresyncMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                self.translator_calls.fetch_add(1, Ordering::SeqCst);
+                let body = serde_json::json!({
+                    "translated_text": "เขาเดินเข้าไปในป่าลึกอย่างเงียบเชียบ",
+                    "thought_process": "stall-fix",
+                    "pov": "",
+                    "new_characters": [],
+                    "new_terms": [],
+                    "continuity_notes": []
+                });
+                Ok(PoolMockClient::response(&body.to_string()))
+            }
+            Some("review_result") => Ok(PoolMockClient::response(
+                "{\"status\":\"approve\",\"feedback\":[]}",
+            )),
+            Some(
+                s @ ("window_scan" | "union_classification" | "scanner_delta" | "presync_delta"),
+            ) => {
+                self.presync_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let content = match s {
+                    "union_classification" => echo_classification_answers(req),
+                    "scanner_delta" | "presync_delta" => {
+                        r#"{"new_characters":[{"name":"アリステア","translated_name":"Aristea","aliases":[],"register":"unknown","kind":"character","gender":"female","romaji":"Aristea","honorific":"","speech_style":"","notes":"test note","confidence":0.9}],"new_terms":[]}"#.to_string()
+                    }
+                    _ => r#"{"new_characters":[],"new_terms":[]}"#.to_string(),
+                };
+                Ok(NoToolOrchestrator::response(&content))
+            }
+            _ => Ok(PoolMockClient::response("{}")),
+        }
+    }
+}
+
+/// Regression (stall-fix): a legitimate foreground presync whose calls
+/// are individually short but sum beyond the chapter stall window must
+/// not trip the chapter watchdog mid-presync. Pre-fix the presync ran
+/// without the watchdog's external-wait guard, so the stall arm fired
+/// deterministically and the chapter looped/aborted before translating.
+#[tokio::test]
+async fn slow_foreground_presync_does_not_trip_chapter_watchdog() {
+    let (base, ws) = temp_ws("stall_fix_presync");
+    volume::set_prepass_done(&ws, true).unwrap();
+    translation::write_raw(
+        &ws,
+        1,
+        "# 第一章\n\nアリステアが現れた。アリステアは静かに笑った。アリステアは森へ歩いた。",
+    )
+    .unwrap();
+    let client = Arc::new(SlowPresyncMock {
+        presync_calls: AtomicU32::new(0),
+        translator_calls: AtomicU32::new(0),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            max_chapter_retranslates: 1,
+            coherence_check: false,
+            review_mode: ReviewMode::GuardFallback,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::new(vec![(1, 1)]),
+    };
+    // 100ms stall window << the multi-call presync total (3+ x 150ms).
+    let wd = Watchdog::with_stall(Some(Duration::from_millis(100)));
+    let mut acc = Acc::default();
+    let mut totals = Totals::default();
+    let mut lookahead = LookaheadState::new(&ctx.cfg);
+
+    let halt = run_volume_chapters(&ctx, None, &wd, &mut acc, &mut totals, &mut lookahead).await;
+
+    assert!(
+        matches!(halt, Halt::Completed),
+        "slow-but-legitimate presync must not halt the run"
+    );
+    assert_eq!(totals.failed, 0, "presync stall must not fail the chapter");
+    assert_eq!(totals.done, 1, "chapter completes through presync + pool");
+    assert!(
+        client.presync_calls.load(Ordering::SeqCst) >= 2,
+        "presync really ran multiple delayed calls ({}), exceeding the stall window in sum",
+        client.presync_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        client.translator_calls.load(Ordering::SeqCst) >= 1,
+        "translation happened after the presync"
+    );
+    assert!(
+        characters::load(&ws)
+            .iter()
+            .any(|c| c.jp_name == "アリステア"),
+        "presync seeded the roster to completion (not abandoned mid-call)"
+    );
+    let mut saw_looping = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, AppEvent::ChapterLooping { .. }) {
+            saw_looping = true;
+        }
+    }
+    assert!(
+        !saw_looping,
+        "chapter watchdog must never trip during the guarded presync"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A Translator whose every call hangs far longer than the watchdog's stall
 /// window — used to exercise the active-call stall arm.
 struct HangingClient;
@@ -6660,7 +6794,7 @@ async fn scanner_b_enrichment_seeds_and_second_run_is_covered() {
     ctx.tx = EventTx(tx);
     let raw = "アリステアが現れた。アリステアは静かに笑った。";
     let mut acc = Acc::default();
-    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    run_chapter_presync(&ctx, &mut acc, 1, raw, None).await;
     assert_eq!(client.scanner_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         client.presync_calls.load(Ordering::SeqCst),
@@ -6692,7 +6826,7 @@ async fn scanner_b_enrichment_seeds_and_second_run_is_covered() {
         "per-batch reconciliation counters are logged"
     );
     // Second run: the surface is known, so dedup costs 0 LLM calls.
-    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    run_chapter_presync(&ctx, &mut acc, 1, raw, None).await;
     assert_eq!(client.scanner_calls.load(Ordering::SeqCst), 1);
     assert_eq!(client.presync_calls.load(Ordering::SeqCst), 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -6800,7 +6934,7 @@ async fn background_scanner_join_failure_falls_back_to_foreground_presync() {
         "aborted background scan is a lost join"
     );
     let mut acc = Acc::default();
-    run_chapter_presync(&ctx, &mut acc, 2, raw_next).await;
+    run_chapter_presync(&ctx, &mut acc, 2, raw_next, None).await;
     assert!(
         characters::load(&ws)
             .iter()
@@ -7057,7 +7191,7 @@ async fn scanner_d_volume_scan_failure_lets_chapter1_proceed() {
     // Chapter 1 still runs: its foreground presync completes (and also
     // fails soft against the same mock) without aborting the chapter.
     let raw = "アリステアが現れた。アリステアは笑った。";
-    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    run_chapter_presync(&ctx, &mut acc, 1, raw, None).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7095,7 +7229,7 @@ async fn scanner_d_volume_deferred_picked_up_at_chapter1_presync() {
         !characters::load(&ws).iter().any(|c| c.jp_name == "黒騎士"),
         "deferred surface is not seeded by the volume scan"
     );
-    run_chapter_presync(&ctx, &mut acc, 1, &raw).await;
+    run_chapter_presync(&ctx, &mut acc, 1, &raw, None).await;
     assert!(
         characters::load(&ws).iter().any(|c| c.jp_name == "黒騎士"),
         "chapter-1 presync re-scan picks the deferred surface up (no silent loss)"
@@ -7200,7 +7334,7 @@ async fn scanner_e2_chapter_presync_scanner_only_when_structured_inactive() {
     ctx.cfg.orchestrator_mode = crate::model::OrchestratorMode::PerChunk;
     let raw = "アリステアが現れた。アリステアは静かに笑った。";
     let mut acc = Acc::default();
-    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    run_chapter_presync(&ctx, &mut acc, 1, raw, None).await;
     assert!(
         client.scanner_calls.load(Ordering::SeqCst) >= 1,
         "PerChunk chapter presync still runs the scanner enrichment"
@@ -7362,7 +7496,7 @@ async fn scanner_e1_ru_chapter_presync_seeds_lemmas_via_window() {
     let raw = "Иван вошёл в дом. Мария встретила Ивана с улыбкой. Он дал письмо Ивану. \
                Анна говорила с Марией долго. Пётр стоял у двери.";
     let mut acc = Acc::default();
-    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    run_chapter_presync(&ctx, &mut acc, 1, raw, None).await;
     assert_eq!(
         client.window_calls.load(Ordering::SeqCst),
         1,
@@ -7494,7 +7628,7 @@ async fn scanner_e3_en_de_chapters_also_call_window_extraction() {
         let mut ctx = volume_scan_ctx(ws.clone(), client.clone());
         ctx.source_language = source;
         let mut acc = Acc::default();
-        run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+        run_chapter_presync(&ctx, &mut acc, 1, raw, None).await;
         // E3 design change (was E1: never window for scanner languages):
         // the union runs window extraction first for EN/DE too; the
         // empty window payload leaves the candidate unconfirmed, the
@@ -9468,7 +9602,7 @@ async fn bench_parallel_chapter_pipeline() {
     let raw = texts.join("\n\n");
 
     let mut acc = Acc::default();
-    run_chapter_presync(&ctx, &mut acc, 1, &raw).await;
+    run_chapter_presync(&ctx, &mut acc, 1, &raw, None).await;
     assert_eq!(
         client.schema_calls("presync_delta"),
         1,
