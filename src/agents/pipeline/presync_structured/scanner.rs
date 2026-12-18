@@ -442,21 +442,6 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment_for(
     outcome
 }
 
-/// [`run_scanner_enrichment_for`] over a fresh chapter scan — the
-/// pre-S5 wiring kept for existing callers/tests.
-pub(in crate::agents::pipeline) async fn run_scanner_enrichment(
-    ctx: &PipelineCtx,
-    chapter: u32,
-    raw: &str,
-    enabled: bool,
-) -> ScannerOutcome {
-    if !enabled {
-        return ScannerOutcome::default();
-    }
-    let candidates = scan_chapter(raw, ctx.source_language, chapter);
-    run_scanner_enrichment_for(ctx, chapter, &candidates, enabled).await
-}
-
 /// Chapter numbers with a `raw/ch_NNN.md` source in this volume, ascending.
 fn volume_raw_chapters(ws: &Workspace) -> Vec<u32> {
     let raw_dir = ws.vol_dir.join("raw");

@@ -4873,13 +4873,15 @@ impl crate::llm::client::LlmClient for HangingClient {
 #[tokio::test]
 async fn watchdog_retries_stuck_chunk_before_chapter_retranslate() {
     let (base, ws) = temp_ws("watchdog_chunk_stall");
-    translation::write_raw(&ws, 1, "# 第一章\n\nこれは短い章です。").unwrap();
-    // Seed already done: since the G5 ordering fix (Scanner A) the new-project
-    // seed prepass runs BEFORE the covered check, and this chapter's text is
-    // vacuously covered on an empty roster — without this pin the seed would
-    // call the hanging client first. This test targets chunk-level stall
+    // S5: the chapter text carries one scanner candidate (アリス) that is
+    // already indexed, so the presync covered gate passes with 0 calls —
+    // the S5 replacement for the pre-S5 vacuous-covered pin (a
+    // scanner-empty chapter now falls through to the G8 structured
+    // call, which would hang on this client before the chunk stall
+    // machinery ever runs). This test targets chunk-level stall
     // recovery, not presync ordering.
-    volume::set_prepass_done(&ws, true).unwrap();
+    translation::write_raw(&ws, 1, "# 第一章\n\nこれは短い章です。アリスが来た。").unwrap();
+    characters::upsert(&ws, character("alice", "アリス", "Alice")).unwrap();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = PipelineCtx {
@@ -6669,7 +6671,10 @@ async fn scanner_b_disabled_gate_makes_zero_scanner_calls() {
     });
     let ctx = scanner_presync_ctx(ws.clone(), client.clone());
     let raw = "アリステアが現れた。アリステアは静かに笑った。";
-    let outcome = super::presync_structured::run_scanner_enrichment(&ctx, 1, raw, false).await;
+    let candidates = crate::agents::context::entity_scan::scan_chapter(raw, ctx.source_language, 1);
+    let outcome =
+        super::presync_structured::scanner::run_scanner_enrichment_for(&ctx, 1, &candidates, false)
+            .await;
     assert_eq!(outcome.calls, 0);
     assert_eq!(outcome.applied, 0);
     assert!(!outcome.failed);
@@ -7716,23 +7721,30 @@ fn u9_german_single_bare_name_needs_speech_verb() {
     );
 }
 
-/// U9 wiring: the Curator-R8 prefilter (`flow::chapter::finish_chapter`)
-/// runs under the chapter's source profile — a German single-chunk chapter
-/// whose only name candidates are already indexed skips the curator call,
-/// while the generic legacy profile floods and would force it.
+/// U9 wiring, migrated in S5: the Curator-R8 prefilter
+/// (`flow::chapter::finish_chapter`) now reads the SCANNER candidate
+/// source via `chunk_proper_nouns_covered_for_source`. The scanner is
+/// recall-first (DE article-bound nouns stay candidates at low
+/// priority), so this German chapter is NOT covered even with Klein
+/// indexed — the curator is no longer skipped on junk candidates.
+/// The legacy U9 profile behavior survives only where it belongs now:
+/// the per-chunk metadata-turn prefilter (`..._legacy_for_source`),
+/// asserted true below unchanged.
 #[test]
-fn u9_r8_prefilter_german_chapter_covered_by_source_profile() {
-    use super::presync::chunk_proper_nouns_covered_for_source;
+fn u9_r8_prefilter_german_chapter_now_scanner_fed() {
+    use super::presync::{
+        chunk_proper_nouns_covered_for_source, chunk_proper_nouns_covered_legacy_for_source,
+    };
     let text = "Der Mann öffnete die Tür und sah den Garten. Die Frau kam in das Zimmer und stellte die Lampe auf den Tisch. Der Mann setzte sich an den Tisch und las das Buch. Die Frau brachte dem Kind das Brot und die Milch. Klein sagte, dass der Mann kommen solle. Er traf Klein gestern im Hof. Der Hund lag unter dem Baum und die Katze schlief in der Küche.";
     let (base, ws) = temp_ws("u9_r8_de");
     characters::upsert(&ws, character("klein", "Klein", "Klein")).unwrap();
     assert!(
-        chunk_proper_nouns_covered_for_source(&ws, text, SourceLanguage::German),
-        "DE profile: only the indexed Klein remains a candidate"
+        !chunk_proper_nouns_covered_for_source(&ws, text, SourceLanguage::German),
+        "S5: scanner-sourced covered keeps article-bound DE nouns as candidates"
     );
     assert!(
-        !chunk_proper_nouns_covered(&ws, text),
-        "generic profile floods with article-bound nouns and stays uncovered"
+        chunk_proper_nouns_covered_legacy_for_source(&ws, text, SourceLanguage::German),
+        "legacy DE profile (metadata-turn source): only the indexed Klein remains"
     );
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -7832,32 +7844,41 @@ fn u9_german_title_phrase_stays_whole() {
 }
 
 /// U9: with a German source the coverage prefilter sees no candidates in
-/// noun-only text (covered, 0 calls), where the legacy profile floods.
+/// noun-only text (covered, 0 calls), where the generic legacy profile
+/// floods. S5 migration: this pins the per-chunk METADATA-TURN prefilter,
+/// which keeps the legacy source (`..._legacy_for_source` /
+/// `..._legacy`); the scanner-sourced covered functions are pinned in
+/// `u9_r8_prefilter_german_chapter_now_scanner_fed` instead.
 #[test]
 fn u9_german_coverage_prefilter_skips_noun_only_text() {
-    use super::presync::chunk_proper_nouns_covered_for_source;
+    use super::presync::{
+        chunk_proper_nouns_covered_legacy, chunk_proper_nouns_covered_legacy_for_source,
+    };
     let (base, ws) = temp_ws("u9_de_covered");
     let text = "Der Mann sah die Frau. Die Frau sah den Mann.";
     assert!(
-        chunk_proper_nouns_covered_for_source(&ws, text, SourceLanguage::German),
+        chunk_proper_nouns_covered_legacy_for_source(&ws, text, SourceLanguage::German),
         "DE noun-only text needs no metadata turn"
     );
     assert!(
-        !chunk_proper_nouns_covered(&ws, text),
-        "legacy profile still floods on the same text"
+        !chunk_proper_nouns_covered_legacy(&ws, text),
+        "generic legacy profile still floods on the same text"
     );
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// S0 (Scanner A): pin the documented Ist-Zustand the G5 fix relies on —
-/// script-blind TH text yields zero legacy-profile candidates, so the
-/// covered check is vacuously true even on an empty roster (`covered`
-/// must not be read as "all names indexed"). S1's scanner is expected to
-/// surface TH candidates here; this test must then flip deliberately.
+/// S0 (Scanner A) pin, migrated in S5: script-blind TH text yields zero
+/// LEGACY-profile candidates, so the legacy covered check is vacuously
+/// true even on an empty roster — that pin survives on the legacy
+/// (metadata-turn) source. The scanner-sourced covered check flipped
+/// deliberately: `scan_th` surfaces candidates here, so on an empty
+/// roster the chapter is uncovered and enrichment/G8 get their chance
+/// instead of a vacuous skip.
 #[test]
 fn scanner_a_vacuous_covered_th_text_empty_roster() {
     use super::presync::{
-        chunk_proper_nouns_covered_for_source, proper_noun_candidates_for_source,
+        chunk_proper_nouns_covered_for_source, chunk_proper_nouns_covered_legacy_for_source,
+        proper_noun_candidates_for_source,
     };
     let (base, ws) = temp_ws("scanner_a_vacuous_th");
     assert!(
@@ -7872,8 +7893,17 @@ fn scanner_a_vacuous_covered_th_text_empty_roster() {
         "legacy profile is script-blind for TH: {candidates:?}"
     );
     assert!(
-        chunk_proper_nouns_covered_for_source(&ws, text, th),
-        "empty candidate list is vacuously covered on an empty roster"
+        chunk_proper_nouns_covered_legacy_for_source(&ws, text, th),
+        "legacy source: empty candidate list is vacuously covered on an empty roster"
+    );
+    let scanned = crate::agents::context::entity_scan::scan_chapter(text, th, 1);
+    assert!(
+        !scanned.is_empty(),
+        "S5: the scanner surfaces TH candidates where the legacy profile saw none"
+    );
+    assert!(
+        !chunk_proper_nouns_covered_for_source(&ws, text, th),
+        "S5: scanner-sourced covered is false on an empty roster (no vacuous skip)"
     );
     let _ = std::fs::remove_dir_all(&base);
 }
