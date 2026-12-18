@@ -684,6 +684,12 @@ pub struct LanguageProfile {
     /// source-specific rules; Japanese carries the honorific/ruby/
     /// giongo/kana conventions the cores used to assume for every source.
     pub source_rules: &'static str,
+    /// Sampled-chapter heading template for the volume prepass
+    /// (Kat3): the full heading line with `{CH}` as the chapter
+    /// number, in the source language's own chapter-word form
+    /// (`## บท {CH}`, `## 第{CH}章`, …). `None` (generic profiles)
+    /// falls back to the neutral `## {CH}` form.
+    pub chapter_heading: Option<&'static str>,
     pub script: ScriptClass,
     pub sentence_terminators: &'static [char],
     pub closers: &'static [char],
@@ -724,6 +730,7 @@ const THAI_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Thai"),
     label_native: Cow::Borrowed("ไทย"),
     user_texts: &THAI_USER_TEXTS,
+    chapter_heading: Some("## บท {CH}"),
     source_rules: "",
     pack_rules: r#"Thai target: polished, natural Thai light-novel prose for Thai readers.
 
@@ -786,6 +793,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("English"),
     label_native: Cow::Borrowed("English"),
     user_texts: &ENGLISH_USER_TEXTS,
+    chapter_heading: Some("## Chapter {CH}"),
     source_rules: "",
     pack_rules: r#"English target: publication-ready English light-novel prose for native English-language light-novel readers.
 - idiomatic, commercially published English over Japanese word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
@@ -822,6 +830,7 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("German"),
     label_native: Cow::Borrowed("Deutsch"),
     user_texts: &GERMAN_USER_TEXTS,
+    chapter_heading: Some("## Kapitel {CH}"),
     source_rules: "",
     pack_rules: r#"German target: publication-ready German light-novel prose for native German readers, in whatever genre and setting this book has.
 - register: natural, fluent literary German suited to this book's genre and setting; no modern slang where it breaks the setting, no anglicisms where a German word exists, no translationese (no word-for-word calques from Japanese, English, or Chinese intermediary readings — no calqued sentence rhythm or connectives)
@@ -860,6 +869,7 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("French"),
     label_native: Cow::Borrowed("Français"),
     user_texts: &FRENCH_USER_TEXTS,
+    chapter_heading: Some("## Chapitre {CH}"),
     source_rules: "",
     pack_rules: r#"French target: publication-ready French prose for native French readers.
 - idiomatic, commercially published French over source word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
@@ -895,6 +905,7 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Japanese"),
     label_native: Cow::Borrowed("日本語"),
     user_texts: &GENERIC_USER_TEXTS,
+    chapter_heading: Some("## 第{CH}章"),
     source_rules: JP_SOURCE_RULES,
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -922,6 +933,7 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Chinese"),
     label_native: Cow::Borrowed("中文"),
     user_texts: &GENERIC_USER_TEXTS,
+    chapter_heading: Some("## 第{CH}章"),
     source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -949,6 +961,7 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     label_en: Cow::Borrowed("Korean"),
     label_native: Cow::Borrowed("한국어"),
     user_texts: &GENERIC_USER_TEXTS,
+    chapter_heading: Some("## 제{CH}장"),
     source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -1006,6 +1019,7 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         label_en: label.clone(),
         label_native: label,
         user_texts: &GENERIC_USER_TEXTS,
+        chapter_heading: None,
         source_rules: "",
         pack_rules: GENERIC_PACK_RULES,
         orchestrator_rules: "",
@@ -1042,6 +1056,16 @@ pub fn profile_label_en(code: &LanguageCode) -> &str {
         Some(profile) => &profile.label_en,
         None => code.as_str(),
     }
+}
+
+/// Heading line for one sampled source chapter (Kat3): the source
+/// profile's `chapter_heading` template with `{CH}` filled, or the
+/// neutral `## {CH}` when the profile carries no chapter word.
+pub fn chapter_heading_for(code: &LanguageCode, chapter: u32) -> String {
+    profile_for(code)
+        .chapter_heading
+        .unwrap_or("## {CH}")
+        .replace("{CH}", &chapter.to_string())
 }
 
 #[cfg(test)]
