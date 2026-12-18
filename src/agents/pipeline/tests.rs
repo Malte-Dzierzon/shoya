@@ -6786,6 +6786,268 @@ async fn chapter_presync_spawn_gated_by_scanner_kill_switch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Scanner-D echo mock: answers `scanner_delta` by returning every
+/// prompted surface as a character entry (the scanner.rs EchoScanner
+/// pattern at pipeline level).
+struct EchoScannerMock {
+    scanner_calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for EchoScannerMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        if schema != Some("scanner_delta") {
+            return Ok(NoToolOrchestrator::response(
+                r#"{"new_characters":[],"new_terms":[]}"#,
+            ));
+        }
+        self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+        let body = req
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let surfaces: Vec<&str> = body
+            .split("surface=\"")
+            .skip(1)
+            .map(|tail| tail.split('"').next().unwrap_or(""))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let entries: Vec<_> = surfaces
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s, "translated_name": s, "kind": "character", "confidence": 0.9
+                })
+            })
+            .collect();
+        let content = serde_json::json!({
+            "new_characters": entries, "new_terms": []
+        })
+        .to_string();
+        Ok(NoToolOrchestrator::response(&content))
+    }
+}
+
+/// Scanner-D failing mock: every `scanner_delta` call errors.
+struct FailScannerMock {
+    scanner_calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for FailScannerMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        if schema == Some("scanner_delta") {
+            self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(crate::llm::client::LlmError::Api {
+                status: 500,
+                message: "scanner-d mock failure".to_string(),
+            });
+        }
+        Ok(NoToolOrchestrator::response("{}"))
+    }
+}
+
+fn write_raw_fixture(ws: &Workspace, chapter: u32, text: &str) {
+    std::fs::create_dir_all(ws.raw(chapter).parent().unwrap()).unwrap();
+    std::fs::write(ws.raw(chapter), text).unwrap();
+}
+
+fn volume_scan_ctx(
+    ws: Workspace,
+    client: std::sync::Arc<dyn crate::llm::client::LlmClient>,
+) -> PipelineCtx {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    PipelineCtx {
+        clients: ClientSet::single(client),
+        ws,
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    }
+}
+
+#[tokio::test]
+async fn scanner_d_volume_scan_seeds_ch40_name_before_chapter1() {
+    let (dir, ws) = temp_ws("scanner_d_ch40");
+    write_raw_fixture(&ws, 1, "これはてすとです。アリステアが来た。");
+    write_raw_fixture(&ws, 40, "カサンドラが現れた。カサンドラは静かに笑った。");
+    let client = std::sync::Arc::new(EchoScannerMock {
+        scanner_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert!(client.scanner_calls.load(Ordering::SeqCst) >= 1);
+    assert!(outcome.applied >= 2, "both surfaces seeded: {outcome:?}");
+    let roster = characters::load(&ws);
+    let cassandra = roster
+        .iter()
+        .find(|c| c.jp_name == "カサンドラ")
+        .expect("ch40-only name is in the lexicon before chapter 1 runs");
+    assert_eq!(
+        cassandra.first_seen_chapter,
+        Some(40),
+        "volume scan stamps the aggregated first-seen chapter"
+    );
+    assert!(
+        !volume::load(&ws).prepass_done,
+        "the volume scan must not set prepass_done"
+    );
+    assert!(
+        acc.run.tokens.total > 0,
+        "volume spend folds into the run total"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scanner_d_volume_scan_kill_switch_off_makes_zero_calls() {
+    let (dir, ws) = temp_ws("scanner_d_killswitch");
+    write_raw_fixture(&ws, 1, "アリステアが現れた。アリステアは笑った。");
+    let client = std::sync::Arc::new(EchoScannerMock {
+        scanner_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, false).await;
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        0,
+        "kill switch off: no volume-scan calls"
+    );
+    assert!(characters::load(&ws).is_empty(), "nothing seeded");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scanner_d_volume_scan_runs_despite_prepass_done() {
+    let (dir, ws) = temp_ws("scanner_d_prepass_done");
+    volume::set_prepass_done(&ws, true).unwrap();
+    write_raw_fixture(&ws, 1, "アリステアが来た。");
+    write_raw_fixture(&ws, 40, "カサンドラが現れた。");
+    let client = std::sync::Arc::new(EchoScannerMock {
+        scanner_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert!(
+        characters::load(&ws)
+            .iter()
+            .any(|c| c.jp_name == "カサンドラ"),
+        "prepass_done=true must not block the volume scan"
+    );
+    assert!(
+        volume::load(&ws).prepass_done,
+        "prepass_done stays as seeded (scan does not touch it)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scanner_d_volume_scan_failure_lets_chapter1_proceed() {
+    let (dir, ws) = temp_ws("scanner_d_failure");
+    write_raw_fixture(&ws, 1, "アリステアが現れた。アリステアは笑った。");
+    let client = std::sync::Arc::new(FailScannerMock {
+        scanner_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert!(
+        outcome.failed,
+        "mock failure resolves failed, not a panic/abort"
+    );
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        1,
+        "failure aborts enrichment after the first batch (no retry storm)"
+    );
+    assert!(characters::load(&ws).is_empty());
+    assert!(
+        !volume::load(&ws).prepass_done,
+        "failed volume scan must not set prepass_done"
+    );
+    // Chapter 1 still runs: its foreground presync completes (and also
+    // fails soft against the same mock) without aborting the chapter.
+    let raw = "アリステアが現れた。アリステアは笑った。";
+    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scanner_d_volume_deferred_picked_up_at_chapter1_presync() {
+    let (dir, ws) = temp_ws("scanner_d_deferred");
+    // 520 katakana names at frequency 5 (fill the 13×40 volume ceiling),
+    // plus one frequency-1 speech-boosted kanji name: the volume
+    // aggregate orders by frequency, so 黒騎士 defers; the chapter scan
+    // orders by boost, so chapter 1's presync sends it first.
+    let kana: Vec<char> = "アイウエオカキクケコサシスセソタチツテト".chars().collect();
+    let mut raw = String::new();
+    for i in 0..520usize {
+        let surface: String = [kana[i % 20], kana[(i / 20) % 20], kana[(i / 400) % 20]]
+            .iter()
+            .collect();
+        for _ in 0..5 {
+            raw.push_str(&format!("{surface}が来た。"));
+        }
+    }
+    raw.push_str("黒騎士つぶやいた。");
+    write_raw_fixture(&ws, 1, &raw);
+    let client = std::sync::Arc::new(EchoScannerMock {
+        scanner_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        outcome.deferred, 1,
+        "exactly the surplus candidate defers past the volume ceiling"
+    );
+    assert!(
+        !characters::load(&ws).iter().any(|c| c.jp_name == "黒騎士"),
+        "deferred surface is not seeded by the volume scan"
+    );
+    run_chapter_presync(&ctx, &mut acc, 1, &raw).await;
+    assert!(
+        characters::load(&ws).iter().any(|c| c.jp_name == "黒騎士"),
+        "chapter-1 presync re-scan picks the deferred surface up (no silent loss)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Counting mock for the repair/commit tests: the translator serves the
 /// bad draft first and the repaired text after; every other schema counts
 /// as a non-translator (metadata) call and gets benign prose.
