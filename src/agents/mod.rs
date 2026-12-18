@@ -16,7 +16,9 @@ pub mod runtime;
 // Some are only reached through `context::`/`guard::`/`lexicon::`/`runtime::`
 // (or future callers), hence the allow.
 #[allow(unused_imports)]
-pub use context::{budget, chunk, coherence, continuity, excerpt, prepass, synopsis, tokenize};
+pub use context::{
+    budget, chunk, coherence, continuity, entity_scan, excerpt, prepass, synopsis, tokenize,
+};
 #[allow(unused_imports)]
 pub use guard::{audit, reviewer};
 #[allow(unused_imports)]

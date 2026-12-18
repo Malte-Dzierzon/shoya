@@ -4825,6 +4825,12 @@ impl crate::llm::client::LlmClient for HangingClient {
 async fn watchdog_retries_stuck_chunk_before_chapter_retranslate() {
     let (base, ws) = temp_ws("watchdog_chunk_stall");
     translation::write_raw(&ws, 1, "# 第一章\n\nこれは短い章です。").unwrap();
+    // Seed already done: since the G5 ordering fix (Scanner A) the new-project
+    // seed prepass runs BEFORE the covered check, and this chapter's text is
+    // vacuously covered on an empty roster — without this pin the seed would
+    // call the hanging client first. This test targets chunk-level stall
+    // recovery, not presync ordering.
+    volume::set_prepass_done(&ws, true).unwrap();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = PipelineCtx {
@@ -7295,6 +7301,35 @@ fn u9_german_coverage_prefilter_skips_noun_only_text() {
     assert!(
         !chunk_proper_nouns_covered(&ws, text),
         "legacy profile still floods on the same text"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// S0 (Scanner A): pin the documented Ist-Zustand the G5 fix relies on —
+/// script-blind TH text yields zero legacy-profile candidates, so the
+/// covered check is vacuously true even on an empty roster (`covered`
+/// must not be read as "all names indexed"). S1's scanner is expected to
+/// surface TH candidates here; this test must then flip deliberately.
+#[test]
+fn scanner_a_vacuous_covered_th_text_empty_roster() {
+    use super::presync::{
+        chunk_proper_nouns_covered_for_source, proper_noun_candidates_for_source,
+    };
+    let (base, ws) = temp_ws("scanner_a_vacuous_th");
+    assert!(
+        crate::agents::context::prepass::roster_is_empty(&ws),
+        "precondition: empty roster"
+    );
+    let th = SourceLanguage::known(crate::model::LanguageCode::TH);
+    let text = "สมชายเดินเข้าไปในห้องแล้วนั่งลงที่โต๊ะ เขาพูดช้าๆ ว่าวันนี้อากาศดี";
+    let candidates = proper_noun_candidates_for_source(text, th);
+    assert!(
+        candidates.is_empty(),
+        "legacy profile is script-blind for TH: {candidates:?}"
+    );
+    assert!(
+        chunk_proper_nouns_covered_for_source(&ws, text, th),
+        "empty candidate list is vacuously covered on an empty roster"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -129,12 +129,22 @@ pub(super) async fn commit_parallel_chunk(
     // Fast path + zero-call commit path (see should_skip_orchestrator_turn):
     // no discoveries, or ChapterPreSync already synced entities ahead of the
     // workers — skip the per-chunk orchestrator network roundtrip.
-    if should_skip_orchestrator_turn(
-        ctx.cfg.orchestrator_mode,
-        !(out.new_characters.is_empty()
-            && out.new_terms.is_empty()
-            && out.continuity_notes.is_empty()),
-    ) {
+    let has_discoveries = !(out.new_characters.is_empty()
+        && out.new_terms.is_empty()
+        && out.continuity_notes.is_empty());
+    if should_skip_orchestrator_turn(ctx.cfg.orchestrator_mode, has_discoveries) {
+        if has_discoveries {
+            // G11 S0 counter (Scanner A): the translator reported discoveries
+            // the zero-call path discards in ChapterPreSync mode. Log only —
+            // the discard behavior itself is slice C, pool.rs untouched.
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "chapter {chapter} chunk {}: presync gate G11 discovery-discard: mode={:?} discoveries=discarded",
+                    chunk.index, ctx.cfg.orchestrator_mode
+                ),
+            });
+        }
         return Ok(ChunkOutcome::Committed);
     }
     // Infrastructure faults hold (stop-aware) and retry the turn instead of

@@ -450,7 +450,7 @@ fn is_speech_for(token: &str, profile: &PresyncProfile) -> bool {
 /// [`chunk_proper_nouns_covered_for_source`].
 #[allow(dead_code)]
 pub fn chunk_proper_nouns_covered(ws: &Workspace, text: &str) -> bool {
-    covered_candidates(ws, proper_noun_candidates(text))
+    covered_candidates(ws, &proper_noun_candidates(text))
 }
 
 /// [`chunk_proper_nouns_covered`] under the effective source language's
@@ -461,10 +461,10 @@ pub(super) fn chunk_proper_nouns_covered_for_source(
     text: &str,
     source: SourceLanguage,
 ) -> bool {
-    covered_candidates(ws, proper_noun_candidates_for_source(text, source))
+    covered_candidates(ws, &proper_noun_candidates_for_source(text, source))
 }
 
-fn covered_candidates(ws: &Workspace, candidates: Vec<String>) -> bool {
+fn covered_candidates(ws: &Workspace, candidates: &[String]) -> bool {
     if candidates.is_empty() {
         return true;
     }
@@ -565,6 +565,23 @@ pub(super) fn spawn_next_chapter_presync(
     }))
 }
 
+/// Scanner A S1 shadow wiring: run the algorithmic entity scan over this
+/// chapter and log count + top surfaces ONLY. No writes, no behavior
+/// change. Slice B replaces this log-only call with LLM enrichment.
+fn shadow_entity_scan_log(ctx: &PipelineCtx, chapter: u32, raw: &str) {
+    let scanned =
+        crate::agents::context::entity_scan::scan_chapter(raw, ctx.source_language, chapter);
+    let top: Vec<&str> = scanned.iter().take(8).map(|c| c.surface.as_str()).collect();
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: entity-scan shadow (S1): {} candidate(s): {}",
+            scanned.len(),
+            top.join(", ")
+        ),
+    });
+}
+
 async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -> PresyncOutcome {
     let idle = || PresyncOutcome {
         chapter,
@@ -574,26 +591,82 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     if ctx.ctl.is_stopped() {
         return idle();
     }
-    if chunk_proper_nouns_covered_for_source(&ctx.ws, raw, ctx.source_language) {
+    // S0 gate counters (Scanner A): the text-derived candidate list is
+    // computed once and feeds both the G5 covered gate and the counter
+    // lines below. Counting only — no behavior change beyond the G5 order.
+    let candidates = proper_noun_candidates_for_source(raw, ctx.source_language);
+    let roster_empty_before = crate::agents::context::prepass::roster_is_empty(&ctx.ws);
+    shadow_entity_scan_log(ctx, chapter, raw);
+    // New-project guard FIRST (G5 ordering fix, Scanner A): an empty roster
+    // must seed from the head-sample prepass even when the candidate list is
+    // vacuously covered (script-blind profile, empty roster => covered=true),
+    // otherwise the seed prepass is unreachable for such chapters.
+    super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
+    // G6 seed gate: roster transition counts what the seed applied without
+    // threading a return value through ensure_new_project_seed.
+    let roster_empty_after = crate::agents::context::prepass::roster_is_empty(&ctx.ws);
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: presync gate G6 seed: candidates={} roster_empty_before={roster_empty_before} roster_empty_after={roster_empty_after}",
+            candidates.len()
+        ),
+    });
+    let covered = covered_candidates(&ctx.ws, &candidates);
+    if covered {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
-            msg: format!("chapter {chapter}: pre-sync: all names already indexed - 0 calls"),
+            msg: format!(
+                "chapter {chapter}: pre-sync: all names already indexed - 0 calls (gate G5 covered: candidates={} vacuous={})",
+                candidates.len(),
+                candidates.is_empty()
+            ),
         });
         return idle();
     }
-    // New-project guard: an empty roster seeds from the head-sample prepass
-    // first, so chapter 1 is never translated blind.
-    super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: presync gate G5 uncovered: candidates={}",
+            candidates.len()
+        ),
+    });
     // Single-shot JSON is the only path (default on): one strict-schema
     // call, endpoint-adapted idle window. Every non-applied outcome
     // resolves to Idle — no seeding this chapter; the per-chunk metadata
     // turns catch up.
     if super::presync_structured::structured_presync_enabled() {
         match super::presync_structured::run_structured_presync(ctx, chapter, raw).await {
-            super::presync_structured::StructuredOutcome::Applied(outcome) => return outcome,
-            super::presync_structured::StructuredOutcome::Idle => return idle(),
+            super::presync_structured::StructuredOutcome::Applied(outcome) => {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Info,
+                    msg: format!(
+                        "chapter {chapter}: presync gate G8 structured-presync: outcome=applied candidates={}",
+                        candidates.len()
+                    ),
+                });
+                return outcome;
+            }
+            super::presync_structured::StructuredOutcome::Idle => {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Info,
+                    msg: format!(
+                        "chapter {chapter}: presync gate G8 structured-presync: outcome=idle candidates={}",
+                        candidates.len()
+                    ),
+                });
+                return idle();
+            }
         }
     }
+    // G7 dispatch gate: structured pre-sync disabled by env kill switch.
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: presync gate G7 structured-presync: outcome=disabled candidates={}",
+            candidates.len()
+        ),
+    });
     idle()
 }
 

@@ -6,6 +6,7 @@ pub mod budget;
 pub mod chunk;
 pub mod coherence;
 pub mod continuity;
+pub mod entity_scan;
 pub mod excerpt;
 pub mod prepass;
 pub mod synopsis;
