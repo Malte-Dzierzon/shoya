@@ -8,7 +8,9 @@ use super::super::commit::pop_contiguous_ready;
 use super::super::curator::{CuratorHandle, join_and_apply_curator, volume_end_condense};
 use super::super::lookahead::LookaheadState;
 use super::super::pool::SharedChapterPool;
-use super::super::presync::{PresyncOutcome, fold_presync_outcome};
+use super::super::presync::{
+    PresyncOutcome, fold_presync_outcome, join_presync_outcome, spawn_chapter_presync,
+};
 use super::super::telemetry::TelemetryHandle;
 use super::super::watchdog::Watchdog;
 use super::super::{
@@ -444,6 +446,15 @@ pub(super) fn window_allows_refill(inflight: usize, buffered: usize, window: usi
     inflight + buffered < window
 }
 
+/// First pending chapter for this volume scope: the single ahead-of-window
+/// scanner target once the chapter before it has been spawned.
+pub(super) fn ahead_presync_target(pending: &[(u32, u32)], vol_scope: Option<u32>) -> Option<u32> {
+    pending
+        .iter()
+        .find(|(v, _)| vol_scope.is_none_or(|vol| *v == vol))
+        .map(|&(_, c)| c)
+}
+
 /// Discard accounting for chapters that will never commit (halt path):
 /// buffered results fold their usage into the run totals, persist the
 /// chapter spend and join their curator exactly like a committed chapter
@@ -536,6 +547,11 @@ async fn run_volume_chapters_parallel(
     let mut buffered: BTreeMap<usize, ChapterTaskResult> = BTreeMap::new();
     let mut expected: Vec<usize> = Vec::new();
     let mut next_commit = 0usize;
+    // Scanner C: the single ahead-of-window pre-sync (+scanner) handle.
+    // Spawned for the first pending chapter behind the window, joined
+    // before that chapter enters the window; never one per in-flight
+    // chapter (the chapter tasks keep `overlap == false`).
+    let mut ahead_presync: Option<(u32, tokio::task::JoinHandle<PresyncOutcome>)> = None;
     let mut exhausted = false;
     loop {
         if ctx.ctl.is_stopped() && inflight.is_empty() {
@@ -544,6 +560,9 @@ async fn run_volume_chapters_parallel(
                 msg: "run stopped before chapter".to_string(),
             });
             discard_uncommitted_chapters(ctx, acc, totals, &mut buffered, Vec::new()).await;
+            if let Some((_, handle)) = ahead_presync.take() {
+                handle.abort();
+            }
             return Halt::Stopped;
         }
         // Refill the window one chapter at a time (staggered, never a
@@ -569,6 +588,11 @@ async fn run_volume_chapters_parallel(
             }
             if ctx.ctl.is_stopped() {
                 break;
+            }
+            if ahead_presync.as_ref().is_some_and(|(c, _)| *c == chapter)
+                && let Some((_, handle)) = ahead_presync.take()
+            {
+                join_presync_outcome(ctx, acc, handle, chapter).await;
             }
             ctx.tx.send(AppEvent::ChapterStarted { chapter });
             ctx.tx.send(AppEvent::ChapterStateChanged {
@@ -609,6 +633,26 @@ async fn run_volume_chapters_parallel(
                 }
             });
             inflight.insert(position, (chapter, handle));
+            // Scanner C: keep exactly one background pre-sync (+scanner)
+            // running for the next chapter behind the window. It is joined
+            // below before that chapter's task spawns, so scanner lexicon
+            // writes stay serialized behind the commit window instead of
+            // racing per-in-flight-chapter foreground presyncs.
+            if ahead_presync.is_none()
+                && ctx.cfg.orchestrator_mode == crate::model::OrchestratorMode::ChapterPreSync
+                && ctx.literary_profile()
+            {
+                let (_, pending) = ctx.queue.snapshot();
+                if let Some(next) = ahead_presync_target(&pending, vol_scope)
+                    && let Some(handle) = spawn_chapter_presync(
+                        ctx,
+                        next,
+                        super::super::presync_structured::structured_presync_enabled(),
+                    )
+                {
+                    ahead_presync = Some((next, handle));
+                }
+            }
         }
         // Harvest finished tasks into the reorder buffer.
         let finished: Vec<usize> = inflight
@@ -638,6 +682,9 @@ async fn run_volume_chapters_parallel(
                 for (_, handle) in inflight.values() {
                     handle.abort();
                 }
+                if let Some((_, handle)) = ahead_presync.take() {
+                    handle.abort();
+                }
                 discard_uncommitted_chapters(ctx, acc, totals, &mut buffered, aborted_chapters)
                     .await;
                 return Halt::Stopped;
@@ -655,6 +702,9 @@ async fn run_volume_chapters_parallel(
             return Halt::Stopped;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if let Some((_, handle)) = ahead_presync.take() {
+        handle.abort();
     }
     discard_uncommitted_chapters(ctx, acc, totals, &mut buffered, Vec::new()).await;
     volume_end_condense(ctx);

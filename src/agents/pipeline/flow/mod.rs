@@ -13,7 +13,7 @@ pub(super) use volume::{ensure_bible_before_volume, maybe_run_prepass, run_volum
 #[cfg(test)]
 mod tests {
     use super::chapter::{PartialNext, partial_next_action};
-    use super::volume::window_allows_refill;
+    use super::volume::{ahead_presync_target, window_allows_refill};
 
     #[test]
     fn b7_refill_counts_buffered_chapters_against_window() {
@@ -31,6 +31,17 @@ mod tests {
         assert!(window_allows_refill(1, 1, 3));
         assert!(window_allows_refill(0, 0, 1));
         assert!(!window_allows_refill(0, 1, 1));
+    }
+
+    #[test]
+    fn c_ahead_presync_targets_first_pending_behind_window() {
+        // Scoped run: first pending chapter of the volume is the target.
+        assert_eq!(ahead_presync_target(&[(1, 3), (1, 4)], Some(1)), Some(3));
+        assert_eq!(ahead_presync_target(&[(2, 9), (1, 3)], Some(1)), Some(3));
+        assert_eq!(ahead_presync_target(&[(2, 9)], Some(1)), None);
+        // Unscoped run: queue head regardless of volume.
+        assert_eq!(ahead_presync_target(&[(2, 9), (1, 3)], None), Some(9));
+        assert_eq!(ahead_presync_target(&[], Some(1)), None);
     }
 
     #[test]

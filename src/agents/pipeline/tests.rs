@@ -6685,6 +6685,107 @@ async fn scanner_b_disabled_gate_makes_zero_scanner_calls() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Scanner C serial parallel-ahead: the background spawn for N+1 includes
+/// the scanner enrichment, and its lexicon writes miss N's frozen snapshot
+/// but land in N+1's.
+#[tokio::test]
+async fn background_scanner_runs_behind_frozen_snapshot_and_hits_next_snapshot() {
+    let (dir, ws) = temp_ws("scanner_c_overlap_snapshot");
+    volume::set_prepass_done(&ws, true).unwrap();
+    std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
+    std::fs::write(ws.raw(1), "これはてすとです。").unwrap();
+    let raw_next = "アリステアが現れた。アリステアは静かに笑った。";
+    std::fs::write(ws.raw(2), raw_next).unwrap();
+    let client = std::sync::Arc::new(ScannerPresyncMock {
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+    });
+    let ctx = scanner_presync_ctx(ws.clone(), client.clone());
+    ctx.queue.seed(vec![(1, 1), (1, 2)]);
+    assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+    // N's snapshot freezes before the background spawn (chapter.rs order:
+    // snapshot build, then spawn_next_chapter_presync at drain start).
+    let snapshot_n = chapter_snapshot(&ctx.ws, TargetLanguage::German);
+    assert!(
+        snapshot_n.character_matches(raw_next, None).0.is_empty(),
+        "roster empty before the scan"
+    );
+    let handle = spawn_next_chapter_presync(&ctx, 1).expect("chapter 2 waits in the same volume");
+    let outcome = handle.await.expect("background pre-sync joins");
+    assert_eq!(outcome.chapter, 2);
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        1,
+        "scanner enrichment ran inside the background spawn (parallel-ahead)"
+    );
+    assert!(
+        snapshot_n.character_matches(raw_next, None).0.is_empty(),
+        "frozen N snapshot never sees the scanner entry"
+    );
+    let snapshot_next = chapter_snapshot(&ctx.ws, TargetLanguage::German);
+    let named = snapshot_next.character_matches(raw_next, None).0;
+    assert!(
+        named.iter().any(|c| c.jp_name == "アリステア"),
+        "N+1 snapshot sees the scanner entry: {named:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scanner C: a lost background scan (join error) never blocks N+1 — its
+/// foreground pre-sync covers the loss and seeds the roster.
+#[tokio::test]
+async fn background_scanner_join_failure_falls_back_to_foreground_presync() {
+    let (dir, ws) = temp_ws("scanner_c_join_failure");
+    volume::set_prepass_done(&ws, true).unwrap();
+    std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
+    let raw_next = "アリステアが現れた。アリステアは静かに笑った。";
+    std::fs::write(ws.raw(2), raw_next).unwrap();
+    let client = std::sync::Arc::new(ScannerPresyncMock {
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+    });
+    let ctx = scanner_presync_ctx(ws.clone(), client.clone());
+    ctx.queue.seed(vec![(1, 1), (1, 2)]);
+    assert_eq!(ctx.queue.next_for(1), Some((1, 1)));
+    let handle = spawn_next_chapter_presync(&ctx, 1).expect("chapter 2 waits in the same volume");
+    // No await since the spawn: the abort lands before the task ever polls.
+    handle.abort();
+    assert!(
+        handle.await.is_err(),
+        "aborted background scan is a lost join"
+    );
+    let mut acc = Acc::default();
+    run_chapter_presync(&ctx, &mut acc, 2, raw_next).await;
+    assert!(
+        characters::load(&ws)
+            .iter()
+            .any(|c| c.jp_name == "アリステア"),
+        "foreground pre-sync seeds after the lost background join"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scanner C kill switch: with the scanner gate off there is no spawn at
+/// all; enabled spawns exactly one background presync handle.
+#[tokio::test]
+async fn chapter_presync_spawn_gated_by_scanner_kill_switch() {
+    let (dir, ws) = temp_ws("scanner_c_spawn_gate");
+    let client = std::sync::Arc::new(ScannerPresyncMock {
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+    });
+    let ctx = scanner_presync_ctx(ws, client);
+    assert!(
+        super::presync::spawn_chapter_presync(&ctx, 2, false).is_none(),
+        "kill switch off: no scanner spawn"
+    );
+    let handle = super::presync::spawn_chapter_presync(&ctx, 2, true)
+        .expect("scanner enabled: exactly one background handle");
+    handle.abort();
+    assert!(handle.await.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Counting mock for the repair/commit tests: the translator serves the
 /// bad draft first and the repaired text after; every other schema counts
 /// as a non-translator (metadata) call and gets benign prose.
