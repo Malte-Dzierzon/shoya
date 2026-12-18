@@ -17,6 +17,7 @@ use super::pool::{
     should_skip_orchestrator_turn, translate_chunk_parallel_worker,
 };
 use super::presync::{run_orchestrator_metadata_turn, sync_lexicon_for_needs_review};
+use super::presync_structured::scanner::route_and_apply_approved_discoveries_auto;
 use super::review::{
     abort_on_rate_limit, anyhow_retry_after_secs, commit_chunk_needs_review,
     commit_chunk_needs_review_with_kind, error_is_infra_hold, error_is_rate_limited,
@@ -134,16 +135,10 @@ pub(super) async fn commit_parallel_chunk(
         && out.continuity_notes.is_empty());
     if should_skip_orchestrator_turn(ctx.cfg.orchestrator_mode, has_discoveries) {
         if has_discoveries {
-            // G11 S0 counter (Scanner A): the translator reported discoveries
-            // the zero-call path discards in ChapterPreSync mode. Log only —
-            // the discard behavior itself is slice C, pool.rs untouched.
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!(
-                    "chapter {chapter} chunk {}: presync gate G11 discovery-discard: mode={:?} discoveries=discarded",
-                    chunk.index, ctx.cfg.orchestrator_mode
-                ),
-            });
+            // G11 (Scanner C): scanner active applies the discoveries
+            // directly (no extra LLM call); kill-switch off keeps the
+            // discard. The metadata turn itself stays skipped here.
+            route_and_apply_approved_discoveries_auto(ctx, chapter, chunk.index, out);
         }
         return Ok(ChunkOutcome::Committed);
     }

@@ -30,7 +30,7 @@ use crate::workspace::{Workspace, characters, glossary};
 
 /// Scanner-B enrichment submodule (keeps this file under the LOC cap):
 /// dedup/batching/reconciliation for `entity_scan` candidates.
-mod scanner;
+pub(super) mod scanner;
 pub(super) use scanner::run_scanner_enrichment;
 /// Kill switch for the single-shot path: default on, disabled only when
 /// With it off, `presync.rs` skips seeding this chapter entirely — neither

@@ -526,17 +526,39 @@ pub(super) fn spawn_next_chapter_presync(
     ctx: &PipelineCtx,
     current: u32,
 ) -> Option<tokio::task::JoinHandle<PresyncOutcome>> {
-    if ctx.cfg.orchestrator_mode != crate::model::OrchestratorMode::ChapterPreSync
-        || ctx.ctl.is_stopped()
-    {
-        return None;
-    }
     let vol = ctx.vol_number();
     let (_, pending) = ctx.queue.snapshot();
     let next = pending
         .into_iter()
         .find(|(v, c)| *v == vol && *c != current)
         .map(|(_, c)| c)?;
+    spawn_chapter_presync(
+        ctx,
+        next,
+        super::presync_structured::structured_presync_enabled(),
+    )
+}
+
+/// Spawn exactly one chapter's pre-sync (scanner enrichment included, see
+/// `run_chapter_presync_inner`) on the background lane. The caller owns the
+/// single handle and joins it before the chapter builds its snapshot, so
+/// lexicon writes from the scanner never race a second scanner/presync.
+/// `scanner_enabled` is the caller's `structured_presync_enabled()` result:
+/// kill switch off means no spawn at all (Scanner B behavior — the chapter
+/// then foreground-pre-syncs with the scanner gated off inside). A join
+/// failure resolves to idle at the caller; the chapter proceeds with its
+/// foreground pre-sync / old roster.
+pub(super) fn spawn_chapter_presync(
+    ctx: &PipelineCtx,
+    next: u32,
+    scanner_enabled: bool,
+) -> Option<tokio::task::JoinHandle<PresyncOutcome>> {
+    if !scanner_enabled
+        || ctx.cfg.orchestrator_mode != crate::model::OrchestratorMode::ChapterPreSync
+        || ctx.ctl.is_stopped()
+    {
+        return None;
+    }
     let task_ctx = ctx.clone();
     Some(tokio::spawn(async move {
         let idle = || PresyncOutcome {
@@ -563,6 +585,40 @@ pub(super) fn spawn_next_chapter_presync(
         }
         run_chapter_presync_inner(&task_ctx, next, &raw).await
     }))
+}
+
+/// Join a spawned background pre-sync and fold its spend into the run
+/// total (never a chapter meter). A lost join only logs — the chapter's
+/// foreground pre-sync covers it, so a scanner failure never blocks or
+/// fails the chapter that was waiting on it.
+pub(super) async fn join_presync_outcome(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    handle: tokio::task::JoinHandle<PresyncOutcome>,
+    chapter: u32,
+) {
+    match handle.await {
+        Ok(outcome) => {
+            if outcome.chapter != chapter {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!(
+                        "chapter {chapter}: background pre-sync warmed chapter {}, folding its spend here",
+                        outcome.chapter
+                    ),
+                });
+            }
+            fold_presync_outcome(ctx, acc, outcome);
+        }
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "chapter {chapter}: background pre-sync lost ({e}); foreground pre-sync covers it"
+                ),
+            });
+        }
+    }
 }
 
 async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -> PresyncOutcome {
