@@ -1,0 +1,697 @@
+//! Scanner-B LLM enrichment (S2): algorithmic `entity_scan` candidates are
+//! adjudicated and attributed by one structured call per batch, then written
+//! through the single presync apply path (`super::apply_delta_detailed`).
+//!
+//! Budget (this slice): at most [`SCANNER_MAX_BATCHES`] primary batches of
+//! [`SCANNER_BATCH_SIZE`] candidates per chapter, each batch at most one
+//! re-batch of its missing candidates. Candidates past the cap stay
+//! deferred — the next presync run for the chapter re-scans and re-dedups
+//! them (counted in the log, never silently dropped; a global volume-level
+//! dedup replaces this per-chapter cap in S4).
+//!
+//! Failure discipline mirrors the structured pre-sync: an LLM error or a
+//! window lapse aborts enrichment (`failed`), logs, and resolves idle — no
+//! retries beyond the single reconciliation re-batch and no hold loop. The
+//! ≤2-tool-round metadata-turn budget (guarantee #6) is untouched: these
+//! are single-shot calls in the presync phase, like `run_structured_presync`.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use super::super::style_refine::style_block_for;
+use super::super::{PipelineCtx, bible_for};
+use super::{PreSyncDelta, apply_delta_detailed, presync_schema};
+use crate::agents::context::entity_scan::{ScannedCandidate, scan_chapter};
+use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
+use crate::llm::client::LlmClient;
+use crate::llm::structured::chat_structured;
+use crate::llm::{ChatRequest, Message, Usage};
+use crate::model::{AgentModel, AppEvent, LogLevel};
+use crate::workspace::{Workspace, characters, glossary};
+
+/// Candidates per scanner LLM call.
+pub(in crate::agents::pipeline) const SCANNER_BATCH_SIZE: usize = 40;
+/// Primary batches per chapter in this slice (S4 lifts the cap).
+pub(in crate::agents::pipeline) const SCANNER_MAX_BATCHES: usize = 3;
+/// Evidence snippets forwarded per candidate (the scanner keeps ≤3).
+const SCANNER_EVIDENCE_PER_CANDIDATE: usize = 2;
+
+/// Per-batch reconciliation counters (primary batch + its one re-batch).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::agents::pipeline) struct BatchReport {
+    /// Candidates sent in the primary batch.
+    pub sent: usize,
+    /// Sent candidates the LLM returned an entry for (any confidence).
+    pub returned: usize,
+    /// Entries written (primary + re-batch).
+    pub applied: usize,
+    /// Returned entries withheld below the confidence threshold.
+    pub below_confidence: usize,
+    /// Candidates sent in the single re-batch.
+    pub rebached: usize,
+    /// Candidates still missing after the re-batch (counted, dropped here;
+    /// a later presync run re-scans the chapter text).
+    pub discarded: usize,
+}
+
+/// What one scanner-enrichment run did, for the presync wiring + logs.
+#[derive(Debug, Clone, Default)]
+pub(in crate::agents::pipeline) struct ScannerOutcome {
+    pub applied: usize,
+    /// Unique candidates actually sent (primary batches only).
+    pub sent: usize,
+    /// Candidates filtered before any LLM spend (already known surfaces).
+    pub deduped: usize,
+    /// Unknown candidates past the 3-batch budget, left for the next run.
+    pub deferred: usize,
+    pub below_confidence: usize,
+    pub rebached: usize,
+    pub discarded: usize,
+    /// LLM calls made (primary + re-batches).
+    pub calls: usize,
+    pub usage: Usage,
+    /// An LLM error/timeout aborted enrichment (idle semantics).
+    pub failed: bool,
+    pub batches: Vec<BatchReport>,
+}
+
+impl ScannerOutcome {
+    /// Whether this run should fold into the presync outcome as spent:
+    /// any call that was not a failure, or any applied entry (earlier
+    /// batches may have landed before a later failure).
+    pub(in crate::agents::pipeline) fn spent(&self) -> bool {
+        self.calls > 0 && (self.applied > 0 || !self.failed)
+    }
+}
+
+/// Lowercased known surfaces: roster `jp_name`/aliases + glossary `jp_term`.
+fn known_surfaces(ws: &Workspace) -> Vec<String> {
+    glossary::load(ws)
+        .into_iter()
+        .map(|t| t.jp_term)
+        .chain(
+            characters::load(ws)
+                .into_iter()
+                .flat_map(|c| std::iter::once(c.jp_name).chain(c.aliases)),
+        )
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// Inverted `covered_candidates` inner loop: a candidate is known when a
+/// known surface equals it (lowercased) or matches it as a chunk term
+/// (the same inflection-tolerant test the G5 gate uses).
+fn surface_known(surface: &str, known: &[String]) -> bool {
+    let lower = surface.trim().to_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    known
+        .iter()
+        .any(|k| k == &lower || glossary::term_in_chunk(&lower, k))
+}
+
+fn batch_prompt(batch: &[ScannedCandidate]) -> String {
+    let mut lines = String::new();
+    for (i, c) in batch.iter().enumerate() {
+        let evidence = c
+            .evidence
+            .iter()
+            .take(SCANNER_EVIDENCE_PER_CANDIDATE)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" / ");
+        lines.push_str(&format!(
+            "{}. surface={:?} frequency={} first_chapter={:?} evidence={:?}\n",
+            i + 1,
+            c.surface,
+            c.frequency,
+            c.first_chapter,
+            evidence
+        ));
+    }
+    format!(
+        "Adjudicate each candidate surface below and return strict JSON (no prose) in the presync_delta shape (new_characters / new_terms). Include ONLY candidates that are real named entities; omit every candidate that is not a real name. For each included candidate fill every schema field: kind (character|deity|religion|location|organization|item|title|other), confidence (0..1, your certainty this is a real entity with these attributes), translated_name/translated_term in the target language (carry the surface over only when that is the correct rendering), romaji, gender, honorific, speech_style, notes, gloss and aliases (variants incl. the bare given name; empty when none). Person kinds (character, deity) go in new_characters, all other kinds in new_terms. Use each surface verbatim as name/jp_term and return exactly one entry per real candidate.\nCandidates:\n{lines}"
+    )
+}
+
+/// One structured scanner call + apply. `Err(())` is the idle shape: parse
+/// failure, client error, or window lapse — the caller stops enrichment.
+async fn send_batch(
+    client: &dyn LlmClient,
+    model: &AgentModel,
+    ws: &Workspace,
+    chapter: u32,
+    batch: &[ScannedCandidate],
+    system: &str,
+    window: Duration,
+) -> Result<(super::ApplyReport, Usage), ()> {
+    let req = ChatRequest {
+        model: model.model.clone(),
+        messages: vec![
+            Message::system(system.to_string()),
+            Message::user(batch_prompt(batch)),
+        ],
+        temperature: Some(0.2),
+        reasoning: model.reasoning_param(),
+        ..ChatRequest::default()
+    };
+    let capped = tokio::time::timeout(
+        window,
+        crate::debug::calls::with_scope(
+            Some(crate::debug::bus::DebugScope::new("scanner-enrichment").with_chapter(chapter)),
+            chat_structured::<PreSyncDelta>(client, req, "scanner_delta", presync_schema(), 0),
+        ),
+    )
+    .await;
+    match capped {
+        Ok(Ok((delta, usage))) => Ok((apply_delta_detailed(ws, chapter, &delta), usage)),
+        _ => Err(()),
+    }
+}
+
+fn missing_candidates<'a>(
+    batch: &'a [ScannedCandidate],
+    returned: &HashSet<String>,
+) -> Vec<&'a ScannedCandidate> {
+    batch
+        .iter()
+        .filter(|c| !returned.contains(&c.surface.trim().to_lowercase()))
+        .collect()
+}
+
+/// Enrichment core over already-scanned candidates (client injected, like
+/// the prepass mock pattern): dedup against the workspace surfaces first,
+/// then ≤3 primary batches of ≤40 with one reconciliation re-batch each.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn enrich_candidates(
+    client: &dyn LlmClient,
+    model: &AgentModel,
+    ws: &Workspace,
+    chapter: u32,
+    candidates: &[ScannedCandidate],
+    system: &str,
+    window: Duration,
+) -> ScannerOutcome {
+    let mut outcome = ScannerOutcome::default();
+    let known = known_surfaces(ws);
+    let mut unknown: Vec<ScannedCandidate> = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        if surface_known(&c.surface, &known) {
+            outcome.deduped += 1;
+        } else {
+            unknown.push(c.clone());
+        }
+    }
+    let cap = SCANNER_BATCH_SIZE * SCANNER_MAX_BATCHES;
+    let to_send: Vec<ScannedCandidate> = unknown.into_iter().take(cap).collect();
+    outcome.deferred = candidates
+        .len()
+        .saturating_sub(outcome.deduped)
+        .saturating_sub(to_send.len());
+    outcome.sent = to_send.len();
+
+    for batch in to_send.chunks(SCANNER_BATCH_SIZE) {
+        let mut report = BatchReport {
+            sent: batch.len(),
+            ..BatchReport::default()
+        };
+        let (applied_report, usage) =
+            match send_batch(client, model, ws, chapter, batch, system, window).await {
+                Ok(pair) => pair,
+                Err(()) => {
+                    outcome.failed = true;
+                    outcome.batches.push(report);
+                    break;
+                }
+            };
+        outcome.calls += 1;
+        outcome.usage.add(&usage);
+        let returned: HashSet<String> = applied_report.returned_surfaces.iter().cloned().collect();
+        report.returned = batch
+            .iter()
+            .filter(|c| returned.contains(&c.surface.trim().to_lowercase()))
+            .count();
+        report.applied = applied_report.applied;
+        report.below_confidence = applied_report.below_confidence;
+        outcome.applied += report.applied;
+        outcome.below_confidence += report.below_confidence;
+
+        // Reconciliation: candidates the LLM never returned get exactly
+        // one bounded re-batch; still-missing ones are counted discarded.
+        let missing: Vec<ScannedCandidate> = missing_candidates(batch, &returned)
+            .into_iter()
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            report.rebached = missing.len();
+            outcome.rebached += report.rebached;
+            match send_batch(client, model, ws, chapter, &missing, system, window).await {
+                Ok((rebatch_report, usage)) => {
+                    outcome.calls += 1;
+                    outcome.usage.add(&usage);
+                    report.applied += rebatch_report.applied;
+                    report.below_confidence += rebatch_report.below_confidence;
+                    outcome.applied += rebatch_report.applied;
+                    outcome.below_confidence += rebatch_report.below_confidence;
+                    let returned2: HashSet<String> =
+                        rebatch_report.returned_surfaces.iter().cloned().collect();
+                    let still_missing = missing_candidates(&missing, &returned2).len();
+                    report.returned += missing.len() - still_missing;
+                    report.discarded = still_missing;
+                    outcome.discarded += report.discarded;
+                }
+                Err(()) => {
+                    outcome.failed = true;
+                    report.discarded = missing.len();
+                    outcome.discarded += report.discarded;
+                    outcome.batches.push(report);
+                    break;
+                }
+            }
+        }
+        outcome.batches.push(report);
+    }
+    outcome
+}
+
+/// Presync wiring (Scanner B): scan the chapter, enrich the unknown
+/// candidates, log per-batch + summary counters. `enabled` is the caller's
+/// `structured_presync_enabled()` result — the same kill switch as the
+/// structured pre-sync, passed in so the gate is testable without mutating
+/// process env in the parallel test binary; off means zero calls.
+pub(in crate::agents::pipeline) async fn run_scanner_enrichment(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    raw: &str,
+    enabled: bool,
+) -> ScannerOutcome {
+    if !enabled {
+        return ScannerOutcome::default();
+    }
+    let orch_client = match ctx.client_for(&ctx.models.orchestrator) {
+        Ok(c) => c,
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("chapter {chapter}: scanner-enrichment skipped: {e}"),
+            });
+            return ScannerOutcome {
+                failed: true,
+                ..ScannerOutcome::default()
+            };
+        }
+    };
+    let candidates = scan_chapter(raw, ctx.source_language, chapter);
+    let system = with_style_bible_block(
+        &orchestrator_system_for_source_domain(
+            ctx.target_language,
+            ctx.source_language,
+            ctx.literary_profile(),
+        ),
+        &style_block_for(&ctx.ws, ctx.target_language),
+        &bible_for(ctx),
+    );
+    // Background lane, like the structured pre-sync: never head-blocks.
+    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    let outcome = enrich_candidates(
+        orch_client.as_ref(),
+        &ctx.models.orchestrator,
+        &ctx.ws,
+        chapter,
+        &candidates,
+        &system,
+        ctx.cfg.timeout(),
+    )
+    .await;
+    for (i, b) in outcome.batches.iter().enumerate() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "chapter {chapter}: scanner-enrichment batch {}: sent={} returned={} applied={} below_confidence={} rebached={} discarded={}",
+                i + 1,
+                b.sent,
+                b.returned,
+                b.applied,
+                b.below_confidence,
+                b.rebached,
+                b.discarded
+            ),
+        });
+    }
+    if outcome.failed {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: scanner-enrichment unusable (applied={}); structured pre-sync / per-chunk turns catch up",
+                outcome.applied
+            ),
+        });
+    }
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: scanner-enrichment: candidates={} deduped={} sent={} applied={} below_confidence={} rebached={} discarded={} deferred={} calls={}",
+            candidates.len(),
+            outcome.deduped,
+            outcome.sent,
+            outcome.applied,
+            outcome.below_confidence,
+            outcome.rebached,
+            outcome.discarded,
+            outcome.deferred,
+            outcome.calls
+        ),
+    });
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::client::Result as LlmResult;
+    use crate::llm::{ChatResponse, Choice, ResponseFormat, ResponseMessage};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn response(content: &str) -> ChatResponse {
+        ChatResponse {
+            id: None,
+            model: None,
+            usage: Some(Usage {
+                prompt_tokens: 5,
+                completion_tokens: 5,
+                total_tokens: 10,
+                ..Usage::default()
+            }),
+            service_tier: None,
+            choices: vec![Choice {
+                index: 0,
+                message: ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content.to_string()),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+        }
+    }
+
+    /// Quietly answers queued contents per call (index clamped at the
+    /// last), counting scanner calls — the prepass-mock pattern.
+    struct QueueScanner {
+        calls: AtomicU32,
+        responses: Vec<String>,
+    }
+
+    #[async_trait]
+    impl LlmClient for QueueScanner {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst) as usize;
+            let schema = match &req.response_format {
+                Some(ResponseFormat::JsonSchema { json_schema }) => json_schema.name.as_str(),
+                _ => "",
+            };
+            let content = if schema == "scanner_delta" {
+                self.responses
+                    .get(idx.min(self.responses.len().saturating_sub(1)))
+                    .map(String::as_str)
+                    .unwrap_or("{}")
+            } else {
+                "{}"
+            };
+            Ok(response(content))
+        }
+    }
+
+    /// Echoes every prompted candidate back as a character entry.
+    struct EchoScanner {
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl LlmClient for EchoScanner {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let surfaces: Vec<&str> = body
+                .split("surface=\"")
+                .skip(1)
+                .map(|tail| tail.split('"').next().unwrap_or(""))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let entries: Vec<_> = surfaces
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s, "translated_name": s, "kind": "character", "confidence": 0.9
+                    })
+                })
+                .collect();
+            let content = serde_json::json!({
+                "new_characters": entries, "new_terms": []
+            })
+            .to_string();
+            Ok(response(&content))
+        }
+    }
+
+    fn candidate(surface: &str) -> ScannedCandidate {
+        ScannedCandidate {
+            surface: surface.to_string(),
+            frequency: 2,
+            evidence: vec![format!("…{surface}は歩いた…")],
+            first_chapter: Some(1),
+        }
+    }
+
+    fn temp_ws(name: &str) -> (std::path::PathBuf, Workspace) {
+        let dir = std::env::temp_dir().join(format!("shoya_scanner_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (dir.clone(), Workspace::new(dir, 1))
+    }
+
+    async fn run(
+        client: &dyn LlmClient,
+        ws: &Workspace,
+        candidates: &[ScannedCandidate],
+    ) -> ScannerOutcome {
+        enrich_candidates(
+            client,
+            &AgentModel::openrouter("mock"),
+            ws,
+            1,
+            candidates,
+            "test system",
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    fn hikari_and_emeria() -> String {
+        serde_json::json!({
+            "new_characters": [{
+                "name": "ヒカリ", "translated_name": "Hikari", "aliases": ["光"],
+                "register": "unknown", "kind": "character", "gender": "female",
+                "romaji": "Hikari", "honorific": "san", "speech_style": "formal",
+                "notes": "protagonist", "confidence": 0.9
+            }],
+            "new_terms": [{
+                "jp_term": "エメリア王国", "translated_term": "Kingdom of Emeria",
+                "romaji": "Emeria", "gloss": "a kingdom", "kind": "location",
+                "notes": "", "confidence": 0.9
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn enrich_applies_attributes_from_mock_llm() {
+        let (dir, ws) = temp_ws("attrs");
+        let client = QueueScanner {
+            calls: AtomicU32::new(0),
+            responses: vec![hikari_and_emeria()],
+        };
+        let outcome = run(
+            &client,
+            &ws,
+            &[candidate("ヒカリ"), candidate("エメリア王国")],
+        )
+        .await;
+        assert_eq!(outcome.calls, 1);
+        assert_eq!(outcome.sent, 2);
+        assert_eq!(outcome.applied, 2);
+        assert_eq!(outcome.batches.len(), 1);
+        assert_eq!(outcome.batches[0].returned, 2);
+        let roster = characters::load(&ws);
+        let c = roster
+            .iter()
+            .find(|c| c.jp_name == "ヒカリ")
+            .expect("character seeded");
+        assert_eq!(c.gender.as_deref(), Some("female"));
+        assert_eq!(c.notes.as_deref(), Some("protagonist"));
+        assert_eq!(c.speech_style.as_deref(), Some("formal"));
+        let terms = glossary::load(&ws);
+        let t = terms
+            .iter()
+            .find(|t| t.jp_term == "エメリア王国")
+            .expect("term seeded");
+        assert_eq!(t.category.as_deref(), Some("location"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enrich_dedups_second_run_zero_calls() {
+        let (dir, ws) = temp_ws("dedup");
+        let client = QueueScanner {
+            calls: AtomicU32::new(0),
+            responses: vec![hikari_and_emeria()],
+        };
+        let candidates = vec![candidate("ヒカリ"), candidate("エメリア王国")];
+        let first = run(&client, &ws, &candidates).await;
+        assert_eq!(first.applied, 2);
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        let second = run(&client, &ws, &candidates).await;
+        assert_eq!(second.calls, 0, "known surfaces cost no LLM spend");
+        assert_eq!(second.applied, 0);
+        assert_eq!(second.deduped, 2);
+        assert_eq!(second.sent, 0);
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            1,
+            "second run made no further call"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enrich_rebatches_missing_exactly_once_then_applies() {
+        let (dir, ws) = temp_ws("rebatch_ok");
+        let only_a = serde_json::json!({
+            "new_characters": [{"name": "アオイ", "kind": "character", "confidence": 0.9}],
+            "new_terms": []
+        })
+        .to_string();
+        let only_b = serde_json::json!({
+            "new_characters": [{"name": "ミサキ", "kind": "character", "confidence": 0.9}],
+            "new_terms": []
+        })
+        .to_string();
+        let client = QueueScanner {
+            calls: AtomicU32::new(0),
+            responses: vec![only_a, only_b],
+        };
+        let outcome = run(&client, &ws, &[candidate("アオイ"), candidate("ミサキ")]).await;
+        assert_eq!(outcome.calls, 2, "primary + exactly one re-batch");
+        assert_eq!(outcome.rebached, 1);
+        assert_eq!(outcome.discarded, 0);
+        assert_eq!(outcome.applied, 2);
+        assert_eq!(outcome.batches[0].returned, 2);
+        assert_eq!(characters::load(&ws).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enrich_discards_missing_after_single_rebatch() {
+        let (dir, ws) = temp_ws("rebatch_miss");
+        let only_a = serde_json::json!({
+            "new_characters": [{"name": "アオイ", "kind": "character", "confidence": 0.9}],
+            "new_terms": []
+        })
+        .to_string();
+        let empty = r#"{"new_characters":[],"new_terms":[]}"#.to_string();
+        let client = QueueScanner {
+            calls: AtomicU32::new(0),
+            responses: vec![only_a, empty],
+        };
+        let outcome = run(&client, &ws, &[candidate("アオイ"), candidate("ミサキ")]).await;
+        assert_eq!(outcome.calls, 2, "primary + exactly one re-batch, no more");
+        assert_eq!(outcome.rebached, 1);
+        assert_eq!(outcome.discarded, 1);
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(outcome.batches[0].discarded, 1);
+        assert_eq!(characters::load(&ws).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enrich_below_confidence_not_written_but_counted() {
+        let (dir, ws) = temp_ws("below_conf");
+        let content = serde_json::json!({
+            "new_characters": [
+                {"name": "アオイ", "kind": "character", "confidence": 0.2},
+                {"name": "ミサキ", "kind": "character", "confidence": 0.9}
+            ],
+            "new_terms": []
+        })
+        .to_string();
+        let client = QueueScanner {
+            calls: AtomicU32::new(0),
+            responses: vec![content],
+        };
+        let outcome = run(&client, &ws, &[candidate("アオイ"), candidate("ミサキ")]).await;
+        assert_eq!(
+            outcome.calls, 1,
+            "below-confidence is returned, not missing: no re-batch"
+        );
+        assert_eq!(outcome.below_confidence, 1);
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(outcome.discarded, 0);
+        let roster = characters::load(&ws);
+        assert!(roster.iter().any(|c| c.jp_name == "ミサキ"));
+        assert!(!roster.iter().any(|c| c.jp_name == "アオイ"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enrich_budget_defers_beyond_three_batches() {
+        let (dir, ws) = temp_ws("budget");
+        let client = EchoScanner {
+            calls: AtomicU32::new(0),
+        };
+        let candidates: Vec<ScannedCandidate> =
+            (0..130).map(|i| candidate(&format!("候補{i}"))).collect();
+        let outcome = run(&client, &ws, &candidates).await;
+        assert_eq!(outcome.sent, 120, "3 batches x 40");
+        assert_eq!(
+            outcome.deferred, 10,
+            "surplus stays for the next presync run"
+        );
+        assert_eq!(outcome.calls, 3);
+        assert_eq!(outcome.batches.len(), 3);
+        assert!(
+            outcome
+                .batches
+                .iter()
+                .all(|b| b.sent == 40 && b.applied == 40)
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enrich_error_is_idle_without_retries() {
+        let (dir, ws) = temp_ws("error_idle");
+        let client = QueueScanner {
+            calls: AtomicU32::new(0),
+            responses: vec!["(not json)".to_string()],
+        };
+        let outcome = run(&client, &ws, &[candidate("アオイ")]).await;
+        assert!(outcome.failed, "LLM error resolves idle, like G8");
+        assert!(!outcome.spent());
+        assert_eq!(outcome.applied, 0);
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            1,
+            "no retry beyond the single call"
+        );
+        assert!(characters::load(&ws).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

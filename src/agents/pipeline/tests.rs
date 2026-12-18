@@ -6553,6 +6553,138 @@ fn background_presync_spawns_only_for_a_real_next_chapter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Scanner-B mock: counts `scanner_delta` / `presync_delta` calls and
+/// answers both with one evidenced character entry.
+struct ScannerPresyncMock {
+    scanner_calls: AtomicU32,
+    presync_calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for ScannerPresyncMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        let content = match schema {
+            Some("scanner_delta") => {
+                self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+                r#"{"new_characters":[{"name":"アリステア","translated_name":"Aristea","aliases":[],"register":"unknown","kind":"character","gender":"female","romaji":"Aristea","honorific":"","speech_style":"","notes":"test note","confidence":0.9}],"new_terms":[]}"#
+            }
+            Some("presync_delta") => {
+                self.presync_calls.fetch_add(1, Ordering::SeqCst);
+                r#"{"new_characters":[{"name":"アリステア","aliases":[],"register":"unknown"}],"new_terms":[]}"#
+            }
+            _ => "{}",
+        };
+        Ok(NoToolOrchestrator::response(content))
+    }
+}
+
+fn scanner_presync_ctx(ws: Workspace, client: std::sync::Arc<ScannerPresyncMock>) -> PipelineCtx {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    PipelineCtx {
+        clients: ClientSet::single(client as std::sync::Arc<dyn crate::llm::client::LlmClient>),
+        ws,
+        models: ModelSet::default(),
+        cfg: AppConfig {
+            orchestrator_mode: crate::model::OrchestratorMode::ChapterPreSync,
+            ..AppConfig::default()
+        },
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    }
+}
+
+#[tokio::test]
+async fn scanner_b_enrichment_seeds_and_second_run_is_covered() {
+    let (dir, ws) = temp_ws("scanner_b_inner");
+    volume::set_prepass_done(&ws, true).unwrap();
+    let client = std::sync::Arc::new(ScannerPresyncMock {
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut ctx = scanner_presync_ctx(ws.clone(), client.clone());
+    ctx.tx = EventTx(tx);
+    let raw = "アリステアが現れた。アリステアは静かに笑った。";
+    let mut acc = Acc::default();
+    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    assert_eq!(client.scanner_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        client.presync_calls.load(Ordering::SeqCst),
+        0,
+        "scanner seeded the legacy candidate: covered gate costs 0 structured calls"
+    );
+    assert!(
+        acc.run.tokens.total > 0,
+        "scanner spend folds into the run total"
+    );
+    let roster = characters::load(&ws);
+    let c = roster
+        .iter()
+        .find(|c| c.jp_name == "アリステア")
+        .expect("scanner seeded the roster");
+    assert_eq!(c.gender.as_deref(), Some("female"));
+    assert_eq!(c.notes.as_deref(), Some("test note"));
+    let mut saw_batch_log = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let AppEvent::Log { msg, .. } = ev
+            && msg.contains("scanner-enrichment batch 1")
+            && msg.contains("applied=1")
+        {
+            saw_batch_log = true;
+        }
+    }
+    assert!(
+        saw_batch_log,
+        "per-batch reconciliation counters are logged"
+    );
+    // Second run: the surface is known, so dedup costs 0 LLM calls.
+    run_chapter_presync(&ctx, &mut acc, 1, raw).await;
+    assert_eq!(client.scanner_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.presync_calls.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scanner_b_disabled_gate_makes_zero_scanner_calls() {
+    // Kill-switch mapping (env -> enabled) is the pre-existing unit test
+    // `structured_path_defaults_on_with_kill_switch`; here the gate result
+    // is passed in directly, because mutating process env races the other
+    // presync tests in this parallel binary (observed flake, S2).
+    let (dir, ws) = temp_ws("scanner_b_killswitch");
+    let client = std::sync::Arc::new(ScannerPresyncMock {
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+    });
+    let ctx = scanner_presync_ctx(ws.clone(), client.clone());
+    let raw = "アリステアが現れた。アリステアは静かに笑った。";
+    let outcome = super::presync_structured::run_scanner_enrichment(&ctx, 1, raw, false).await;
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(outcome.applied, 0);
+    assert!(!outcome.failed);
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        0,
+        "disabled gate: no scanner-enrichment calls"
+    );
+    assert!(
+        characters::load(&ws).is_empty(),
+        "nothing seeded with the gate off"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Counting mock for the repair/commit tests: the translator serves the
 /// bad draft first and the repaired text after; every other schema counts
 /// as a non-translator (metadata) call and gets benign prose.
