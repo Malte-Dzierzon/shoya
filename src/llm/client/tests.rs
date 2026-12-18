@@ -670,11 +670,15 @@ fn assert_deadline_finish(recorder: &crate::debug::bus::Recorder, elapsed: std::
     );
 }
 
-/// A stream whose chunks keep arriving (every gap far below the idle
-/// watchdog) must still break at the hard total deadline, as a normal
-/// transport error recorded ok=false — never as an abandoned drop.
+/// Deadline differentiation: a stream whose chunks keep arriving (every
+/// gap below the idle watchdog) must run past the non-streaming total
+/// deadline and complete — an actively producing stream is progress, not
+/// a stall. The 400ms `DeadlineClient` budget that used to kill it no
+/// longer applies to `chat_stream`.
 #[tokio::test]
-async fn slow_trickle_stream_breaks_at_total_deadline() {
+async fn trickle_stream_completes_past_total_deadline() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt as _;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -694,14 +698,19 @@ async fn slow_trickle_stream_breaks_at_total_deadline() {
                 {
                     return;
                 }
-                for i in 0..60u8 {
+                // 24 chunks x 100ms = 2.4s of steady production, 6x the
+                // 400ms deadline budget wrapped around the client below.
+                for i in 0..24u8 {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    let payload = format!("data: {{\"c\":{i}}}\n\n");
+                    let payload = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"x{i}\"}}}}]}}\n\n"
+                    );
                     let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
                     if sock.write_all(chunk.as_bytes()).await.is_err() {
                         return;
                     }
                 }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
             });
         }
     });
@@ -717,6 +726,74 @@ async fn slow_trickle_stream_breaks_at_total_deadline() {
         recorder.clone(),
     );
     let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    let deltas = Arc::new(AtomicUsize::new(0));
+    let seen = deltas.clone();
+    let mut sink = move |_d: crate::llm::StreamDelta| {
+        seen.fetch_add(1, Ordering::SeqCst);
+    };
+    let started = std::time::Instant::now();
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        client.chat_stream(&req, &mut sink),
+    )
+    .await
+    .expect("steady trickle must complete, not hang")
+    .expect("steady trickle past the deadline must succeed (no DeadlineExceeded)");
+    let elapsed = started.elapsed();
+    assert!(
+        resp.choices.len() == 1,
+        "trickle completes with a response: {resp:?}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2_000),
+        "ran past the 400ms deadline budget, got {elapsed:?}"
+    );
+    assert!(
+        deltas.load(Ordering::SeqCst) > 0,
+        "chunks reached the caller throughout"
+    );
+}
+
+/// The other half of the differentiation: a completely silent stream is
+/// bounded by the transport idle watchdog (first-token budget), surfacing
+/// as `StreamStall` — never as the non-streaming `DeadlineExceeded`, even
+/// though the decorator budget (400ms) is shorter than the idle window.
+#[tokio::test]
+async fn silent_stream_stalls_on_idle_not_total_deadline() {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if !admit_chat_post(&mut sock).await {
+                continue;
+            }
+            tokio::spawn(async move {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    let cfg = AppConfig {
+        retry_attempts: 1,
+        ..AppConfig::default()
+    };
+    let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+    cc.timeout = std::time::Duration::from_millis(400);
+    cc.first_token = std::time::Duration::from_millis(500);
+    cc.stream_idle = std::time::Duration::from_secs(2);
+    let recorder = deadline_test_recorder("silent");
+    let client = deadline_wrapped(
+        OpenRouterClient::new(cc).unwrap(),
+        std::time::Duration::from_millis(400),
+        recorder.clone(),
+    );
+    let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
     let mut sink = |_d: crate::llm::StreamDelta| {};
     let started = std::time::Instant::now();
     let err = tokio::time::timeout(
@@ -724,19 +801,17 @@ async fn slow_trickle_stream_breaks_at_total_deadline() {
         client.chat_stream(&req, &mut sink),
     )
     .await
-    .expect("deadline must break the trickle, not hang")
-    .expect_err("trickle past the deadline must fail");
+    .expect("idle watchdog must bound the silent stream, not hang")
+    .expect_err("silent stream must stall");
     let elapsed = started.elapsed();
     assert!(
-        matches!(err, LlmError::DeadlineExceeded { .. }),
-        "expected DeadlineExceeded, got: {err}"
+        matches!(err, LlmError::StreamStall { total_bytes: 0, .. }),
+        "expected idle StreamStall (not DeadlineExceeded), got: {err}"
     );
     assert!(
-        elapsed >= std::time::Duration::from_millis(350)
-            && elapsed < std::time::Duration::from_secs(3),
-        "abort at ≈deadline, got {elapsed:?}"
+        elapsed < std::time::Duration::from_secs(5),
+        "bounded by the idle watchdog, got {elapsed:?}"
     );
-    assert_deadline_finish(&recorder, elapsed);
 }
 
 /// The prepass shape: a non-stream structured call whose body trickles.
