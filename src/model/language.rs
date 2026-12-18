@@ -482,6 +482,10 @@ pub struct UserMessageTexts {
     pub retry_history_header_text: Option<&'static str>,
     pub retry_round_template: Option<&'static str>,
     pub retry_preserving_template: Option<&'static str>,
+    /// `pov` field description for the `translation_result` schema
+    /// (Kat3, model-facing): the target language's example form, or
+    /// `None` for the neutral English fallback description.
+    pub pov_schema_description: Option<&'static str>,
 }
 
 /// English retry-feedback fallback templates (Kat3): used by every
@@ -492,6 +496,9 @@ const EN_RETRY_HISTORY_HEADER: &str =
     "\n[Recent feedback history — do not repeat these mistakes]\n";
 const EN_RETRY_ROUND_TEMPLATE: &str = "[Round {ROUND}]\n{FEEDBACK}\n\n";
 const EN_RETRY_PRESERVING_TEMPLATE: &str = "The next round must fix the latest issue and still satisfy the outstanding Reviewer feedback before sending new JSON\n\n[Latest issue]\n{REASON}\n\n[Reviewer feedback still to fix — do not repeat]\nCheck the feedback against SOURCE_JP/REFERENCE before editing: parts that say something is not wrong, correct, fine, no problem, or acceptable are non-issues; do not change those points\n";
+/// Neutral English `pov` schema description (Kat3 fallback) with the
+/// English example form.
+const EN_POV_SCHEMA_DESCRIPTION: &str = "Narrator at the END of this chunk: first-person POV character + their self-pronoun (e.g. 'Hikari (first person, self-pronoun=I)'), or 'third person' for third-person narration. Empty if unknown.";
 
 impl UserMessageTexts {
     /// Resolved retry-feedback fragments: the profile's own text, or
@@ -516,6 +523,13 @@ impl UserMessageTexts {
     pub fn retry_preserving_intro(&self) -> &'static str {
         self.retry_preserving_template
             .unwrap_or(EN_RETRY_PRESERVING_TEMPLATE)
+    }
+
+    /// Resolved `pov` schema description: the profile's own text, or
+    /// the neutral English fallback when the profile carries none.
+    pub fn pov_schema_description_text(&self) -> &'static str {
+        self.pov_schema_description
+            .unwrap_or(EN_POV_SCHEMA_DESCRIPTION)
     }
 }
 
@@ -558,6 +572,9 @@ const THAI_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     retry_preserving_template: Some(
         "รอบถัดไปต้องแก้ปัญหารอบล่าสุดและยังต้องทำตาม Reviewer feedback ที่ค้างอยู่ก่อนส่ง JSON ใหม่\n\n[ปัญหารอบล่าสุด]\n{REASON}\n\n[Reviewer feedback ที่ยังต้องแก้ ห้ามทำผิดซ้ำ]\nตรวจ feedback กับ SOURCE_JP/REFERENCE ก่อนแก้: ส่วนที่บอกว่าไม่ผิด ถูกแล้ว ใช้ได้ ไม่มีปัญหา หรือพอรับได้ เป็น non-issue ไม่ต้องเปลี่ยนตามจุดนั้น\n",
     ),
+    pov_schema_description: Some(
+        "Narrator at the END of this chunk: first-person POV character + their Thai self-pronoun (e.g. 'ฮิคาริ (บุรุษที่ 1, สรรพนามตัวเอง=ฉัน)'), or 'บุรุษที่ 3' for third-person. Empty if unknown.",
+    ),
 };
 
 const ENGLISH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
@@ -593,6 +610,7 @@ const ENGLISH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     retry_history_header_text: Some(EN_RETRY_HISTORY_HEADER),
     retry_round_template: Some(EN_RETRY_ROUND_TEMPLATE),
     retry_preserving_template: Some(EN_RETRY_PRESERVING_TEMPLATE),
+    pov_schema_description: Some(EN_POV_SCHEMA_DESCRIPTION),
 };
 
 /// German texts: the English instruction shapes with `{TARGET}` = German
@@ -618,6 +636,9 @@ const GERMAN_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     retry_preserving_template: Some(
         "Die nächste Runde muss das aktuelle Problem beheben und weiterhin das ausstehende Reviewer-Feedback erfüllen, bevor neues JSON gesendet wird\n\n[Aktuelles Problem]\n{REASON}\n\n[Noch zu behebendes Reviewer-Feedback — Fehler nicht wiederholen]\nPrüfe das Feedback gegen SOURCE_JP/REFERENCE, bevor du änderst: Teile, die sagen, etwas sei nicht falsch, korrekt, in Ordnung, kein Problem oder akzeptabel, sind non-issues; ändere diese Punkte nicht\n",
     ),
+    pov_schema_description: Some(
+        "Narrator at the END of this chunk: first-person POV character + their self-pronoun in the target language (e.g. 'Hikari (first person, self-pronoun=ich)'), or 'third person' for third-person narration. Empty if unknown.",
+    ),
     ..ENGLISH_USER_TEXTS
 };
 
@@ -632,6 +653,7 @@ const FRENCH_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     retry_history_header_text: None,
     retry_round_template: None,
     retry_preserving_template: None,
+    pov_schema_description: None,
     ..ENGLISH_USER_TEXTS
 };
 
@@ -648,6 +670,7 @@ const GENERIC_USER_TEXTS: UserMessageTexts = UserMessageTexts {
     retry_history_header_text: None,
     retry_round_template: None,
     retry_preserving_template: None,
+    pov_schema_description: None,
     ..ENGLISH_USER_TEXTS
 };
 

@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 
 use super::client::{LlmClient, LlmError, Result};
 use super::{ChatRequest, JsonSchemaSpec, ResponseFormat, Usage};
+use crate::model::TargetLanguage;
 
 /// Decode one structured payload: empty-check then `serde_json` parse, mapping
 /// both failures to `LlmError`. Shared by the strict and streaming variants
@@ -385,16 +386,28 @@ pub fn strip_fences(s: &str) -> &str {
 
 /// Strict `translation_result` schema for `model::TranslatorOut`
 /// (literary profile, U13 default: `pov`/`new_characters` required).
+/// Legacy Thai-target default (Kat3): callers that know their target
+/// use [`translator_schema_for`] so the `pov` description carries the
+/// target language's example instead of the Thai legacy form.
 pub fn translator_schema() -> serde_json::Value {
-    translator_schema_for(true)
+    translator_schema_for(true, TargetLanguage::THAI)
 }
 
-/// Domain-aware variant (U13): in generic mode `pov` and
-/// `new_characters` are optional (absent parses to empty via the
+/// Domain- and target-aware variant (U13/Kat3): in generic mode `pov`
+/// and `new_characters` are optional (absent parses to empty via the
 /// `TranslatorOut` serde defaults) — the properties stay declared so a
 /// model may still emit them, but no novel-shaped metadata is forced.
-/// Literary mode is byte-identical to [`translator_schema`].
-pub fn translator_schema_for(literary_profile: bool) -> serde_json::Value {
+/// The `pov` description comes from the target profile's registry
+/// example (neutral English fallback); a Thai target keeps the legacy
+/// description byte-for-byte, so the literary Thai schema stays
+/// identical to [`translator_schema`].
+pub fn translator_schema_for(
+    literary_profile: bool,
+    target_language: TargetLanguage,
+) -> serde_json::Value {
+    let pov_description = crate::model::profile_for(target_language.code())
+        .user_texts
+        .pov_schema_description_text();
     let required: &[&str] = if literary_profile {
         &[
             "thought_process",
@@ -429,7 +442,7 @@ pub fn translator_schema_for(literary_profile: bool) -> serde_json::Value {
             "translated_text": { "type": "string" },
             "pov": {
                 "type": "string",
-                "description": "Narrator at the END of this chunk: first-person POV character + their Thai self-pronoun (e.g. 'ฮิคาริ (บุรุษที่ 1, สรรพนามตัวเอง=ฉัน)'), or 'บุรุษที่ 3' for third-person. Empty if unknown."
+                "description": pov_description,
             },
             "new_characters": {
                 "type": "array",
@@ -578,6 +591,7 @@ mod tests {
     use crate::llm::{
         ChatRequest, ChatResponse, Choice, FunctionCall, ResponseMessage, StreamDelta, ToolCall,
     };
+    use crate::model::TargetLanguage;
     use async_trait::async_trait;
 
     struct OneShotClient {
@@ -786,7 +800,10 @@ mod tests {
     /// stays byte-identical to `translator_schema()`.
     #[test]
     fn generic_translator_schema_makes_pov_and_characters_optional() {
-        assert_eq!(translator_schema_for(true), translator_schema());
+        assert_eq!(
+            translator_schema_for(true, TargetLanguage::THAI),
+            translator_schema()
+        );
         let required = |schema: &serde_json::Value| {
             schema["required"]
                 .as_array()
@@ -795,13 +812,13 @@ mod tests {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect::<Vec<_>>()
         };
-        let literary = required(&translator_schema_for(true));
+        let literary = required(&translator_schema_for(true, TargetLanguage::THAI));
         let has = |list: &[String], want: &str| list.iter().any(|x| x == want);
         assert!(
             has(&literary, "pov") && has(&literary, "new_characters"),
             "{literary:?}"
         );
-        let generic = required(&translator_schema_for(false));
+        let generic = required(&translator_schema_for(false, TargetLanguage::THAI));
         assert!(
             !has(&generic, "pov") && !has(&generic, "new_characters"),
             "{generic:?}"
@@ -820,5 +837,33 @@ mod tests {
         .expect("generic payload without pov/new_characters parses");
         assert_eq!(out.translated_text, "Hallo\n");
         assert!(out.pov.is_empty() && out.new_characters.is_empty());
+    }
+
+    /// Kat3: the `pov` description follows the target language. Thai
+    /// keeps the legacy description byte-for-byte; DE/EN carry their
+    /// own example pronoun and no Thai; FR (no dedicated description
+    /// yet) falls back to the neutral English form.
+    #[test]
+    fn pov_schema_description_follows_target_language() {
+        let description = |target: TargetLanguage| {
+            translator_schema_for(true, target)["properties"]["pov"]["description"]
+                .as_str()
+                .expect("pov description")
+                .to_string()
+        };
+        assert_eq!(
+            description(TargetLanguage::THAI),
+            "Narrator at the END of this chunk: first-person POV character + their Thai self-pronoun (e.g. 'ฮิคาริ (บุรุษที่ 1, สรรพนามตัวเอง=ฉัน)'), or 'บุรุษที่ 3' for third-person. Empty if unknown."
+        );
+        let de = description(TargetLanguage::GERMAN);
+        assert!(de.contains("self-pronoun=ich"), "{de}");
+        assert!(!de.contains("ฉัน"), "{de}");
+        assert!(!de.contains("บุรุษที่"), "{de}");
+        let en = description(TargetLanguage::ENGLISH);
+        assert!(en.contains("self-pronoun=I"), "{en}");
+        assert!(!en.contains("ฉัน"), "{en}");
+        let fr = description(TargetLanguage::FRENCH);
+        assert!(fr.contains("self-pronoun=I"), "{fr}");
+        assert!(!fr.contains("ฉัน"), "{fr}");
     }
 }
