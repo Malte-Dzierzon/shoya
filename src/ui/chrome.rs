@@ -22,15 +22,14 @@ use crate::ui::kit::tabs::{Segment, SegmentedControl};
 use crate::ui::kit::{TallySlot, Ui, ZoneId, ZoneKind};
 use crate::ui::text::{col_width, thai_display_safe, truncate_cols};
 
-/// The six tabs, in `Screen` order — the order is load-bearing (digit routing
+/// The five tabs, in `Screen` order — the order is load-bearing (digit routing
 /// and the tab bar both depend on it).
-pub const TAB_SCREENS: [Screen; 6] = [
+pub const TAB_SCREENS: [Screen; 5] = [
     Screen::Shelf,
     Screen::Project,
     Screen::Translate,
     Screen::Reader,
     Screen::Lexicon,
-    Screen::Refine,
 ];
 
 /// Zone index for the help hint, high enough not to collide with screen hints.
@@ -325,7 +324,6 @@ pub fn render_tabbar(
         Segment::new("Translate"),
         Segment::new("Reader"),
         Segment::new("Lexicon"),
-        Segment::new("Refine"),
     ];
     let active_index = TAB_SCREENS.iter().position(|&s| s == active).unwrap_or(0);
     SegmentedControl::new(&segments, active_index)
@@ -597,7 +595,7 @@ mod tests {
 
     #[test]
     fn the_tab_bar_is_a_single_row_at_narrow_widths() {
-        // The six segments never wrap: narrow widths truncate labels inside
+        // The five segments never wrap: narrow widths truncate labels inside
         // their cells, and every registered cell stays inside the row.
         for w in [20u16, 30, 40] {
             let (lines, zones) = paint(w, 1, |ui, area| {
@@ -612,18 +610,11 @@ mod tests {
                 );
             }
         }
-        // Roomy: all six screens are named, with no spinner marks.
+        // Roomy: all five screens are named, with no spinner marks.
         let (lines, _) = paint(200, 1, |ui, area| {
             render_tabbar(ui, area, Screen::Shelf, false, AgentRole::Translator);
         });
-        for tab in [
-            "Shelf",
-            "Project",
-            "Translate",
-            "Reader",
-            "Lexicon",
-            "Refine",
-        ] {
+        for tab in ["Shelf", "Project", "Translate", "Reader", "Lexicon"] {
             assert!(lines[0].contains(tab), "missing {tab}: {:?}", lines[0]);
         }
     }

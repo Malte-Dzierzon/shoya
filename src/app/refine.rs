@@ -1,36 +1,64 @@
-//! Refine screen: transcript, chat input, `@` mentions, and slash commands.
-//! The focused input captures globals until `Esc` releases it.
+//! Refine mention scope: the `@` scope a refine turn is bound to.
 //!
-//! Thin facade: the state lives in `screen`; scope, prompts, input, popups,
-//! transcript, chrome, panels and the picker live in the sibling modules.
+//! The Refine tab was removed from the TUI. This module stays because the
+//! refine agent core (`crate::agents::refine`) still parses user turns with
+//! [`parse_scope`] and matches on [`MentionTarget`] — a shared helper with
+//! no TUI surface left, kept so the agent does not fork the parser.
 
-mod chrome;
-mod input;
-mod panels;
-mod picker;
-mod popup;
-mod scope;
-mod screen;
-mod session_ui;
-#[cfg(test)]
-mod tests;
-mod transcript;
-#[cfg(test)]
-use self::scope::SLASH_COMMANDS;
-#[cfg(test)]
-use self::scope::parse_mention;
-pub use self::scope::{COMPACT_SUMMARY_PREFIX, MentionTarget, parse_scope};
-#[cfg(test)]
-pub use self::scope::{accept_completion, completions};
-pub use self::screen::RefineScreen;
+/// Structured `@` mention used as both context and default tool scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MentionTarget {
+    Volume { vol: u32 },
+    Chapter { vol: u32, ch: u32 },
+    Lexicon,
+    Characters,
+    Glossary,
+    Style,
+    Project,
+    Recap,
+}
 
-// `Block` here is ratatui's panel; the transcript's is `blocks::Block`.
-pub use super::refine_blocks::{TurnRole, display_blocks};
+fn resource_target(name: &str) -> Option<MentionTarget> {
+    match name {
+        "lexicon" => Some(MentionTarget::Lexicon),
+        "characters" | "cast" => Some(MentionTarget::Characters),
+        "glossary" | "terms" => Some(MentionTarget::Glossary),
+        "style" => Some(MentionTarget::Style),
+        "project" => Some(MentionTarget::Project),
+        "recap" | "synopsis" => Some(MentionTarget::Recap),
+        _ => None,
+    }
+}
 
-// Sibling modules (and `tests`) address the state as `super::Popup`,
-// `super::fmt_tokens`, … — re-exported here so those paths keep resolving.
-pub(crate) use self::screen::{
-    BlockRender, Popup, R_APPROVAL, R_COMPACT, R_COPY, R_EXPORT, R_NEW, R_SESSIONS, R_TASKS,
-    R_UNDO, fmt_elapsed, fmt_tokens,
-};
-pub(crate) use crate::ui::text::short_model;
+fn parse_mention(tok: &str) -> Option<MentionTarget> {
+    let tok = tok.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    if let Some(rest) = tok.strip_prefix(['v', 'V']) {
+        let mut parts = rest.splitn(2, '/');
+        let vol: u32 = parts.next().unwrap_or("").parse().ok()?;
+        if let Some(cpart) = parts.next() {
+            let ch: u32 = cpart.trim_start_matches(['c', 'C']).parse().ok()?;
+            return Some(MentionTarget::Chapter { vol, ch });
+        }
+        return Some(MentionTarget::Volume { vol });
+    }
+    resource_target(&tok.to_lowercase())
+}
+
+pub fn parse_scope(input: &str) -> Vec<MentionTarget> {
+    let mut out = Vec::new();
+    for raw in input.split_whitespace() {
+        let Some(tok) = raw.strip_prefix('@') else {
+            continue;
+        };
+        let tok = tok.trim_end_matches([',', '.', ';', ':', '!', '?']);
+        if let Some(t) = parse_mention(tok)
+            && !out.contains(&t)
+        {
+            out.push(t);
+        }
+    }
+    out
+}

@@ -21,8 +21,9 @@ fn a_copy_command_records_a_request_rather_than_writing_to_stdout() {
             "แถวหนึ่ง",
         ),
         (
-            Action::RefineCopyBlock {
+            Action::ReaderCopy {
                 text: "a block".to_string(),
+                lines: 1,
             },
             "a block",
         ),
@@ -37,8 +38,9 @@ fn a_copy_command_records_a_request_rather_than_writing_to_stdout() {
 #[test]
 fn the_front_ends_sink_is_handed_the_text_once() {
     let mut app = app();
-    app.apply(Action::RefineCopyBlock {
+    app.apply(Action::ReaderCopy {
         text: "once".to_string(),
+        lines: 1,
     });
 
     let mut seen = Vec::new();
@@ -57,8 +59,9 @@ fn the_front_ends_sink_is_handed_the_text_once() {
 #[test]
 fn a_sink_that_fails_says_so_instead_of_claiming_the_copy() {
     let mut app = app();
-    app.apply(Action::RefineCopyBlock {
+    app.apply(Action::ReaderCopy {
         text: "blocked".to_string(),
+        lines: 1,
     });
     app.drain_clipboard(|_| Err(std::io::Error::other("no clipboard")));
     let msg = app.toast.as_ref().expect("a toast").msg.clone();

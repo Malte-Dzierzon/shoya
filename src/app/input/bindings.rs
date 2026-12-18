@@ -34,7 +34,6 @@ impl Scope {
             Scope::On(Screen::Translate) => "Translate",
             Scope::On(Screen::Reader) => "Reader",
             Scope::On(Screen::Lexicon) => "Lexicon",
-            Scope::On(Screen::Refine) => "Refine",
         }
     }
 }
@@ -65,7 +64,6 @@ pub const SECTIONS: &[Scope] = &[
     Scope::On(Screen::Translate),
     Scope::On(Screen::Reader),
     Scope::On(Screen::Lexicon),
-    Scope::On(Screen::Refine),
 ];
 
 /// The bindings that are not screen commands: what works everywhere, what the
@@ -78,7 +76,7 @@ fn hand_written() -> Vec<Binding> {
         // the key nearest the home row to mean.
         b("Tab / Shift-Tab", "next · previous control", Scope::Global),
         b("] / [", "next · previous screen", Scope::Global),
-        b("1–6", "jump to a screen", Scope::Global),
+        b("1–5", "jump to a screen", Scope::Global),
         b(
             "Space / Enter",
             "activate the focused control",
@@ -128,28 +126,6 @@ fn hand_written() -> Vec<Binding> {
         b("Space / b", "page down · up", Scope::On(Reader)),
         b("Tab", "next section", Scope::On(Lexicon)),
         b("↑ ↓ / j k", "move the cursor", Scope::On(Lexicon)),
-        b("type", "write a message", Scope::On(Refine)),
-        b("↑ ↓", "move between transcript blocks", Scope::On(Refine)),
-        b("← →", "fold · unfold the selected block", Scope::On(Refine)),
-        b(
-            "Shift-↑ ↓",
-            "jump to your previous · next turn",
-            Scope::On(Refine),
-        ),
-        b(
-            "Ctrl-R",
-            "fold · unfold the whole transcript",
-            Scope::On(Refine),
-        ),
-        b("Ctrl-B", "copy the selected block", Scope::On(Refine)),
-        b("Ctrl-G", "sub-agent tasks", Scope::On(Refine)),
-        b("↵", "open the selected sub-agent", Scope::On(Refine)),
-        b("Ctrl-End", "jump to the bottom", Scope::On(Refine)),
-        b(
-            "@ · /",
-            "mention a chapter · slash command",
-            Scope::On(Refine),
-        ),
     ]
 }
 
@@ -163,7 +139,6 @@ pub fn commands_for(screen: Screen) -> Vec<Act> {
         Screen::Translate => crate::app::translate::TranslateScreen::new().actions(),
         Screen::Reader => crate::app::reader::ReaderScreen::new().actions(),
         Screen::Lexicon => crate::app::lexicon::LexiconScreen::new().actions(None),
-        Screen::Refine => crate::app::refine::RefineScreen::new().actions(None),
     }
 }
 

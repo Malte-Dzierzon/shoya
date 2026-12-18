@@ -47,26 +47,6 @@ fn a_palette_entry_for_a_command_runs_that_command() {
     );
 }
 
-#[test]
-fn the_palette_can_reach_a_conversation_by_name() {
-    use crate::workspace::refine_session::SessionMeta;
-    let mut app = app();
-    app.refine_sessions = vec![SessionMeta {
-        id: "sess-1".into(),
-        title: "ch12 honorifics".into(),
-        updated: chrono::Utc::now(),
-        message_count: 4,
-    }];
-    let Overlay::Palette(st) = app.build_palette_overlay() else {
-        panic!("a palette");
-    };
-    assert!(
-        st.items.iter().any(|i| i.label.contains("ch12 honorifics")
-            && matches!(&i.action, Action::RefineSwitchSession { id } if id == "sess-1")),
-        "a conversation is one of the things you open a palette to find"
-    );
-}
-
 /// The bug both pickers had: the highlight moved with the mouse while
 /// Enter always took `matches.first()`, so clicking a row and pressing
 /// Enter ran a *different* command. The invariant is that the row Enter

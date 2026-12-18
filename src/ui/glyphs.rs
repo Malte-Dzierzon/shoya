@@ -284,14 +284,6 @@ pub const SPINNER_REVIEWER: [Glyph; 4] = [
     Glyph::new("◱", "-", 1),
 ];
 
-/// The Refine agent's quarter-arc, sweeping like a hand polishing the text.
-pub const SPINNER_REFINE: [Glyph; 4] = [
-    Glyph::new("◜", "`", 1),
-    Glyph::new("◝", "'", 1),
-    Glyph::new("◞", ".", 1),
-    Glyph::new("◟", ",", 1),
-];
-
 /// Pick the frame for `frame` from any animation set.
 pub fn frame_of<const N: usize>(set: &[Glyph; N], frame: u64) -> Glyph {
     set[(frame as usize) % N]
@@ -351,7 +343,6 @@ mod tests {
             ("SPINNER_ORCHESTRATOR", &SPINNER_ORCHESTRATOR[..]),
             ("SPINNER_TRANSLATOR", &SPINNER_TRANSLATOR[..]),
             ("SPINNER_REVIEWER", &SPINNER_REVIEWER[..]),
-            ("SPINNER_REFINE", &SPINNER_REFINE[..]),
         ] {
             v.extend(set.iter().map(|g| (name, *g)));
         }
@@ -402,7 +393,6 @@ mod tests {
                 ("SPINNER_ORCHESTRATOR", &SPINNER_ORCHESTRATOR[..]),
                 ("SPINNER_TRANSLATOR", &SPINNER_TRANSLATOR[..]),
                 ("SPINNER_REVIEWER", &SPINNER_REVIEWER[..]),
-                ("SPINNER_REFINE", &SPINNER_REFINE[..]),
             ] {
                 for g in frames {
                     assert_eq!(g.as_str().width() as u16, g.cols(), "{name} under {set:?}");
@@ -420,7 +410,6 @@ mod tests {
             ("SPINNER_ORCHESTRATOR", &SPINNER_ORCHESTRATOR[..]),
             ("SPINNER_TRANSLATOR", &SPINNER_TRANSLATOR[..]),
             ("SPINNER_REVIEWER", &SPINNER_REVIEWER[..]),
-            ("SPINNER_REFINE", &SPINNER_REFINE[..]),
         ] {
             for g in set {
                 assert_eq!(g.cols(), 1, "{name}: {:?} is not one column", g.unicode);
