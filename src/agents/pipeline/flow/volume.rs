@@ -122,7 +122,9 @@ pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, ac
         level: LogLevel::Info,
         msg: "pre-scan: extracting characters & terms before translating".to_string(),
     });
-    let prepass_client = match ctx.client_for(&ctx.models.translator) {
+    // Prepass extraction runs on the orchestrator lane (owner decision):
+    // the translator lane timed out on it live at the 120s deadline.
+    let prepass_client = match ctx.client_for(&ctx.models.orchestrator) {
         Ok(c) => c,
         Err(e) => {
             ctx.tx.send(AppEvent::Log {
@@ -134,7 +136,7 @@ pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, ac
     };
     match prepass::run_prepass(
         prepass_client.as_ref(),
-        &ctx.models.translator,
+        &ctx.models.orchestrator,
         &ctx.ws,
         ctx.target_language,
     )
@@ -142,7 +144,7 @@ pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, ac
     {
         Ok(Some(seeded)) => {
             acc.run.add(&stats_from_usage(&seeded.usage));
-            note_served_tier(ctx, acc, &ctx.models.translator, &seeded.usage);
+            note_served_tier(ctx, acc, &ctx.models.orchestrator, &seeded.usage);
             emit_usage(ctx, acc);
             let _ = volume::set_prepass_done(&ctx.ws, true);
             ctx.tx.send(AppEvent::PrepassFinished {

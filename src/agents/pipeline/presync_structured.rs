@@ -412,13 +412,14 @@ pub(super) async fn ensure_new_project_seed(ctx: &PipelineCtx, chapter: u32) {
     if crate::workspace::volume::load(&ctx.ws).prepass_done {
         return;
     }
-    let client = match ctx.client_for(&ctx.models.translator) {
+    // Orchestrator lane, same ownership call as `maybe_run_prepass`.
+    let client = match ctx.client_for(&ctx.models.orchestrator) {
         Ok(c) => c,
         Err(_) => return,
     };
     if let Ok(Some(seeded)) = prepass::run_prepass(
         client.as_ref(),
-        &ctx.models.translator,
+        &ctx.models.orchestrator,
         &ctx.ws,
         ctx.target_language,
     )
