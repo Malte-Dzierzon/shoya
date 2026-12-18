@@ -8203,7 +8203,7 @@ async fn parallel_commit_runs_metadata_turn_on_explicit_need() {
 /// metadata turn owns it — `should_skip_orchestrator_turn` is false there).
 #[test]
 fn g11_discovery_route_gates_on_mode_and_scanner_kill_switch() {
-    use super::presync::{ApprovedDiscoveryRoute, approved_discovery_route};
+    use super::presync_structured::scanner::{ApprovedDiscoveryRoute, approved_discovery_route};
     use crate::model::OrchestratorMode;
     assert_eq!(
         approved_discovery_route(OrchestratorMode::ChapterPreSync, true),
@@ -8270,8 +8270,13 @@ async fn g11_kill_switch_off_discards_discoveries_like_before() {
         }],
         ..Default::default()
     };
-    let report = super::presync::route_and_apply_approved_discoveries(&ctx, 1, 0, &out, false);
-    assert_eq!(report, super::presync::DiscoveryApplyReport::default());
+    let report = super::presync_structured::scanner::route_and_apply_approved_discoveries(
+        &ctx, 1, 0, &out, false,
+    );
+    assert_eq!(
+        report,
+        super::presync_structured::scanner::DiscoveryApplyReport::default()
+    );
     assert!(
         characters::load(&ws).is_empty(),
         "kill switch off: roster untouched (discard)"
@@ -8412,7 +8417,7 @@ async fn g11_approved_chunk_discoveries_applied_without_llm_call() {
         "discard counter became the applied counter"
     );
     // Dedup is built into the upserts: a second apply merges, never dupes.
-    let report = super::presync::apply_translator_discoveries(&ctx, 1, &out);
+    let report = super::presync_structured::scanner::apply_translator_discoveries(&ctx, 1, &out);
     assert_eq!(report.characters, 1);
     assert_eq!(
         characters::load(&ws)

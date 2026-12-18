@@ -16,11 +16,8 @@ use super::pool::{
     ParallelChunkResult, ParallelSnapshot, PressureKind, SharedChapterPool,
     should_skip_orchestrator_turn, translate_chunk_parallel_worker,
 };
-use super::presync::{
-    route_and_apply_approved_discoveries, run_orchestrator_metadata_turn,
-    sync_lexicon_for_needs_review,
-};
-use super::presync_structured::structured_presync_enabled;
+use super::presync::{run_orchestrator_metadata_turn, sync_lexicon_for_needs_review};
+use super::presync_structured::scanner::route_and_apply_approved_discoveries_auto;
 use super::review::{
     abort_on_rate_limit, anyhow_retry_after_secs, commit_chunk_needs_review,
     commit_chunk_needs_review_with_kind, error_is_infra_hold, error_is_rate_limited,
@@ -141,13 +138,7 @@ pub(super) async fn commit_parallel_chunk(
             // G11 (Scanner C): scanner active applies the discoveries
             // directly (no extra LLM call); kill-switch off keeps the
             // discard. The metadata turn itself stays skipped here.
-            route_and_apply_approved_discoveries(
-                ctx,
-                chapter,
-                chunk.index,
-                out,
-                structured_presync_enabled(),
-            );
+            route_and_apply_approved_discoveries_auto(ctx, chapter, chunk.index, out);
         }
         return Ok(ChunkOutcome::Committed);
     }

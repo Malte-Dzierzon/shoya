@@ -26,7 +26,7 @@ use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_b
 use crate::llm::client::LlmClient;
 use crate::llm::structured::chat_structured;
 use crate::llm::{ChatRequest, Message, Usage};
-use crate::model::{AgentModel, AppEvent, LogLevel};
+use crate::model::{AgentModel, AppEvent, GlossaryTerm, LogLevel, TranslatorOut};
 use crate::workspace::{Workspace, characters, glossary};
 
 /// Candidates per scanner LLM call.
@@ -365,6 +365,166 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment(
         ),
     });
     outcome
+}
+
+/// G11 (Scanner C): routing for an approved chunk's translator discoveries
+/// on the zero-call commit path (`ChapterPreSync` skips the metadata turn).
+/// With the scanner active the translator already paid for the discoveries,
+/// so they apply directly with no extra LLM call. Kill switch off keeps
+/// the Scanner-A discard. `PerChunk` never reaches this decision on the
+/// pool path (`should_skip_orchestrator_turn` is false there) — its
+/// metadata-turn semantics and 2-round cap stay untouched. (Lives here,
+/// not in `presync.rs`, to keep that module under the LOC cap.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::agents::pipeline) enum ApprovedDiscoveryRoute {
+    ApplyDirectly,
+    Discard,
+}
+
+pub(in crate::agents::pipeline) fn approved_discovery_route(
+    mode: crate::model::OrchestratorMode,
+    scanner_enabled: bool,
+) -> ApprovedDiscoveryRoute {
+    if mode == crate::model::OrchestratorMode::ChapterPreSync && scanner_enabled {
+        ApprovedDiscoveryRoute::ApplyDirectly
+    } else {
+        ApprovedDiscoveryRoute::Discard
+    }
+}
+
+/// What one direct discovery apply wrote (merged/inserted successes only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::agents::pipeline) struct DiscoveryApplyReport {
+    pub(in crate::agents::pipeline) characters: usize,
+    pub(in crate::agents::pipeline) terms: usize,
+}
+
+/// Apply a translator's discoveries straight through the orchestrator-safe
+/// upserts (dedup built in, protected terms refused by the conflict
+/// guard) — the same write mechanic the metadata turn's tools use, without
+/// spending a call. Mirrors the presync apply path: an established
+/// character rendering is never overwritten by a re-report.
+pub(in crate::agents::pipeline) fn apply_translator_discoveries(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    out: &TranslatorOut,
+) -> DiscoveryApplyReport {
+    let mut report = DiscoveryApplyReport::default();
+    let existing = characters::load(&ctx.ws);
+    for c in &out.new_characters {
+        let surface = c.jp_name.trim();
+        if surface.is_empty() {
+            continue;
+        }
+        let established = existing.iter().any(|e| {
+            (e.jp_name.trim() == surface || e.aliases.iter().any(|a| a.trim() == surface))
+                && !e.translated_name.trim().is_empty()
+        });
+        let gender = c.gender.trim();
+        let character = crate::model::Character {
+            jp_name: surface.to_string(),
+            translated_name: if established {
+                String::new()
+            } else {
+                c.translated_name.trim().to_string()
+            },
+            gender: (!gender.is_empty() && !gender.eq_ignore_ascii_case("unknown"))
+                .then(|| gender.to_string()),
+            notes: (!c.notes.trim().is_empty()).then(|| c.notes.trim().to_string()),
+            first_seen_chapter: Some(chapter),
+            ..Default::default()
+        };
+        match characters::upsert_aligned(&ctx.ws, character, &characters::Alignment::default()) {
+            Ok(_) => report.characters += 1,
+            Err(e) => ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("chapter {chapter}: discovery upsert_character {surface} failed: {e}"),
+            }),
+        }
+    }
+    for t in &out.new_terms {
+        let surface = t.jp_term.trim();
+        if surface.is_empty() {
+            continue;
+        }
+        let term = GlossaryTerm {
+            jp_term: surface.to_string(),
+            translated_term: t.translated_term.trim().to_string(),
+            category: (!t.category.trim().is_empty()).then(|| t.category.trim().to_string()),
+            gloss: (!t.gloss.trim().is_empty()).then(|| t.gloss.trim().to_string()),
+            policy: t.policy,
+            forbidden_translations: t.forbidden_translations.clone(),
+            context_rule: t.context_rule.clone(),
+            do_not_translate: t.do_not_translate,
+            first_seen_chapter: Some(chapter),
+            ..Default::default()
+        };
+        match glossary::upsert_from_orchestrator(&ctx.ws, term) {
+            Ok(
+                glossary::GlossaryUpsertOutcome::Inserted
+                | glossary::GlossaryUpsertOutcome::Updated,
+            ) => report.terms += 1,
+            Ok(_) => {}
+            Err(e) => ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "chapter {chapter}: discovery upsert_glossary_term {surface} failed: {e}"
+                ),
+            }),
+        }
+    }
+    report
+}
+
+/// Route + apply (or discard) an approved chunk's discoveries per
+/// `scanner_enabled` (the caller's `structured_presync_enabled()` result).
+/// The Scanner-A discard counter log becomes the applied counter when the
+/// scanner is active.
+pub(in crate::agents::pipeline) fn route_and_apply_approved_discoveries(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunk_index: usize,
+    out: &TranslatorOut,
+    scanner_enabled: bool,
+) -> DiscoveryApplyReport {
+    if approved_discovery_route(ctx.cfg.orchestrator_mode, scanner_enabled)
+        == ApprovedDiscoveryRoute::Discard
+    {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter} chunk {chunk_index}: presync gate G11 discovery-discard: mode={:?} discoveries=discarded",
+                ctx.cfg.orchestrator_mode
+            ),
+        });
+        return DiscoveryApplyReport::default();
+    }
+    let report = apply_translator_discoveries(ctx, chapter, out);
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter} chunk {chunk_index}: presync gate G11 discovery-applied: mode={:?} characters={} terms={}",
+            ctx.cfg.orchestrator_mode, report.characters, report.terms
+        ),
+    });
+    report
+}
+
+/// [`route_and_apply_approved_discoveries`] with the kill switch read from
+/// the environment — the pool-commit call site.
+pub(in crate::agents::pipeline) fn route_and_apply_approved_discoveries_auto(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    chunk_index: usize,
+    out: &TranslatorOut,
+) -> DiscoveryApplyReport {
+    route_and_apply_approved_discoveries(
+        ctx,
+        chapter,
+        chunk_index,
+        out,
+        super::structured_presync_enabled(),
+    )
 }
 
 #[cfg(test)]
