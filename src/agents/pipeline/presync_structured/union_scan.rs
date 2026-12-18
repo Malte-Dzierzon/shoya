@@ -1,0 +1,743 @@
+//! Scanner E3 union (Phase 3): for source languages with an algorithmic
+//! scanner (`ja/zh/ko/th/de/en/fr`), window extraction and the
+//! `scan_chapter` candidates now both run and their union is written
+//! once. Scannerless languages keep the E1 window-only path (their
+//! callers in `presync.rs` / `scanner.rs` branch before this module).
+//!
+//! Order per chapter/volume: (1) LLM window extraction as in E1;
+//! (2) algorithmic candidates (computed by the caller, unchanged);
+//! (3) reconciliation — a candidate whose surface (NFC, casefold)
+//! matches an accepted extraction span or lemma counts as
+//! LLM-confirmed and needs no further treatment (roster-known
+//! candidates are likewise skipped before any spend, mirroring the
+//! enrichment dedup); (4) for the remaining candidates only, a neutral
+//! classification call (≤40 candidates, batch-ceiling budget with a
+//! deferred counter) over each candidate's sentence/evidence excerpt —
+//! never a suggestive prompt, never the full chapter per candidate.
+//! Accepted means `entity=true` plus a span passing the same
+//! NFC-verbatim check as extraction, against the candidate's chapter
+//! text; everything else is dropped and counted. (5) Accepted
+//! candidates go through the existing batch enrichment
+//! (`scanner::enrich_candidates_capped`) — no new upsert path.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use super::super::style_refine::style_block_for;
+use super::super::{PipelineCtx, bible_for};
+use super::scanner::{
+    SCANNER_BATCH_SIZE, SCANNER_MAX_BATCHES, ScannerOutcome, enrich_candidates_capped,
+    known_surfaces, log_batch_reports, surface_known,
+};
+use super::window_scan::{
+    dedup_key, extract_and_apply, nfc, sentence_ranges, window_system_prompt,
+};
+use crate::agents::context::entity_scan::ScannedCandidate;
+use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
+use crate::llm::client::LlmClient;
+use crate::llm::structured::chat_structured;
+use crate::llm::{ChatRequest, Message, Usage};
+use crate::model::{AgentModel, AppEvent, LogLevel};
+use crate::workspace::Workspace;
+
+/// Structured payload of one classification call (E3 step 4).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ClassificationPayload {
+    #[serde(default)]
+    answers: Vec<ClassificationAnswer>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ClassificationAnswer {
+    #[serde(default)]
+    candidate: String,
+    #[serde(default)]
+    entity: bool,
+    #[serde(default)]
+    span: String,
+}
+
+/// What the classification stage did, merged into [`ScannerOutcome`] by
+/// the union core.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ClassificationReport {
+    /// Candidates accepted into enrichment (`entity=true`, valid span).
+    pub accepted: Vec<ScannedCandidate>,
+    /// Surfaces dropped (false / missing answer / invalid span).
+    pub dropped_surfaces: Vec<String>,
+    /// Candidates past the batch budget or past a failed batch; they
+    /// re-enter via their chapter's presync re-scan.
+    pub deferred: usize,
+    pub calls: usize,
+    pub usage: Usage,
+    /// A classification call failed; the run resolves failed (the
+    /// screening for the remaining candidates did not happen).
+    pub failed: bool,
+}
+
+/// Neutral classification system prompt (no suggestive framing).
+fn classification_system_prompt() -> &'static str {
+    "For each candidate string, decide whether it denotes a named entity \
+(person, place, organization, deity, religion, item, or title) in the \
+excerpt. Answer per candidate: entity: true/false, and span: the exact \
+verbatim occurrence in the excerpt supporting your answer (required if \
+true). Return strict JSON with exactly one answer per candidate."
+}
+
+/// Strict schema for [`ClassificationPayload`].
+fn classification_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "answers": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "candidate": { "type": "string" },
+                        "entity": { "type": "boolean" },
+                        "span": { "type": "string" }
+                    },
+                    "required": ["candidate", "entity", "span"]
+                }
+            }
+        },
+        "required": ["answers"]
+    })
+}
+
+/// Sentence containing the candidate's first occurrence in its chapter
+/// text (evidence fallback when the surface is not locatable).
+fn candidate_context(chapters: &[(u32, &str)], cand: &ScannedCandidate) -> String {
+    let text = chapters
+        .iter()
+        .find(|(ch, _)| Some(*ch) == cand.first_chapter)
+        .map(|(_, t)| *t)
+        .or_else(|| chapters.first().map(|(_, t)| *t))
+        .unwrap_or("");
+    if let Some(pos) = text.find(&cand.surface)
+        && let Some((s, e)) = sentence_ranges(text)
+            .into_iter()
+            .find(|(s, e)| pos >= *s && pos < *e)
+    {
+        return text[s..e].trim().to_string();
+    }
+    cand.evidence
+        .first()
+        .cloned()
+        .unwrap_or_else(|| cand.surface.clone())
+}
+
+fn classification_user_prompt(batch: &[ScannedCandidate], chapters: &[(u32, &str)]) -> String {
+    let mut out = String::from("Candidates and their excerpts:\n");
+    for (i, c) in batch.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. candidate={:?}\ncontext: {}\n",
+            i + 1,
+            c.surface,
+            candidate_context(chapters, c)
+        ));
+        if !c.evidence.is_empty() {
+            out.push_str(&format!("evidence: {}\n", c.evidence.join(" / ")));
+        }
+    }
+    out
+}
+
+/// One structured classification call (no retry: a failure aborts the
+/// screening stage, like a failed enrichment batch).
+async fn classify_batch(
+    client: &dyn LlmClient,
+    model: &AgentModel,
+    chapter: u32,
+    chapters: &[(u32, &str)],
+    batch: &[ScannedCandidate],
+    timeout: Duration,
+) -> Result<(ClassificationPayload, Usage), ()> {
+    let req = ChatRequest {
+        model: model.model.clone(),
+        messages: vec![
+            Message::system(classification_system_prompt().to_string()),
+            Message::user(classification_user_prompt(batch, chapters)),
+        ],
+        temperature: Some(0.2),
+        reasoning: model.reasoning_param(),
+        ..ChatRequest::default()
+    };
+    match tokio::time::timeout(
+        timeout,
+        crate::debug::calls::with_scope(
+            Some(crate::debug::bus::DebugScope::new("union-classification").with_chapter(chapter)),
+            chat_structured::<ClassificationPayload>(
+                client,
+                req,
+                "union_classification",
+                classification_schema(),
+                0,
+            ),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => Ok(pair),
+        _ => Err(()),
+    }
+}
+
+/// Classification core over the unconfirmed candidates (client
+/// injected): batches of ≤[`SCANNER_BATCH_SIZE`], at most
+/// `max_batches` calls; the surplus counts deferred. Acceptance is
+/// `entity=true` plus a non-empty span passing the NFC-verbatim check
+/// against the candidate's chapter text.
+pub(super) async fn classify_candidates(
+    client: &dyn LlmClient,
+    model: &AgentModel,
+    default_chapter: u32,
+    chapters: &[(u32, &str)],
+    candidates: &[ScannedCandidate],
+    timeout: Duration,
+    max_batches: usize,
+) -> ClassificationReport {
+    let mut report = ClassificationReport::default();
+    if candidates.is_empty() {
+        return report;
+    }
+    let nfc_texts: HashMap<u32, String> = chapters.iter().map(|(ch, t)| (*ch, nfc(t))).collect();
+    let fallback = chapters
+        .first()
+        .map(|(ch, _)| *ch)
+        .unwrap_or(default_chapter);
+    let batches: Vec<&[ScannedCandidate]> = candidates.chunks(SCANNER_BATCH_SIZE).collect();
+    let taken = batches.len().min(max_batches);
+    report.deferred = candidates.len().saturating_sub(taken * SCANNER_BATCH_SIZE);
+    let mut processed = 0usize;
+    for batch in &batches[..taken] {
+        match classify_batch(client, model, default_chapter, chapters, batch, timeout).await {
+            Ok((payload, usage)) => {
+                report.calls += 1;
+                report.usage.add(&usage);
+                processed += batch.len();
+                let mut by_key: HashMap<String, &ClassificationAnswer> = HashMap::new();
+                for a in &payload.answers {
+                    by_key.entry(dedup_key(&a.candidate)).or_insert(a);
+                }
+                for cand in batch.iter() {
+                    let ch = cand.first_chapter.unwrap_or(default_chapter);
+                    let hay = nfc_texts
+                        .get(&ch)
+                        .or_else(|| nfc_texts.get(&fallback))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let accepted = matches!(
+                        by_key.get(&dedup_key(&cand.surface)),
+                        Some(a) if a.entity
+                            && !a.span.trim().is_empty()
+                            && hay.contains(&nfc(a.span.trim()))
+                    );
+                    if accepted {
+                        report.accepted.push(cand.clone());
+                    } else {
+                        report.dropped_surfaces.push(cand.surface.clone());
+                    }
+                }
+            }
+            Err(()) => {
+                report.failed = true;
+                report.deferred += candidates.len() - processed;
+                break;
+            }
+        }
+    }
+    report
+}
+
+/// Union core (client injected): extraction → reconciliation →
+/// classification of the unconfirmed rest → existing enrichment of the
+/// accepted rest. `candidates` are the caller's algorithmic results
+/// for the same `chapters` (chapter scan or volume aggregate).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn union_scan_capped(
+    client: &dyn LlmClient,
+    model: &AgentModel,
+    ws: &Workspace,
+    default_chapter: u32,
+    chapters: &[(u32, &str)],
+    candidates: &[ScannedCandidate],
+    window_system: &str,
+    enrich_system: &str,
+    timeout: Duration,
+    max_windows: Option<usize>,
+    max_class_batches: usize,
+    max_enrich_batches: usize,
+) -> ScannerOutcome {
+    let mut outcome = extract_and_apply(
+        client,
+        model,
+        ws,
+        chapters,
+        window_system,
+        timeout,
+        max_windows,
+    )
+    .await;
+    let extraction_failed = outcome.failed;
+    let accepted_keys: HashSet<String> = outcome.window_surfaces.iter().cloned().collect();
+    // Roster state after extraction seeded its entries: known surfaces
+    // (incl. freshly seeded) skip classification spend entirely.
+    let known = known_surfaces(ws);
+    let mut unconfirmed: Vec<ScannedCandidate> = Vec::new();
+    for cand in candidates {
+        if accepted_keys.contains(&dedup_key(&cand.surface)) {
+            outcome.union_confirmed += 1;
+            outcome
+                .adjudicated_surfaces
+                .push(cand.surface.trim().to_lowercase());
+        } else if surface_known(&cand.surface, &known) {
+            outcome.deduped += 1;
+        } else {
+            unconfirmed.push(cand.clone());
+        }
+    }
+    let report = classify_candidates(
+        client,
+        model,
+        default_chapter,
+        chapters,
+        &unconfirmed,
+        timeout,
+        max_class_batches,
+    )
+    .await;
+    outcome.classification_calls = report.calls;
+    outcome.calls += report.calls;
+    outcome.usage.add(&report.usage);
+    outcome.classification_accepted = report.accepted.len();
+    outcome.dropped_classification = report.dropped_surfaces.len();
+    outcome.classification_deferred = report.deferred;
+    outcome.deferred += report.deferred;
+    for surface in &report.dropped_surfaces {
+        outcome
+            .adjudicated_surfaces
+            .push(surface.trim().to_lowercase());
+    }
+    let mut enrich_failed = false;
+    if !report.accepted.is_empty() {
+        let enrich = enrich_candidates_capped(
+            client,
+            model,
+            ws,
+            default_chapter,
+            &report.accepted,
+            enrich_system,
+            timeout,
+            max_enrich_batches,
+        )
+        .await;
+        enrich_failed = enrich.failed;
+        outcome.applied += enrich.applied;
+        outcome.sent += enrich.sent;
+        outcome.deduped += enrich.deduped;
+        outcome.deferred += enrich.deferred;
+        outcome.below_confidence += enrich.below_confidence;
+        outcome.rebached += enrich.rebached;
+        outcome.discarded += enrich.discarded;
+        outcome.calls += enrich.calls;
+        outcome.usage.add(&enrich.usage);
+        outcome
+            .adjudicated_surfaces
+            .extend(enrich.adjudicated_surfaces);
+        outcome.batches = enrich.batches;
+    }
+    // Later stages rescue an all-windows-failed extraction; a failed
+    // classification/enrichment stage fails the run.
+    outcome.failed = if report.failed || enrich_failed {
+        true
+    } else if report.calls > 0 || outcome.classification_accepted > 0 {
+        false
+    } else {
+        extraction_failed
+    };
+    outcome
+}
+
+/// Per-chapter union wiring (chapter presync path, scanner languages
+/// only). `enabled` is the caller's kill-switch result: off means zero
+/// calls on every path.
+pub(in crate::agents::pipeline) async fn run_union_scan_for_chapter(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    raw: &str,
+    candidates: &[ScannedCandidate],
+    enabled: bool,
+) -> ScannerOutcome {
+    if !enabled {
+        return ScannerOutcome::default();
+    }
+    let orch_client = match ctx.client_for(&ctx.models.orchestrator) {
+        Ok(c) => c,
+        Err(e) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!("chapter {chapter}: union-scan skipped: {e}"),
+            });
+            return ScannerOutcome {
+                failed: true,
+                ..ScannerOutcome::default()
+            };
+        }
+    };
+    let code = ctx.source_language.resolve_for_text(raw);
+    let window_system = window_system_prompt(&code, ctx.target_language.label());
+    let enrich_system = with_style_bible_block(
+        &orchestrator_system_for_source_domain(
+            ctx.target_language,
+            ctx.source_language,
+            ctx.literary_profile(),
+        ),
+        &style_block_for(&ctx.ws, ctx.target_language),
+        &bible_for(ctx),
+    );
+    // Background lane, like the structured pre-sync: never head-blocks.
+    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    let outcome = union_scan_capped(
+        orch_client.as_ref(),
+        &ctx.models.orchestrator,
+        &ctx.ws,
+        chapter,
+        &[(chapter, raw)],
+        candidates,
+        &window_system,
+        &enrich_system,
+        ctx.cfg.timeout(),
+        None,
+        SCANNER_MAX_BATCHES,
+        SCANNER_MAX_BATCHES,
+    )
+    .await;
+    log_batch_reports(
+        ctx,
+        &format!("chapter {chapter}: scanner-enrichment"),
+        &outcome.batches,
+    );
+    ctx.tx.send(AppEvent::Log {
+        level: LogLevel::Info,
+        msg: format!(
+            "chapter {chapter}: union-scan: windows={} confirmed={} classification_calls={} classification_accepted={} dropped_classification={} classification_deferred={} applied={} deduped={} deferred={} calls={}",
+            outcome.windows,
+            outcome.union_confirmed,
+            outcome.classification_calls,
+            outcome.classification_accepted,
+            outcome.dropped_classification,
+            outcome.classification_deferred,
+            outcome.applied,
+            outcome.deduped,
+            outcome.deferred,
+            outcome.calls
+        ),
+    });
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::context::entity_scan::scan_chapter;
+    use crate::llm::client::Result as LlmResult;
+    use crate::llm::{ChatResponse, Choice, ResponseFormat, ResponseMessage};
+    use crate::model::SourceLanguage;
+    use crate::workspace::{characters, glossary};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn response(content: &str) -> ChatResponse {
+        ChatResponse {
+            id: None,
+            model: None,
+            usage: Some(Usage {
+                prompt_tokens: 5,
+                completion_tokens: 5,
+                total_tokens: 10,
+                ..Usage::default()
+            }),
+            service_tier: None,
+            choices: vec![Choice {
+                index: 0,
+                message: ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: Some(content.to_string()),
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+        }
+    }
+
+    /// Three-schema mock transport: window extraction (queued),
+    /// neutral classification (fixed body or echo-true), enrichment
+    /// (fixed body); every call counted per schema.
+    struct UnionMock {
+        window_calls: AtomicU32,
+        classification_calls: AtomicU32,
+        scanner_calls: AtomicU32,
+        window_responses: Vec<String>,
+        classification_response: String,
+        scanner_response: String,
+    }
+
+    #[async_trait]
+    impl LlmClient for UnionMock {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            let schema = match &req.response_format {
+                Some(ResponseFormat::JsonSchema { json_schema }) => json_schema.name.as_str(),
+                _ => "",
+            };
+            let content = match schema {
+                "window_scan" => {
+                    let idx = self.window_calls.fetch_add(1, Ordering::SeqCst) as usize;
+                    self.window_responses
+                        .get(idx.min(self.window_responses.len().saturating_sub(1)))
+                        .cloned()
+                        .unwrap_or_else(|| r#"{"entries":[]}"#.to_string())
+                }
+                "union_classification" => {
+                    self.classification_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.classification_response.is_empty() {
+                        let body = req
+                            .messages
+                            .iter()
+                            .filter_map(|m| m.content.as_deref())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let candidates: Vec<&str> = body
+                            .split("candidate=\"")
+                            .skip(1)
+                            .map(|tail| tail.split('"').next().unwrap_or(""))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let answers: Vec<_> = candidates
+                            .iter()
+                            .map(|s| serde_json::json!({"candidate": s, "entity": true, "span": s}))
+                            .collect();
+                        serde_json::json!({ "answers": answers }).to_string()
+                    } else {
+                        self.classification_response.clone()
+                    }
+                }
+                "scanner_delta" => {
+                    self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+                    self.scanner_response.clone()
+                }
+                _ => "{}".to_string(),
+            };
+            Ok(response(&content))
+        }
+    }
+
+    fn window_entry(span: &str, lemma: &str) -> serde_json::Value {
+        serde_json::json!({
+            "span": span, "lemma": lemma, "kind": "character",
+            "translated_name": lemma, "translated_term": lemma,
+            "attrs": {"gender": "female", "aliases": [], "honorific": "", "speech_style": "", "romaji": ""},
+            "notes": "", "gloss": "", "confidence": 0.9
+        })
+    }
+
+    fn window_payload(entries: Vec<serde_json::Value>) -> String {
+        serde_json::json!({ "entries": entries }).to_string()
+    }
+
+    fn scanner_char(surface: &str) -> String {
+        serde_json::json!({
+            "new_characters": [{"name": surface, "translated_name": surface, "kind": "character", "confidence": 0.9}],
+            "new_terms": []
+        })
+        .to_string()
+    }
+
+    fn temp_ws(name: &str) -> (std::path::PathBuf, Workspace) {
+        let dir = std::env::temp_dir().join(format!("shoya_union_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (dir.clone(), Workspace::new(dir, 1))
+    }
+
+    async fn run_union(
+        client: &dyn LlmClient,
+        ws: &Workspace,
+        text: &str,
+        source: SourceLanguage,
+    ) -> ScannerOutcome {
+        let candidates = scan_chapter(text, source, 1);
+        union_scan_capped(
+            client,
+            &AgentModel::openrouter("mock"),
+            ws,
+            1,
+            &[(1, text)],
+            &candidates,
+            "test window system",
+            "test enrich system",
+            Duration::from_secs(5),
+            None,
+            3,
+            3,
+        )
+        .await
+    }
+
+    fn roster_names(ws: &Workspace) -> Vec<String> {
+        let mut names: Vec<String> = characters::load(ws)
+            .into_iter()
+            .map(|c| c.jp_name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn union_rescue_jp_name_missed_by_extraction() {
+        let (dir, ws) = temp_ws("jp_rescue");
+        let text =
+            "鈴木花子は静かに笑った。鈴木花子は窓の外を見た。田中一郎も来た。田中一郎は笑った。";
+        // Extraction delivers only 田中一郎; the algorithmic scanner
+        // also finds 鈴木花子, which the echo classification accepts.
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![window_payload(vec![window_entry("田中一郎", "田中一郎")])],
+            classification_response: String::new(),
+            scanner_response: scanner_char("鈴木花子"),
+        };
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese).await;
+        assert!(
+            client.classification_calls.load(Ordering::SeqCst) >= 1,
+            "classification call ran for the unconfirmed candidate"
+        );
+        assert!(
+            outcome.union_confirmed >= 1,
+            "田中一郎 confirmed: {outcome:?}"
+        );
+        assert!(outcome.classification_accepted >= 1, "{outcome:?}");
+        let names = roster_names(&ws);
+        assert!(
+            names.contains(&"鈴木花子".to_string()),
+            "rescued: {names:?}"
+        );
+        assert!(
+            names.contains(&"田中一郎".to_string()),
+            "extracted: {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn union_de_junk_candidates_dropped_by_classification() {
+        let (dir, ws) = temp_ws("de_precision");
+        let text = "Der Bericht lag auf dem Tisch. Die Tür war offen. \
+                    Zimmer blieb leer. Hoffmann sagte laut hallo.";
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: serde_json::json!({
+                "answers": [
+                    {"candidate": "Bericht", "entity": false, "span": ""},
+                    {"candidate": "Tür", "entity": false, "span": ""},
+                    {"candidate": "Zimmer", "entity": false, "span": ""},
+                    {"candidate": "Hoffmann", "entity": true, "span": "Hoffmann"}
+                ]
+            })
+            .to_string(),
+            scanner_response: scanner_char("Hoffmann"),
+        };
+        let outcome = run_union(&client, &ws, text, SourceLanguage::German).await;
+        assert_eq!(outcome.classification_accepted, 1, "{outcome:?}");
+        assert!(
+            outcome.dropped_classification >= 3,
+            "junk candidates dropped and counted: {outcome:?}"
+        );
+        let names = roster_names(&ws);
+        assert!(
+            names.contains(&"Hoffmann".to_string()),
+            "real name written: {names:?}"
+        );
+        for junk in ["Bericht", "Tür", "Zimmer"] {
+            assert!(!names.iter().any(|n| n == junk), "{junk} not a character");
+            assert!(
+                !glossary::load(&ws).iter().any(|t| t.jp_term == junk),
+                "{junk} not a term"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn union_confirmed_candidate_skips_classification() {
+        let (dir, ws) = temp_ws("confirmed");
+        let text = "鈴木花子は笑った。鈴木花子は歩いた。";
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![window_payload(vec![window_entry("鈴木花子", "鈴木花子")])],
+            classification_response: String::new(),
+            scanner_response: "{}".to_string(),
+        };
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese).await;
+        assert_eq!(
+            client.classification_calls.load(Ordering::SeqCst),
+            0,
+            "confirmed candidate costs no classification call"
+        );
+        assert_eq!(
+            client.scanner_calls.load(Ordering::SeqCst),
+            0,
+            "confirmed candidate costs no enrichment call"
+        );
+        assert!(outcome.union_confirmed >= 1, "{outcome:?}");
+        assert_eq!(
+            roster_names(&ws),
+            ["鈴木花子"],
+            "exactly one entry: no duplicate from the union"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn union_classification_hallucinated_span_dropped() {
+        let (dir, ws) = temp_ws("class_hallucination");
+        let text = "鈴木花子は笑った。鈴木花子は歩いた。";
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: serde_json::json!({
+                "answers": [
+                    {"candidate": "鈴木花子", "entity": true, "span": "高橋次郎"}
+                ]
+            })
+            .to_string(),
+            scanner_response: scanner_char("鈴木花子"),
+        };
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese).await;
+        assert!(
+            outcome.dropped_classification >= 1,
+            "span not in the chapter text: dropped and counted: {outcome:?}"
+        );
+        assert_eq!(outcome.classification_accepted, 0, "{outcome:?}");
+        assert_eq!(
+            client.scanner_calls.load(Ordering::SeqCst),
+            0,
+            "hallucinated acceptance never reaches enrichment"
+        );
+        assert!(characters::load(&ws).is_empty());
+        assert!(glossary::load(&ws).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

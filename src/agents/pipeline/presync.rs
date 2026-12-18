@@ -689,6 +689,9 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // survives only in the per-chunk metadata-turn prefilter).
     // E1: scannerless languages get no algorithmic candidates; the
     // window extraction below replaces them as the candidate source.
+    // E3: scanner languages run the union (window extraction first,
+    // algorithmic candidates reconciled against it, the unconfirmed
+    // rest screened by neutral classification, then enrichment).
     let window_mode =
         super::presync_structured::window_scan::is_scannerless_text(ctx.source_language, raw);
     let candidates = if window_mode {
@@ -733,9 +736,11 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
         )
         .await
     } else {
-        super::presync_structured::scanner::run_scanner_enrichment_for(
+        // E3: scanner languages run the union instead of enrichment alone.
+        super::presync_structured::union_scan::run_union_scan_for_chapter(
             ctx,
             chapter,
+            raw,
             &candidates,
             super::presync_structured::structured_presync_enabled(),
         )
@@ -749,14 +754,17 @@ async fn run_chapter_presync_inner(ctx: &PipelineCtx, chapter: u32, raw: &str) -
     // E1 window mode: clean extraction that seeded entries covers the
     // chapter like a covered scanner list (no duplicate structured
     // call); any failed window or zero applied keeps the G8 fallback.
-    let covered =
-        (window_mode && scanner_outcome.applied > 0 && scanner_outcome.failed_windows == 0)
-            || (!candidates.is_empty()
-                && scanner_candidates_covered(
-                    &ctx.ws,
-                    &candidates,
-                    &scanner_outcome.adjudicated_surfaces,
-                ));
+    // E3 union: the same holds when the scanner found nothing but the
+    // window extraction seeded entries.
+    let covered = ((window_mode || candidates.is_empty())
+        && scanner_outcome.applied > 0
+        && scanner_outcome.failed_windows == 0)
+        || (!candidates.is_empty()
+            && scanner_candidates_covered(
+                &ctx.ws,
+                &candidates,
+                &scanner_outcome.adjudicated_surfaces,
+            ));
     if covered {
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
