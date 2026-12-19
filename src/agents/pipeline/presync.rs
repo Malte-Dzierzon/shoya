@@ -555,6 +555,38 @@ pub struct PresyncOutcome {
     pub(super) usage: Usage,
 }
 
+/// RAII run-phase marker for a presync/window-scan pass: sends
+/// `PresyncStarted` on creation and `PresyncFinished` on drop, so every
+/// exit path of the guarded pass — covered gate, failure outcome,
+/// task abort on stop — pairs the two events and no receiver can be
+/// left showing an active scan that already ended.
+pub(super) struct PresyncPhaseGuard {
+    tx: crate::model::EventTx,
+    vol: u32,
+    chapter: Option<u32>,
+}
+
+impl PresyncPhaseGuard {
+    pub(super) fn new(ctx: &PipelineCtx, chapter: Option<u32>) -> Self {
+        let vol = ctx.vol_number();
+        ctx.tx.send(AppEvent::PresyncStarted { vol, chapter });
+        Self {
+            tx: ctx.tx.clone(),
+            vol,
+            chapter,
+        }
+    }
+}
+
+impl Drop for PresyncPhaseGuard {
+    fn drop(&mut self) {
+        self.tx.send(AppEvent::PresyncFinished {
+            vol: self.vol,
+            chapter: self.chapter,
+        });
+    }
+}
+
 pub(super) async fn run_chapter_presync(
     ctx: &PipelineCtx,
     acc: &mut Acc,
@@ -669,6 +701,10 @@ async fn run_chapter_presync_inner(
     // pass's own guard. Background presyncs pass `None` (no chapter watch
     // races them; they join before the next watched attempt starts).
     let _guard = wd.map(|w| w.external_wait());
+    // Run-phase marker for the TUI/debug status: the window/union scan
+    // below is minutes of pre-translation calls that must not read as
+    // idle. The guard pairs Started/Finished on every exit path.
+    let _phase_guard = PresyncPhaseGuard::new(ctx, Some(chapter));
     // E2: structured seeding (new-project seed) keeps its
     // ChapterPreSync + literary gate; the scanner below runs on the kill
     // switch alone, so a mode/profile-inactive run is scanner-only.

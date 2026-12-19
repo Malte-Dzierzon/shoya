@@ -665,6 +665,12 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         });
         return ScannerOutcome::default();
     }
+    // Run-phase marker: past the fingerprint gate this pass really
+    // spends window/union calls (potentially minutes) before any
+    // chapter event exists, so the TUI/debug status must show an
+    // active scan instead of idle. The guard pairs Started/Finished
+    // on every return below (scannerless, lane-busy, abort).
+    let _phase_guard = super::super::presync::PresyncPhaseGuard::new(ctx, None);
     // E1: scannerless languages have no algorithmic candidates;
     // extract from the raw texts by LLM windows instead (the same
     // entry point, gating and outcome shape as the scan below).

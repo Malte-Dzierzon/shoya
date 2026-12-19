@@ -319,6 +319,7 @@ struct Inner {
     next_id: AtomicU64,
     dropped: AtomicUsize,
     run_active: AtomicBool,
+    presync_active: AtomicBool,
     feed_path: std::path::PathBuf,
     snapshot_path: std::path::PathBuf,
     writer: Mutex<Option<std::sync::mpsc::SyncSender<WriterMsg>>>,
@@ -342,6 +343,7 @@ impl Recorder {
                 next_id: AtomicU64::new(1),
                 dropped: AtomicUsize::new(0),
                 run_active: AtomicBool::new(false),
+                presync_active: AtomicBool::new(false),
                 feed_path,
                 snapshot_path,
                 writer: Mutex::new(None),
@@ -356,6 +358,10 @@ impl Recorder {
 
     pub(crate) fn set_run_active(&self, active: bool) {
         self.inner.run_active.store(active, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_presync_active(&self, active: bool) {
+        self.inner.presync_active.store(active, Ordering::Relaxed);
     }
 
     pub(crate) fn feed_paths(&self) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -607,7 +613,8 @@ impl Recorder {
             version: 1,
             pid: std::process::id(),
             generated_ms: now_ms(),
-            run_active: self.inner.run_active.load(Ordering::Relaxed),
+            run_active: self.inner.run_active.load(Ordering::Relaxed)
+                || self.inner.presync_active.load(Ordering::Relaxed),
             active_calls: calls,
             dropped_lines: self.inner.dropped.load(Ordering::Relaxed) as u64,
             cache: cache_stats_view(),
