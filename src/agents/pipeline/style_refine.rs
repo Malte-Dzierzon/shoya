@@ -21,12 +21,15 @@ pub fn target_style_context(ws: &Workspace, target_language: TargetLanguage) -> 
     let literal_line = match target_language {
         TargetLanguage::German => {
             "2. Vermeide wörtliche Übersetzung und schreibe natürliches, publikationsreifes Deutsch."
+                .to_string()
         }
-        _ => "2. Avoid literal translation and write natural, publication-ready English.",
+        _ => format!(
+            "2. Avoid literal translation and write natural, publication-ready {label}."
+        ),
     };
     let body = body.replace(
         "2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ",
-        literal_line,
+        &literal_line,
     );
     format!(
         "Target language: {label}. Treat any remaining Thai labels as legacy template text, not as an instruction to translate into Thai.\n\n{body}"
@@ -87,14 +90,7 @@ pub(super) async fn maybe_refine_style(ctx: &PipelineCtx, acc: &mut Acc, chapter
         });
         return;
     };
-    let user = format!(
-        "Chapter {chapter} just finished. Propose up to 3 NEW style rules for STYLE.md \
-         (target-language voice, recurring terms, tone) based on this tail of the chapter:\n\
-         {}\n\
-         Reply with one rule per line, each starting with `- `, or exactly `NO_CHANGE` \
-         when nothing is worth persisting.",
-        recent.join("\n")
-    );
+    let user = style_refine_user_prompt(chapter, ctx.target_language, &recent);
     let req = ChatRequest {
         model: ctx.models.orchestrator.model.clone(),
         messages: vec![
@@ -148,6 +144,49 @@ pub(super) async fn maybe_refine_style(ctx: &PipelineCtx, acc: &mut Acc, chapter
         }
     }
 }
+/// Style-refine user prompt (W3): the proposed rules are persisted
+/// verbatim into STYLE.md (an artifact), so the prompt must name the
+/// project's target language — the system prompt stays English-internal,
+/// the artifact content follows the target profile.
+fn style_refine_user_prompt(
+    chapter: u32,
+    target_language: TargetLanguage,
+    recent: &[String],
+) -> String {
+    let profile = profile_for(target_language.code());
+    format!(
+        "Chapter {chapter} just finished. Propose up to 3 NEW style rules for STYLE.md \
+         (target-language voice, recurring terms, tone) based on this tail of the chapter:\n\
+         {}\n\
+         Write each rule in {} ({}), the project's target language — the rules are \
+         persisted verbatim in STYLE.md. Reply with one rule per line, each starting \
+         with `- `, or exactly `NO_CHANGE` when nothing is worth persisting.",
+        recent.join("\n"),
+        profile.label_en,
+        profile.label_native,
+    )
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn style_refine_prompt_names_the_target_language() {
+        let recent = vec!["Letzter Satz.".to_string()];
+        let fr = style_refine_user_prompt(6, TargetLanguage::French, &recent);
+        assert!(fr.contains("French (Français)"), "{fr}");
+        assert!(fr.contains("persisted verbatim in STYLE.md"), "{fr}");
+        let ja = style_refine_user_prompt(12, TargetLanguage::Japanese, &recent);
+        assert!(ja.contains("Japanese (日本語)"), "{ja}");
+        let es = style_refine_user_prompt(
+            6,
+            TargetLanguage::new(crate::model::LanguageCode::new("es").unwrap()),
+            &recent,
+        );
+        assert!(es.contains("(es)"), "{es}");
+    }
+}
 
 #[cfg(test)]
 mod tranche_one_tests {
@@ -195,7 +234,7 @@ mod tranche_one_tests {
         assert!(ctx.starts_with("Target language: French."), "{ctx}");
         assert!(
             ctx.contains(
-                "2. Avoid literal translation and write natural, publication-ready English."
+                "2. Avoid literal translation and write natural, publication-ready French."
             ),
             "{ctx}"
         );
