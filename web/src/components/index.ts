@@ -4,7 +4,7 @@ export { Button, LinkButton, buttonClasses } from "./Button";
 export type { ButtonProps, ButtonSize, ButtonVariant, LinkButtonProps } from "./Button";
 export { Modal, PopoverPanel } from "./Dialog";
 export type { ModalProps, PopoverPanelProps } from "./Dialog";
-export { CheckLine, Field, SelectInput, TextArea, TextInput } from "./FormControls";
+export { CellInput, CheckLine, Field, SelectInput, TextArea, TextInput } from "./FormControls";
 export type { CheckLineProps, FieldProps, SelectInputProps, TextAreaProps, TextInputProps } from "./FormControls";
 export {
   ActivityIcon,

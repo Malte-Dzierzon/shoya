@@ -92,15 +92,15 @@ wie bei Streamlit verworfen.
 
 | Streamlit | Neu | Status |
 |---|---|---|
-| Projekt-Select, Volume-Select (Project root / Vol_NN), Section-Segmented Glossary/Characters/Style | `Lexicon.tsx`, `GET /api/projects/{id}/lexicon?vol=&file=` | 🔨 |
-| Datei fehlt → „not found“-Lezustand, Pfad-Caption | DTO-Metadaten (`exists`, relativer Pfad) | 🔨 |
-| Glossary-Grid: Source*/Target*, Category-Select (inkl. Legacy-Werte), Protected-Checkbox, Policy `preferred/strict/do-not-translate`, Notes; Advanced: Romaji, DoNotTranslate, Forbidden, FirstCh | Editable Grid (eigene Grid-Komponente im Designsystem); Policy-Abbildung: strict↔`hard locked`, do-not-translate↔`forbidden`+DNT (wie `_policy_cell`/`normalize_policy`); Protected ↔ `blocks_automatic_update`-Logik des Kerns | 🔨 |
-| Glossary-Filter: Suche, Scope All/Protected only, Category; „Showing X of Y“, Filter-Hinweis | Frontend-Filter (Modell + Tests), Server-Merge schützt Hidden Rows | 🔨 |
-| Add-Term-Popover (Source pflicht), Paste-Import (`A \| B \| C` + volle MD-Zeilen) | Formular + Paste-Feld; Parse-Logik in `lexiconModel.ts` (Port von `parse_import_lines`), Node-Tests | 🔨 |
-| Characters-Grid: Character*/Target Name/Aliases/Register/Notes; Register-Select oder Freitext bei Exoten | wie oben; `Register` ↔ `speech_style` | 🔨 |
-| STYLE: Regelkarten (Up/Down/Delete, mehrzeilig), Add-Rule mit Sprach-Templates, Header-Expander (Fixed-Lines erhalten), 45-Zeilen-Budget (grün/orange/rot) | `styleBlocks`-DTO (fixed/rule-Skelett serverseitig geparst wie `parse_style_blocks`), Regeln mergen ins Skelett; Templates in `lexiconModel.ts` je Zielsprache | 🔨 |
-| Raw-Markdown-Modus je Datei (Body-Edit, Data-Block erhalten) | `PUT …/lexicon/raw` mit `body` → `write_body` | 🔨 |
-| Save-Bar + „Metadata synced“-Badge; leere Zeilen fallen raus | Save-Button + Badge; Server verwirft Blanko-Zeilen | 🔨 |
+| Projekt-Select, Volume-Select (Project root / Vol_NN), Section-Segmented Glossary/Characters/Style | `Lexicon.tsx`, `GET /api/projects/{id}/lexicon?vol=&file=` | ✅ Frontend |
+| Datei fehlt → „not found“-Lezustand, Pfad-Caption | DTO-Metadaten (`exists`, relativer Pfad) | ✅ Frontend |
+| Glossary-Grid: Source*/Target*, Category-Select (inkl. Legacy-Werte), Protected-Checkbox, Policy `preferred/strict/do-not-translate`, Notes; Advanced: Romaji, DoNotTranslate, Forbidden, FirstCh | Editable Grid (eigene Grid-Komponente im Designsystem); Policy-Abbildung: strict↔`hard locked`, do-not-translate↔`forbidden`+DNT (wie `_policy_cell`/`normalize_policy`); Protected ↔ `blocks_automatic_update`-Logik des Kerns | ✅ Frontend |
+| Glossary-Filter: Suche, Scope All/Protected only, Category; „Showing X of Y“, Filter-Hinweis | Frontend-Filter (Modell + Tests), Server-Merge schützt Hidden Rows | ✅ Frontend |
+| Add-Term-Popover (Source pflicht), Paste-Import (`A \| B \| C` + volle MD-Zeilen) | Formular + Paste-Feld; Parse-Logik in `lexiconModel.ts` (Port von `parse_import_lines`), Node-Tests | ✅ Frontend |
+| Characters-Grid: Character*/Target Name/Aliases/Register/Notes; Register-Select oder Freitext bei Exoten | wie oben; `Register` ↔ `speech_style` | ✅ Frontend |
+| STYLE: Regelkarten (Up/Down/Delete, mehrzeilig), Add-Rule mit Sprach-Templates, Header-Expander (Fixed-Lines erhalten), 45-Zeilen-Budget (grün/orange/rot) | `styleBlocks`-DTO (fixed/rule-Skelett serverseitig geparst wie `parse_style_blocks`), Regeln mergen ins Skelett; Templates in `lexiconModel.ts` je Zielsprache | ✅ Frontend |
+| Raw-Markdown-Modus je Datei (Body-Edit, Data-Block erhalten) | `PUT …/lexicon/raw` mit `body` → `write_body` | ✅ Frontend |
+| Save-Bar + „Metadata synced“-Badge; leere Zeilen fallen raus | Save-Button + Badge; Server verwirft Blanko-Zeilen | ✅ Frontend |
 
 ## QA & Reader (`web_ui/views/qa.py`)
 

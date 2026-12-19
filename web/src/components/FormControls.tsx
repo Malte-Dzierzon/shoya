@@ -60,6 +60,27 @@ export function SelectInput(props: SelectInputProps): JSX.Element {
   );
 }
 
+/**
+ * Compact grid-cell input (h-8) for dense editable tables
+ * (Lexicon grids). Same tokens as TextInput, tighter metrics.
+ */
+export function CellInput(props: TextInputProps): JSX.Element {
+  const { invalid, class: cls, ...rest } = props;
+  return (
+    <input
+      {...rest}
+      aria-invalid={invalid ? ("true" as const) : undefined}
+      class={[
+        "w-full h-8 px-2 rounded-(--radius-sm) border border-(--border) bg-(--surface) text-(--fg) text-[13px] transition-[border-color] duration-120 hover:border-(--border-strong) focus:outline-2 focus:outline-offset-1 focus:outline-(--accent) disabled:opacity-50 placeholder:text-(--muted)",
+        cls ?? "",
+        invalid ? "border-(--bad-border)" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    />
+  );
+}
+
 export interface FieldProps {
   label: string;
   hint?: string;
