@@ -1,15 +1,40 @@
 import { Show, createEffect, createSignal } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { BrandMarkIcon, Button, MoonIcon, SunIcon } from "./components";
+import { api } from "./api";
+import { BrandMarkIcon, Button, MoonIcon, PopoverPanel, SunIcon, TextInput } from "./components";
+import { Lexicon } from "./views/Lexicon";
 import { Monitor } from "./views/Monitor";
 import { Overview } from "./views/Overview";
+import { Project } from "./views/Project";
+import { Qa } from "./views/Qa";
+import { Settings } from "./views/Settings";
+import { createStaticQuery } from "./query";
 
-type Route = { name: "overview" } | { name: "monitor" };
+type Route = {
+  name: "overview" | "monitor" | "project" | "qa" | "lexicon" | "settings";
+  id?: string;
+  project?: string;
+  vol?: number;
+  ch?: number;
+};
 
 function parseHash(hash: string): Route {
   const h = hash.replace(/^#\/?/, "");
-  const seg = h.split("/").filter(Boolean);
-  if (seg[0] === "monitor") return { name: "monitor" };
+  const [path, query] = h.split("?");
+  const seg = path.split("/").filter(Boolean);
+  const params = new URLSearchParams(query ?? "");
+  if (seg[0] === "monitor") return { name: "monitor", id: params.get("id") ?? undefined };
+  if (seg[0] === "project") return { name: "project", id: params.get("id") ?? undefined };
+  if (seg[0] === "qa") {
+    return {
+      name: "qa",
+      project: params.get("project") ?? undefined,
+      vol: params.has("vol") ? Number(params.get("vol")) : undefined,
+      ch: params.has("ch") ? Number(params.get("ch")) : undefined,
+    };
+  }
+  if (seg[0] === "lexicon") return { name: "lexicon" };
+  if (seg[0] === "settings") return { name: "settings" };
   return { name: "overview" };
 }
 
@@ -34,21 +59,70 @@ function NavLink(props: { href: string; label: string; active: boolean }): JSX.E
   );
 }
 
-/** Placeholder for a later slice: rendered disabled and labelled as such. */
-function DisabledNavLink(props: { label: string; hint: string }): JSX.Element {
+/**
+ * Shelf header control (Streamlit sidebar shelf picker): shows the
+ * active shelf root; applying a new path re-points the server-side
+ * shelf and reloads the app so every view rescans.
+ */
+function ShelfControl(): JSX.Element {
+  const [shelf, shelfState] = createStaticQuery(() => api.shelf());
+  const [draft, setDraft] = createSignal<string | undefined>(undefined);
+  const [error, setError] = createSignal<string | undefined>(undefined);
+  const [busy, setBusy] = createSignal(false);
+
+  const apply = () => {
+    const value = (draft() ?? shelf()?.shelf ?? "").trim();
+    if (!value) return;
+    setBusy(true);
+    setError(undefined);
+    api
+      .putShelf(value)
+      .then(() => location.reload())
+      .catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : String(err));
+        setBusy(false);
+      });
+  };
+
   return (
-    <span
-      aria-disabled="true"
-      title={props.hint}
-      class="relative inline-flex items-center h-[68px] px-4 text-[15.5px] font-medium whitespace-nowrap text-(--muted) opacity-45 cursor-not-allowed select-none"
+    <PopoverPanel
+      label={shelf()?.shelf ?? "Shelf"}
+      variant="ghost"
+      align="right"
+      widthClass="w-[min(420px,94vw)]"
+      onOpen={() => setDraft(shelf()?.shelf)}
     >
-      <span>{props.label}</span>
-      <span class="ml-2 text-[10px] font-semibold uppercase tracking-[0.08em] border border-dashed border-(--border-strong) rounded-full px-1.5 py-px">
-        soon
-      </span>
-    </span>
+      <div class="flex flex-col gap-3">
+        <p class="m-0 text-[13px] text-(--muted)">
+          Shelf root — projects are scanned from here. Live runs:{" "}
+          <span class="num">{shelf()?.live_running ?? 0}</span>
+        </p>
+        <Show when={error()}>
+          {(msg) => <p class="m-0 text-[13px] text-(--bad)">{msg()}</p>}
+        </Show>
+        <TextInput
+          value={draft() ?? ""}
+          aria-label="Shelf directory"
+          placeholder="/path/to/shelf"
+          onInput={(e) => setDraft(e.currentTarget.value)}
+        />
+        <div class="flex items-center justify-between gap-2">
+          <span class="num text-[12px] text-(--muted)">current: {shelf()?.shelf ?? "…"}</span>
+          <span class="flex gap-2">
+            <Button variant="secondary" size="sm" onClick={() => shelfState.refetch()}>
+              Refresh
+            </Button>
+            <Button variant="primary" size="sm" disabled={busy()} onClick={apply}>
+              Apply &amp; reload
+            </Button>
+          </span>
+        </div>
+      </div>
+    </PopoverPanel>
   );
 }
+
+
 
 export function App(): JSX.Element {
   const [route, setRoute] = createSignal<Route>(parseHash(location.hash));
@@ -92,14 +166,16 @@ export function App(): JSX.Element {
 
             <nav aria-label="Primary" class="flex items-center gap-1 sm:gap-2 overflow-x-auto">
               <NavLink href="#/overview" label="Overview" active={r().name === "overview"} />
+              <NavLink href="#/project" label="Project" active={r().name === "project"} />
               <NavLink href="#/monitor" label="Monitor" active={r().name === "monitor"} />
-              <DisabledNavLink label="Settings" hint="Settings — coming in a later slice" />
-              <DisabledNavLink label="QA & Reader" hint="QA & Reader — coming in a later slice" />
-              <DisabledNavLink label="Lexicon" hint="Lexicon — coming in a later slice" />
+              <NavLink href="#/lexicon" label="Lexicon" active={r().name === "lexicon"} />
+              <NavLink href="#/qa" label="QA &amp; Reader" active={r().name === "qa"} />
+              <NavLink href="#/settings" label="Settings" active={r().name === "settings"} />
             </nav>
           </div>
 
           <div class="flex items-center gap-3 shrink-0">
+            <ShelfControl />
             <Button
               variant="ghost"
               size="sm"
@@ -114,8 +190,20 @@ export function App(): JSX.Element {
       </header>
 
       <main class="flex-1 w-full max-w-[1560px] mx-auto px-5 sm:px-8 py-10 pb-24 min-w-0">
-        <Show when={r().name === "monitor"} fallback={<Overview />}>
-          <Monitor />
+        <Show when={r().name === "project"}>
+          <Project initialId={r().name === "project" ? r().id : undefined} />
+        </Show>
+        <Show when={r().name === "qa"}>
+          <Qa initial={r().name === "qa" ? { project: r().project, vol: r().vol, ch: r().ch } : undefined} />
+        </Show>
+        <Show when={r().name === "lexicon"}>
+          <Lexicon />
+        </Show>
+        <Show when={r().name === "settings"}>
+          <Settings />
+        </Show>
+        <Show when={r().name === "monitor"} fallback={<Show when={r().name === "overview"}><Overview /></Show>}>
+          <Monitor initialId={r().id} />
         </Show>
       </main>
     </div>

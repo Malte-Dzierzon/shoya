@@ -204,6 +204,19 @@ pub fn load() -> AppConfig {
     load_from_path(&config_path())
 }
 
+/// Load config from an explicit config directory (web server: the dir is
+/// part of `WebState`, never ambient env). Same tolerant load + baseline
+/// bookkeeping as [`load`], keyed by that directory's `config.json`.
+pub fn load_at(dir: &std::path::Path) -> AppConfig {
+    load_from_path(&dir.join("config.json"))
+}
+
+/// Save config into an explicit config directory; see [`load_at`] and
+/// [`save`] (atomic, 0600, baseline-diff merge over the fresh disk file).
+pub fn save_at(cfg: &AppConfig, dir: &std::path::Path) -> std::io::Result<()> {
+    save_to(cfg, &dir.join("config.json"))
+}
+
 fn finish_load(
     path: &std::path::Path,
     mut cfg: AppConfig,

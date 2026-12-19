@@ -86,6 +86,12 @@ pub struct ProjectSummary {
     pub volume_count: usize,
     pub progress: ProgressView,
     pub counts: ChapterCounts,
+    /// Live-run state (lockfile/session), read fresh per request.
+    pub run: crate::web::guard::RunView,
+    /// Full `PROJECT.md` body above the data block (synopsis editor).
+    pub bio_body: String,
+    /// Display excerpt: scaffold lines removed, cut at a word boundary.
+    pub bio_excerpt: String,
 }
 
 /// One chapter row in the overview detail.
@@ -101,6 +107,8 @@ pub struct ChapterView {
     pub total_chunks: u32,
     pub committed_chunks: u32,
     pub skipped_chunks: u32,
+    /// Translated output exists on disk (committed chunks or a translated file).
+    pub has_translated: bool,
 }
 
 /// One volume with its chapters and bucket counts.
@@ -162,8 +170,56 @@ fn target_code(project: &Project) -> String {
         .unwrap_or_else(|| project.target_language.label().to_string())
 }
 
+/// Scaffold lines the importer writes into `PROJECT.md` — never a synopsis.
+/// Mirrors `clean_bio_body`'s skip list in the Streamlit reference.
+const BIO_SKIP_PREFIXES: &[&str] = &[
+    "- **Translated title:**",
+    "- **Created:**",
+    "- **Status:**",
+    "- **Translation language:**",
+    "- **CHARACTERS.md**",
+    "- **GLOSSARY.md**",
+    "- **STYLE.md**",
+    "- `CHARACTERS.md`",
+    "- `GLOSSARY.md`",
+    "- `STYLE.md`",
+];
+
+/// `(full_body, excerpt)`: body above the data block, excerpt with scaffold
+/// lines dropped and a clean 280-char cut at a word boundary.
+pub(crate) fn bio_of(project_dir: &std::path::Path) -> (String, String) {
+    let body = crate::workspace::io::data_block::read_body(&project_dir.join("PROJECT.md"));
+    let cleaned: Vec<&str> = body
+        .lines()
+        .filter(|line| {
+            let stripped = line.trim();
+            !BIO_SKIP_PREFIXES.iter().any(|p| stripped.starts_with(p))
+                && !stripped.contains("No synopsis yet")
+        })
+        .collect();
+    let paras: Vec<&str> = cleaned
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty() && !l.starts_with('#') && !l.contains('|') && l.chars().any(|c| c != '-')
+        })
+        .collect();
+    let joined = paras.join(" ");
+    let excerpt = if joined.chars().count() > 280 {
+        let cut: String = joined.chars().take(279).collect();
+        match cut.rfind(' ') {
+            Some(idx) if idx > 0 => format!("{}…", &cut[..idx]),
+            _ => format!("{cut}…"),
+        }
+    } else {
+        joined
+    };
+    (body, excerpt)
+}
+
 pub(crate) fn summary_of(project: &Project) -> ProjectSummary {
     let progress = project.translation_progress();
+    let (bio_body, bio_excerpt) = bio_of(&project.dir);
     ProjectSummary {
         id: project.id.clone(),
         title: project.title.clone(),
@@ -178,6 +234,9 @@ pub(crate) fn summary_of(project: &Project) -> ProjectSummary {
             total: progress.total,
         },
         counts: ChapterCounts::of_project(project),
+        run: crate::web::guard::live_run(&project.dir),
+        bio_body,
+        bio_excerpt,
     }
 }
 
@@ -202,6 +261,12 @@ pub(crate) fn overview_of(project: Project) -> ProjectOverview {
                         total_chunks: chapter.total_chunks,
                         committed_chunks: chapter.committed_chunks,
                         skipped_chunks: chapter.skipped_chunks,
+                        has_translated: chapter.committed_chunks > 0
+                            || volume
+                                .dir
+                                .join("translated")
+                                .join(format!("ch_{:03}.md", chapter.number))
+                                .is_file(),
                     }
                 })
                 .collect();
@@ -219,7 +284,7 @@ pub(crate) fn overview_of(project: Project) -> ProjectOverview {
 
 /// Scan the shelf off the async runtime (sync `std::fs` walk); a panicked
 /// scan degrades to an empty shelf rather than dropping the handler.
-async fn scan_shelf(shelf: std::path::PathBuf) -> Vec<Project> {
+pub(crate) async fn scan_shelf(shelf: std::path::PathBuf) -> Vec<Project> {
     match tokio::task::spawn_blocking(move || scan::scan_projects(&shelf)).await {
         Ok(projects) => projects,
         Err(err) => {
@@ -231,7 +296,7 @@ async fn scan_shelf(shelf: std::path::PathBuf) -> Vec<Project> {
 
 /// `GET /api/projects` — every project under the shelf root, ascending id.
 pub async fn list_projects(State(state): State<WebState>) -> Json<ProjectList> {
-    let projects = scan_shelf(state.shelf.clone()).await;
+    let projects = scan_shelf(state.shelf_path()).await;
     Json(ProjectList {
         projects: projects.iter().map(summary_of).collect(),
     })
@@ -244,7 +309,7 @@ pub async fn project_overview(
     State(state): State<WebState>,
     Path(id): Path<String>,
 ) -> Result<Json<ProjectOverview>, (StatusCode, Json<ErrorBody>)> {
-    let projects = scan_shelf(state.shelf.clone()).await;
+    let projects = scan_shelf(state.shelf_path()).await;
     match projects.into_iter().find(|project| project.id == id) {
         Some(project) => Ok(Json(overview_of(project))),
         None => Err((
@@ -254,4 +319,38 @@ pub async fn project_overview(
             }),
         )),
     }
+}
+
+/// Fresh scan + lookup by stable id; `None` for unknown/hostile ids
+/// (never joined into a path). Shared by every project-scoped handler.
+pub(crate) async fn find_project(state: &WebState, id: &str) -> Option<Project> {
+    scan_shelf(state.shelf_path())
+        .await
+        .into_iter()
+        .find(|project| project.id == id)
+}
+
+/// First cover image under `<project>/images/` (extension order mirrors
+/// Streamlit `find_cover`: png, jpg, jpeg, webp; alphabetical first hit).
+pub(crate) fn find_cover(project_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for ext in ["png", "jpg", "jpeg", "webp"] {
+        let mut hits: Vec<std::path::PathBuf> = match std::fs::read_dir(project_dir.join("images"))
+        {
+            Ok(entries) => entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if !hits.is_empty() {
+            hits.sort();
+            return hits.into_iter().next();
+        }
+    }
+    None
 }

@@ -10,6 +10,12 @@
 
 use std::path::{Path, PathBuf};
 
+// Build-time embedded frontend dist (`build.rs`): `(relative/path, bytes)`
+// for every file under `web/dist` at compile time; empty before the
+// first `npm run build`. Served only when no on-disk dist was resolved
+// and the state enables it (`--dist` always wins).
+include!(concat!(env!("OUT_DIR"), "/web_dist.rs"));
+
 use axum::{
     Json,
     body::Body,
@@ -139,18 +145,63 @@ pub async fn serve_static(
     if path == "/api" || path.starts_with("/api/") {
         return json_not_found(format!("not found: {path}"));
     }
-    let Some(root) = state.static_dir.as_deref() else {
-        return text_response(StatusCode::NOT_FOUND, NOT_BUILT_HINT);
-    };
-    let Some(file) = resolve_static_path(root, path) else {
-        return text_response(StatusCode::NOT_FOUND, "not found");
-    };
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type(&file))
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "render error")),
-        Err(_) => text_response(StatusCode::NOT_FOUND, "not found"),
+    if let Some(root) = state.static_dir.as_deref() {
+        let Some(file) = resolve_static_path(root, path) else {
+            return text_response(StatusCode::NOT_FOUND, "not found");
+        };
+        return match tokio::fs::read(&file).await {
+            Ok(bytes) => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type(&file))
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| {
+                    text_response(StatusCode::INTERNAL_SERVER_ERROR, "render error")
+                }),
+            Err(_) => text_response(StatusCode::NOT_FOUND, "not found"),
+        };
     }
+    if state.embedded_enabled
+        && let Some((rel, bytes)) = resolve_embedded(path)
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type(Path::new(rel)))
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "render error"));
+    }
+    if EMBEDDED_DIST.is_empty() || !state.embedded_enabled {
+        return text_response(StatusCode::NOT_FOUND, NOT_BUILT_HINT);
+    }
+    text_response(StatusCode::NOT_FOUND, "not found")
+}
+
+/// Embedded counterpart of [`resolve_static_path`]: same traversal rules,
+/// exact-file hit wins, extensionless routes fall back to `index.html`.
+pub fn resolve_embedded(uri_path: &str) -> Option<(&'static str, &'static [u8])> {
+    let decoded = percent_decode(uri_path);
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split('/').filter(|s| !s.is_empty()) {
+        if segment == ".." || segment.contains('\\') {
+            return None;
+        }
+        segments.push(segment);
+    }
+    let rel = segments.join("/");
+    if let Some(hit) = EMBEDDED_DIST.iter().find(|(p, _)| *p == rel) {
+        return Some(*hit);
+    }
+    let spa_route = match segments.last() {
+        None => true,
+        Some(segment) => !segment.contains('.'),
+    };
+    if spa_route {
+        return EMBEDDED_DIST
+            .iter()
+            .find(|(p, _)| *p == "index.html")
+            .copied();
+    }
+    None
 }

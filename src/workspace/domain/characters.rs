@@ -23,6 +23,6 @@ pub use render::render_context_blurb;
 pub use render::{render_context_blurb_for_language, render_table, render_table_for_language};
 pub use store::{
     Alignment, CharacterUpsertOutcome, curator_apply_update, curator_apply_update_with_memory, get,
-    get_in, invalidate_stale, load, merge, remove, replace, update_entry_fields, upsert,
-    upsert_aligned, upsert_keep_translation,
+    get_in, invalidate_stale, load, merge, remove, replace, replace_all, update_entry_fields,
+    upsert, upsert_aligned, upsert_keep_translation,
 };

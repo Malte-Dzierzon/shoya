@@ -67,6 +67,7 @@ function statusVariant(status: string): BadgeVariant {
     case "translating":
     case "reviewing":
     case "in_progress":
+    case "running":
       return "accent";
     default:
       return "neutral";
@@ -88,7 +89,13 @@ function dotColor(status: string): string {
   }
 }
 
-const ACTIVE_STATUSES: Record<string, true> = { chunking: true, translating: true, reviewing: true };
+const ACTIVE_STATUSES: Record<string, true> = { chunking: true, translating: true, reviewing: true, running: true };
+
+const STATUS_LABELS: Record<string, string> = {
+  needs_review: "Needs review",
+  image_only: "Image only",
+  in_progress: "In progress",
+};
 
 /** Semantic status pill with subtle tint, hairline border, and dot indicator. */
 export function StatusBadge(props: StatusBadgeProps): JSX.Element {
@@ -104,7 +111,7 @@ export function StatusBadge(props: StatusBadgeProps): JSX.Element {
           .join(" ")}
         aria-hidden="true"
       />
-      <span>{props.status}</span>
+      <span>{STATUS_LABELS[props.status] ?? props.status}</span>
     </Badge>
   );
 }

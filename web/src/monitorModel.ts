@@ -76,3 +76,41 @@ export function cacheSummary(snapshot: DebugSnapshot): CacheSummary | null {
     hitRate: `${(snapshot.cache.cache_hit_rate * 100).toFixed(1)} %`,
   };
 }
+
+// ------------------------------------------------------- parity (Streamlit) ---
+
+export type LogFilter = "all" | "pipeline" | "problems";
+
+/** Committed-chunk percent for the current-chapter card. */
+export function chunkPercent(done: number, total: number): number {
+  return total > 0 ? Math.round((done / total) * 100) : 0;
+}
+
+/** Pending = total − done − needs_review (never negative). */
+export function pendingFromProgress(progress: { done: number; total: number; needs_review: number }): number {
+  return Math.max(0, progress.total - progress.done - progress.needs_review);
+}
+
+/**
+ * Streamlit log filter (`_filter_lines`): pipeline/chunk progress lines,
+ * or warning/error lines. Matching is substring-based on the raw lines.
+ */
+export function filterLogLines(lines: string[], mode: LogFilter): string[] {
+  if (mode === "all") return lines;
+  if (mode === "pipeline") {
+    return lines.filter((line) => {
+      const lower = line.toLowerCase();
+      return lower.includes("pipeline") || lower.includes("chunk");
+    });
+  }
+  return lines.filter((line) => {
+    const upper = line.toUpperCase();
+    return upper.includes("WARN") || upper.includes("ERROR") || upper.includes("FAILED");
+  });
+}
+
+/** Repair runs through the reviewer when it has no own model (`auto`). */
+export function stageModelLabel(role: string, model: string): string {
+  if (role === "repair" && (!model || model === "auto")) return "auto (reviewer)";
+  return model || "—";
+}

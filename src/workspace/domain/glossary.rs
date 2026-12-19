@@ -371,6 +371,21 @@ pub fn replace(ws: &Workspace, mut t: GlossaryTerm) -> std::io::Result<()> {
     save_all(ws, terms)
 }
 
+/// Replace the whole stored term list outright (human grid edit: the
+/// caller already merged deletions/insertions against a fresh load).
+/// Same per-term normalization/confirmation as [`replace`], one locked
+/// load→save cycle; the stored order is decided by [`save_all`].
+pub fn replace_all(ws: &Workspace, mut terms: Vec<GlossaryTerm>) -> std::io::Result<()> {
+    let lock = lexicon_lock::lock_for(&ws.glossary_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    for term in &mut terms {
+        normalize_term_controls(term);
+        memory::ensure_id(term);
+        memory::confirm(term);
+    }
+    save_all(ws, terms)
+}
+
 /// Remove the term(s) whose normalized `jp_term` matches. No-op if absent.
 /// Source-level on purpose: the callers pass a bare source string, so deleting
 /// one name clears every persona entry sharing it; re-add the surviving
