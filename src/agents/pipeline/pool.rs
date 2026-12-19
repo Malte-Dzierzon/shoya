@@ -269,10 +269,10 @@ async fn translate_chunk_parallel_worker_inner(
         pressure: None,
     };
     let enqueue_at = Instant::now();
-    if !cfg!(test) && stagger_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
-    }
-    let _permit = match semaphore.acquire_owned().await {
+    // The cfg(test) guard zeroes the stagger for tests (no real sleeps in
+    // unit tests); the helper itself is guard-free and tested directly.
+    let stagger_ms = if cfg!(test) { 0 } else { stagger_ms };
+    let _permit = match acquire_after_stagger(semaphore, stagger_ms).await {
         Ok(permit) => permit,
         Err(_) => {
             result.aborted = Some("worker semaphore closed".to_string());
@@ -778,3 +778,73 @@ pub(super) fn should_skip_orchestrator_turn(
 // streak resets on pressure, so regrowth waits out the backoff.
 // AIMD pressure arrives typed on `ParallelChunkResult.pressure`, set at the
 // error source via `pressure_of`.
+
+/// Wait for the admission permit while the dispatch stagger elapses
+/// concurrently: the worker proceeds at max(stagger, queue wait)
+/// instead of paying both serially. With a free permit the stagger
+/// still fully elapses before the caller continues (behavior unchanged);
+/// under contention the queue wait overlaps the stagger instead of
+/// adding to it. `join!` keeps the acquire queued the whole time, so
+/// no fair-queue place is lost.
+async fn acquire_after_stagger(
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    stagger_ms: u64,
+) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+    let (_staggered, permit) = tokio::join!(
+        tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)),
+        semaphore.acquire_owned()
+    );
+    permit
+}
+
+#[cfg(test)]
+mod stagger_tests {
+    use super::acquire_after_stagger;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn free_permit_still_elapses_the_stagger() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let start = std::time::Instant::now();
+        let _permit = acquire_after_stagger(sem, 60).await.expect("permit");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "stagger must elapse even with a free permit: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contended_permit_overlaps_the_stagger() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let releaser = sem.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            releaser.add_permits(1);
+        });
+        let start = std::time::Instant::now();
+        let _permit = acquire_after_stagger(sem, 150).await.expect("permit");
+        let elapsed = start.elapsed();
+        // max(150, 150) ≈ 150 ms; the old serial stagger-then-acquire
+        // would take >= 300 ms.
+        assert!(
+            elapsed >= Duration::from_millis(130),
+            "permit arrives only at ~150 ms: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(260),
+            "stagger and queue wait must overlap, not sum: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_stagger_acquires_without_delay() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let start = std::time::Instant::now();
+        let _permit = acquire_after_stagger(sem, 0).await.expect("permit");
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "zero stagger must not delay a free permit"
+        );
+    }
+}
