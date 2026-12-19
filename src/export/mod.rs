@@ -107,23 +107,73 @@ pub async fn export_volume(
     let book = Arc::new(book);
     let base = format!("{}_Vol_{:02}", book.project_id, book.volume_number);
     let total = formats.len();
-    let mut paths = Vec::with_capacity(total);
-    let mut epub_telemetry: Option<EpubTelemetry> = None;
+    let outs: Vec<PathBuf> = formats
+        .iter()
+        .map(|format| dir.join(format!("{base}.{}", format.ext())))
+        .collect();
 
+    // Progress is emitted upfront per format instead of per completion:
+    // the non-EPUB renders run in parallel below, so there is no serial
+    // completion order left to report. Completion stays signalled by the
+    // caller's finished event, not by a final progress tick.
     for (i, &format) in formats.iter().enumerate() {
         tx.send(AppEvent::ExportProgress {
             done: i,
             total,
             label: format.label().to_string(),
         });
+    }
 
-        let out = dir.join(format!("{base}.{}", format.ext()));
+    // Spawn every non-EPUB render first, then collect the handles in
+    // format order — paths, warnings and telemetry assembly below stay
+    // in the requested order regardless of completion order. All
+    // renderers write via atomic temp+rename, so even a duplicated
+    // format in `formats` cannot tear its output file.
+    let mut results: Vec<Option<anyhow::Result<Option<EpubTelemetry>>>> =
+        (0..total).map(|_| None).collect();
+    let mut handles: Vec<Option<tokio::task::JoinHandle<std::io::Result<Option<EpubTelemetry>>>>> =
+        (0..total).map(|_| None).collect();
+    for (i, &format) in formats.iter().enumerate() {
+        if format == ExportFormat::Epub {
+            continue;
+        }
         let book = Arc::clone(&book);
-        let out_for_task = out.clone();
-        let rendered =
-            tokio::task::spawn_blocking(move || render(format, &book, &out_for_task, epub_options))
-                .await?
-                .map_err(|e| anyhow::anyhow!("{}: {e}", format.label()))?;
+        let out = outs[i].clone();
+        handles[i] = Some(tokio::task::spawn_blocking(move || {
+            render(format, &book, &out, epub_options)
+        }));
+    }
+    for (i, handle) in handles.into_iter().enumerate() {
+        let Some(handle) = handle else { continue };
+        let label = formats[i].label();
+        results[i] = Some(
+            handle
+                .await
+                .map_err(|e| anyhow::anyhow!("{label}: {e}"))
+                .and_then(|r| r.map_err(|e| anyhow::anyhow!("{label}: {e}"))),
+        );
+    }
+
+    // EPUB renders last and serially: Path A snapshots the whole source
+    // archive plus a patched-copy map (RAM-capped by design), so it never
+    // overlaps another render's allocations.
+    for (i, &format) in formats.iter().enumerate() {
+        if format != ExportFormat::Epub {
+            continue;
+        }
+        let book = Arc::clone(&book);
+        let out = outs[i].clone();
+        results[i] = Some(
+            tokio::task::spawn_blocking(move || render(format, &book, &out, epub_options))
+                .await
+                .map_err(|e| anyhow::anyhow!("{}: {e}", format.label()))
+                .and_then(|r| r.map_err(|e| anyhow::anyhow!("{}: {e}", format.label()))),
+        );
+    }
+
+    let mut epub_telemetry: Option<EpubTelemetry> = None;
+    for (i, &format) in formats.iter().enumerate() {
+        let rendered = results[i].take().expect("every format rendered")?;
         if format == ExportFormat::Epub
             && let Some(telemetry) = &rendered
         {
@@ -132,17 +182,9 @@ pub async fn export_volume(
         if format == ExportFormat::Epub {
             epub_telemetry = rendered;
         }
-        paths.push(out);
-
-        tx.send(AppEvent::ExportProgress {
-            done: i + 1,
-            total,
-            label: format.label().to_string(),
-        });
-        tokio::task::yield_now().await;
     }
 
-    Ok((paths, warnings, epub_telemetry))
+    Ok((outs, warnings, epub_telemetry))
 }
 
 /// Dispatch one format to its renderer (sync; runs on a blocking thread).
