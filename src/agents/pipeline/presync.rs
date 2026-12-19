@@ -674,7 +674,7 @@ async fn run_chapter_presync_inner(
     // switch alone, so a mode/profile-inactive run is scanner-only.
     let structured_active = ctx.cfg.orchestrator_mode
         == crate::model::OrchestratorMode::ChapterPreSync
-        && ctx.literary_profile();
+        && ctx.domain_profile().is_literary();
     // S5: the scanner candidate list is computed once and feeds the
     // enrichment, the G5 covered gate, and the counter lines below —
     // the legacy prefilter no longer sources the covered check (it
@@ -892,7 +892,7 @@ pub(super) async fn run_orchestrator_metadata_turn(
                 &orchestrator_system_for_source_domain(
                     ctx.target_language,
                     ctx.source_language,
-                    ctx.literary_profile(),
+                    ctx.domain_profile(),
                 ),
                 &style_block_for(&ctx.ws, ctx.target_language),
                 &bible_for(ctx),

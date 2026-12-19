@@ -475,7 +475,7 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment_for(
         &orchestrator_system_for_source_domain(
             ctx.target_language,
             ctx.source_language,
-            ctx.literary_profile(),
+            ctx.domain_profile(),
         ),
         &style_block_for(&ctx.ws, ctx.target_language),
         &bible_for(ctx),
@@ -693,7 +693,7 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         &orchestrator_system_for_source_domain(
             ctx.target_language,
             ctx.source_language,
-            ctx.literary_profile(),
+            ctx.domain_profile(),
         ),
         &style_block_for(&ctx.ws, ctx.target_language),
         &bible_for(ctx),

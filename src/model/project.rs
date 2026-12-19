@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::language::DomainProfile;
 use super::models::ModelSet;
 use super::settings::{SourceLanguage, TargetLanguage};
 use super::types::UsageStats;
@@ -13,12 +14,6 @@ use super::types::UsageStats;
 /// old shelves and PROJECT.md files scanning exactly as before.
 fn legacy_thai_language() -> TargetLanguage {
     TargetLanguage::Thai
-}
-
-/// Projects without the `literary_profile` field predate U13 and are
-/// literary; keeps old PROJECT.md files scanning exactly as before.
-fn default_literary_profile() -> bool {
-    true
 }
 
 /// One imported light-novel project = one directory under the working root.
@@ -40,11 +35,13 @@ pub struct Project {
     /// Language the raw chapters are written in. Older projects default to Japanese.
     #[serde(default)]
     pub source_language: SourceLanguage,
-    /// Domain profile (U13): `true` keeps the literary framing (roster,
-    /// POV carry, curator); `false` is generic text (no schema forcing,
-    /// no roster files). Legacy projects default to literary.
-    #[serde(default = "default_literary_profile")]
-    pub literary_profile: bool,
+    /// Domain profile (P2): `Literary` keeps the literary framing
+    /// (roster, POV carry, curator); `Generic` is generic text (no
+    /// schema forcing, no roster files). The legacy bool form
+    /// (`literary_profile`) and a missing field both read through the
+    /// alias/default to literary.
+    #[serde(default, alias = "literary_profile")]
+    pub domain: DomainProfile,
     #[serde(default)]
     pub created: Option<DateTime<Utc>>,
     #[serde(default)]

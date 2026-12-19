@@ -8,7 +8,7 @@ use crate::llm::client::{LlmClient, LlmError, Result};
 use crate::llm::structured::{chat_structured, translator_schema_for};
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::SourceLanguage;
-use crate::model::{TargetLanguage, TranslatorOut};
+use crate::model::{DomainProfile, TargetLanguage, TranslatorOut};
 
 /// Map a reroll attempt to a capped sampling temperature.
 pub fn reroll_temperature(attempt: u32) -> f32 {
@@ -76,7 +76,7 @@ pub async fn translate_synopsis(
             client,
             req,
             "translation_result",
-            translator_schema_for(true, target_language),
+            translator_schema_for(DomainProfile::Literary, target_language),
             2,
         ),
     )
@@ -127,7 +127,7 @@ pub async fn translate_title(
             client,
             req,
             "translation_result",
-            translator_schema_for(true, target_language),
+            translator_schema_for(DomainProfile::Literary, target_language),
             2,
         ),
     )

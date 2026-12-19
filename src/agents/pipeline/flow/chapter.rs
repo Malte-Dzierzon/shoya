@@ -678,14 +678,14 @@ async fn finish_chapter(
     // Whole-chapter coherence sweep: catch cross-chunk drift the per-chunk reviewer
     // can't see. Findings land as continuity notes (surfaced in the QA inbox), never
     // auto-applied. Best-effort — never fails the chapter.
-    if ctx.cfg.coherence_check && ctx.literary_profile() {
+    if ctx.cfg.coherence_check && ctx.domain_profile().is_literary() {
         run_coherence_sweep(ctx, snapshot, chapter, raw, acc, wd).await;
     }
 
     // Style refinement (parallel phase 5): every 6th chapter, at most 3 rules,
     // STYLE.md capped at 45 lines, never rewritten without a change.
     // Generic profile (U13): style-refine is part of the literary bundle.
-    if ctx.literary_profile() {
+    if ctx.domain_profile().is_literary() {
         maybe_refine_style(ctx, acc, chapter).await;
     }
     // Spawn this chapter's lore curator beside the next chapter's chunks;
@@ -703,7 +703,7 @@ async fn finish_chapter(
                 "chapter {chapter}: lore curator skipped: all names already indexed - 0 calls"
             ),
         });
-    } else if ctx.literary_profile() {
+    } else if ctx.domain_profile().is_literary() {
         *next_curator = spawn_curator(ctx, chapter, snapshot, raw);
     }
     // Generic profile (U13): the curator is a literary roster feature —

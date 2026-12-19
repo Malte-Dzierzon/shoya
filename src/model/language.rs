@@ -259,6 +259,79 @@ pub enum MorphologyKind {
     German,
 }
 
+/// Domain profile of a project (P2, GOAL axiom 2): the text-sort axis
+/// above the language profile. `Literary` keeps the literary framing
+/// (volume bible, prepass, coherence/POV, curator, roster files);
+/// `Generic` is exactly literary-minus-those-gates — the former
+/// `literary_profile: false` semantics, with no policy bundle of its
+/// own yet. Serialises as `"literary"`/`"generic"`; deserialisation
+/// also accepts the legacy bool form, so pre-enum PROJECT.md data
+/// (`"literary_profile": true|false`) keeps parsing unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DomainProfile {
+    #[default]
+    Literary,
+    Generic,
+}
+
+impl DomainProfile {
+    /// True for the literary profile — the legacy `literary_profile:
+    /// true` behaviour every pipeline gate keys on.
+    pub const fn is_literary(self) -> bool {
+        matches!(self, Self::Literary)
+    }
+
+    /// Stable string form persisted in PROJECT.md's `domain` field.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Literary => "literary",
+            Self::Generic => "generic",
+        }
+    }
+}
+
+impl Serialize for DomainProfile {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for DomainProfile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DomainProfileVisitor;
+
+        impl<'de> de::Visitor<'de> for DomainProfileVisitor {
+            type Value = DomainProfile;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("`\"literary\"`, `\"generic\"`, or a legacy bool")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    DomainProfile::Literary
+                } else {
+                    DomainProfile::Generic
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "literary" => Ok(DomainProfile::Literary),
+                    "generic" => Ok(DomainProfile::Generic),
+                    _ => Err(de::Error::invalid_value(de::Unexpected::Str(value), &self)),
+                }
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+        }
+
+        deserializer.deserialize_any(DomainProfileVisitor)
+    }
+}
+
 /// Algorithmic entity scanner a profile dispatches to (Phase B):
 /// the dedicated scanners (`entity_scan`) and the Latin title scanners
 /// keyed by their title-base sets. `Generic` is the fallback class:

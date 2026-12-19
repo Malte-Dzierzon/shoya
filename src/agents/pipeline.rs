@@ -322,13 +322,15 @@ impl PipelineCtx {
         })
     }
 
-    /// Domain profile (U13): read from the project's PROJECT.md meta
-    /// (`literary_profile`, default `true` for legacy projects). Derived
+    /// Domain profile (P2): read from the project's PROJECT.md meta
+    /// (`domain`, literary for legacy/missing values). Derived
     /// on demand instead of carried on the context so the ~40 test/app
     /// `PipelineCtx` literals stay untouched; PROJECT.md is small and the
-    /// callers are per-chapter/per-attempt beside LLM calls.
-    pub(crate) fn literary_profile(&self) -> bool {
-        crate::workspace::io::scaffold::read_literary_profile(&self.ws.root)
+    /// callers are per-chapter/per-attempt beside LLM calls. Gates key
+    /// on `domain_profile().is_literary()`; prompt/schema sites pass
+    /// the enum through.
+    pub(crate) fn domain_profile(&self) -> crate::model::DomainProfile {
+        crate::workspace::io::scaffold::read_domain_profile(&self.ws.root)
     }
 
     /// The exact-match translation memory for this project (process-wide

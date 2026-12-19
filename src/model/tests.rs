@@ -26,7 +26,7 @@ fn project(volumes: Vec<Vec<Chapter>>) -> Project {
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
-        literary_profile: true,
+        domain: DomainProfile::Literary,
         created: None,
         touched: None,
         volumes: volumes

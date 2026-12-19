@@ -49,7 +49,7 @@ fn active() -> ActiveProject {
             translated_title: String::new(),
             target_language: crate::model::TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
-            literary_profile: true,
+            domain: crate::model::DomainProfile::Literary,
             created: None,
             touched: None,
             volumes: vec![Volume {
