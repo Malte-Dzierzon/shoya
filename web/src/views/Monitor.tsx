@@ -31,7 +31,7 @@ import {
   chunkPercent,
   filterLogLines,
   formatCount,
-  logLineLevel,
+  parseLogLine,
   pendingFromProgress,
   pipelineFlow,
   stageModelLabel,
@@ -64,10 +64,10 @@ const LOG_FILTERS: { value: string; label: string }[] = [
   { value: "problems", label: "Warnings & Errors" },
 ];
 
-const LOG_LEVEL_CLASSES: Record<string, string> = {
-  error: "text-(--bad)",
-  warn: "text-(--warn)",
-  info: "text-(--muted)",
+const LOG_LEVEL_CHIP_CLASSES: Record<string, string> = {
+  error: "border-(--bad-border) bg-(--bad-subtle) text-(--bad)",
+  warn: "border-(--warn-border) bg-(--warn-subtle) text-(--warn)",
+  info: "border-(--border) bg-(--surface) text-(--muted)",
 };
 
 const FLOW_ICONS: Record<string, "sync" | "translate" | "fact-check" | "check-circle"> = {
@@ -331,7 +331,10 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                     }))}
                   />
                 </div>
-                <p class="m-0 mt-3 text-[12px] text-(--muted)">
+                <p
+                  class="m-0 mt-4 truncate border-t border-(--border) pt-3 text-[11.5px] text-(--muted)"
+                  title={dto().pipeline.stages.map((s) => `${s.role} (${stageModelLabel(s.role, s.model)})`).join(" → ")}
+                >
                   Configured stages:{" "}
                   <For each={dto().pipeline.stages}>
                     {(stage, index) => (
@@ -359,27 +362,41 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                         <span class="text-[14px] font-normal text-(--fg-secondary)">— {dto().current.title}</span>
                       </Show>
                     </p>
-                    <p class="num m-0 mt-1 text-[13px] text-(--muted)">
-                      chunks {dto().current.chunk_done}/{dto().current.chunk_total} ·{" "}
-                      {chunkPercent(dto().current.chunk_done, dto().current.chunk_total)}%
-                    </p>
                     <Show when={dto().current.chunk_total > 0}>
-                      <div class="mt-2.5">
-                        <ProgressBar
-                          height="sm"
-                          fraction={dto().current.chunk_done / dto().current.chunk_total}
-                          label="Chunk progress"
-                        />
+                      <div class="mt-3">
+                        <div class="flex items-baseline justify-between gap-3">
+                          <span class="text-[12.5px] font-medium text-(--fg-secondary)">Chunks</span>
+                          <span class="num text-[12.5px] text-(--muted)">
+                            {dto().current.chunk_done}/{dto().current.chunk_total} ·{" "}
+                            {chunkPercent(dto().current.chunk_done, dto().current.chunk_total)}%
+                          </span>
+                        </div>
+                        <div class="mt-1.5">
+                          <ProgressBar
+                            height="sm"
+                            fraction={dto().current.chunk_done / dto().current.chunk_total}
+                            label={`Chunks ${dto().current.chunk_done}/${dto().current.chunk_total} · ${chunkPercent(dto().current.chunk_done, dto().current.chunk_total)}%`}
+                          />
+                        </div>
                       </div>
                     </Show>
                   </Show>
                   <Show when={dto().volume_progress}>
                     {(vp) => (
                       <div class="mt-4">
-                        <ProgressBar
-                          fraction={progressFraction({ status: "", done: vp().done, total: vp().total })}
-                          label={`${vp().done}/${vp().total} chapters done`}
-                        />
+                        <div class="flex items-baseline justify-between gap-3">
+                          <span class="text-[12.5px] font-medium text-(--fg-secondary)">Chapters</span>
+                          <span class="num text-[12.5px] text-(--muted)">
+                            {vp().done}/{vp().total} · {chunkPercent(vp().done, vp().total)}%
+                          </span>
+                        </div>
+                        <div class="mt-1.5">
+                          <ProgressBar
+                            height="sm"
+                            fraction={progressFraction({ status: "", done: vp().done, total: vp().total })}
+                            label={`Chapters ${vp().done}/${vp().total} · ${chunkPercent(vp().done, vp().total)}%`}
+                          />
+                        </div>
                         <p class="num m-0 mt-1.5 text-[13px] text-(--muted)">
                           {vp().needs_review} needs review · {pendingFromProgress(vp())} pending
                         </p>
@@ -440,13 +457,24 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                   <div class="mt-3 max-h-[340px] overflow-auto rounded-(--radius-md) border border-(--border) bg-(--surface-subtle)">
                     <For each={filteredLogs()}>
                       {(line) => {
-                        const level = logLineLevel(line);
+                        const parts = parseLogLine(line);
                         return (
-                          <div class="flex items-baseline gap-3 border-b border-(--border) px-3.5 py-1.5 last:border-b-0">
-                            <span class={["num w-12 shrink-0 text-[10.5px] font-semibold uppercase tracking-[0.06em]", LOG_LEVEL_CLASSES[level] ?? ""].join(" ")}>
-                              {level === "info" ? "info" : level}
+                          <div class="flex items-baseline gap-2.5 border-b border-(--border) px-3 py-1 last:border-b-0">
+                            <span
+                              class={[
+                                "num w-12 shrink-0 rounded-(--radius-xs) border px-1 py-px text-center text-[10px] font-semibold uppercase tracking-[0.06em]",
+                                LOG_LEVEL_CHIP_CLASSES[parts.level] ?? "",
+                              ].join(" ")}
+                            >
+                              {parts.level}
                             </span>
-                            <span class="num min-w-0 whitespace-pre-wrap break-all text-[12px] leading-[1.55] text-(--fg-secondary)">{line}</span>
+                            <Show when={parts.stamp}>
+                              <span class="num hidden shrink-0 text-[11px] text-(--muted) sm:inline">{parts.stamp}</span>
+                            </Show>
+                            <Show when={parts.source}>
+                              <span class="shrink-0 text-[11.5px] font-medium text-(--muted)">{parts.source}:</span>
+                            </Show>
+                            <span class="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[12px] leading-[1.5] text-(--fg-secondary)">{parts.text}</span>
                           </div>
                         );
                       }}
@@ -498,15 +526,15 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
       </Show>
 
       {/* ------------------------------------------------ SSE telemetry (MVP) --- */}
-      <div class="mt-12 border-t border-(--border) pt-8">
+      <section class="mt-8 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
         <div class="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <h2 class="m-0 text-[20px] font-semibold tracking-[-0.01em] text-(--fg)">Call telemetry</h2>
-            <p class="m-0 mt-1 text-[13.5px] text-(--muted)">
+            <h2 class="m-0 text-[18px] font-semibold tracking-[-0.01em] text-(--fg)">Call telemetry</h2>
+            <p class="m-0 mt-1 text-[13px] text-(--muted)">
               Debug-bus snapshot stream (SSE, server polls 500 ms) — read-only.
             </p>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2 rounded-(--radius-md) border border-(--border) bg-(--surface-subtle) px-3 py-2">
             <Badge variant={connMeta().variant}>{connMeta().label}</Badge>
             <Show when={snapshot()}>
               {(snap) => (
@@ -528,16 +556,22 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
           {connMeta().label}
         </span>
 
-        <section class="mt-8">
-          <h3 class="m-0 text-[16px] font-semibold text-(--fg)">Active calls</h3>
+        <section class="mt-6">
+          <h3 class="m-0 text-[15px] font-semibold text-(--fg)">Active calls</h3>
           <Show
             when={rows().length > 0}
             fallback={
-              <p class="mt-3 text-[14px] text-(--muted)">
-                {snapshot()
-                  ? "No active calls — the stream is live, nothing is in flight."
-                  : "Waiting for the first snapshot from the server…"}
-              </p>
+              <div class="mt-3">
+                <EmptyState
+                  icon={<TranslateIcon size={24} />}
+                  title={snapshot() ? "No active calls" : "Waiting for snapshot"}
+                  detail={
+                    snapshot()
+                      ? "The stream is live, nothing is in flight."
+                      : "Waiting for the first snapshot from the server…"
+                  }
+                />
+              </div>
             }
           >
             <div class="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -597,10 +631,10 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
           )}
         </Show>
 
-        <p class="m-0 mt-10 inline-flex items-center gap-2 text-[13px] text-(--muted)">
+        <p class="m-0 mt-6 inline-flex items-center gap-2 border-t border-(--border) pt-4 text-[12.5px] text-(--muted)">
           <TranslateIcon size={14} /> Polling runs only while a translation is live; the SSE stream above stays connected.
         </p>
-      </div>
+      </section>
     </div>
   );
 }

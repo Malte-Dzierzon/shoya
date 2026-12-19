@@ -7,6 +7,7 @@ import {
   filterLogLines,
   formatCount,
   formatMs,
+  parseLogLine,
   logLineLevel,
   pendingFromProgress,
   pipelineFlow,
@@ -181,6 +182,32 @@ describe("logLineLevel", () => {
   });
 });
 
+describe("parseLogLine", () => {
+  it("peels a bracketed stamp and a source prefix off the message", () => {
+    assert.deepEqual(parseLogLine("[2026-12-19 19:13:53.999] data_block: corrupt JSON in session file"), {
+      level: "info",
+      stamp: "2026-12-19 19:13:53.999",
+      source: "data_block",
+      text: "corrupt JSON in session file",
+    });
+  });
+
+  it("keeps plain lines whole and does not treat a level word as source", () => {
+    assert.deepEqual(parseLogLine("chapter done"), { level: "info", stamp: null, source: null, text: "chapter done" });
+    assert.deepEqual(parseLogLine("error: provider failed"), {
+      level: "error",
+      stamp: null,
+      source: null,
+      text: "error: provider failed",
+    });
+  });
+
+  it("classifies the level from the full line", () => {
+    assert.equal(parseLogLine("[ts] pipeline: WARN retrying chunk").level, "warn");
+    assert.equal(parseLogLine("[ts] pipeline: WARN retrying chunk").source, "pipeline");
+  });
+});
+
 describe("pipelineFlow", () => {
   const stages = [
     { role: "orchestrator", model: "orch-1" },
@@ -222,6 +249,10 @@ describe("pipelineFlow", () => {
       "commit:active",
     ]);
     assert.match(steps[3].detail, /3\/12 chunks committed/);
+    const details = steps.map((s) => s.detail);
+    assert.equal(new Set(details).size, details.length, `step details must differ: ${details.join(" | ")}`);
+    assert.match(details[0], /presync done/);
+    assert.match(details[1], /ch 7 · 3\/12 chunks/);
   });
 
   it("does not invent a review outcome for a just-completed chapter", () => {

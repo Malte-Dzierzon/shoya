@@ -169,7 +169,7 @@ export function pipelineFlow(input: PipelineFlowInput): PipelineFlowStep[] {
     detail: agentActive("orchestrator")
       ? `${modelOf("orchestrator")} · in flight`
       : chunkStarted || volumeDone > 0
-        ? `${modelOf("orchestrator")} · ${chunkLabel}`
+        ? `${modelOf("orchestrator")} · presync done`
         : modelOf("orchestrator"),
     state: agentActive("orchestrator")
       ? "active"
@@ -247,4 +247,38 @@ export function logLineLevel(line: string): LogLineLevel {
   if (upper.includes("ERROR") || upper.includes("FAILED")) return "error";
   if (upper.includes("WARN")) return "warn";
   return "info";
+}
+
+export interface LogLineParts {
+  level: LogLineLevel;
+  /** Leading `[timestamp]` stamp, without brackets; null when absent. */
+  stamp: string | null;
+  /** Leading `source:` prefix (e.g. `data_block:`); null when absent. */
+  source: string | null;
+  /** Remaining message text. */
+  text: string;
+}
+
+/**
+ * Split a raw runner log line into level chip + muted stamp/source +
+ * message for the continuous log stream. Only a leading bracketed
+ * stamp and a single-word `source:` prefix are peeled off; anything
+ * else stays in `text` verbatim.
+ */
+export function parseLogLine(line: string): LogLineParts {
+  const level = logLineLevel(line);
+  let rest = line;
+  let stamp: string | null = null;
+  let source: string | null = null;
+  const stampMatch = /^\[([^\]]+)\]\s*/.exec(rest);
+  if (stampMatch) {
+    stamp = stampMatch[1];
+    rest = rest.slice(stampMatch[0].length);
+  }
+  const sourceMatch = /^([A-Za-z0-9_.-]+):\s+/.exec(rest);
+  if (sourceMatch && !["error", "warn", "warning", "info", "failed"].includes(sourceMatch[1].toLowerCase())) {
+    source = sourceMatch[1];
+    rest = rest.slice(sourceMatch[0].length);
+  }
+  return { level, stamp, source, text: rest };
 }
