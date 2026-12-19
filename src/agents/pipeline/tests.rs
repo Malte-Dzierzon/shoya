@@ -6816,10 +6816,14 @@ fn parallel_guard_preferred_advisory_and_german_stem_suppression() {
 }
 
 /// Minimal orchestrator mock for the pre-sync overlap test: answers the
-/// structured `presync_delta` schema with one evidenced entry and every
-/// other request with prose, always with fixed usage.
+/// scanner-chain schemas (`window_scan`, `union_classification`,
+/// `scanner_delta`) with evidenced entries and every other request
+/// with prose, always with fixed usage. `presync_delta` (the removed
+/// G8 single-shot) is counted separately and answered with a ghost
+/// entry no other path returns, so a regression is observable.
 struct NoToolOrchestrator {
     calls: AtomicU32,
+    presync_calls: AtomicU32,
 }
 
 impl NoToolOrchestrator {
@@ -6856,17 +6860,25 @@ impl crate::llm::client::LlmClient for NoToolOrchestrator {
         req: &crate::llm::ChatRequest,
     ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let is_presync_delta = matches!(
-            &req.response_format,
-            Some(crate::llm::ResponseFormat::JsonSchema { json_schema })
-                if json_schema.name == "presync_delta"
-        );
-        let content = if is_presync_delta {
-            r#"{"new_characters":[{"name":"アリステア","aliases":[],"register":"unknown"}],"new_terms":[]}"#
-        } else {
-            "(test orchestrator: no tools)"
+        let schema_name = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.clone())
+            }
+            _ => None,
         };
-        Ok(Self::response(content))
+        let content = match schema_name.as_deref() {
+            Some("window_scan") => e1_window_payload(&[("アリステア", "アリステア")]),
+            Some("union_classification") => echo_classification_answers(req),
+            Some("scanner_delta") => {
+                r#"{"new_characters":[{"name":"アリステア","translated_name":"Aristea","aliases":[],"register":"unknown","kind":"character","gender":"female","romaji":"Aristea","honorific":"","speech_style":"","notes":"test note","confidence":0.9}],"new_terms":[]}"#.to_string()
+            }
+            Some("presync_delta") => {
+                self.presync_calls.fetch_add(1, Ordering::SeqCst);
+                r#"{"new_characters":[{"name":"GhostG8","translated_name":"GhostG8","aliases":[],"register":"unknown","kind":"character","gender":"","romaji":"","honorific":"","speech_style":"","notes":"","confidence":0.9}],"new_terms":[]}"#.to_string()
+            }
+            _ => "(test orchestrator: no tools)".to_string(),
+        };
+        Ok(Self::response(&content))
     }
 }
 
@@ -6911,15 +6923,16 @@ async fn background_presync_warms_next_chapter_without_touching_live_acc() {
 
 #[tokio::test]
 async fn background_presync_spend_folds_when_next_chapter_starts() {
-    // Uncovered names spend the structured call in the background; the mock
-    // answers it with an evidenced delta, so the outcome is Applied/spent.
-    // Nothing folds into N's acc until N+1 starts and folds the outcome.
+    // Uncovered names spend scanner-chain calls in the background; the
+    // mock answers window_scan/scanner_delta with evidenced entries, so
+    // the outcome is spent. Nothing folds into N's acc until N+1 starts.
     let (dir, ws) = temp_ws("presync_overlap_spent");
     std::fs::create_dir_all(ws.raw(2).parent().unwrap()).unwrap();
     std::fs::write(ws.raw(1), "これはてすとです。").unwrap();
     std::fs::write(ws.raw(2), "アリステアが現れた。").unwrap();
     let client = std::sync::Arc::new(NoToolOrchestrator {
         calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
     });
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let ctx = PipelineCtx {
@@ -6962,6 +6975,23 @@ async fn background_presync_spend_folds_when_next_chapter_starts() {
     assert!(
         (1..=8).contains(&calls),
         "bounded background calls (seed + window + classification + enrichment), got {calls}"
+    );
+    assert_eq!(
+        client
+            .presync_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "R1: background presync uses the scanner chain only (no G8 presync_delta)"
+    );
+    assert!(
+        characters::load(&ws)
+            .iter()
+            .any(|c| c.jp_name == "アリステア"),
+        "window/scanner chain seeded the roster (not the removed G8 path)"
+    );
+    assert!(
+        !characters::load(&ws).iter().any(|c| c.jp_name == "GhostG8"),
+        "ghost entry only the removed presync_delta arm returns stays absent"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -8100,6 +8130,225 @@ async fn scanner_e1_ru_chapter_presync_seeds_lemmas_via_window() {
     assert!(
         acc.run.tokens.total > 0,
         "window spend folds into the run total"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R1 guardrail mock: counts `presync_delta` separately and answers it
+/// with a ghost entry no scanner-chain path returns (valid fields, so
+/// a reintroduced G8 call would actually seed it). `window_fails`
+/// makes every `window_scan` call error.
+struct G8RemovalMock {
+    window_calls: AtomicU32,
+    scanner_calls: AtomicU32,
+    presync_calls: AtomicU32,
+    classification_calls: AtomicU32,
+    window_response: String,
+    scanner_response: String,
+    window_fails: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for G8RemovalMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        let content = match schema {
+            Some("window_scan") => {
+                self.window_calls.fetch_add(1, Ordering::SeqCst);
+                if self.window_fails {
+                    return Err(crate::llm::client::LlmError::Api {
+                        status: 500,
+                        message: "r1 window failure".to_string(),
+                    });
+                }
+                self.window_response.clone()
+            }
+            Some("scanner_delta") => {
+                self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+                self.scanner_response.clone()
+            }
+            Some("presync_delta") => {
+                self.presync_calls.fetch_add(1, Ordering::SeqCst);
+                r#"{"new_characters":[{"name":"GhostG8","translated_name":"GhostG8","aliases":[],"register":"unknown","kind":"character","gender":"","romaji":"","honorific":"","speech_style":"","notes":"","confidence":0.9}],"new_terms":[]}"#.to_string()
+            }
+            Some("union_classification") => {
+                self.classification_calls.fetch_add(1, Ordering::SeqCst);
+                echo_classification_answers(req)
+            }
+            _ => "{}".to_string(),
+        };
+        Ok(NoToolOrchestrator::response(&content))
+    }
+}
+
+/// R1 guardrail 1: scannerless RU under ChapterPreSync+literary seeds
+/// solely via window extraction. The `presync_delta` ghost is the
+/// accepted loss — pinned absent, never seeded.
+#[tokio::test]
+async fn r1_scannerless_ru_seeds_via_window_ghost_absent() {
+    let (dir, ws) = temp_ws("r1_ru_window_only");
+    volume::set_prepass_done(&ws, true).unwrap();
+    let client = std::sync::Arc::new(G8RemovalMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        window_response: e1_window_payload(&[
+            ("Иван", "Иван"),
+            ("Ивана", "Иван"),
+            ("Ивану", "Иван"),
+            ("Мария", "Мария"),
+            ("Марией", "Мария"),
+            ("Пётр", "Пётр"),
+        ]),
+        scanner_response: "{}".to_string(),
+        window_fails: false,
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    assert_eq!(
+        ctx.cfg.orchestrator_mode,
+        crate::model::OrchestratorMode::ChapterPreSync
+    );
+    assert!(
+        ctx.literary_profile(),
+        "literary precondition (legacy default)"
+    );
+    let raw = "Иван вошёл в дом. Мария встретила Ивана с улыбкой. Он дал письмо Ивану. \
+               Анна говорила с Марией долго. Пётр стоял у двери.";
+    let mut acc = Acc::default();
+    run_chapter_presync(&ctx, &mut acc, 2, raw, None).await;
+    assert!(
+        client.window_calls.load(Ordering::SeqCst) >= 1,
+        "window extraction ran"
+    );
+    assert_eq!(
+        client.presync_calls.load(Ordering::SeqCst),
+        0,
+        "R1: no G8 single-shot call in the scannerless RU path"
+    );
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        0,
+        "scannerless RU keeps the window-only path"
+    );
+    let roster = characters::load(&ws);
+    let mut names: Vec<String> = roster.iter().map(|c| c.jp_name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Иван", "Мария", "Пётр"]);
+    for c in &roster {
+        assert_eq!(c.first_seen_chapter, Some(2), "{}", c.jp_name);
+    }
+    assert!(
+        !roster.iter().any(|c| c.jp_name == "GhostG8"),
+        "accepted loss pinned: ghost only the removed G8 path could seed stays absent"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R1 guardrail 2: JA algorithmic candidate seeds via `scanner_delta`
+/// (union classification + enrichment) with translated name / kind
+/// routing into the roster — zero `presync_delta` calls.
+#[tokio::test]
+async fn r1_ja_scanner_delta_seeds_no_presync_delta() {
+    let (dir, ws) = temp_ws("r1_ja_scanner");
+    volume::set_prepass_done(&ws, true).unwrap();
+    let client = std::sync::Arc::new(G8RemovalMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        window_response: r#"{"entries":[]}"#.to_string(),
+        scanner_response: r#"{"new_characters":[{"name":"アリステア","translated_name":"Aristea","aliases":[],"register":"unknown","kind":"character","gender":"female","romaji":"Aristea","honorific":"","speech_style":"","notes":"test note","confidence":0.9}],"new_terms":[]}"#.to_string(),
+        window_fails: false,
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let raw = "アリステアが現れた。アリステアは静かに笑った。";
+    let mut acc = Acc::default();
+    run_chapter_presync(&ctx, &mut acc, 1, raw, None).await;
+    assert_eq!(
+        client.presync_calls.load(Ordering::SeqCst),
+        0,
+        "R1: no G8 single-shot call in the JA scanner path"
+    );
+    assert!(
+        client.scanner_calls.load(Ordering::SeqCst) >= 1,
+        "algorithmic candidate was enriched via scanner_delta"
+    );
+    let roster = characters::load(&ws);
+    let c = roster
+        .iter()
+        .find(|c| c.jp_name == "アリステア")
+        .expect("scanner_delta seeded the JA candidate");
+    assert_eq!(c.translated_name, "Aristea");
+    assert_eq!(c.gender.as_deref(), Some("female"));
+    assert_eq!(c.first_seen_chapter, Some(1));
+    assert!(
+        !glossary::load(&ws)
+            .iter()
+            .any(|t| t.jp_term == "アリステア"),
+        "kind=character routes to the roster, not the glossary"
+    );
+    assert!(
+        !roster.iter().any(|c| c.jp_name == "GhostG8"),
+        "ghost only the removed G8 path could seed stays absent"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R1 guardrail 3: a failing window extraction leaves the chapter
+/// uncovered (`covered=false`) with zero `presync_delta` calls and
+/// the partial roster retained — intentional degradation, no
+/// single-shot rescue.
+#[tokio::test]
+async fn r1_window_failure_uncovered_no_presync_partial_roster() {
+    let (dir, ws) = temp_ws("r1_window_failure");
+    volume::set_prepass_done(&ws, true).unwrap();
+    characters::upsert(&ws, character("ivan", "Иван", "Иван")).unwrap();
+    let raw = "Иван вошёл в дом. Мария встретила Ивана с улыбкой. Пётр стоял у двери.";
+    write_raw_fixture(&ws, 1, raw);
+    let client = std::sync::Arc::new(G8RemovalMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        window_response: "{}".to_string(),
+        scanner_response: "{}".to_string(),
+        window_fails: true,
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let handle = super::presync::spawn_chapter_presync(&ctx, 1, true)
+        .expect("background presync spawns with the scanner enabled");
+    let outcome = handle.await.expect("background presync joins");
+    assert!(
+        !outcome.covered,
+        "failed window leaves the chapter uncovered"
+    );
+    assert_eq!(
+        client.presync_calls.load(Ordering::SeqCst),
+        0,
+        "R1: no G8 single-shot rescue after a window failure"
+    );
+    assert!(
+        client.window_calls.load(Ordering::SeqCst) >= 1,
+        "window extraction was attempted (incl. its one retry)"
+    );
+    let mut names: Vec<String> = characters::load(&ws)
+        .into_iter()
+        .map(|c| c.jp_name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["Иван"],
+        "partial roster retained; the chapter proceeds uncovered"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -10200,6 +10449,19 @@ async fn bench_parallel_chapter_pipeline() {
                 Some("review_result") => {
                     serde_json::json!({ "status": "approve", "feedback": [] }).to_string()
                 }
+                Some("window_scan") => serde_json::json!({
+                    "entries": [{
+                        "span": "Alistair", "lemma": "Alistair", "kind": "character",
+                        "translated_name": "Alistair", "translated_term": "Alistair",
+                        "attrs": {"gender": "", "aliases": [], "honorific": "", "speech_style": "", "romaji": ""},
+                        "notes": "", "gloss": "", "confidence": 0.9
+                    }]
+                })
+                .to_string(),
+                Some("union_classification") => echo_classification_answers(req),
+                Some("scanner_delta") => {
+                    r#"{"new_characters":[{"name":"Alistair","translated_name":"Alistair","aliases":[],"register":"unknown","kind":"character","gender":"","romaji":"","honorific":"","speech_style":"","notes":"","confidence":0.9}],"new_terms":[]}"#.to_string()
+                }
                 _ => "(test orchestrator: no tools)".to_string(),
             };
             Ok(crate::llm::ChatResponse {
@@ -10304,8 +10566,16 @@ async fn bench_parallel_chapter_pipeline() {
     run_chapter_presync(&ctx, &mut acc, 1, &raw, None).await;
     assert_eq!(
         client.schema_calls("presync_delta"),
-        1,
-        "chapter pre-sync fires exactly one structured orchestrator call (Alistair is uncovered)"
+        0,
+        "R1: G8 single-shot removed — EN chapter presync uses the scanner chain only"
+    );
+    assert!(
+        client.schema_calls("window_scan") >= 1,
+        "scanner chain window extraction ran for the uncovered chapter"
+    );
+    assert!(
+        client.schema_calls("scanner_delta") >= 1,
+        "scanner chain enrichment ran for the uncovered candidates"
     );
     assert_eq!(
         client.other_calls(),

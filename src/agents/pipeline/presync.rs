@@ -547,7 +547,7 @@ pub struct PresyncOutcome {
     pub(super) chapter: u32,
     pub(super) spent: bool,
     /// Settled resolution for this chapter (G5 covered gate passed
-    /// or G8 structured fallback applied): a foreground repeat after
+    /// via the scanner chain): a foreground repeat after
     /// a joined background pre-sync would only re-spend the same
     /// calls, so the chapter drivers skip it. Uncovered/idle exits
     /// keep the foreground pass (transient failures may recover).
@@ -669,7 +669,7 @@ async fn run_chapter_presync_inner(
     // pass's own guard. Background presyncs pass `None` (no chapter watch
     // races them; they join before the next watched attempt starts).
     let _guard = wd.map(|w| w.external_wait());
-    // E2: structured seeding (new-project seed + G8 fallback) keeps its
+    // E2: structured seeding (new-project seed) keeps its
     // ChapterPreSync + literary gate; the scanner below runs on the kill
     // switch alone, so a mode/profile-inactive run is scanner-only.
     let structured_active = ctx.cfg.orchestrator_mode
@@ -740,12 +740,11 @@ async fn run_chapter_presync_inner(
     };
     // S5 covered gate: scanner-sourced. Covered means every candidate is
     // known or was adjudicated by this run's enrichment. An empty
-    // candidate list is NOT covered here — the scanner found nothing,
-    // so the G8 structured fallback below gets its chance (its schema
-    // carries kind/notes since Scanner B; it stays as fallback only).
+    // candidate list is NOT covered here — the scanner found nothing
+    // (no G8 single-shot fallback remains; per-chunk turns catch up).
     // E1 window mode: clean extraction that seeded entries covers the
     // chapter like a covered scanner list (no duplicate structured
-    // call); any failed window or zero applied keeps the G8 fallback.
+    // call); any failed window or zero applied stays uncovered.
     // E3 union: the same holds when the scanner found nothing but the
     // window extraction seeded entries.
     let covered = ((window_mode || candidates.is_empty())
@@ -783,7 +782,7 @@ async fn run_chapter_presync_inner(
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
             msg: format!(
-                "chapter {chapter}: presync gate G5 scanner-empty: candidates=0 structured-presync fallback"
+                "chapter {chapter}: presync gate G5 scanner-empty: candidates=0 (G8 single-shot removed — scanner chain only)"
             ),
         });
     } else {
@@ -795,48 +794,10 @@ async fn run_chapter_presync_inner(
             ),
         });
     }
-    // Single-shot JSON is the only path (default on): one strict-schema
-    // call, endpoint-adapted idle window. Every non-applied outcome
-    // resolves to Idle — no seeding this chapter; the per-chunk metadata
-    // turns catch up.
-    if structured_active && super::presync_structured::structured_presync_enabled() {
-        match super::presync_structured::run_structured_presync(ctx, chapter, raw).await {
-            super::presync_structured::StructuredOutcome::Applied(outcome) => {
-                ctx.tx.send(AppEvent::Log {
-                    level: LogLevel::Info,
-                    msg: format!(
-                        "chapter {chapter}: presync gate G8 structured-presync: outcome=applied candidates={}",
-                        candidates.len()
-                    ),
-                });
-                let mut outcome = outcome;
-                if scanner_outcome.calls > 0 {
-                    outcome.usage.add(&scanner_outcome.usage);
-                }
-                return outcome;
-            }
-            super::presync_structured::StructuredOutcome::Idle => {
-                ctx.tx.send(AppEvent::Log {
-                    level: LogLevel::Info,
-                    msg: format!(
-                        "chapter {chapter}: presync gate G8 structured-presync: outcome=idle candidates={}",
-                        candidates.len()
-                    ),
-                });
-                if scanner_outcome.spent() {
-                    return PresyncOutcome {
-                        chapter,
-                        spent: true,
-                        usage: std::mem::take(&mut scanner_outcome.usage),
-                        covered: false,
-                    };
-                }
-                return idle();
-            }
-        }
-    }
-    // G7 dispatch gate: structured pre-sync inactive here (kill switch
-    // off, or E2 mode/profile decoupling made this run scanner-only).
+    // G7 dispatch gate: G8 single-shot removed — scanner chain only
+    // (kill switch off, or E2 mode/profile decoupling made this run
+    // scanner-only). Uncovered chapters resolve uncovered/idle here;
+    // the per-chunk metadata turns catch up.
     let g7_outcome = if structured_active {
         "disabled"
     } else {
@@ -845,7 +806,7 @@ async fn run_chapter_presync_inner(
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "chapter {chapter}: presync gate G7 structured-presync: outcome={g7_outcome} candidates={}",
+            "chapter {chapter}: presync gate G7 structured-presync: outcome={g7_outcome} (G8 single-shot removed — scanner chain only) candidates={}",
             candidates.len()
         ),
     });
