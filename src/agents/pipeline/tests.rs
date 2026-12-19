@@ -5289,14 +5289,41 @@ async fn slow_foreground_presync_does_not_trip_chapter_watchdog() {
         "presync seeded the roster to completion (not abandoned mid-call)"
     );
     let mut saw_looping = false;
+    let mut presync_started_at: Option<usize> = None;
+    let mut presync_finished_at: Option<usize> = None;
+    let mut translator_requested_at: Option<usize> = None;
+    let mut idx = 0;
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, AppEvent::ChapterLooping { .. }) {
-            saw_looping = true;
+        match &ev {
+            AppEvent::ChapterLooping { .. } => saw_looping = true,
+            AppEvent::PresyncStarted {
+                chapter: Some(1), ..
+            } => {
+                presync_started_at.get_or_insert(idx);
+            }
+            AppEvent::PresyncFinished {
+                chapter: Some(1), ..
+            } => {
+                presync_finished_at.get_or_insert(idx);
+            }
+            AppEvent::TranslatorRequested { .. } => {
+                translator_requested_at.get_or_insert(idx);
+            }
+            _ => {}
         }
+        idx += 1;
     }
     assert!(
         !saw_looping,
         "chapter watchdog must never trip during the guarded presync"
+    );
+    assert!(
+        presync_started_at.is_some_and(|s| presync_finished_at.is_some_and(|f| s < f)),
+        "foreground presync must emit a paired Started/Finished phase marker (started={presync_started_at:?}, finished={presync_finished_at:?})"
+    );
+    assert!(
+        presync_finished_at.is_some_and(|f| translator_requested_at.is_some_and(|t| f < t)),
+        "translation starts only after the presync phase closed"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

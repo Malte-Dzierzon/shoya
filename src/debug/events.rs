@@ -83,7 +83,28 @@ impl Recorder {
                 format!("volume {vol:02}{}", label.as_deref().unwrap_or_default()),
             )),
             AppEvent::PrepassStarted { vol } => {
+                self.set_run_active(true);
                 Some(("info", format!("vol {vol:02} pre-scan started")))
+            }
+            AppEvent::PresyncStarted { vol, chapter } => {
+                self.set_presync_active(true);
+                Some((
+                    "info",
+                    match chapter {
+                        Some(ch) => format!("window scan started · vol {vol:02} ch {ch}"),
+                        None => format!("window scan started · vol {vol:02}"),
+                    },
+                ))
+            }
+            AppEvent::PresyncFinished { vol, chapter } => {
+                self.set_presync_active(false);
+                Some((
+                    "info",
+                    match chapter {
+                        Some(ch) => format!("window scan done · vol {vol:02} ch {ch}"),
+                        None => format!("window scan done · vol {vol:02}"),
+                    },
+                ))
             }
             AppEvent::PrepassFinished {
                 vol,
@@ -226,6 +247,7 @@ impl Recorder {
                 ..
             } => {
                 self.set_run_active(false);
+                self.set_presync_active(false);
                 Some((
                     "info",
                     format!(
@@ -361,5 +383,77 @@ mod tests {
         assert!(lines[0].contains("\"chapter\":7"), "{}", lines[0]);
         assert!(lines[0].contains("\"candidates\":2"), "{}", lines[0]);
         assert!(lines[0].contains("\"best_permille\":987"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn presync_marks_snapshot_run_active_until_it_finishes() {
+        let recorder = test_recorder("presync-active");
+        assert!(!recorder.snapshot().run_active, "idle before any event");
+
+        // Volume-first window scan: no chapter event exists yet, but
+        // the snapshot must not read idle while scan calls are live.
+        recorder.record_app_event(&AppEvent::PresyncStarted {
+            vol: 1,
+            chapter: None,
+        });
+        assert!(
+            recorder.snapshot().run_active,
+            "window scan in flight must read as an active run"
+        );
+
+        recorder.record_app_event(&AppEvent::PresyncFinished {
+            vol: 1,
+            chapter: None,
+        });
+        assert!(
+            !recorder.snapshot().run_active,
+            "a finished scan must not stick active"
+        );
+    }
+
+    #[test]
+    fn presync_finish_keeps_chapter_run_active_until_pipeline_finished() {
+        let recorder = test_recorder("presync-chapter");
+        recorder.record_app_event(&AppEvent::ChapterStarted { chapter: 17 });
+        recorder.record_app_event(&AppEvent::PresyncStarted {
+            vol: 1,
+            chapter: Some(17),
+        });
+        recorder.record_app_event(&AppEvent::PresyncFinished {
+            vol: 1,
+            chapter: Some(17),
+        });
+        assert!(
+            recorder.snapshot().run_active,
+            "the chapter run outlives its presync"
+        );
+
+        // A scan flag left dangling by an aborted pass still clears at
+        // the run boundary instead of sticking active forever.
+        recorder.record_app_event(&AppEvent::PresyncStarted {
+            vol: 1,
+            chapter: Some(18),
+        });
+        recorder.record_app_event(&AppEvent::PipelineFinished {
+            chapters_done: 0,
+            chapters_failed: 0,
+            chapters_need_review: 0,
+            stopped: true,
+            run: crate::model::UsageStats::default(),
+        });
+        assert!(
+            !recorder.snapshot().run_active,
+            "pipeline finish clears run + presync flags"
+        );
+    }
+
+    #[test]
+    fn prepass_started_marks_snapshot_run_active() {
+        let recorder = test_recorder("prepass-active");
+        recorder.record_app_event(&AppEvent::PrepassStarted { vol: 2 });
+        assert!(
+            recorder.snapshot().run_active,
+            "the volume pre-scan is an active run phase, not idle"
+        );
     }
 }

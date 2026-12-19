@@ -839,6 +839,28 @@ impl App {
                     format!("Vol.{vol:02} pre-scan failed · {reason}"),
                 );
             }
+            // Window scan / presync is an active run phase (it precedes
+            // any chapter work): mark the run live here too, not only
+            // from `ChapterStarted` on.
+            AppEvent::PresyncStarted { vol, chapter } => {
+                self.run_active = true;
+                self.push_log(
+                    LogLevel::Info,
+                    match chapter {
+                        Some(ch) => format!("Vol.{vol:02} ch {ch} window scan started"),
+                        None => format!("Vol.{vol:02} window scan started"),
+                    },
+                );
+            }
+            AppEvent::PresyncFinished { vol, chapter } => {
+                self.push_log(
+                    LogLevel::Info,
+                    match chapter {
+                        Some(ch) => format!("Vol.{vol:02} ch {ch} window scan done"),
+                        None => format!("Vol.{vol:02} window scan done"),
+                    },
+                );
+            }
             AppEvent::ChapterLooping {
                 chapter,
                 reason,

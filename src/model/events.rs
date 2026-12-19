@@ -47,6 +47,20 @@ pub enum AppEvent {
         vol: u32,
         reason: String,
     },
+    /// A presync/window-scan pass is running. `chapter = Some(n)` is one
+    /// chapter's pre-sync (foreground, or the background warm-up for the
+    /// chapter after the running one); `None` is the volume-first scan
+    /// that runs before the volume prepass. Emitted by a drop guard in
+    /// the pipeline, so every exit path — success, failure, abort —
+    /// is paired with [`AppEvent::PresyncFinished`].
+    PresyncStarted {
+        vol: u32,
+        chapter: Option<u32>,
+    },
+    PresyncFinished {
+        vol: u32,
+        chapter: Option<u32>,
+    },
     /// The loop watchdog tripped on a chapter (degenerate repetition or a stall):
     /// the whole chapter is being re-translated from scratch. `attempt` is the
     /// 1-based re-translate count, `max` the configured ceiling.

@@ -47,6 +47,10 @@ pub struct QueueRow {
 enum RunPhase {
     Idle,
     Preparing,
+    /// A presync/window scan is running: before the first chunk of the
+    /// chapter it belongs to (foreground), or the volume-first scan
+    /// before any chapter event exists.
+    Presync,
     Running,
     Paused,
 }
@@ -96,6 +100,10 @@ pub struct TranslateScreen {
     pub(crate) pool_done: usize,
     /// Idle until a run starts; drives the header, border, and spinners.
     phase: RunPhase,
+    /// Volume/chapter of the in-flight presync, for the phase label.
+    /// Meaningful only while `phase == RunPhase::Presync`.
+    scan_vol: u32,
+    scan_chapter: Option<u32>,
     /// Mouse hit-test rects, refreshed every frame: the 3-row agent block (click
     /// a line to focus that agent) and the streaming preview pane.
     agent_area: Rect,
@@ -155,6 +163,8 @@ impl TranslateScreen {
             pool_max: 0,
             pool_done: 0,
             phase: RunPhase::Idle,
+            scan_vol: 0,
+            scan_chapter: None,
             agent_area: Rect::default(),
             preview_area: Rect::default(),
             queue: Vec::new(),
@@ -246,6 +256,61 @@ impl TranslateScreen {
                 self.agent_lines[1] =
                     format!("pre-scan skipped · {}", truncate_one_line(reason, 52));
                 self.last_note = format!("Vol.{vol:02} pre-scan skipped");
+            }
+            AppEvent::PresyncStarted { vol, chapter } => {
+                // Foreground presync (this chapter, or the volume scan
+                // before any chapter) takes over the phase label. A
+                // background warm-up for the *next* chapter while this
+                // one translates must not relabel the running chapter.
+                let foreground = chapter.is_none()
+                    || self.current_chapter == *chapter
+                    || matches!(self.phase, RunPhase::Idle | RunPhase::Preparing);
+                if foreground && self.phase != RunPhase::Paused {
+                    if self.phase == RunPhase::Idle {
+                        self.run = UsageStats::default();
+                        self.retries = 0;
+                    }
+                    self.phase = RunPhase::Presync;
+                    self.scan_vol = *vol;
+                    self.scan_chapter = *chapter;
+                    if let Some(ch) = chapter {
+                        self.current_chapter = Some(*ch);
+                    } else {
+                        self.chapter_title = format!("Vol.{vol:02} window scan");
+                    }
+                    self.active_agent = 0;
+                    self.agent_lines[0] = match chapter {
+                        Some(ch) => format!("window scan · ch {ch}"),
+                        None => format!("window scan · Vol.{vol:02}"),
+                    };
+                    self.last_note = match chapter {
+                        Some(ch) => format!("ch {ch} window scan started"),
+                        None => format!("Vol.{vol:02} window scan started"),
+                    };
+                }
+            }
+            AppEvent::PresyncFinished { chapter, .. } => {
+                if self.phase == RunPhase::Presync {
+                    // A chapter presync hands back to its running chapter;
+                    // the volume scan hands back to idle (prepass/chapter
+                    // events follow immediately).
+                    let back_to_running =
+                        chapter.is_some_and(|ch| Some(ch) == self.current_chapter);
+                    self.phase = if back_to_running {
+                        RunPhase::Running
+                    } else {
+                        RunPhase::Idle
+                    };
+                    self.agent_lines[0] = if back_to_running {
+                        "queued".to_string()
+                    } else {
+                        "idle".to_string()
+                    };
+                    self.last_note = match chapter {
+                        Some(ch) => format!("ch {ch} window scan done"),
+                        None => "volume window scan done".to_string(),
+                    };
+                }
             }
             AppEvent::ChapterStarted { chapter } => {
                 // A fresh run (we were idle): zero the run meter + retries so they
@@ -590,7 +655,7 @@ impl TranslateScreen {
         let i = self.queue_sel.min(pc.saturating_sub(1));
         let live = matches!(
             self.phase,
-            RunPhase::Preparing | RunPhase::Running | RunPhase::Paused
+            RunPhase::Preparing | RunPhase::Presync | RunPhase::Running | RunPhase::Paused
         );
         let agent = match self.active_agent {
             0 => "orchestrator",
@@ -1176,6 +1241,13 @@ impl TranslateScreen {
     ) {
         let (title, accent) = match self.phase {
             RunPhase::Preparing => (" Preparing volume pre-scan ".to_string(), theme.accent),
+            RunPhase::Presync => (
+                match self.scan_chapter {
+                    Some(ch) => format!(" Window Scan · ch {ch} "),
+                    None => format!(" Window Scan · Vol.{:02} ", self.scan_vol),
+                },
+                theme.accent,
+            ),
             RunPhase::Running => (
                 match self.current_chapter {
                     Some(ch) => format!(" Now translating · ch {ch} "),
@@ -1255,6 +1327,9 @@ impl TranslateScreen {
             },
             RunPhase::Preparing => {
                 format!("{} pre-scan", glyphs::frame_of(&glyphs::SPINNER, frame))
+            }
+            RunPhase::Presync => {
+                format!("{} window scan", glyphs::frame_of(&glyphs::SPINNER, frame))
             }
             RunPhase::Paused => "paused".to_string(),
             RunPhase::Running => {
@@ -1358,8 +1433,10 @@ impl TranslateScreen {
             if line_area.y >= agent_area.y + agent_area.height {
                 break;
             }
-            let active = matches!(self.phase, RunPhase::Preparing | RunPhase::Running)
-                && i == self.active_agent;
+            let active = matches!(
+                self.phase,
+                RunPhase::Preparing | RunPhase::Presync | RunPhase::Running
+            ) && i == self.active_agent;
             let spin = if active {
                 format!(
                     "{} ",
@@ -1482,6 +1559,7 @@ impl TranslateScreen {
                 RunPhase::Idle => "No active run - start one from Project (t: chapter, T: volume).",
                 RunPhase::Paused => "Paused.",
                 RunPhase::Preparing => "…pre-scanning this volume before the first chunk…",
+                RunPhase::Presync => "…window scan — warming the lexicon before translation…",
                 RunPhase::Running => "…waiting for the first chunk…",
             };
             vec![Line::from(Span::styled(
@@ -1913,6 +1991,92 @@ mod queue_panel_tests {
     }
 
     #[test]
+    fn volume_window_scan_shows_presync_phase_until_finished() {
+        let mut screen = TranslateScreen::new();
+        screen.run.tokens.total = 99;
+
+        screen.on_app_event(&AppEvent::PresyncStarted {
+            vol: 2,
+            chapter: None,
+        });
+
+        assert!(
+            matches!(screen.phase, RunPhase::Presync),
+            "volume scan before any chapter must not read idle"
+        );
+        assert_eq!(screen.scan_vol, 2);
+        assert_eq!(screen.scan_chapter, None);
+        assert_eq!(screen.run.tokens.total, 0, "fresh scan starts a fresh run");
+        assert!(screen.agent_lines[0].contains("window scan"));
+        assert!(screen.agent_lines[0].contains("Vol.02"));
+        assert_eq!(screen.chapter_title, "Vol.02 window scan");
+
+        screen.on_app_event(&AppEvent::PresyncFinished {
+            vol: 2,
+            chapter: None,
+        });
+
+        assert!(
+            matches!(screen.phase, RunPhase::Idle),
+            "finished volume scan returns to idle, not stuck active"
+        );
+        assert_eq!(screen.agent_lines[0], "idle");
+    }
+
+    #[test]
+    fn chapter_presync_phase_returns_to_running_and_ignores_background_warmup() {
+        let mut screen = TranslateScreen::new();
+        screen.on_app_event(&AppEvent::ChapterStarted { chapter: 17 });
+
+        screen.on_app_event(&AppEvent::PresyncStarted {
+            vol: 1,
+            chapter: Some(17),
+        });
+        assert!(matches!(screen.phase, RunPhase::Presync));
+        assert_eq!(screen.scan_chapter, Some(17));
+        assert!(screen.agent_lines[0].contains("window scan · ch 17"));
+
+        // A background warm-up for the next chapter must not relabel
+        // the chapter that is actually running.
+        screen.on_app_event(&AppEvent::ChapterStarted { chapter: 17 });
+        screen.on_app_event(&AppEvent::PresyncStarted {
+            vol: 1,
+            chapter: Some(18),
+        });
+        assert!(
+            matches!(screen.phase, RunPhase::Running),
+            "background presync for ch 18 leaves ch 17 running phase alone"
+        );
+        assert_eq!(screen.current_chapter, Some(17));
+
+        screen.on_app_event(&AppEvent::PresyncFinished {
+            vol: 1,
+            chapter: Some(17),
+        });
+        assert!(matches!(screen.phase, RunPhase::Running));
+    }
+
+    #[test]
+    fn foreground_presync_finish_returns_to_running() {
+        let mut screen = TranslateScreen::new();
+        screen.on_app_event(&AppEvent::ChapterStarted { chapter: 17 });
+        screen.on_app_event(&AppEvent::PresyncStarted {
+            vol: 1,
+            chapter: Some(17),
+        });
+        assert!(matches!(screen.phase, RunPhase::Presync));
+        screen.on_app_event(&AppEvent::PresyncFinished {
+            vol: 1,
+            chapter: Some(17),
+        });
+        assert!(
+            matches!(screen.phase, RunPhase::Running),
+            "scan end hands back to the running chapter"
+        );
+        assert_eq!(screen.agent_lines[0], "queued");
+    }
+
+    #[test]
     fn thought_process_events_fill_panel_state() {
         let mut screen = TranslateScreen::new();
         screen.on_app_event(&AppEvent::ChapterStarted { chapter: 1 });
@@ -2047,6 +2211,52 @@ mod queue_panel_tests {
             lines[1].contains("ch4") && lines[1].contains("2 queued"),
             "head line must hint next pending: {:?}",
             lines[1]
+        );
+    }
+
+    /// The window-scan phase label renders in the pipeline title and
+    /// head line — a scan in flight must never read as idle.
+    #[test]
+    fn window_scan_phase_renders_its_label_not_idle() {
+        let models = ModelSet::default();
+
+        let mut screen = TranslateScreen::new();
+        screen.on_app_event(&AppEvent::PresyncStarted {
+            vol: 2,
+            chapter: None,
+        });
+        let (lines, _) = crate::ui::kit::ctx::draw_test(90, 20, |ui, area| {
+            screen.render_pipeline(ui.frame, area, 0, ui.theme, &models);
+        });
+        assert!(
+            lines[0].contains("Window Scan") && lines[0].contains("Vol.02"),
+            "volume scan title must name the phase: {:?}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("idle"),
+            "volume scan must not read idle: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("window scan"),
+            "head line must show the working scan: {:?}",
+            lines[1]
+        );
+
+        let mut screen = TranslateScreen::new();
+        screen.on_app_event(&AppEvent::ChapterStarted { chapter: 17 });
+        screen.on_app_event(&AppEvent::PresyncStarted {
+            vol: 1,
+            chapter: Some(17),
+        });
+        let (lines, _) = crate::ui::kit::ctx::draw_test(90, 20, |ui, area| {
+            screen.render_pipeline(ui.frame, area, 0, ui.theme, &models);
+        });
+        assert!(
+            lines[0].contains("Window Scan") && lines[0].contains("ch 17"),
+            "chapter scan title must name phase + chapter: {:?}",
+            lines[0]
         );
     }
 
