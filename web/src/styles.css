@@ -227,10 +227,15 @@ html {
 
 /* Lexicon grids (Scheibe 4): column labels dock under the 68px sticky
    shell header while the page scrolls (a 462-row glossary otherwise
-   loses its headings after the first screen). The `overflow-x-auto`
-   wrapper is only a scroll container on narrow screens — at ≥1200px
+   loses its headings after the first screen). The wrap is a
+   horizontal scroll container on narrow screens only — at ≥1200px
    the table's min-width always fits the card, so `visible` lets the
-   sticky cells dock against the page instead of an inner scrollport. */
+   sticky cells dock against the page instead of an inner scrollport.
+   Overflow lives here (not in a Uno utility on the element) so the
+   media rule cannot lose the cascade to utility ordering. */
+.lexicon-grid-wrap {
+  overflow-x: auto;
+}
 .lexicon-grid thead th {
   position: sticky;
   top: 68px;

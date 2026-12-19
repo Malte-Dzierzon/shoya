@@ -555,7 +555,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                       </p>
                     </Show>
 
-                    <div class="lexicon-grid-wrap mt-3 overflow-x-auto rounded-(--radius-md) border border-(--border)">
+                    <div class="lexicon-grid-wrap mt-3 rounded-(--radius-md) border border-(--border)">
                       <table class="lexicon-grid w-full table-fixed border-collapse min-w-[1020px]">
                         <colgroup>
                           <col class="w-[15%]" />
@@ -697,7 +697,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                       </span>
                     </div>
 
-                    <div class="lexicon-grid-wrap mt-3 overflow-x-auto rounded-(--radius-md) border border-(--border)">
+                    <div class="lexicon-grid-wrap mt-3 rounded-(--radius-md) border border-(--border)">
                       <table class="lexicon-grid w-full table-fixed border-collapse min-w-[920px]">
                         <colgroup>
                           <col class="w-[17%]" />
