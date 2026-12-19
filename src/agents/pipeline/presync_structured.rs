@@ -376,6 +376,10 @@ pub(super) struct ApplyReport {
     /// Entries returned by the LLM but withheld below
     /// [`PRESYNC_CONFIDENCE_THRESHOLD`].
     pub below_confidence: usize,
+    /// Entries the apply path refused (glossary protection/conflict
+    /// guard, or an io error on either store) — counted so a
+    /// zero-applied run is diagnosable from the summary log alone.
+    pub refused: usize,
     /// Lowercased surfaces the LLM returned (entry surface + aliases),
     /// regardless of confidence or upsert outcome — scanner reconciliation
     /// matches sent candidates against this set.
@@ -505,6 +509,8 @@ pub(super) fn apply_delta_detailed(
         };
         if written {
             report.applied += 1;
+        } else {
+            report.refused += 1;
         }
     }
     report

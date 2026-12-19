@@ -16,6 +16,10 @@
 //! hashes are collected on the outcome only for windows that completed
 //! successfully (S3 done-cache, persisted per chapter in VOLUME.md);
 //! failed windows are never recorded and re-enter on the next run.
+//! Entries are applied and the done-cache persisted per completed
+//! chapter as windows stream in (not after the last window), so an
+//! aborted scan keeps earlier chapters' finds in CHARACTERS.md /
+//! GLOSSARY.md and resume skips exactly those chapters.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -38,6 +42,11 @@ pub(in crate::agents::pipeline) const WINDOW_MAX_CHARS: usize = 6000;
 /// Maximum entries accepted from one window call; the surplus is
 /// counted as truncated, never silently dropped.
 pub(in crate::agents::pipeline) const WINDOW_MAX_ENTRIES: usize = 64;
+/// Hard completion-token ceiling per window call (incl. the reasoning
+/// model's thinking share): 64 entries × 256 tokens is far above a
+/// lean entry (~100-150 visible tokens with capped note/aliases) and
+/// binds only runaway reasoning/verbosity.
+pub(in crate::agents::pipeline) const WINDOW_MAX_COMPLETION_TOKENS: u32 = 16384;
 /// In-flight cap for parallel window extraction: window calls are
 /// latency-bound (a tiny output can still take the full request
 /// timeout), so overlapping up to three keeps the slowest window —
@@ -50,7 +59,7 @@ const WINDOW_EVIDENCE_PER_ENTRY: usize = 3;
 /// pattern): folded into every window hash together with the system
 /// prompt and model id, so an edited extraction can never hit a stale
 /// done entry. Bump when window prompt/schema semantics change.
-const WINDOW_SCAN_PROMPT_VERSION: u32 = 1;
+const WINDOW_SCAN_PROMPT_VERSION: u32 = 2;
 /// True when `code` has no dedicated algorithmic scanner. Derived
 /// from the language registry (`profile_for(...).scanner`) instead of
 /// a second hardcoded subtag list: the seven dedicated profiles
@@ -209,7 +218,7 @@ fn source_language_label(code: &LanguageCode) -> String {
 /// prompts are always English; the source language is named).
 pub(super) fn window_system_prompt(code: &LanguageCode, target_label: &str) -> String {
     format!(
-        "You extract named entities from one window of a {} source text. List EVERY named entity in the window: every person, deity, place, organization, item, title and religion name, with no sampling and no omissions. Return at most 64 entries as strict JSON. For each entry: span is the EXACT substring copied verbatim from the window text (an inflected form as it appears there); lemma is the canonical dictionary form of that name (e.g. an inflected genitive span maps to its nominative lemma); kind is one of character|deity|religion|location|organization|item|title|other; translated_name (person kinds) or translated_term (other kinds) is the rendering in {target_label}; attrs carries gender (female|male|unknown), aliases (variants incl. the bare given name), honorific, speech_style and romaji/transliteration; notes and gloss are short free-text hints; confidence is 0..1, your certainty this is a real entity with these attributes. Never invent a span that does not occur verbatim in the window.",
+        "You extract named entities from one window of a {} source text. List EVERY named entity in the window: every person, deity, place, organization, item, title and religion name, with no sampling and no omissions. Return at most 64 entries as strict JSON. For each entry: span is the EXACT substring copied verbatim from the window text (an inflected form as it appears there); lemma is the canonical dictionary form of that name (e.g. an inflected genitive span maps to its nominative lemma); kind is one of character|deity|religion|location|organization|item|title|other; translated is the rendering in {target_label} (person kinds: the person's name, other kinds: the term); attrs carries gender (female|male|unknown), aliases (at most 3 variants incl. the bare given name), honorific, speech_style and romaji/transliteration; note is at most 8 words — a character trait for person kinds, a term meaning for the others — empty when unsure; confidence is 0..1, your certainty this is a real entity with these attributes. Leave unknown fields empty instead of guessing. Never invent a span that does not occur verbatim in the window.",
         source_language_label(code)
     )
 }
@@ -235,15 +244,11 @@ struct WindowEntry {
     #[serde(default)]
     kind: Option<PresyncKind>,
     #[serde(default)]
-    translated_name: String,
-    #[serde(default)]
-    translated_term: String,
+    translated: String,
     #[serde(default)]
     attrs: WindowAttrs,
     #[serde(default)]
-    notes: String,
-    #[serde(default)]
-    gloss: String,
+    note: String,
     #[serde(default)]
     confidence: Option<f64>,
 }
@@ -287,8 +292,7 @@ pub(super) fn window_scan_schema() -> serde_json::Value {
                         "span": { "type": "string" },
                         "lemma": { "type": "string" },
                         "kind": { "type": "string", "enum": kind_enum },
-                        "translated_name": { "type": "string" },
-                        "translated_term": { "type": "string" },
+                        "translated": { "type": "string" },
                         "attrs": {
                             "type": "object",
                             "additionalProperties": false,
@@ -301,11 +305,10 @@ pub(super) fn window_scan_schema() -> serde_json::Value {
                             },
                             "required": ["gender", "aliases", "honorific", "speech_style", "romaji"]
                         },
-                        "notes": { "type": "string" },
-                        "gloss": { "type": "string" },
+                        "note": { "type": "string" },
                         "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
                     },
-                    "required": ["span", "lemma", "kind", "translated_name", "translated_term", "attrs", "notes", "gloss", "confidence"]
+                    "required": ["span", "lemma", "kind", "translated", "attrs", "note", "confidence"]
                 }
             }
         },
@@ -331,6 +334,7 @@ async fn extract_window(
         ],
         temperature: Some(0.2),
         reasoning: model.reasoning_param(),
+        max_tokens: Some(WINDOW_MAX_COMPLETION_TOKENS),
         ..ChatRequest::default()
     };
     match tokio::time::timeout(
@@ -431,7 +435,7 @@ fn to_new_char(m: &MergedEntry) -> NewChar {
     let name = m.display_lemma();
     NewChar {
         name: name.clone(),
-        translated_name: rep.translated_name.trim().to_string(),
+        translated_name: rep.translated.trim().to_string(),
         aliases: rep
             .attrs
             .aliases
@@ -445,7 +449,7 @@ fn to_new_char(m: &MergedEntry) -> NewChar {
         romaji: rep.attrs.romaji.trim().to_string(),
         honorific: rep.attrs.honorific.trim().to_string(),
         speech_style: rep.attrs.speech_style.trim().to_string(),
-        notes: rep.notes.trim().to_string(),
+        notes: rep.note.trim().to_string(),
         confidence: rep.confidence,
     }
 }
@@ -454,34 +458,33 @@ fn to_new_term(m: &MergedEntry) -> NewTerm {
     let rep = &m.representative;
     NewTerm {
         jp_term: m.display_lemma(),
-        translated_term: rep.translated_term.trim().to_string(),
+        translated_term: rep.translated.trim().to_string(),
         romaji: rep.attrs.romaji.trim().to_string(),
-        gloss: rep.gloss.trim().to_string(),
+        gloss: rep.note.trim().to_string(),
         kind: Some(rep.kind.unwrap_or_default()),
-        notes: rep.notes.trim().to_string(),
+        notes: rep.note.trim().to_string(),
         confidence: rep.confidence,
     }
 }
-
-/// One collected window outcome: (chapter, window text, salted window
-/// hash, payload on success; `None` after the window's retry also failed).
-type WindowCollectResult = (u32, String, String, Option<(WindowPayload, Usage)>);
 
 /// Extraction core over chapter texts (client injected, like the
 /// scanner enrichment core): window each chapter, extract per window
 /// (one retry per window, then the window counts failed and the run
 /// continues), reconcile spans verbatim, merge by lemma, dedup
-/// against roster/glossary, and apply through
-/// `apply_delta_detailed` grouped by first-seen chapter so the apply
-/// path stamps each entry with its own first chapter.
+/// against roster/glossary, and apply through `apply_delta_detailed`
+/// grouped by first-seen chapter so the apply path stamps each entry
+/// with its own first chapter.
 /// Extraction calls for distinct windows overlap (bounded by
-/// [`WINDOW_PARALLELISM`]); reconciliation/merge/apply stay in
-/// window order, so results match the serial loop exactly.
-/// `done_hashes` is the S3 done-cache for these chapters: windows whose
-/// salted hash is in the set are skipped before any budget or call.
-/// Successful windows are reported on the outcome (`window_done`) for
-/// the caller to persist — this core never writes the cache itself, so
-/// injected-client tests stay free of VOLUME.md side effects.
+/// [`WINDOW_PARALLELISM`]); results stream in window order and each
+/// chapter is applied + done-persisted as soon as its last window
+/// lands (see `flush_chapter`), so findings are visible/abortable
+/// per chapter and a stopped run resumes after them. Tradeoff: a
+/// representative update for a lemma from a later chapter is not
+/// re-applied once its first chapter flushed.
+/// `done_hashes` is the S3 done-cache for these chapters: windows
+/// whose salted hash is in the set are skipped before any budget or
+/// call. Successful windows are reported on the outcome
+/// (`window_done`) and persisted per chapter flush inside this core.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn extract_and_apply(
     client: &dyn LlmClient,
@@ -500,8 +503,9 @@ pub(super) async fn extract_and_apply(
     // volume budget exactly as the serial loop did — past the cap a
     // window counts as deferred, never called. Cached windows (S3) are
     // skipped first and consume no budget. The salted hash rides along
-    // on the job so phase 3 can record successes without re-hashing.
+    // on the job so the streaming loop can record successes without re-hashing.
     let mut jobs: Vec<(u32, String, String)> = Vec::new();
+    let mut remaining: HashMap<u32, usize> = HashMap::new();
     for &(chapter, text) in chapters {
         for window in window_texts(text, WINDOW_MAX_CHARS) {
             let hash = window_hash(&window, model, system);
@@ -515,15 +519,14 @@ pub(super) async fn extract_and_apply(
             }
             outcome.windows += 1;
             jobs.push((chapter, window, hash));
+            *remaining.entry(chapter).or_default() += 1;
         }
     }
     // Phase 2 (collect): extraction calls overlap at up to
     // [`WINDOW_PARALLELISM`]; each window keeps its one retry (a
     // second failure resolves to `None` and never disturbs the
-    // others). `buffered` yields results in window order, so phase
-    // 3 below consumes exactly the sequence the serial loop did.
-    let job_count = jobs.len();
-    let mut collected: Vec<WindowCollectResult> = Vec::with_capacity(job_count);
+    // others). `buffered` yields results in window order, so the
+    // streaming loop below consumes exactly the serial sequence.
     let mut pending = stream::iter(jobs)
         .map(|(chapter, window, hash)| async move {
             let result =
@@ -536,55 +539,70 @@ pub(super) async fn extract_and_apply(
             (chapter, window, hash, result)
         })
         .buffered(WINDOW_PARALLELISM);
-    while let Some(item) = pending.next().await {
-        collected.push(item);
-    }
-    // Phase 3 (apply): reconcile, merge and count in window order —
-    // unchanged from the serial loop, so first-seen/representative
-    // tie-breaks and write order stay deterministic.
-    for (chapter, window, hash, result) in collected {
-        let (payload, usage) = match result {
-            Some(pair) => pair,
-            None => {
-                outcome.failed_windows += 1;
-                continue;
+    // Streaming apply: results consumed in window order; a chapter
+    // flushes (apply + done-persist) when its last window landed, so
+    // CHARACTERS.md/GLOSSARY.md and the resume cache advance per
+    // chapter instead of after the slowest window of the whole run.
+    while let Some((chapter, window, hash, result)) = pending.next().await {
+        match result {
+            Some((payload, usage)) => {
+                // S3: only completed extractions enter the done-cache —
+                // recording plan-time hashes here would exempt failed
+                // windows forever.
+                outcome.window_hashes.push(hash.clone());
+                outcome.window_done.entry(chapter).or_default().push(hash);
+                outcome.calls += 1;
+                outcome.usage.add(&usage);
+                let entries = payload.entries;
+                if entries.len() > WINDOW_MAX_ENTRIES {
+                    outcome.truncated += entries.len() - WINDOW_MAX_ENTRIES;
+                }
+                let haystack = nfc(&window);
+                for entry in entries.into_iter().take(WINDOW_MAX_ENTRIES) {
+                    let span = entry.span.trim();
+                    // Verbatim reconciliation: NFC on both sides; the
+                    // lemma is never checked against the text.
+                    if span.is_empty() || !haystack.contains(&nfc(span)) {
+                        outcome.dropped_hallucinated += 1;
+                        continue;
+                    }
+                    if entry.lemma.trim().is_empty() {
+                        outcome.dropped_invalid += 1;
+                        continue;
+                    }
+                    // E3 union: remember every verbatim-accepted span +
+                    // lemma (NFC-casefolded) for candidate reconciliation.
+                    outcome.window_surfaces.push(dedup_key(span));
+                    outcome.window_surfaces.push(dedup_key(&entry.lemma));
+                    merge_entry(&mut merged, &mut index, entry, chapter);
+                }
             }
-        };
-        // S3: only completed extractions enter the done-cache — recording
-        // plan-time hashes here would exempt failed windows forever.
-        outcome.window_hashes.push(hash.clone());
-        outcome.window_done.entry(chapter).or_default().push(hash);
-        outcome.calls += 1;
-        outcome.usage.add(&usage);
-        let entries = payload.entries;
-        if entries.len() > WINDOW_MAX_ENTRIES {
-            outcome.truncated += entries.len() - WINDOW_MAX_ENTRIES;
+            None => outcome.failed_windows += 1,
         }
-        let haystack = nfc(&window);
-        for entry in entries.into_iter().take(WINDOW_MAX_ENTRIES) {
-            let span = entry.span.trim();
-            // Verbatim reconciliation: NFC on both sides; the
-            // lemma is never checked against the text.
-            if span.is_empty() || !haystack.contains(&nfc(span)) {
-                outcome.dropped_hallucinated += 1;
-                continue;
-            }
-            if entry.lemma.trim().is_empty() {
-                outcome.dropped_invalid += 1;
-                continue;
-            }
-            // E3 union: remember every verbatim-accepted span +
-            // lemma (NFC-casefolded) for candidate reconciliation.
-            outcome.window_surfaces.push(dedup_key(span));
-            outcome.window_surfaces.push(dedup_key(&entry.lemma));
-            merge_entry(&mut merged, &mut index, entry, chapter);
+        let left = remaining.entry(chapter).or_default();
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            flush_chapter(ws, &mut outcome, &merged, chapter);
         }
     }
     outcome.failed = outcome.windows > 0 && outcome.failed_windows == outcome.windows;
+    outcome
+}
 
+/// Apply one completed chapter's merged entries and persist the
+/// done-cache accumulated so far (streaming flush): person kinds land
+/// in CHARACTERS.md, other kinds in GLOSSARY.md, both through the one
+/// presync apply path. Known surfaces are re-read per flush, so a
+/// lemma seeded by an earlier chapter of this same run dedups here.
+fn flush_chapter(
+    ws: &crate::workspace::Workspace,
+    outcome: &mut ScannerOutcome,
+    merged: &[MergedEntry],
+    chapter: u32,
+) {
     let known = super::scanner::known_surfaces(ws);
-    let mut unknown: Vec<MergedEntry> = Vec::new();
-    for m in merged {
+    let mut delta = PreSyncDelta::default();
+    for m in merged.iter().filter(|m| m.first_chapter == chapter) {
         let lemma = m.display_lemma();
         if super::scanner::surface_known(&lemma, &known)
             || m.evidence
@@ -592,35 +610,24 @@ pub(super) async fn extract_and_apply(
                 .any(|s| super::scanner::surface_known(s, &known))
         {
             outcome.deduped += 1;
-        } else {
-            unknown.push(m);
+            continue;
         }
-    }
-    outcome.sent = unknown.len();
-
-    let mut groups: Vec<(u32, Vec<&MergedEntry>)> = Vec::new();
-    for m in &unknown {
-        match groups.iter_mut().find(|(ch, _)| *ch == m.first_chapter) {
-            Some((_, group)) => group.push(m),
-            None => groups.push((m.first_chapter, vec![m])),
-        }
+        outcome.sent += 1;
         outcome.adjudicated_surfaces.push(m.key.clone());
-    }
-    for (chapter, entries) in &groups {
-        let mut delta = PreSyncDelta::default();
-        for m in entries {
-            let kind = m.representative.kind.unwrap_or_default();
-            if kind.is_person() {
-                delta.new_characters.push(to_new_char(m));
-            } else {
-                delta.new_terms.push(to_new_term(m));
-            }
+        let kind = m.representative.kind.unwrap_or_default();
+        if kind.is_person() {
+            delta.new_characters.push(to_new_char(m));
+        } else {
+            delta.new_terms.push(to_new_term(m));
         }
-        let report = apply_delta_detailed(ws, *chapter, &delta);
+    }
+    if !delta.new_characters.is_empty() || !delta.new_terms.is_empty() {
+        let report = apply_delta_detailed(ws, chapter, &delta);
         outcome.applied += report.applied;
         outcome.below_confidence += report.below_confidence;
+        outcome.refused += report.refused;
     }
-    outcome
+    persist_window_done(ws, outcome);
 }
 
 /// S3 done-cache read: salted hashes persisted for `chapters` in
@@ -661,7 +668,7 @@ fn log_window_summary(ctx: &PipelineCtx, scope: &str, outcome: &ScannerOutcome) 
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "{scope}: window-scan: windows={} windows_deferred={} windows_cached={} hashes={} sent={} applied={} deduped={} dropped_hallucinated={} dropped_invalid={} truncated={} below_confidence={} failed_windows={} calls={}",
+            "{scope}: window-scan: windows={} windows_deferred={} windows_cached={} hashes={} sent={} applied={} deduped={} dropped_hallucinated={} dropped_invalid={} truncated={} below_confidence={} refused={} failed_windows={} calls={}",
             outcome.windows,
             outcome.windows_deferred,
             outcome.windows_cached,
@@ -673,6 +680,7 @@ fn log_window_summary(ctx: &PipelineCtx, scope: &str, outcome: &ScannerOutcome) 
             outcome.dropped_invalid,
             outcome.truncated,
             outcome.below_confidence,
+            outcome.refused,
             outcome.failed_windows,
             outcome.calls
         ),
@@ -873,9 +881,9 @@ mod tests {
     fn entry(span: &str, lemma: &str, kind: &str, gender: &str) -> serde_json::Value {
         serde_json::json!({
             "span": span, "lemma": lemma, "kind": kind,
-            "translated_name": lemma, "translated_term": lemma,
+            "translated": lemma,
             "attrs": {"gender": gender, "aliases": [], "honorific": "", "speech_style": "", "romaji": ""},
-            "notes": "", "gloss": "", "confidence": 0.9
+            "note": "", "confidence": 0.9
         })
     }
 
@@ -1222,9 +1230,9 @@ mod tests {
     fn entry_named(span: &str, lemma: &str, translated: &str) -> serde_json::Value {
         serde_json::json!({
             "span": span, "lemma": lemma, "kind": "character",
-            "translated_name": translated, "translated_term": translated,
+            "translated": translated,
             "attrs": {"gender": "female", "aliases": [], "honorific": "", "speech_style": "", "romaji": ""},
-            "notes": "", "gloss": "", "confidence": 0.9
+            "note": "", "confidence": 0.9
         })
     }
 
@@ -1352,5 +1360,176 @@ mod tests {
         assert_eq!(a, same);
         assert_ne!(a, other_model);
         assert_ne!(a, other_system);
+    }
+
+    /// Fix-A invariant: the strict schema carries exactly one
+    /// translated field and one capped free-text field per entry
+    /// (no parallel notes/gloss or name/term twins), the prompt caps
+    /// note/aliases, and the completion ceiling leaves >=128
+    /// tokens/entry of headroom over the 64-entry window cap.
+    #[test]
+    fn window_scan_schema_and_prompt_bound_output() {
+        let schema = window_scan_schema();
+        let items = &schema["properties"]["entries"]["items"];
+        let props: Vec<&str> = items["properties"]
+            .as_object()
+            .expect("entry properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for gone in ["translated_name", "translated_term", "notes", "gloss"] {
+            assert!(
+                !props.contains(&gone),
+                "schema still carries {gone}: {props:?}"
+            );
+        }
+        for kept in [
+            "span",
+            "lemma",
+            "kind",
+            "translated",
+            "attrs",
+            "note",
+            "confidence",
+        ] {
+            assert!(props.contains(&kept), "schema dropped {kept}: {props:?}");
+        }
+        let prompt = window_system_prompt(&LanguageCode::JA, "German");
+        assert!(prompt.contains("at most 8 words"), "{prompt}");
+        assert!(prompt.contains("at most 3 variants"), "{prompt}");
+        assert!(
+            WINDOW_MAX_COMPLETION_TOKENS as usize >= WINDOW_MAX_ENTRIES * 128,
+            "completion ceiling below 128 tokens/entry"
+        );
+    }
+
+    /// Content-dispatched mock whose chapter-2 window blocks until
+    /// released, proving chapter 1 flushed (both stores) before the
+    /// later window completes.
+    struct BlockingSecondWindow {
+        release: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmClient for BlockingSecondWindow {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            let schema = match &req.response_format {
+                Some(ResponseFormat::JsonSchema { json_schema }) => json_schema.name.as_str(),
+                _ => "",
+            };
+            if schema != "window_scan" {
+                return Ok(response("{}"));
+            }
+            let prompt = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if prompt.contains("Вера увидела") {
+                self.release.notified().await;
+                Ok(response(&payload(vec![
+                    entry("Вера", "Вера", "character", "female"),
+                    entry("Гришу", "Гриша", "character", "male"),
+                    entry("Париже", "Париж", "location", ""),
+                ])))
+            } else {
+                Ok(response(&payload(vec![
+                    entry("Анна", "Анна", "character", "female"),
+                    entry("Бориса", "Борис", "character", "male"),
+                    entry("Лондоне", "Лондон", "location", ""),
+                ])))
+            }
+        }
+    }
+
+    fn glossary_terms(ws: &crate::workspace::Workspace) -> Vec<String> {
+        let mut terms: Vec<String> = glossary::load(ws).into_iter().map(|t| t.jp_term).collect();
+        terms.sort();
+        terms
+    }
+
+    /// Fix B: chapter 1 lands in CHARACTERS.md (character kinds) and
+    /// GLOSSARY.md (location kind) while chapter 2's window is still
+    /// blocked — the old end-batching applied nothing until every
+    /// window of the run had collected.
+    #[tokio::test]
+    async fn chapter_flush_lands_in_both_stores_before_later_window() {
+        let (dir, ws) = temp_ws("chapter_flush");
+        let ws = std::sync::Arc::new(ws);
+        let ch1 = "Анна встретила Бориса в Лондоне.";
+        let ch2 = "Вера увидела Гришу в Париже.";
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let client = std::sync::Arc::new(BlockingSecondWindow {
+            release: release.clone(),
+        });
+        let ws_run = ws.clone();
+        let client_run = client.clone();
+        let handle = tokio::spawn(async move {
+            extract_and_apply(
+                client_run.as_ref(),
+                &AgentModel::openrouter("mock"),
+                &ws_run,
+                &[(1, ch1), (2, ch2)],
+                "test system",
+                Duration::from_secs(10),
+                None,
+                &HashSet::new(),
+            )
+            .await
+        });
+        let mut landed = false;
+        for _ in 0..200 {
+            if roster_names(&ws).iter().any(|n| n == "Анна")
+                && glossary_terms(&ws).iter().any(|t| t == "Лондон")
+            {
+                landed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let early_roster = roster_names(&ws);
+        release.notify_one();
+        let outcome = handle.await.expect("extraction task");
+        assert!(
+            landed,
+            "chapter 1 finds visible in both stores before chapter 2 completes"
+        );
+        assert!(
+            !early_roster.iter().any(|n| n == "Вера"),
+            "chapter 2 must not be applied before its window lands"
+        );
+        assert_eq!(outcome.applied, 6, "{outcome:?}");
+        assert_eq!(roster_names(&ws), ["Анна", "Борис", "Вера", "Гриша"]);
+        assert_eq!(glossary_terms(&ws), ["Лондон", "Париж"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fix C: the done-cache round-trips through VOLUME.md — a
+    /// second run over the same text with the persisted hashes
+    /// makes zero window calls (the resume path of both wrappers).
+    #[tokio::test]
+    async fn window_scan_done_cache_hit_skips_rescan() {
+        let (dir, ws) = temp_ws("done_persisted");
+        let text = "Анна пришла домой и села у окна.";
+        let body = payload(vec![entry("Анна", "Анна", "character", "female")]);
+        let client = QueueWindow {
+            calls: AtomicU32::new(0),
+            responses: vec![Ok(body)],
+        };
+        let first = run_core(&client, &ws, &[(1, text)]).await;
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        persist_window_done(&ws, &first);
+        let done = window_done_hashes(&ws, &[1]);
+        assert_eq!(done.len(), 1, "hash round-tripped through VOLUME.md");
+        let second = run_core_done(&client, &ws, &[(1, text)], &done).await;
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            1,
+            "persisted done-cache hit makes no new window call"
+        );
+        assert_eq!(second.windows_cached, 1);
+        assert_eq!(second.calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
