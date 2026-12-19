@@ -7,7 +7,7 @@
 //! bypasses the reviewer call, and every bypass is logged with its factors
 //! (the [`crate::agents::pipeline`] telemetry span records the score).
 
-use crate::model::{GlossaryTerm, TargetLanguage};
+use crate::model::{GlossaryTerm, MorphologyKind, TargetLanguage, profile_for};
 
 use super::repair::{german_address_mix, missing_glossary_stems_for_source, paragraph_block_count};
 use crate::workspace::translation::contains_review_banner;
@@ -100,7 +100,7 @@ pub(super) fn assess_review_risk(
         factors.push("leftover review banner in translation".to_string());
     }
 
-    if target == TargetLanguage::German {
+    if profile_for(target.code()).morphology == MorphologyKind::German {
         let missing = missing_glossary_stems_for_source(source, translated, terms);
         if !missing.is_empty() {
             score += 20;
@@ -114,8 +114,9 @@ pub(super) fn assess_review_risk(
         let lower = f.to_lowercase();
         lower.contains("glossary") || lower.contains("term") || lower.contains("stem")
     }) {
-        // Non-German stem checking lives in the audit strings; any mention
-        // there is uncertain enough to deserve a reviewer.
+        // Exact-morphology profiles derive no German stems; their stem
+        // checking lives in the audit strings, and any mention there
+        // is uncertain enough to deserve a reviewer.
         score += 20;
         factors.push("glossary/term signal in audit findings".to_string());
     }
@@ -289,6 +290,60 @@ mod tests {
         );
         assert!(missing.needs_review);
         assert!(missing.factors.iter().any(|f| f.contains("glossary stem")));
+    }
+
+    #[test]
+    fn non_german_morphology_skips_stem_derivation() {
+        // Exact profiles never derive German stems: an absent term adds
+        // no risk factor of its own, so a clean draft bypasses; the
+        // audit-string scan is the only glossary signal that remains.
+        let term = GlossaryTerm {
+            jp_term: "夜翼".into(),
+            translated_term: "Nightwing".into(),
+            romaji: None,
+            category: None,
+            gloss: None,
+            policy: None,
+            forbidden_translations: Vec::new(),
+            context_rule: None,
+            protected: None,
+            do_not_translate: None,
+            first_seen_chapter: None,
+            ..Default::default()
+        };
+        let source = "夜翼が窓辺で眠っている。今日はとても静かな午後だった。";
+        let translated = "The cat sleeps by the window. Today was a very quiet afternoon.";
+        let clean = assess_review_risk(
+            TargetLanguage::English,
+            source,
+            translated,
+            std::slice::from_ref(&term),
+            &[],
+            &[],
+            false,
+        );
+        assert!(
+            !clean.needs_review,
+            "Exact profile must not derive stems: {:?}",
+            clean.factors
+        );
+        let flagged = assess_review_risk(
+            TargetLanguage::English,
+            source,
+            translated,
+            std::slice::from_ref(&term),
+            &["hard-locked glossary term `夜翼` must use exact rendering `Nightwing`".to_string()],
+            &[],
+            false,
+        );
+        assert!(
+            flagged
+                .factors
+                .iter()
+                .any(|f| f.contains("glossary/term signal")),
+            "audit-string glossary mention must still route to review: {:?}",
+            flagged.factors
+        );
     }
 
     #[test]

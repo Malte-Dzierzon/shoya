@@ -1041,6 +1041,33 @@ fn preferred_german_inflection_satisfies_stem() {
 }
 
 #[test]
+fn preferred_non_german_exact_morphology_requires_exact_substring() {
+    // Exact profiles (EN here): the exact substring decides — a variant
+    // the German morphology matcher would accept (Haus→Häuser) counts as
+    // missing, while the exact rendering passes.
+    let terms = vec![term("家", "Haus", TermPolicy::Preferred)];
+    let source = "家を見た。";
+    let exact = preferred_term_findings(
+        TargetLanguage::English,
+        source,
+        "The Haus stood on the hill.",
+        &terms,
+    );
+    assert!(exact.is_empty(), "exact substring must pass: {exact:?}");
+    let stem_variant = preferred_term_findings(
+        TargetLanguage::English,
+        source,
+        "Die Häuser standen am Hang.",
+        &terms,
+    );
+    assert_eq!(
+        stem_variant.len(),
+        1,
+        "stem variant without exact match must flag under Exact morphology: {stem_variant:?}"
+    );
+}
+
+#[test]
 fn preferred_german_umlaut_flexion_multiword_and_compound_satisfy() {
     // (a) Umlaut plural/singular, transliteration, multi-word inflection and
     // Fugen-s compounds must satisfy the DE presence check (currently only

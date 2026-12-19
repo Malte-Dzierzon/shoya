@@ -248,6 +248,16 @@ impl ScriptClass {
     }
 }
 
+/// How a profile decides whether a glossary rendering is present in a
+/// translation: `German` profiles go through the shared morphology
+/// matcher (`workspace::glossary`), every other profile keeps the
+/// exact-substring test. `Exact` is the generic-profile class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MorphologyKind {
+    Exact,
+    German,
+}
+
 /// Address-register word lists of a profile (U20): `formal` words are
 /// matched case-sensitively, `informal` words against the lowercased
 /// dialogue text — the guard's long-standing scan semantics. The
@@ -714,6 +724,10 @@ pub struct LanguageProfile {
     /// falls back to the neutral `## {CH}` form.
     pub chapter_heading: Option<&'static str>,
     pub script: ScriptClass,
+    /// Rendering-presence morphology for glossary checks (guard,
+    /// pipeline stem guard, risk score): `German` profiles match via
+    /// the shared stem matcher, `Exact` profiles via substring.
+    pub morphology: MorphologyKind,
     pub sentence_terminators: &'static [char],
     pub closers: &'static [char],
     pub quotes: &'static [(&'static str, &'static str)],
@@ -797,6 +811,7 @@ Thai finishing check: ก่อนตอบ เทียบ SOURCE กับ tra
     prepass_rules: "- when a female character uses `僕/ぼく/ボク`, record `เรา` as her Thai self-pronoun in speech_style — never `ผม` or `โบคุ`; do not infer gender from `僕` alone",
     coherence_rules: "- first-person self-pronoun (สรรพนามตัวเอง) changing mid-chapter without a justifying POV/scene switch\n- a known female `僕/ぼく/ボク` speaker drifting away from `เรา` to `ผม` or `โบคุ`",
     script: ScriptClass::Thai,
+    morphology: MorphologyKind::Exact,
     sentence_terminators: TH_TERMINATORS,
     closers: TH_CLOSERS,
     quotes: TH_QUOTES,
@@ -834,6 +849,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: "- `translated_name`, `translated_term`, and style `translated_text` MUST contain English target renderings; Japanese only in `jp_*`; no duplicate romaji/source readings in parentheses after English",
     coherence_rules: "",
     script: ScriptClass::Latin,
+    morphology: MorphologyKind::Exact,
     sentence_terminators: EN_TERMINATORS,
     closers: EN_CLOSERS,
     quotes: EN_QUOTES,
@@ -873,6 +889,7 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: "- `translated_name`, `translated_term`, and style `translated_text` MUST contain German target renderings; Japanese only in `jp_*`; no duplicate romaji/source readings in parentheses after German\n- Sie/Du address forms follow CHARACTERS; lock canonical established names as Protected:yes from the start where the evidence supports it\n- style examples: 2–4 short Japanese→German sentence pairs of fluent, commercially published light-novel prose (direct speech in „…“, correct ß/ä/ö/ü)",
     coherence_rules: "- a name rendered multiple ways, Sie/Du flips with the same person, glossary drift (locked terminology and Protected:yes terms)",
     script: ScriptClass::Latin,
+    morphology: MorphologyKind::German,
     sentence_terminators: DE_TERMINATORS,
     closers: DE_CLOSERS,
     quotes: DE_QUOTES,
@@ -909,6 +926,7 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: "- `translated_name`, `translated_term`, and style `translated_text` MUST contain French target renderings; source text only in the source (`jp_*`) fields; no duplicate source readings in parentheses after French",
     coherence_rules: "",
     script: ScriptClass::Latin,
+    morphology: MorphologyKind::Exact,
     sentence_terminators: EN_TERMINATORS,
     closers: FR_CLOSERS,
     quotes: FR_QUOTES,
@@ -937,6 +955,7 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: GENERIC_PREPASS_RULES,
     coherence_rules: "",
     script: ScriptClass::CjkKana,
+    morphology: MorphologyKind::Exact,
     sentence_terminators: JA_TERMINATORS,
     closers: JA_CLOSERS,
     quotes: JA_QUOTES,
@@ -965,6 +984,7 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: GENERIC_PREPASS_RULES,
     coherence_rules: "",
     script: ScriptClass::CjkHan,
+    morphology: MorphologyKind::Exact,
     sentence_terminators: ZH_TERMINATORS,
     closers: GLOBAL_CLOSERS,
     quotes: ZH_QUOTES,
@@ -993,6 +1013,7 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     prepass_rules: GENERIC_PREPASS_RULES,
     coherence_rules: "",
     script: ScriptClass::Hangul,
+    morphology: MorphologyKind::Exact,
     sentence_terminators: KO_TERMINATORS,
     closers: KO_CLOSERS,
     quotes: KO_QUOTES,
@@ -1051,6 +1072,7 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         prepass_rules: GENERIC_PREPASS_RULES,
         coherence_rules: "",
         script: ScriptClass::Other,
+        morphology: MorphologyKind::Exact,
         sentence_terminators: GLOBAL_TERMINATORS,
         closers: GLOBAL_CLOSERS,
         quotes: GLOBAL_QUOTES,
@@ -1353,6 +1375,30 @@ mod tests {
                 .register
                 .is_none(),
             "unknown generic codes stay register-free"
+        );
+    }
+    /// U3-morphology: DE is the only German-morphology profile; every
+    /// other dedicated profile and the generic fallback stay Exact.
+    #[test]
+    fn registry_morphology_kind_is_german_only_for_de() {
+        assert_eq!(
+            profile_for(&LanguageCode::DE).morphology,
+            MorphologyKind::German
+        );
+        assert_eq!(
+            profile_for(&LanguageCode::new("de-DE").unwrap()).morphology,
+            MorphologyKind::German
+        );
+        for code in ["en", "fr", "th", "ja", "zh", "ko", "xx"] {
+            assert_eq!(
+                profile_for(&LanguageCode::new(code).unwrap()).morphology,
+                MorphologyKind::Exact,
+                "{code} must stay Exact"
+            );
+        }
+        assert_eq!(
+            generic_profile(LanguageCode::new("es").unwrap()).morphology,
+            MorphologyKind::Exact
         );
     }
 }
