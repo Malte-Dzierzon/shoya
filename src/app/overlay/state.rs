@@ -1134,7 +1134,7 @@ impl SettingsState {
                 self.service_tier = T[step(i, T.len(), forward)];
             }
             SField::PreferredLanguageField => {
-                self.preferred_language = self.preferred_language.cycled();
+                self.preferred_language = self.preferred_language.cycled(forward);
             }
             SField::ParallelLookahead => self.parallel_lookahead = !self.parallel_lookahead,
             SField::PrepassExtract => self.prepass_extract = !self.prepass_extract,
@@ -1217,7 +1217,7 @@ impl SettingsState {
                 let mut l = first;
                 loop {
                     out.push(l.label().to_string());
-                    l = l.cycled();
+                    l = l.cycled(true);
                     if l == first {
                         break;
                     }
@@ -1985,15 +1985,16 @@ mod tests {
 
         let st = SettingsState::for_test(0);
         let languages = st.select_domain(SField::PreferredLanguageField);
-        for wanted in ["German", "English"] {
-            assert!(
-                languages.iter().any(|l| l == wanted),
-                "language domain must offer {wanted}: {languages:?}"
-            );
-        }
-        assert!(
-            !languages.iter().any(|l| l == "Thai"),
-            "Thai stays parseable for legacy data but is not selectable: {languages:?}"
+        // The language domain is the TargetLanguage cycle: the dedicated-
+        // profile languages in fixed order, Thai included (its profile is
+        // fully dedicated; the earlier DE/EN-only exclusion was a UI
+        // decision, not a functional gap — see settings.rs `ALL`).
+        assert_eq!(
+            languages.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "German", "English", "French", "Japanese", "Chinese", "Korean", "Thai"
+            ],
+            "language domain must follow the cycle order: {languages:?}"
         );
         let mut seen = std::collections::HashSet::new();
         assert!(

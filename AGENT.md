@@ -14,9 +14,10 @@ single source of truth.
 `shoya` translates chapters (source language auto-detected at import —
 `SourceLanguage::detect` covers Japanese/Korean/Chinese/German/English/
 Thai/Arabic/Hebrew/Hindi, `auto` otherwise, `src/model/settings.rs`) into
-a per-project target language (German default; English selectable in the
-UI cycle; any other registered or generic code — e.g. French — via
-project/config data; Thai legacy-parseable only, `TargetLanguage::cycled`)
+a per-project target language (German default; the UI cycle walks the
+dedicated-profile languages `de → en → fr → ja → zh → ko → th` in that
+order, `TargetLanguage::cycled`; any other/generic code — e.g. `es` —
+via project/config data on the generic profile)
 via a nested volume → chapter → chunk,
 KV-cache-aligned pipeline over OpenAI-compatible APIs:
 

@@ -250,6 +250,9 @@ impl TargetLanguage {
     pub const ENGLISH: Self = Self(LanguageCode::EN);
     pub const GERMAN: Self = Self(LanguageCode::DE);
     pub const FRENCH: Self = Self(LanguageCode::FR);
+    pub const JAPANESE: Self = Self(LanguageCode::JA);
+    pub const CHINESE: Self = Self(LanguageCode::ZH);
+    pub const KOREAN: Self = Self(LanguageCode::KO);
 
     /// Compatibility aliases for the pre-U1 variant names, so existing
     /// value-position uses (`TargetLanguage::German`) keep compiling.
@@ -261,6 +264,12 @@ impl TargetLanguage {
     pub const German: Self = Self::GERMAN;
     #[allow(non_upper_case_globals)]
     pub const French: Self = Self::FRENCH;
+    #[allow(non_upper_case_globals)]
+    pub const Japanese: Self = Self::JAPANESE;
+    #[allow(non_upper_case_globals)]
+    pub const Chinese: Self = Self::CHINESE;
+    #[allow(non_upper_case_globals)]
+    pub const Korean: Self = Self::KOREAN;
 
     pub fn new(code: LanguageCode) -> Self {
         Self(code)
@@ -276,15 +285,41 @@ impl TargetLanguage {
         profile_label_en(&self.0)
     }
 
-    /// UI language cycle: German and English only. Thai stays parseable
-    /// legacy data but is no longer selectable; any other code (French,
-    /// generic codes) cycles to English, as Thai always did.
-    pub fn cycled(self) -> Self {
-        if self == Self::ENGLISH {
-            Self::GERMAN
+    /// Selectable target languages in UI cycle order: exactly the
+    /// dedicated-profile set (`language.rs` `dedicated_profile`:
+    /// th/en/de/fr/ja/zh/ko) in fixed order `de → en → fr → ja → zh → ko →
+    /// th`. Thai is included: its profile is fully dedicated (pack,
+    /// reviewer, prepass and coherence rules plus Thai script data in
+    /// `THAI_PROFILE`), and its earlier exclusion from the cycle traced
+    /// to the DE/EN-only UI decision taken when German was added
+    /// (90c43f4), not to any functional gap — the empty `th.json`
+    /// catalog merely falls back to English (`agents/language.rs`).
+    pub const ALL: [Self; 7] = [
+        Self::GERMAN,
+        Self::ENGLISH,
+        Self::FRENCH,
+        Self::JAPANESE,
+        Self::CHINESE,
+        Self::KOREAN,
+        Self::THAI,
+    ];
+
+    /// Next (`forward`) or previous language in [`Self::ALL`], wrapping at
+    /// both ends. A code outside the cycle (a generic or unknown code such
+    /// as `es`) lands on the first entry — German, the default — in both
+    /// directions, rather than stepping away from index 0 as `cycle_in`
+    /// would for a missing value.
+    pub fn cycled(self, forward: bool) -> Self {
+        let i = match Self::ALL.iter().position(|&l| l == self) {
+            Some(i) => i,
+            None => return Self::ALL[0],
+        };
+        let n = Self::ALL.len();
+        Self::ALL[if forward {
+            (i + 1) % n
         } else {
-            Self::ENGLISH
-        }
+            (i + n - 1) % n
+        }]
     }
 }
 
@@ -609,9 +644,55 @@ mod tranche_one_tests {
         assert_eq!(TargetLanguage::default(), TargetLanguage::German);
         assert_eq!(TargetLanguage::German.code(), "de");
         assert_eq!(TargetLanguage::English.label(), "English");
-        assert_eq!(TargetLanguage::German.cycled(), TargetLanguage::English);
-        assert_eq!(TargetLanguage::English.cycled(), TargetLanguage::German);
-        assert_eq!(TargetLanguage::Thai.cycled(), TargetLanguage::English);
+        // New registry-derived cycle (de→en→fr→ja→zh→ko→th): German still
+        // steps to English, English now continues to French, and Thai —
+        // selectable again via its dedicated profile — wraps to German.
+        assert_eq!(TargetLanguage::German.cycled(true), TargetLanguage::English);
+        assert_eq!(TargetLanguage::English.cycled(true), TargetLanguage::French);
+        assert_eq!(TargetLanguage::Thai.cycled(true), TargetLanguage::German);
+        assert_eq!(TargetLanguage::German.cycled(false), TargetLanguage::Thai);
+    }
+
+    #[test]
+    fn target_language_cycle_walks_dedicated_languages_both_ways() {
+        // The forward loop from the default visits exactly ALL, in order,
+        // and closes after precisely ALL.len() steps.
+        let mut visited = Vec::new();
+        let mut cur = TargetLanguage::default();
+        for _ in 0..TargetLanguage::ALL.len() {
+            visited.push(cur);
+            cur = cur.cycled(true);
+        }
+        assert_eq!(
+            cur,
+            TargetLanguage::default(),
+            "forward loop must close after {} steps",
+            TargetLanguage::ALL.len()
+        );
+        assert_eq!(visited, TargetLanguage::ALL);
+
+        // Backward is the exact inverse of forward for every list member.
+        for &l in &TargetLanguage::ALL {
+            assert_eq!(l.cycled(true).cycled(false), l);
+            assert_eq!(l.cycled(false).cycled(true), l);
+        }
+
+        // The cycle is derived from the dedicated profiles: every entry
+        // resolves to one, so a future dedicated profile without a cycle
+        // entry (or a cycle entry without a profile) fails here.
+        for &l in &TargetLanguage::ALL {
+            assert!(
+                crate::model::profile_for(l.code()).has_dedicated,
+                "{} must have a dedicated profile",
+                l.code().as_str()
+            );
+        }
+
+        // A generic code outside the cycle lands on the first entry (DE,
+        // the default) in both directions.
+        let es = TargetLanguage::new(LanguageCode::new("es").unwrap());
+        assert_eq!(es.cycled(true), TargetLanguage::GERMAN);
+        assert_eq!(es.cycled(false), TargetLanguage::GERMAN);
     }
 
     #[test]
