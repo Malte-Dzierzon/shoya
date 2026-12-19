@@ -28,7 +28,6 @@ src/model.rs
 /src/lockfile.rs
 
 # Ops / launcher
-/ops/
 /src/ops.rs
 /src/ops/
 /sha
