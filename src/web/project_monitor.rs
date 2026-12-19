@@ -92,12 +92,13 @@ fn strip_honya_comments(text: &str) -> String {
     while let Some(start) = rest.find("<!--") {
         let after = &rest[start + 4..];
         let trimmed = after.trim_start();
-        if trimmed.starts_with("honya:") {
-            if let Some(end) = trimmed.find("-->") {
-                out.push_str(&rest[..start]);
-                rest = &trimmed[end + 3..];
-                continue;
-            }
+        if let Some(end) = trimmed
+            .find("-->")
+            .filter(|_| trimmed.starts_with("honya:"))
+        {
+            out.push_str(&rest[..start]);
+            rest = &trimmed[end + 3..];
+            continue;
         }
         out.push_str(&rest[..start + 4]);
         rest = after;

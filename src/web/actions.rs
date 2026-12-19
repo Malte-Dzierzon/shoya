@@ -55,10 +55,10 @@ async fn project_or_404(state: &WebState, id: &str) -> Result<crate::model::Proj
 }
 
 /// Resolve a volume by number on a freshly scanned project.
-fn volume_of<'a>(
-    project: &'a crate::model::Project,
+fn volume_of(
+    project: &crate::model::Project,
     number: u32,
-) -> Result<&'a crate::model::Volume, ApiErr> {
+) -> Result<&crate::model::Volume, ApiErr> {
     project
         .volumes
         .iter()

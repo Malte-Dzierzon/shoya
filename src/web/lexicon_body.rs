@@ -292,10 +292,10 @@ pub fn is_style_fixed(line: &str) -> bool {
     if s.is_empty() || s.starts_with('#') {
         return true;
     }
-    if let Some(rest) = s.strip_prefix("- **") {
-        if STYLE_META_WORDS.iter().any(|w| rest.starts_with(w)) && rest.contains("**") {
-            return true;
-        }
+    if s.strip_prefix("- **").is_some_and(|rest| {
+        STYLE_META_WORDS.iter().any(|w| rest.starts_with(w)) && rest.contains("**")
+    }) {
+        return true;
     }
     s.len() > 1 && s.starts_with('_') && s.ends_with('_')
 }

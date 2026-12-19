@@ -143,10 +143,9 @@ const HIGHLIGHT_TERM_CAP: usize = 1500;
 /// `(term, tooltip)` pairs per side, longest first, capped — the
 /// server equivalent of Streamlit `lexicon_highlights` (root domain
 /// stores merged with volume body tables).
-fn lexicon_terms(
-    project_dir: &Path,
-    vol_dir: Option<&Path>,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
+type TermPairs = Vec<(String, String)>;
+
+fn lexicon_terms(project_dir: &Path, vol_dir: Option<&Path>) -> (TermPairs, TermPairs) {
     let mut raw: HashMap<String, (String, String)> = HashMap::new();
     let mut tra: HashMap<String, (String, String)> = HashMap::new();
     let add = |side: &mut HashMap<String, (String, String)>, term: &str, tip: String| {
