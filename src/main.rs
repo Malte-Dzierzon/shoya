@@ -51,6 +51,10 @@ async fn main() -> anyhow::Result<()> {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             return install_launcher::run(&rest);
         }
+        Some("web") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return run_web(&rest).await;
+        }
         Some("consistency-scan") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             std::process::exit(shoya::workspace::consistency_scan::run_cli(&rest));
@@ -294,6 +298,69 @@ fn print_export_help() {
     println!("    without --volume every volume with chapters is exported.");
     println!("    Exit 0 = done, 1 = fatal error.");
 }
+fn print_web_help() {
+    println!("shoya web — read-only Solid web UI (Overview + live Monitor)\n");
+    println!("USAGE:");
+    println!("    shoya web [--port <n>] [--shelf <dir>] [--dist <dir>]");
+    println!("    Binds 127.0.0.1 (default port 4317; 0 picks a free port).");
+    println!("    --shelf  Shelf root to scan (default: $SHOYA_SHELF or cwd).");
+    println!("    --dist   Frontend build dir (default: $SHOYA_WEB_DIST or ./web/dist).");
+    println!("    Exit 0 = stopped cleanly (Ctrl-C), 1 = fatal error.");
+}
+
+/// `shoya web` entry: parse flags, resolve shelf/config/dist, serve.
+/// Read-only slice 0 — no writes, no runs, no key handling.
+async fn run_web(rest: &[String]) -> anyhow::Result<()> {
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        print_web_help();
+        return Ok(());
+    }
+    let mut port: u16 = 4317;
+    let mut shelf: Option<String> = None;
+    let mut dist: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg, None),
+        };
+        let value = |i: &mut usize| -> anyhow::Result<String> {
+            if let Some(value) = &inline {
+                return Ok(value.clone());
+            }
+            *i += 1;
+            rest.get(*i)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("shoya web: {flag} needs a value (try --help)"))
+        };
+        match flag {
+            "--port" => {
+                let raw = value(&mut i)?;
+                port = raw
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("shoya web: invalid --port {raw:?}"))?;
+            }
+            "--shelf" => shelf = Some(value(&mut i)?),
+            "--dist" => dist = Some(value(&mut i)?),
+            other => anyhow::bail!("shoya web: unknown argument {other:?} (try --help)"),
+        }
+        i += 1;
+    }
+    let static_dir = shoya::web::resolve_static_dir(dist.as_deref());
+    if static_dir.is_none() {
+        eprintln!(
+            "shoya web: no frontend build found — APIs still serve, pages need `npm run build` in web/ (or --dist)"
+        );
+    }
+    let state = shoya::web::WebState::new(
+        shoya::web::resolve_shelf(shelf.as_deref()),
+        config::config_dir(),
+        static_dir,
+    );
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    shoya::web::serve(state, addr).await
+}
 
 fn print_help() {
     println!("shoya — AI-assisted Japanese → Thai / English / German light-novel translation\n");
@@ -339,6 +406,8 @@ fn print_help() {
     println!(
         "                      Second-terminal live monitor (events, API calls, tool calls); started via `sha debug`"
     );
+    println!("    shoya web [--port <n>] [--shelf <dir>] [--dist <dir>]");
+    println!("                      Read-only web UI (Overview + live Monitor) on 127.0.0.1:4317");
     println!("    shoya --help      Show this help\n");
     println!("FIRST RUN:");
     println!("    No API key? Just launch — the in-app Welcome guides you through setup,");

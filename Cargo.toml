@@ -41,6 +41,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] } # NOTE: feature is "rustls", NOT "rustls-tls"
 futures = "0.3" # FutureExt::fuse, StreamExt::next for select!
 async-trait = "0.1" # dyn-compatible async LlmClient / ToolExecutor traits
+axum = "0.8" # read-only web UI server (`shoya web`, slice 0); binds 127.0.0.1 only
 
 # --- serialization ---
 serde = { version = "1", features = ["derive"] }
@@ -94,3 +95,6 @@ harness = false
 [[bench]]
 name = "pipeline_bench"
 harness = false
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] } # ServiceExt::oneshot for web handler tests

@@ -71,6 +71,7 @@ pub mod model;
 pub mod ops;
 pub mod theme;
 pub mod ui;
+pub mod web;
 pub mod workspace;
 
 // Compatibility re-exports: moved root modules stay addressable as

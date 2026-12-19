@@ -2,6 +2,7 @@
 /.blueprint
 .gstack/
 /web/node_modules
+/web/dist
 .serena/
 .slim/deepwork/
 # Release hygiene: never track build output, exported books, local locks,

@@ -1,0 +1,362 @@
+//! Handler tests against temp shelf/config/static fixtures via
+//! `tower::ServiceExt::oneshot`; the SSE test additionally reads the first
+//! event over a loopback socket (an infinite stream cannot be collected).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use serde_json::Value;
+use tower::ServiceExt;
+
+use super::{WebState, router};
+use crate::debug::bus::{ActiveCallView, CacheStatsView, DebugSnapshot};
+
+static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Unique temp dir removed on drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("shoya-web-test-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create fixture parent");
+    }
+    std::fs::write(path, contents).expect("write fixture file");
+}
+
+const PROSE: &str = "# Chapter heading\n\nDies ist ein deutlich längerer Quelltext mit \
+    mehreren Sätzen, damit der Kapiteltyp sicher als Prosa gilt und nicht als Bildseite.";
+
+/// Shelf with one real project (`demo-book`: ch1 done, ch2 pending, ch3
+/// partial) plus one non-project dir that the scan must skip.
+fn fixture_shelf() -> TempDir {
+    let shelf = TempDir::new("shelf");
+    let proj = shelf.path().join("demo-book");
+    write(
+        &proj.join("PROJECT.md"),
+        "# Demo Book\n\nA fixture project.\n",
+    );
+    let vol = proj.join("Vol_01");
+    write(&vol.join("raw").join("ch_001.md"), PROSE);
+    write(
+        &vol.join("translated").join("ch_001.md"),
+        "Übersetzter Text.\n",
+    );
+    write(&vol.join("raw").join("ch_002.md"), PROSE);
+    write(&vol.join("raw").join("ch_003.md"), PROSE);
+    write(
+        &vol.join("translated").join("ch_003.md"),
+        "<!-- honya:chunks-total 2 -->\n<!-- honya:chunk 0 -->\nTeilübersetzung.\n",
+    );
+    let not_a_project = shelf.path().join("not-a-project");
+    write(&not_a_project.join("README.md"), "no PROJECT.md here\n");
+    shelf
+}
+
+fn state_for(shelf: &TempDir, config_dir: &TempDir, static_dir: Option<PathBuf>) -> WebState {
+    WebState::new(
+        shelf.path().to_path_buf(),
+        config_dir.path().to_path_buf(),
+        static_dir,
+    )
+}
+
+async fn get_json(path: &str, state: WebState) -> (StatusCode, Value) {
+    let response = router(state)
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("oneshot response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn list_projects_returns_only_real_projects() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let (status, body) = get_json("/api/projects", state_for(&shelf, &config, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let projects = body["projects"].as_array().expect("projects array");
+    assert_eq!(projects.len(), 1, "non-project dir must be skipped: {body}");
+    let project = &projects[0];
+    assert_eq!(project["id"], "demo-book");
+    assert_eq!(project["title"], "Demo Book");
+    assert_eq!(project["volume_count"], 1);
+    assert_eq!(project["progress"]["done"], 1);
+    assert_eq!(project["progress"]["total"], 3);
+    assert_eq!(project["progress"]["status"], "in_progress");
+    assert_eq!(project["counts"]["total"], 3);
+    assert_eq!(project["counts"]["done"], 1);
+    assert_eq!(project["counts"]["pending"], 1);
+    assert_eq!(project["counts"]["partial"], 1);
+}
+
+#[tokio::test]
+async fn overview_counts_and_chapter_statuses() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let (status, body) = get_json(
+        "/api/projects/demo-book/overview",
+        state_for(&shelf, &config, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["id"], "demo-book");
+    let volumes = body["volumes"].as_array().expect("volumes array");
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0]["number"], 1);
+    assert_eq!(volumes[0]["counts"]["total"], 3);
+    let chapters = volumes[0]["chapters"].as_array().expect("chapters array");
+    assert_eq!(chapters.len(), 3);
+    assert_eq!(chapters[0]["number"], 1);
+    assert_eq!(chapters[0]["kind"], "prose");
+    assert_eq!(chapters[0]["status"], "done");
+    assert_eq!(chapters[1]["status"], "pending");
+    assert_eq!(chapters[2]["status"], "partial");
+    assert_eq!(chapters[2]["total_chunks"], 2);
+    assert_eq!(chapters[2]["committed_chunks"], 1);
+}
+
+#[tokio::test]
+async fn overview_unknown_project_is_404_json() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let (status, body) = get_json(
+        "/api/projects/nope/overview",
+        state_for(&shelf, &config, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "project not found: nope");
+}
+
+#[tokio::test]
+async fn unknown_api_route_is_404_json() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let (status, body) = get_json("/api/nope", state_for(&shelf, &config, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "not found: /api/nope");
+}
+
+fn fixture_static() -> TempDir {
+    let dist = TempDir::new("dist");
+    write(
+        &dist.path().join("index.html"),
+        "<!doctype html><title>shoya-fixture</title><div id=\"root\"></div>\n",
+    );
+    write(
+        &dist.path().join("assets").join("app.js"),
+        "console.log('fixture');\n",
+    );
+    write(&dist.path().join("secret.html"), "TOP-SECRET-MARKER\n");
+    dist
+}
+
+async fn get_text(path: &str, state: WebState) -> (StatusCode, String, String) {
+    let response = router(state)
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("oneshot response");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    (
+        status,
+        content_type,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn static_index_asset_and_spa_fallback() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let dist = fixture_static();
+    let state = || state_for(&shelf, &config, Some(dist.path().to_path_buf()));
+
+    let (status, content_type, body) = get_text("/", state()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+    assert!(body.contains("shoya-fixture"), "{body}");
+
+    let (status, content_type, body) = get_text("/assets/app.js", state()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        content_type.starts_with("text/javascript"),
+        "{content_type}"
+    );
+    assert!(body.contains("fixture"), "{body}");
+
+    // Extensionless SPA route falls back to the shell.
+    let (status, _, body) = get_text("/overview", state()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("shoya-fixture"), "{body}");
+
+    // Asset-looking miss is a hard 404, not the shell.
+    let (status, _, _) = get_text("/assets/missing.js", state()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn static_traversal_never_escapes_root() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let dist = fixture_static();
+    let state = state_for(&shelf, &config, Some(dist.path().to_path_buf()));
+    let (status, _, body) = get_text("/%2e%2e/secret.html", state).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!body.contains("TOP-SECRET-MARKER"), "{body}");
+}
+
+#[tokio::test]
+async fn static_missing_dist_answers_build_hint_but_api_works() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let (status, _, body) = get_text("/", state_for(&shelf, &config, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("frontend not built"), "{body}");
+}
+
+fn fixture_snapshot() -> DebugSnapshot {
+    DebugSnapshot {
+        version: 1,
+        pid: 4242,
+        generated_ms: 1_700_000_000_000,
+        run_active: true,
+        active_calls: vec![ActiveCallView {
+            id: "call-1".to_string(),
+            provider: "opencode-go".to_string(),
+            model: "fixture-model".to_string(),
+            agent: "translator".to_string(),
+            chapter: Some(1),
+            chunk: Some(0),
+            attempt: Some(1),
+            stream: true,
+            elapsed_ms: 1200,
+            ttft_ms: Some(300),
+            stream_chars: 400,
+            est_tokens_per_sec: 12.5,
+        }],
+        dropped_lines: 0,
+        cache: Some(CacheStatsView {
+            prompt_tokens: 1000,
+            cached_tokens: 250,
+            cache_hit_rate: 0.25,
+            prefixes: Vec::new(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn load_snapshot_fallback_is_empty_and_stable() {
+    let config = TempDir::new("config");
+    let snapshot = super::monitor::load_snapshot(config.path()).await;
+    assert_eq!(snapshot.generated_ms, 0);
+    assert_eq!(snapshot.pid, 0);
+    assert!(!snapshot.run_active);
+    assert!(snapshot.active_calls.is_empty());
+    assert!(snapshot.cache.is_none());
+}
+
+#[tokio::test]
+async fn monitor_sse_first_event_carries_snapshot() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let snapshot = fixture_snapshot();
+    write(
+        &config.path().join(crate::debug::bus::SNAPSHOT_FILE),
+        &serde_json::to_string(&snapshot).expect("snapshot json"),
+    );
+    let state = state_for(&shelf, &config, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to test server");
+    stream
+        .write_all(
+            b"GET /api/monitor HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+        )
+        .await
+        .expect("write request");
+    let mut reader = BufReader::new(stream);
+    let mut received = String::new();
+    let read_result = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut line = String::new();
+        while !received.contains("fixture-model") {
+            line.clear();
+            let n = reader.read_line(&mut line).await.expect("read sse line");
+            if n == 0 {
+                break;
+            }
+            received.push_str(&line);
+        }
+    })
+    .await;
+    drop(reader);
+    server.abort();
+    assert!(read_result.is_ok(), "timed out waiting for first event");
+    assert!(received.contains("200"), "status line: {received}");
+    assert!(
+        received.contains("text/event-stream"),
+        "content type: {received}"
+    );
+    assert!(received.contains("event: snapshot"), "got: {received}");
+    assert!(received.contains("fixture-model"), "got: {received}");
+    assert!(received.contains("\"run_active\":true"), "got: {received}");
+}
