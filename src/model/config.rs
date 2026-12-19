@@ -252,7 +252,7 @@ fn default_worker_stagger_ms() -> u64 {
     400
 }
 
-/// Default loop-watchdog stall window (seconds). Sits above the 120 s per-request
+/// Default loop-watchdog stall window (seconds). Sits above the 180 s per-request
 /// HTTP timeout so a single slow-but-legit call never trips it — only a genuine
 /// multi-call stall or a stream that never converges does.
 fn default_retry_attempts() -> u32 {
@@ -264,7 +264,7 @@ fn default_retry_cooldown_secs() -> u64 {
 }
 
 fn default_loop_stall_secs() -> u64 {
-    180
+    240
 }
 
 /// Default whole-chapter re-translations allowed before a stalled chapter aborts
@@ -274,7 +274,7 @@ fn default_max_chapter_retranslates() -> u32 {
 }
 
 fn default_request_timeout_secs() -> u64 {
-    120
+    180
 }
 
 pub(super) fn default_first_token_timeout_secs() -> u64 {

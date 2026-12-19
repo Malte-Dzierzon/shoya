@@ -67,7 +67,7 @@ rejection vs. transport error). Typical causes and fixes:
 - First-byte stall: an SSE stream with no bytes for `first_token_timeout_secs`
   (default 35 s) trips a retryable stall; HTTP 400 retries once with a strict
   minimal payload.
-- Loop watchdog: no pipeline progress for `loop_stall_secs` (default 180 s)
+- Loop watchdog: no pipeline progress for `loop_stall_secs` (default 240 s)
   abandons the chapter and re-translates it whole (up to
   `max_chapter_retranslates`, default 2).
 - Rate limits: every provider endpoint shares one `Retry-After` gate (capped
