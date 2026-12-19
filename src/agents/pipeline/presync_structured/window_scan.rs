@@ -13,15 +13,15 @@
 //! by NFC-normalized, case-folded lemma across all windows/chapters
 //! and written through the same presync apply path and gates as
 //! scanner enrichment — no extra enrichment call. Window SHA-256
-//! hashes are collected on the outcome for a later cache slice;
-//! there is no persistent cache here.
+//! hashes are collected on the outcome only for windows that completed
+//! successfully (S3 done-cache, persisted per chapter in VOLUME.md);
+//! failed windows are never recorded and re-enter on the next run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use super::super::PipelineCtx;
@@ -29,6 +29,7 @@ use super::scanner::ScannerOutcome;
 use super::{NewChar, NewTerm, PreSyncDelta, PresyncKind, apply_delta_detailed};
 use crate::llm::client::LlmClient;
 use crate::llm::structured::chat_structured;
+use crate::llm::translation_memory::hash_fields;
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::{AgentModel, AppEvent, LanguageCode, LogLevel, SourceLanguage};
 
@@ -45,6 +46,11 @@ pub(in crate::agents::pipeline) const WINDOW_MAX_ENTRIES: usize = 64;
 const WINDOW_PARALLELISM: usize = 3;
 /// Evidence spans kept per merged lemma.
 const WINDOW_EVIDENCE_PER_ENTRY: usize = 3;
+/// Prompt-version salt for the window done-cache (S3, `DIGEST_VERSION`
+/// pattern): folded into every window hash together with the system
+/// prompt and model id, so an edited extraction can never hit a stale
+/// done entry. Bump when window prompt/schema semantics change.
+const WINDOW_SCAN_PROMPT_VERSION: u32 = 1;
 
 /// True when `code` has no dedicated algorithmic scanner.
 pub(in crate::agents::pipeline) fn is_scannerless_code(code: &LanguageCode) -> bool {
@@ -154,14 +160,9 @@ pub(super) fn window_texts(text: &str, max_chars: usize) -> Vec<String> {
     windows
 }
 
-fn window_hash(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn window_hash(text: &str, model: &AgentModel, system: &str) -> String {
+    let version = WINDOW_SCAN_PROMPT_VERSION.to_string();
+    hash_fields(&["shoya-window-scan-v1", &version, system, &model.model, text])
 }
 
 pub(super) fn nfc(s: &str) -> String {
@@ -461,9 +462,9 @@ fn to_new_term(m: &MergedEntry) -> NewTerm {
     }
 }
 
-/// One collected window outcome: (chapter, window text, payload on
-/// success; `None` after the window's retry also failed).
-type WindowCollectResult = (u32, String, Option<(WindowPayload, Usage)>);
+/// One collected window outcome: (chapter, window text, salted window
+/// hash, payload on success; `None` after the window's retry also failed).
+type WindowCollectResult = (u32, String, String, Option<(WindowPayload, Usage)>);
 
 /// Extraction core over chapter texts (client injected, like the
 /// scanner enrichment core): window each chapter, extract per window
@@ -475,6 +476,11 @@ type WindowCollectResult = (u32, String, Option<(WindowPayload, Usage)>);
 /// Extraction calls for distinct windows overlap (bounded by
 /// [`WINDOW_PARALLELISM`]); reconciliation/merge/apply stay in
 /// window order, so results match the serial loop exactly.
+/// `done_hashes` is the S3 done-cache for these chapters: windows whose
+/// salted hash is in the set are skipped before any budget or call.
+/// Successful windows are reported on the outcome (`window_done`) for
+/// the caller to persist — this core never writes the cache itself, so
+/// injected-client tests stay free of VOLUME.md side effects.
 pub(super) async fn extract_and_apply(
     client: &dyn LlmClient,
     model: &AgentModel,
@@ -483,24 +489,30 @@ pub(super) async fn extract_and_apply(
     system: &str,
     timeout: Duration,
     max_windows: Option<usize>,
+    done_hashes: &HashSet<String>,
 ) -> ScannerOutcome {
     let mut outcome = ScannerOutcome::default();
     let mut merged: Vec<MergedEntry> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     // Phase 1 (plan): window every chapter in order, applying the E2
     // volume budget exactly as the serial loop did — past the cap a
-    // window counts as deferred, never called. Hashes are collected
-    // here so the outcome does not depend on completion order.
-    let mut jobs: Vec<(u32, String)> = Vec::new();
+    // window counts as deferred, never called. Cached windows (S3) are
+    // skipped first and consume no budget. The salted hash rides along
+    // on the job so phase 3 can record successes without re-hashing.
+    let mut jobs: Vec<(u32, String, String)> = Vec::new();
     for &(chapter, text) in chapters {
         for window in window_texts(text, WINDOW_MAX_CHARS) {
+            let hash = window_hash(&window, model, system);
+            if done_hashes.contains(&hash) {
+                outcome.windows_cached += 1;
+                continue;
+            }
             if max_windows.is_some_and(|budget| outcome.windows >= budget) {
                 outcome.windows_deferred += 1;
                 continue;
             }
             outcome.windows += 1;
-            outcome.window_hashes.push(window_hash(&window));
-            jobs.push((chapter, window));
+            jobs.push((chapter, window, hash));
         }
     }
     // Phase 2 (collect): extraction calls overlap at up to
@@ -511,7 +523,7 @@ pub(super) async fn extract_and_apply(
     let job_count = jobs.len();
     let mut collected: Vec<WindowCollectResult> = Vec::with_capacity(job_count);
     let mut pending = stream::iter(jobs)
-        .map(|(chapter, window)| async move {
+        .map(|(chapter, window, hash)| async move {
             let result =
                 match extract_window(client, model, system, chapter, &window, timeout).await {
                     Ok(pair) => Some(pair),
@@ -519,7 +531,7 @@ pub(super) async fn extract_and_apply(
                         .await
                         .ok(),
                 };
-            (chapter, window, result)
+            (chapter, window, hash, result)
         })
         .buffered(WINDOW_PARALLELISM);
     while let Some(item) = pending.next().await {
@@ -528,7 +540,7 @@ pub(super) async fn extract_and_apply(
     // Phase 3 (apply): reconcile, merge and count in window order —
     // unchanged from the serial loop, so first-seen/representative
     // tie-breaks and write order stay deterministic.
-    for (chapter, window, result) in collected {
+    for (chapter, window, hash, result) in collected {
         let (payload, usage) = match result {
             Some(pair) => pair,
             None => {
@@ -536,6 +548,10 @@ pub(super) async fn extract_and_apply(
                 continue;
             }
         };
+        // S3: only completed extractions enter the done-cache — recording
+        // plan-time hashes here would exempt failed windows forever.
+        outcome.window_hashes.push(hash.clone());
+        outcome.window_done.entry(chapter).or_default().push(hash);
         outcome.calls += 1;
         outcome.usage.add(&usage);
         let entries = payload.entries;
@@ -605,6 +621,31 @@ pub(super) async fn extract_and_apply(
     outcome
 }
 
+/// S3 done-cache read: salted hashes persisted for `chapters` in
+/// VOLUME.md. The hash already folds in prompt version, system prompt
+/// and model id, so a plain set membership test is the whole gate.
+pub(super) fn window_done_hashes(
+    ws: &crate::workspace::Workspace,
+    chapters: &[u32],
+) -> HashSet<String> {
+    let data = crate::workspace::volume::load(ws);
+    let mut out = HashSet::new();
+    for chapter in chapters {
+        if let Some(hashes) = data.window_scan_done.get(&chapter.to_string()) {
+            out.extend(hashes.iter().cloned());
+        }
+    }
+    out
+}
+
+/// S3 persist: merge the outcome's phase-3 successes into VOLUME.md
+/// (best-effort — a failed write only loses the cache, never the run).
+pub(super) fn persist_window_done(ws: &crate::workspace::Workspace, outcome: &ScannerOutcome) {
+    if !outcome.window_done.is_empty() {
+        let _ = crate::workspace::volume::add_window_scan_done(ws, &outcome.window_done);
+    }
+}
+
 fn log_window_summary(ctx: &PipelineCtx, scope: &str, outcome: &ScannerOutcome) {
     if outcome.failed_windows > 0 {
         ctx.tx.send(AppEvent::Log {
@@ -618,9 +659,10 @@ fn log_window_summary(ctx: &PipelineCtx, scope: &str, outcome: &ScannerOutcome) 
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "{scope}: window-scan: windows={} windows_deferred={} hashes={} sent={} applied={} deduped={} dropped_hallucinated={} dropped_invalid={} truncated={} below_confidence={} failed_windows={} calls={}",
+            "{scope}: window-scan: windows={} windows_deferred={} windows_cached={} hashes={} sent={} applied={} deduped={} dropped_hallucinated={} dropped_invalid={} truncated={} below_confidence={} failed_windows={} calls={}",
             outcome.windows,
             outcome.windows_deferred,
+            outcome.windows_cached,
             outcome.window_hashes.len(),
             outcome.sent,
             outcome.applied,
@@ -679,6 +721,7 @@ pub(in crate::agents::pipeline) async fn run_window_scan_for_chapter(
             ..ScannerOutcome::default()
         };
     };
+    let done = window_done_hashes(&ctx.ws, &[chapter]);
     let outcome = extract_and_apply(
         orch_client.as_ref(),
         &ctx.models.orchestrator,
@@ -687,8 +730,10 @@ pub(in crate::agents::pipeline) async fn run_window_scan_for_chapter(
         &system,
         ctx.cfg.timeout(),
         None,
+        &done,
     )
     .await;
+    persist_window_done(&ctx.ws, &outcome);
     log_window_summary(ctx, &format!("chapter {chapter}"), &outcome);
     outcome
 }
@@ -741,6 +786,8 @@ pub(in crate::agents::pipeline) async fn run_window_scan_volume(
             ..ScannerOutcome::default()
         };
     };
+    let chapter_numbers: Vec<u32> = chapters.iter().map(|(ch, _)| *ch).collect();
+    let done = window_done_hashes(&ctx.ws, &chapter_numbers);
     let outcome = extract_and_apply(
         orch_client.as_ref(),
         &ctx.models.orchestrator,
@@ -749,8 +796,10 @@ pub(in crate::agents::pipeline) async fn run_window_scan_volume(
         &system,
         ctx.cfg.timeout(),
         Some(super::scanner::SCANNER_VOLUME_MAX_WINDOWS),
+        &done,
     )
     .await;
+    persist_window_done(&ctx.ws, &outcome);
     log_window_summary(ctx, &format!("volume {vol}"), &outcome);
     outcome
 }
@@ -843,6 +892,15 @@ mod tests {
         ws: &crate::workspace::Workspace,
         chapters: &[(u32, &str)],
     ) -> ScannerOutcome {
+        run_core_done(client, ws, chapters, &HashSet::new()).await
+    }
+
+    async fn run_core_done(
+        client: &dyn LlmClient,
+        ws: &crate::workspace::Workspace,
+        chapters: &[(u32, &str)],
+        done: &HashSet<String>,
+    ) -> ScannerOutcome {
         extract_and_apply(
             client,
             &AgentModel::openrouter("mock"),
@@ -851,6 +909,7 @@ mod tests {
             "test system",
             Duration::from_secs(5),
             None,
+            done,
         )
         .await
     }
@@ -1175,5 +1234,80 @@ mod tests {
             "no retries: counters match the sequential shape"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// S3: a second run over the same texts with the first run's
+    /// successful hashes as the done set makes zero window calls.
+    #[tokio::test]
+    async fn done_cache_second_run_makes_zero_window_calls() {
+        let (dir, ws) = temp_ws("done_cache_hit");
+        let text = "Анна пришла домой и села у окна.";
+        let body = payload(vec![entry("Анна", "Анна", "character", "female")]);
+        let client = QueueWindow {
+            calls: AtomicU32::new(0),
+            responses: vec![Ok(body)],
+        };
+        let first = run_core(&client, &ws, &[(1, text)]).await;
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first.window_done[&1].len(),
+            1,
+            "success recorded: {first:?}"
+        );
+        let done: HashSet<String> = first.window_done.values().flatten().cloned().collect();
+        let second = run_core_done(&client, &ws, &[(1, text)], &done).await;
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            1,
+            "cached window makes no new call"
+        );
+        assert_eq!(second.windows, 0);
+        assert_eq!(second.windows_cached, 1);
+        assert_eq!(second.calls, 0);
+        assert!(second.window_done.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S3 trap case: a window that failed after its retry is NOT recorded
+    /// (plan-time hashes must never persist), so the next run repeats it.
+    #[tokio::test]
+    async fn failed_window_is_not_cached_and_is_repeated_next_run() {
+        let (dir, ws) = temp_ws("done_cache_miss_failed");
+        let text = "Анна пришла домой и села у окна.";
+        let body = payload(vec![entry("Анна", "Анна", "character", "female")]);
+        let client = QueueWindow {
+            calls: AtomicU32::new(0),
+            responses: vec![Err(()), Err(()), Ok(body)],
+        };
+        let first = run_core(&client, &ws, &[(1, text)]).await;
+        assert_eq!(first.failed_windows, 1);
+        assert!(first.window_hashes.is_empty(), "no plan-time hash kept");
+        assert!(first.window_done.is_empty(), "failed window not persisted");
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2, "try + one retry");
+        let done: HashSet<String> = first.window_done.values().flatten().cloned().collect();
+        let second = run_core_done(&client, &ws, &[(1, text)], &done).await;
+        assert_eq!(
+            client.calls.load(Ordering::SeqCst),
+            3,
+            "failed window repeated on the next run"
+        );
+        assert_eq!(second.failed_windows, 0);
+        assert_eq!(second.window_done[&1].len(), 1);
+        assert_eq!(roster_names(&ws), ["Анна"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// S3 salt: the done-cache key binds model and system prompt, so a
+    /// model swap or prompt edit can never hit a stale entry.
+    #[test]
+    fn window_hash_differs_by_system_and_model() {
+        let text = "Анна пришла домой.";
+        let a = window_hash(text, &AgentModel::openrouter("mock-a"), "sys-a");
+        let same = window_hash(text, &AgentModel::openrouter("mock-a"), "sys-a");
+        let other_model = window_hash(text, &AgentModel::openrouter("mock-b"), "sys-a");
+        let other_system = window_hash(text, &AgentModel::openrouter("mock-a"), "sys-b");
+        assert_eq!(a, same);
+        assert_ne!(a, other_model);
+        assert_ne!(a, other_system);
     }
 }

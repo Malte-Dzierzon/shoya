@@ -7747,6 +7747,47 @@ async fn scanner_e1_ru_chapter_presync_seeds_lemmas_via_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S3 end-to-end (chapter runner): the first window run persists its
+/// successful hashes to VOLUME.md; an identical second run is fully
+/// cached — zero new window calls.
+#[tokio::test]
+async fn scanner_s3_window_done_cache_persists_and_skips_second_run() {
+    let (dir, ws) = temp_ws("scanner_s3_done_persist");
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
+        window_responses: vec![e1_window_payload(&[("Иван", "Иван")])],
+        scanner_response: "{}".to_string(),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let raw = "Иван вошёл в дом и сел у окна.";
+    let first =
+        super::presync_structured::window_scan::run_window_scan_for_chapter(&ctx, 1, raw, true)
+            .await;
+    assert_eq!(client.window_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(first.window_done[&1].len(), 1, "{first:?}");
+    let data = volume::load(&ws);
+    assert_eq!(
+        data.window_scan_done["1"].len(),
+        1,
+        "successful hash persisted to VOLUME.md: {data:?}"
+    );
+    let second =
+        super::presync_structured::window_scan::run_window_scan_for_chapter(&ctx, 1, raw, true)
+            .await;
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        1,
+        "second identical run makes no window call"
+    );
+    assert_eq!(second.windows_cached, 1);
+    assert_eq!(second.calls, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn scanner_e1_ru_volume_scan_seeds_before_chapter1() {
     let (dir, ws) = temp_ws("scanner_e1_ru_volume");

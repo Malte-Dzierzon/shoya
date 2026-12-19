@@ -18,7 +18,7 @@
 //! ≤2-tool-round metadata-turn budget (guarantee #6) is untouched: these
 //! are single-shot calls in the presync phase, like `run_structured_presync`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use super::super::style_refine::style_block_for;
@@ -100,6 +100,12 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     pub windows: usize,
     /// Window-scan windows past the volume budget, never called (E2).
     pub windows_deferred: usize,
+    /// Window-scan windows skipped because their salted hash is already
+    /// persisted as done (S3); they consume no volume budget and no call.
+    pub windows_cached: usize,
+    /// Salted hashes of windows whose extraction completed this run,
+    /// per chapter (S3 persist set; failed windows are excluded).
+    pub window_done: BTreeMap<u32, Vec<String>>,
     /// Window-scan windows that failed after their one retry.
     pub failed_windows: usize,
     /// NFC-casefolded keys of every accepted extraction span + lemma
@@ -117,7 +123,8 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     /// Candidates past the classification batch budget (E3); also
     /// folded into `deferred`.
     pub classification_deferred: usize,
-    /// SHA-256 hex of each processed window text (E1 cache-ready).
+    /// Salted hashes of windows that completed successfully this run
+    /// (S3; plan-time hashes of failed/deferred windows are not kept).
     pub window_hashes: Vec<String>,
     /// LLM calls made (primary + re-batches).
     pub calls: usize,

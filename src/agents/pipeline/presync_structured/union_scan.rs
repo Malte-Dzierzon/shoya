@@ -32,7 +32,8 @@ use super::scanner::{
     known_surfaces, log_batch_reports, surface_known,
 };
 use super::window_scan::{
-    dedup_key, extract_and_apply, nfc, sentence_ranges, window_system_prompt,
+    dedup_key, extract_and_apply, nfc, persist_window_done, sentence_ranges, window_done_hashes,
+    window_system_prompt,
 };
 use crate::agents::context::entity_scan::ScannedCandidate;
 use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
@@ -274,6 +275,8 @@ pub(super) async fn union_scan_capped(
     max_class_batches: usize,
     max_enrich_batches: usize,
 ) -> ScannerOutcome {
+    let chapter_numbers: Vec<u32> = chapters.iter().map(|(ch, _)| *ch).collect();
+    let done = window_done_hashes(ws, &chapter_numbers);
     let mut outcome = extract_and_apply(
         client,
         model,
@@ -282,6 +285,7 @@ pub(super) async fn union_scan_capped(
         window_system,
         timeout,
         max_windows,
+        &done,
     )
     .await;
     let extraction_failed = outcome.failed;
@@ -361,6 +365,9 @@ pub(super) async fn union_scan_capped(
     } else {
         extraction_failed
     };
+    // S3: persist phase-3 window successes (cached windows contributed
+    // none) so the next chapter/volume run skips their extraction calls.
+    persist_window_done(ws, &outcome);
     outcome
 }
 
