@@ -4,29 +4,31 @@ import { Show } from "solid-js";
 const CONTROL_BASE =
   "w-full h-9 px-3 rounded-(--radius-sm) border border-(--border) bg-(--surface) text-(--fg) text-[14px] shadow-(--shadow-sm) transition-[border-color,background-color] duration-120 hover:border-(--border-strong) focus:outline-2 focus:outline-offset-1 focus:outline-(--accent) disabled:opacity-50 disabled:cursor-not-allowed placeholder:text-(--muted)";
 
-export interface TextInputProps extends Omit<JSX.InputHTMLAttributes<HTMLInputElement>, "class"> {
+export interface TextInputProps extends JSX.InputHTMLAttributes<HTMLInputElement> {
   invalid?: boolean;
+  class?: string;
 }
 
 /** Token-styled text input (h-9, hairline border, accent focus ring). */
 export function TextInput(props: TextInputProps): JSX.Element {
-  const { invalid, ...rest } = props;
+  const { invalid, class: cls, ...rest } = props;
   return (
     <input
       {...rest}
       aria-invalid={invalid ? ("true" as const) : undefined}
-      class={[CONTROL_BASE, invalid ? "border-(--bad-border)" : ""].filter(Boolean).join(" ")}
+      class={[CONTROL_BASE, cls ?? "", invalid ? "border-(--bad-border)" : ""].filter(Boolean).join(" ")}
     />
   );
 }
 
-export interface TextAreaProps extends Omit<JSX.TextareaHTMLAttributes<HTMLTextAreaElement>, "class"> {
+export interface TextAreaProps extends JSX.TextareaHTMLAttributes<HTMLTextAreaElement> {
   invalid?: boolean;
+  class?: string;
 }
 
 /** Token-styled multi-line text input. */
 export function TextArea(props: TextAreaProps): JSX.Element {
-  const { invalid, ...rest } = props;
+  const { invalid, class: cls, ...rest } = props;
   return (
     <textarea
       {...rest}
@@ -34,6 +36,7 @@ export function TextArea(props: TextAreaProps): JSX.Element {
       class={[
         CONTROL_BASE,
         "h-auto py-2 leading-[1.55] resize-y",
+        cls ?? "",
         invalid ? "border-(--bad-border)" : "",
       ]
         .filter(Boolean)
@@ -42,12 +45,19 @@ export function TextArea(props: TextAreaProps): JSX.Element {
   );
 }
 
-export interface SelectInputProps extends Omit<JSX.SelectHTMLAttributes<HTMLSelectElement>, "class"> {}
+export interface SelectInputProps extends JSX.SelectHTMLAttributes<HTMLSelectElement> {
+  class?: string;
+}
 
 /** Native select with token styling (`.select-input` owns the chevron). */
 export function SelectInput(props: SelectInputProps): JSX.Element {
-  const { ...rest } = props;
-  return <select {...rest} class={[CONTROL_BASE, "select-input appearance-none pr-8 cursor-pointer"].join(" ")} />;
+  const { class: cls, ...rest } = props;
+  return (
+    <select
+      {...rest}
+      class={[CONTROL_BASE, "select-input appearance-none pr-8 cursor-pointer", cls ?? ""].filter(Boolean).join(" ")}
+    />
+  );
 }
 
 export interface FieldProps {

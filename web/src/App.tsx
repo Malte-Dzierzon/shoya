@@ -3,13 +3,17 @@ import type { JSX } from "@solidjs/web";
 import { BrandMarkIcon, Button, MoonIcon, SunIcon } from "./components";
 import { Monitor } from "./views/Monitor";
 import { Overview } from "./views/Overview";
+import { Project } from "./views/Project";
 
-type Route = { name: "overview" } | { name: "monitor" };
+type Route = { name: "overview" | "monitor" | "project"; id?: string };
 
 function parseHash(hash: string): Route {
   const h = hash.replace(/^#\/?/, "");
-  const seg = h.split("/").filter(Boolean);
+  const [path, query] = h.split("?");
+  const seg = path.split("/").filter(Boolean);
+  const params = new URLSearchParams(query ?? "");
   if (seg[0] === "monitor") return { name: "monitor" };
+  if (seg[0] === "project") return { name: "project", id: params.get("id") ?? undefined };
   return { name: "overview" };
 }
 
@@ -92,9 +96,10 @@ export function App(): JSX.Element {
 
             <nav aria-label="Primary" class="flex items-center gap-1 sm:gap-2 overflow-x-auto">
               <NavLink href="#/overview" label="Overview" active={r().name === "overview"} />
+              <NavLink href="#/project" label="Project" active={r().name === "project"} />
               <NavLink href="#/monitor" label="Monitor" active={r().name === "monitor"} />
               <DisabledNavLink label="Settings" hint="Settings — coming in a later slice" />
-              <DisabledNavLink label="QA & Reader" hint="QA & Reader — coming in a later slice" />
+              <DisabledNavLink label="QA &amp; Reader" hint="QA & Reader — coming in a later slice" />
               <DisabledNavLink label="Lexicon" hint="Lexicon — coming in a later slice" />
             </nav>
           </div>
@@ -114,7 +119,10 @@ export function App(): JSX.Element {
       </header>
 
       <main class="flex-1 w-full max-w-[1560px] mx-auto px-5 sm:px-8 py-10 pb-24 min-w-0">
-        <Show when={r().name === "monitor"} fallback={<Overview />}>
+        <Show when={r().name === "project"}>
+          <Project initialId={r().name === "project" ? r().id : undefined} />
+        </Show>
+        <Show when={r().name === "monitor"} fallback={<Show when={r().name === "overview"}><Overview /></Show>}>
           <Monitor />
         </Show>
       </main>

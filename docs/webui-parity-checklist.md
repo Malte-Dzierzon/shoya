@@ -43,15 +43,15 @@ implizit) und bewusst so beauftragt.
 
 | Streamlit | Neu | Status |
 |---|---|---|
-| Projekt-Select (Titel (id)), Default aus `_project_pick` | `Project.tsx`, Default aus Hash `?id=` | 🔨 |
-| Kopfkarte: Titel, `id · n volume(s)`, Status-Präzedenz Running > NeedsReview > Done > Idle, Projekt-Fortschritt + Stat-Streifen | DTOs `/api/projects`, `/overview`; Präzedenz in `projectModel.ts` | 🔨 |
-| Volume-Select, „Vol NN — Label“, Bible-Popover (ersten 2000 Zeichen) | `GET /api/projects/{id}/volumes/{n}/bible` | 🔨 |
-| Volume-Stat-Streifen Active/Done/NeedsReview/Pending/Skipped | Ableitung im Frontend-Modell: Skipped = `kind != prose` (Rust-Status kennt kein Skipped; Streamlit zählt leere/Bild-Kapitel so — `scan.rs:derive_status_from_scan` weicht hier bewusst ab und bleibt kanonisch für Badges in Overview) | 🔨 |
-| Aktionen: Start/Resume, Translate Volume, Requeue All, Translate NeedsReview (Requeue + Run), Stop; Notice-Banner + Toast + „Open Monitor“ | `POST /run`, `POST /requeue`, `POST /requeue-needs-review`, `POST /stop`; Notice im View-State | 🔨 |
-| Filter All/NeedsReview/Pending/Done + Suche (Nummer `NNN` oder Titel, case-insensitiv), Partial zählt als Pending | `projectModel.ts` (`matchesChapter`), Node-Tests | 🔨 |
-| Pagination 50/Seite, Prev/Next, „x / y chapters“ | View-State, identische Seitengröße | 🔨 |
-| Kapitelzeilen: `#NNN`, Titel, Status-Badge, Translated Yes/—, Requeue (disabled Skipped), Translate, Reader → QA mit Vorauswahl | DTO `has_translated`; Aktionen wie oben; Reader-Link `#/qa?project=&vol=&ch=` | 🔨 |
-| Requeue = `translated/ch_NNN.md` → `.md.bak` umbenennen (kein Löschen) | `POST /requeue` mit `os.replace`-Semantik (`std::fs::rename`) | 🔨 |
+| Projekt-Select (Titel (id)), Default aus `_project_pick` | `Project.tsx`, Default aus Hash `?id=` | ✅ Frontend |
+| Kopfkarte: Titel, `id · n volume(s)`, Status-Präzedenz Running > NeedsReview > Done > Idle, Projekt-Fortschritt + Stat-Streifen | DTOs `/api/projects`, `/overview`; Präzedenz in `projectModel.ts` | ✅ Frontend |
+| Volume-Select, „Vol NN — Label“, Bible-Popover (ersten 2000 Zeichen) | `GET /api/projects/{id}/volumes/{n}/bible` | ✅ Frontend |
+| Volume-Stat-Streifen Active/Done/NeedsReview/Pending/Skipped | Ableitung im Frontend-Modell: Skipped = `kind != prose` (Rust-Status kennt kein Skipped; Streamlit zählt leere/Bild-Kapitel so — `scan.rs:derive_status_from_scan` weicht hier bewusst ab und bleibt kanonisch für Badges in Overview) | ✅ Frontend |
+| Aktionen: Start/Resume, Translate Volume, Requeue All, Translate NeedsReview (Requeue + Run), Stop; Notice-Banner + Toast + „Open Monitor“ | `POST /run`, `POST /requeue`, `POST /requeue-needs-review`, `POST /stop`; Notice im View-State | ✅ Frontend |
+| Filter All/NeedsReview/Pending/Done + Suche (Nummer `NNN` oder Titel, case-insensitiv), Partial zählt als Pending | `projectModel.ts` (`matchesChapter`), Node-Tests | ✅ Frontend |
+| Pagination 50/Seite, Prev/Next, „x / y chapters“ | View-State, identische Seitengröße | ✅ Frontend |
+| Kapitelzeilen: `#NNN`, Titel, Status-Badge, Translated Yes/—, Requeue (disabled Skipped), Translate, Reader → QA mit Vorauswahl | DTO `has_translated`; Aktionen wie oben; Reader-Link `#/qa?project=&vol=&ch=` | ✅ Frontend |
+| Requeue = `translated/ch_NNN.md` → `.md.bak` umbenennen (kein Löschen) | `POST /requeue` mit `os.replace`-Semantik (`std::fs::rename`) | ✅ Frontend |
 
 ## Monitor (`web_ui/views/monitor.py` + `widgets.py`, MVP-SSE)
 
