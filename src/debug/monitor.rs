@@ -647,4 +647,99 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn monitor_finish_pairs_started_call_and_clears_active() {
+        use crate::debug::bus::{ActiveCallView, DebugRecord, DebugSnapshot};
+        use crate::debug::feed::row_from_record;
+
+        let paths = test_paths("finish-pair");
+        let snapshot_path = paths.snapshot.clone();
+        let mut m = Monitor::new(paths);
+        m.ingest(row_from_record(DebugRecord::LlmStarted {
+            id: "llm-7".to_string(),
+            ts_ms: 100,
+            provider: "prov".to_string(),
+            model: "model-x".to_string(),
+            agent: "translator".to_string(),
+            chapter: Some(2),
+            chunk: Some(1),
+            attempt: Some(0),
+            stream: true,
+        }));
+        let snap = DebugSnapshot {
+            version: 1,
+            pid: 4242,
+            generated_ms: 200,
+            run_active: true,
+            active_calls: vec![ActiveCallView {
+                id: "llm-7".to_string(),
+                provider: "prov".to_string(),
+                model: "model-x".to_string(),
+                agent: "translator".to_string(),
+                chapter: Some(2),
+                chunk: Some(1),
+                attempt: Some(0),
+                stream: true,
+                elapsed_ms: 50,
+                ttft_ms: Some(10),
+                stream_chars: 400,
+                est_tokens_per_sec: 20.0,
+            }],
+            dropped_lines: 0,
+            cache: None,
+        };
+        std::fs::write(&snapshot_path, serde_json::to_string(&snap).unwrap()).unwrap();
+        m.refresh_snapshot();
+        assert!(
+            m.calls.contains_key("llm-7"),
+            "snapshot populates the live call"
+        );
+
+        m.ingest(row_from_record(DebugRecord::LlmFinished {
+            id: "llm-7".to_string(),
+            ts_ms: 300,
+            provider: "prov".to_string(),
+            model: "model-x".to_string(),
+            agent: "translator".to_string(),
+            chapter: Some(2),
+            chunk: Some(1),
+            attempt: Some(0),
+            ok: true,
+            duration_ms: 1234,
+            ttft_ms: Some(120),
+            prompt_tokens: 100,
+            cached_tokens: 0,
+            completion_tokens: 50,
+            total_tokens: 150,
+            tokens_per_sec: 40.5,
+            cost_usd: 0.0012,
+            error: None,
+        }));
+
+        assert!(
+            !m.calls.contains_key("llm-7"),
+            "finish clears the live call"
+        );
+        assert_eq!(m.finished.len(), 1);
+        assert_eq!(m.rows.len(), 2, "start and finish both land in the log");
+        let rows = m.table_rows();
+        assert_eq!(rows.len(), 1);
+        let done = &rows[0];
+        assert_eq!(done.id, "llm-7");
+        assert_eq!(done.state, "done");
+        assert_eq!(
+            done.provider, "prov",
+            "paired view keeps the snapshot identity"
+        );
+        assert_eq!(done.model, "model-x");
+        assert_eq!(done.agent, "translator");
+        assert_eq!(done.elapsed_ms, 1234);
+        assert_eq!(done.ttft_ms, Some(120));
+        assert_eq!(done.prompt, 100);
+        assert_eq!(done.completion, 50);
+        assert!((done.tps - 40.5).abs() < 1e-9);
+        assert!(!done.tps_estimated, "finish tok/s is exact, not estimated");
+        assert!((done.cost_usd - 0.0012).abs() < 1e-9);
+    }
 }
