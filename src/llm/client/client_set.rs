@@ -711,4 +711,111 @@ mod tests {
         assert_eq!(seen, ["ok-text"]);
         assert_eq!(lane.calls(), 1);
     }
+    /// Slow stub for the zero-timeout deadline test: every call parks for
+    /// `delay` before answering, so a zero budget applied as a real
+    /// deadline would kill it at once.
+    struct SlowStubClient {
+        key: String,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl LlmClient for SlowStubClient {
+        async fn chat(
+            &self,
+            req: &super::super::ChatRequest,
+        ) -> super::super::Result<super::super::ChatResponse> {
+            tokio::time::sleep(self.delay).await;
+            Ok(super::super::ChatResponse {
+                id: Some("slow-stub".to_string()),
+                model: Some(req.model.clone()),
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: Some(format!("ok:{}", req.model)),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: None,
+                service_tier: None,
+            })
+        }
+
+        async fn chat_stream(
+            &self,
+            req: &super::super::ChatRequest,
+            on_delta: &mut (dyn for<'a> FnMut(super::super::StreamDelta<'a>) + Send),
+        ) -> super::super::Result<super::super::ChatResponse> {
+            tokio::time::sleep(self.delay).await;
+            on_delta(super::super::StreamDelta::Content("slow-ok"));
+            Ok(super::super::ChatResponse {
+                id: Some("slow-stub".to_string()),
+                model: Some(req.model.clone()),
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content: Some("slow-ok".to_string()),
+                        tool_calls: None,
+                    },
+                    finish_reason: Some("stop".to_string()),
+                }],
+                usage: None,
+                service_tier: None,
+            })
+        }
+
+        fn scheduler_key(&self) -> String {
+            self.key.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_client_zero_timeout_never_kills_chat_nor_stream() {
+        use super::super::{LlmError, StreamDelta};
+        let delay = Duration::from_millis(200);
+        let slow = Arc::new(SlowStubClient {
+            key: "https://slow.example/v1".to_string(),
+            delay,
+        });
+        // Zero timeout is the passthrough arm of `DeadlineClient::within`:
+        // the 200ms inner calls must complete, never die DeadlineExceeded.
+        let passthrough = DeadlineClient::wrap(slow.clone() as Arc<dyn LlmClient>, Duration::ZERO);
+        let started = std::time::Instant::now();
+        let resp = tokio::time::timeout(Duration::from_secs(5), passthrough.chat(&stub_req("m1")))
+            .await
+            .expect("zero-timeout chat must not hang")
+            .expect("zero timeout must never kill chat");
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "chat returned before the slow inner call finished"
+        );
+        let content = resp.choices[0].message.content.clone().unwrap_or_default();
+        assert_eq!(content, "ok:m1");
+        let mut seen: Vec<String> = Vec::new();
+        let mut sink = |d: StreamDelta<'_>| {
+            if let StreamDelta::Content(t) = d {
+                seen.push(t.to_string());
+            }
+        };
+        passthrough
+            .chat_stream(&stub_req("m1"), &mut sink)
+            .await
+            .expect("zero timeout must never kill the stream");
+        assert_eq!(seen, ["slow-ok"]);
+        // Control: the same slow inner under a tiny nonzero deadline DOES
+        // die — proves the stub is slow enough that zero-as-deadline would
+        // have killed the calls above, so the passthrough arm saved them.
+        let capped = DeadlineClient::wrap(slow as Arc<dyn LlmClient>, Duration::from_millis(30));
+        let err = capped
+            .chat(&stub_req("m1"))
+            .await
+            .expect_err("30ms deadline must kill the 200ms chat");
+        assert!(
+            matches!(err, LlmError::DeadlineExceeded { .. }),
+            "expected DeadlineExceeded, got: {err}"
+        );
+    }
 }
