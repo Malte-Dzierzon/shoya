@@ -57,10 +57,18 @@ pub fn set_prepass_attempts(ws: &Workspace, attempts: u32) -> std::io::Result<()
 /// Merge successfully completed window-extraction hashes (S3 done-cache)
 /// into the volume's per-chapter record and persist. Existing hashes are
 /// kept; duplicates are not repeated.
+///
+/// P0/S4 (Q6): the cache is capped at 8192 hashes in total — past the
+/// cap the oldest entries (front of each chapter's insertion-ordered
+/// vec, chapters in map order) are dropped first, so the newest
+/// hashes always remain. Dropping a hash only costs a re-extraction
+/// of that window on a later run; correctness is hash-gated either way.
 pub fn add_window_scan_done(
     ws: &Workspace,
     done: &BTreeMap<u32, Vec<String>>,
 ) -> std::io::Result<()> {
+    /// Total done-cache hashes retained per volume (S4 growth bound).
+    const MAX_WINDOW_SCAN_DONE_HASHES: usize = 8192;
     let mut data = load(ws);
     for (chapter, hashes) in done {
         let entry = data
@@ -72,6 +80,18 @@ pub fn add_window_scan_done(
                 entry.push(hash.clone());
             }
         }
+    }
+    let mut total: usize = data.window_scan_done.values().map(Vec::len).sum();
+    if total > MAX_WINDOW_SCAN_DONE_HASHES {
+        for entry in data.window_scan_done.values_mut() {
+            if total <= MAX_WINDOW_SCAN_DONE_HASHES {
+                break;
+            }
+            let excess = entry.len().min(total - MAX_WINDOW_SCAN_DONE_HASHES);
+            entry.drain(0..excess);
+            total -= excess;
+        }
+        data.window_scan_done.retain(|_, hashes| !hashes.is_empty());
     }
     write(ws, &data)
 }
@@ -970,6 +990,33 @@ mod tests {
         assert_eq!(runs[0].review_needed, 2);
         assert_eq!(runs[0].archived.as_deref(), Some("reruns/ch_002/prior.md"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// P0/S4 (Q6): `add_window_scan_done` caps the done-cache at 8192
+    /// hashes total, dropping the oldest (vec-front) entries first so
+    /// the newest hashes remain.
+    #[test]
+    fn window_scan_done_capped_newest_remain() {
+        let (base, ws) = temp_ws("window_done_cap");
+        let hashes: Vec<String> = (0..9000).map(|i| format!("hash-{i}")).collect();
+        let mut done = BTreeMap::new();
+        done.insert(1u32, hashes[..5000].to_vec());
+        add_window_scan_done(&ws, &done).unwrap();
+        let mut done2 = BTreeMap::new();
+        done2.insert(2u32, hashes[5000..].to_vec());
+        add_window_scan_done(&ws, &done2).unwrap();
+        let data = load(&ws);
+        let total: usize = data.window_scan_done.values().map(Vec::len).sum();
+        assert_eq!(total, 8192, "cache capped at 8192 hashes");
+        let ch1 = &data.window_scan_done["1"];
+        assert_eq!(
+            ch1[0], "hash-808",
+            "oldest chapter-1 hashes dropped first (5000+4000-8192=808)"
+        );
+        let ch2 = &data.window_scan_done["2"];
+        assert_eq!(ch2.len(), 4000, "newest chapter untouched");
+        assert_eq!(ch2[3999], "hash-8999", "newest hash remains");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

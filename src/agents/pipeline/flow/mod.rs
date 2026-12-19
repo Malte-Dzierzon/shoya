@@ -8,6 +8,7 @@ pub(super) use chapter::gate;
 pub(super) use chapter::{
     StallRetryNext, clean_committed_after_pool_abort, stall_retranslate_next,
 };
+pub(super) use volume::PREPASS_MAX_ATTEMPTS;
 pub(super) use volume::{ensure_bible_before_volume, maybe_run_prepass, run_volume_chapters};
 
 #[cfg(test)]

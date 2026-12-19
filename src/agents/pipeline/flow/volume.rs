@@ -100,7 +100,7 @@ fn invalidate_stale_memory(ctx: &PipelineCtx, vol: u32) {
 /// skipped for good (non-empty roster only — see the gate in
 /// [`maybe_run_prepass`]). Two attempts bound the re-pay of a persistently
 /// failing prepass call (~75s each measured) to one retry.
-const PREPASS_MAX_ATTEMPTS: u32 = 2;
+pub(in crate::agents::pipeline) const PREPASS_MAX_ATTEMPTS: u32 = 2;
 
 /// Run the per-volume pre-extraction pass once, seeding CHARACTERS.md / GLOSSARY.md
 /// and a few style exemplars before chunk 1 so early chapters get the same context

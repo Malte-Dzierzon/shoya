@@ -304,11 +304,36 @@ pub fn presync_schema() -> serde_json::Value {
 /// New-project guard: `CHARACTERS.md` empty and no prepass recorded yet →
 /// run the head-sample prepass inline so chapter 1 is not translated blind.
 /// Best-effort and self-limiting (`prepass_done` flips on success).
-pub(super) async fn ensure_new_project_seed(ctx: &PipelineCtx, chapter: u32) {
+///
+/// P0/S1 parity with `maybe_run_prepass`: the seed honors the
+/// structured-presync kill switch (the caller passes
+/// [`structured_presync_enabled`], the same result the scanner paths
+/// receive) and shares the one `prepass_attempts` budget
+/// ([`super::flow::PREPASS_MAX_ATTEMPTS`]) —
+/// the attempt is counted before the LLM call, so a persistently
+/// failing seed pays at most the ceiling instead of re-billing every
+/// chapter. Deliberate deviation from `maybe_run_prepass`'s
+/// empty-roster exemption: past the ceiling the seed stops even with
+/// an empty roster, because the scanner chain fills the roster
+/// chapter by chapter anyway and the seed is only the initial fill;
+/// `maybe_run_prepass` keeps the empty-roster retry path (it samples
+/// the whole volume head, not one chapter's inline guard).
+pub(super) async fn ensure_new_project_seed(
+    ctx: &PipelineCtx,
+    chapter: u32,
+    scanner_enabled: bool,
+) {
+    if !scanner_enabled {
+        return;
+    }
     if !prepass::roster_is_empty(&ctx.ws) {
         return;
     }
-    if crate::workspace::volume::load(&ctx.ws).prepass_done {
+    let volume_data = crate::workspace::volume::load(&ctx.ws);
+    if volume_data.prepass_done {
+        return;
+    }
+    if volume_data.prepass_attempts >= super::flow::PREPASS_MAX_ATTEMPTS {
         return;
     }
     // Orchestrator lane, same ownership call as `maybe_run_prepass`.
@@ -316,6 +341,12 @@ pub(super) async fn ensure_new_project_seed(ctx: &PipelineCtx, chapter: u32) {
         Ok(c) => c,
         Err(_) => return,
     };
+    // Count before the call, like `maybe_run_prepass`: a failure (or
+    // crash) still consumes shared budget toward the ceiling.
+    let _ = crate::workspace::volume::set_prepass_attempts(
+        &ctx.ws,
+        volume_data.prepass_attempts.saturating_add(1),
+    );
     if let Ok(Some(seeded)) = prepass::run_prepass(
         client.as_ref(),
         &ctx.models.orchestrator,

@@ -7705,7 +7705,7 @@ async fn empty_roster_seed_runs_on_orchestrator_lane_not_translator() {
     let orch = std::sync::Arc::new(LaneProbeMock::new());
     let trans = std::sync::Arc::new(LaneProbeMock::new());
     let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
-    super::presync_structured::ensure_new_project_seed(&ctx, 1).await;
+    super::presync_structured::ensure_new_project_seed(&ctx, 1, true).await;
     assert!(
         trans.seen().is_empty(),
         "translator lane must not serve the seed prepass: {:?}",
@@ -7719,6 +7719,50 @@ async fn empty_roster_seed_runs_on_orchestrator_lane_not_translator() {
         orch.seen()
     );
     assert!(volume::load(&ws).prepass_done, "seed prepass flagged done");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P0/S1 (Q2): a persistently failing seed shares the
+/// `prepass_attempts` budget with `maybe_run_prepass` — over three
+/// chapter calls it pays exactly the ceiling (2), the counter
+/// persists at 2, and the third chapter makes no seed call even
+/// though the roster stays empty (deliberate deviation from the
+/// empty-roster exemption; the scanner chain fills the roster).
+/// First phase: with the scanner kill switch off (the caller passes
+/// `structured_presync_enabled()` as `scanner_enabled`; driven
+/// directly here so parallel tests cannot race an env window) the
+/// seed makes zero calls and consumes no budget.
+#[tokio::test]
+async fn failing_seed_stops_at_prepass_attempt_ceiling() {
+    let (dir, ws) = temp_ws("seed_attempt_ceiling");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    let orch = std::sync::Arc::new(FailingPrepassMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans);
+    super::presync_structured::ensure_new_project_seed(&ctx, 1, false).await;
+    assert_eq!(orch.prepass_calls(), 0, "kill switch off: zero seed calls");
+    assert_eq!(
+        volume::load(&ws).prepass_attempts,
+        0,
+        "kill switch off: no attempt consumed"
+    );
+    for chapter in 1..=3 {
+        super::presync_structured::ensure_new_project_seed(&ctx, chapter, true).await;
+    }
+    assert_eq!(
+        orch.prepass_calls(),
+        2,
+        "seed pays at most PREPASS_MAX_ATTEMPTS over 3 chapters"
+    );
+    assert_eq!(volume::load(&ws).prepass_attempts, 2, "attempts persist");
+    assert!(
+        !volume::load(&ws).prepass_done,
+        "failure must not flip prepass_done"
+    );
+    assert!(
+        characters::load(&ws).is_empty(),
+        "roster stayed empty (ceiling applies despite empty roster)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8564,6 +8608,86 @@ async fn scanner_e1_ru_volume_scan_seeds_before_chapter1() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// P0/S3 (Q5): a mixed-script volume (ch. 1 scannerless RU, ch. 2
+/// scanner-language JA) must NOT take the scannerless volume branch
+/// on chapter-1 text alone — the 3-chapter sample routes it to the
+/// union branch, observable via classification + scanner enrichment
+/// calls the window-only path never makes. (The pure-scannerless
+/// sample stays on the window-only path: see
+/// `scanner_e1_ru_volume_scan_seeds_before_chapter1`.)
+#[tokio::test]
+async fn scanner_mixed_sample_takes_union_branch_not_window_only() {
+    let (dir, ws) = temp_ws("scanner_mixed_sample_union");
+    write_raw_fixture(&ws, 1, "Иван вошёл в дом и сел у окна.");
+    write_raw_fixture(&ws, 2, "アリステアが来た。アリステアは笑った。");
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
+        window_responses: vec![r#"{"entries":[]}"#.to_string()],
+        scanner_response: e1_scanner_char("アリステア"),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert!(
+        client.window_calls.load(Ordering::SeqCst) >= 1,
+        "union step 1 (window extraction) ran: {outcome:?}"
+    );
+    assert!(
+        client.classification_calls.load(Ordering::SeqCst) >= 1,
+        "mixed sample took the union branch (classification ran): {outcome:?}"
+    );
+    assert!(
+        client.scanner_calls.load(Ordering::SeqCst) >= 1,
+        "mixed sample took the union branch (scanner enrichment ran)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P0/S2 (Q3): a long scannerless chapter window-scans under the
+/// per-chapter window cap — at most `SCANNER_CHAPTER_MAX_WINDOWS`
+/// window calls, the surplus counts as `windows_deferred` (never
+/// called, re-enters via the done-cache on the next run), and the
+/// outcome is not failed.
+#[tokio::test]
+async fn scanner_chapter_window_cap_defers_surplus_windows() {
+    let (dir, ws) = temp_ws("scanner_chapter_window_cap");
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
+        window_responses: vec![r#"{"entries":[]}"#.to_string()],
+        scanner_response: "{}".to_string(),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    // >20 windows worth of text: distinct sentences, ~20 chars each,
+    // 6000-char windows advancing one sentence short of packed.
+    let mut raw = String::new();
+    for i in 0..7000 {
+        raw.push_str(&format!("Предложение номер {i} было длинным. "));
+    }
+    let outcome =
+        super::presync_structured::window_scan::run_window_scan_for_chapter(&ctx, 1, &raw, true)
+            .await;
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        20,
+        "window calls capped at SCANNER_CHAPTER_MAX_WINDOWS: {outcome:?}"
+    );
+    assert_eq!(outcome.windows, 20);
+    assert!(
+        outcome.windows_deferred > 0,
+        "surplus windows deferred, not dropped: {outcome:?}"
+    );
+    assert!(!outcome.failed, "cap surplus is deferral, not failure");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[tokio::test]
 async fn scanner_e3_en_de_chapters_also_call_window_extraction() {
     let cases = [
