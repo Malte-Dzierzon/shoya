@@ -1,5 +1,5 @@
 //! Export a volume as merged Markdown, EPUB3, and/or DOCX.
-//! `book::gather` reads translated chapters; `export_volume` renders requested
+//! `book::gather_for_language` reads translated chapters; `export_volume` renders requested
 //! formats under `<root>/exports/` and emits progress events.
 
 pub mod blocks;
@@ -15,8 +15,6 @@ use std::sync::Arc;
 use crate::model::{AppEvent, EventTx};
 use crate::workspace::Workspace;
 
-#[cfg(test)]
-pub use book::gather;
 pub use book::{ExportBook, gather_for_language};
 pub use epub::{EpubOptions, EpubTelemetry};
 

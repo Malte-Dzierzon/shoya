@@ -48,6 +48,7 @@ async fn epub_export_round_trips_through_importer() {
         images_dir: images.clone(),
         images: vec!["p.png".to_string()],
         warnings: vec![],
+        needs_review_chapters: vec![],
     };
 
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -149,6 +150,7 @@ async fn epub_export_relinks_legacy_volume_before_render() {
         images_dir: proj.join("images"),
         images: vec![],
         warnings: vec![],
+        needs_review_chapters: vec![],
         chapters: vec![ExportChapter {
             number: 1,
             title: "Kapitel \"eins\" -- Anfang".to_string(),

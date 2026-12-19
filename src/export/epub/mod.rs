@@ -68,6 +68,7 @@ mod tests {
             images_dir: images,
             images: vec![],
             warnings: vec![],
+            needs_review_chapters: Vec::new(),
         };
         let orig = original_epub_for(&book).expect("path computes");
         assert!(!orig.is_file());
@@ -172,6 +173,7 @@ mod tests {
             images_dir: images,
             images: vec![],
             warnings: vec![],
+            needs_review_chapters: Vec::new(),
         };
         let out = dir.join("Vol_01").join("out.epub");
         write_with_options(&book, &out, EpubOptions::default()).unwrap();
@@ -214,6 +216,7 @@ mod tests {
             images_dir: dir.join("images"),
             images: vec![],
             warnings: vec![],
+            needs_review_chapters: Vec::new(),
         }
     }
 
@@ -307,6 +310,7 @@ mod tests {
             images_dir: dir.join("images"),
             images: vec![],
             warnings: vec![],
+            needs_review_chapters: Vec::new(),
         }
     }
 
@@ -381,6 +385,8 @@ mod tests {
         let dir = e1_dir("e1_needsreview");
         e1_original(&dir.join("Vol_01"), "OEBPS/Text/ch1.xhtml");
         let mut book = e1_book(&dir, &["OEBPS/Text/ch1.xhtml"]);
+        book.needs_review_chapters
+            .push("ch_001 “Kapitel Eins”".to_string());
         book.warnings
             .push("ch_001 “Kapitel Eins” — still NeedsReview".to_string());
         let out = dir.join("Vol_01/out.epub");
@@ -388,11 +394,48 @@ mod tests {
             .expect_err("NeedsReview prose must not enter the EPUB silently");
         let msg = err.to_string();
         assert!(msg.contains("NeedsReview"), "reason named: {msg}");
+        assert!(msg.contains("ch_001"), "chapter label named: {msg}");
         assert!(
             msg.contains("consistency") && msg.contains("repair"),
             "consistency-scan/repair hint present: {msg}"
         );
         assert!(!out.exists(), "no book with flagged prose on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn epub_export_refuses_needs_review_from_typed_field_not_warning_text() {
+        // E1: the gate reads the typed field; an empty/renamed warning text
+        // must not silently disable it.
+        let dir = e1_dir("e1_typed_gate");
+        e1_original(&dir.join("Vol_01"), "OEBPS/Text/ch1.xhtml");
+        let mut book = e1_book(&dir, &["OEBPS/Text/ch1.xhtml"]);
+        assert!(book.warnings.is_empty());
+        book.needs_review_chapters
+            .push("ch_001 “Kapitel Eins”".to_string());
+        let out = dir.join("Vol_01/out.epub");
+        let err = write_with_options(&book, &out, EpubOptions::default())
+            .expect_err("typed NeedsReview field must block the EPUB");
+        let msg = err.to_string();
+        assert!(msg.contains("ch_001"), "chapter label named: {msg}");
+        assert!(!out.exists(), "no book with flagged prose on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needs_review_warning_text_alone_does_not_block_epub() {
+        // E1 counter-test: the display warning string alone (no typed field)
+        // must not block — only the typed field gates.
+        let dir = e1_dir("e1_warning_only");
+        e1_original(&dir.join("Vol_01"), "OEBPS/Text/ch1.xhtml");
+        let mut book = e1_book(&dir, &["OEBPS/Text/ch1.xhtml"]);
+        book.warnings
+            .push("ch_001 “Kapitel Eins” — still NeedsReview".to_string());
+        assert!(book.needs_review_chapters.is_empty());
+        let out = dir.join("Vol_01/out.epub");
+        write_with_options(&book, &out, EpubOptions::default())
+            .expect("warning text alone must not block the EPUB");
+        assert!(out.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

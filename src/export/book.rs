@@ -31,6 +31,9 @@ pub struct ExportBook {
     pub images: Vec<String>,
     /// Human-readable, non-fatal notes (skipped/NeedsReview chapters, missing images).
     pub warnings: Vec<String>,
+    /// Chapter labels (`ch_NNN “title”`) whose status is `NeedsReview`;
+    /// the typed EPUB gate reads this field, never the warning text.
+    pub needs_review_chapters: Vec<String>,
 }
 
 /// One chapter's cleaned body for export.
@@ -70,28 +73,6 @@ impl ExportBook {
     }
 }
 
-/// Read the volume's chapters off disk and assemble the export book.
-#[cfg(test)]
-pub async fn gather(
-    ws: &Workspace,
-    project_title: &str,
-    project_id: &str,
-    vol: u32,
-    vol_label: Option<String>,
-    chapters: &[Chapter],
-) -> ExportBook {
-    gather_for_language(
-        ws,
-        project_title,
-        project_id,
-        vol,
-        vol_label,
-        chapters,
-        TargetLanguage::Thai,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn gather_for_language(
     ws: &Workspace,
@@ -107,6 +88,7 @@ pub async fn gather_for_language(
 
     let mut out_chapters = Vec::new();
     let mut warnings = Vec::new();
+    let mut needs_review_chapters: Vec<String> = Vec::new();
     let mut all_images: BTreeSet<String> = BTreeSet::new();
 
     for ch in chapters {
@@ -123,9 +105,12 @@ pub async fn gather_for_language(
         }
 
         match ch.status {
-            ChapterStatus::NeedsReview => warnings.push(format!(
-                "{label} — still NeedsReview; run consistency scan / repair before EPUB export"
-            )),
+            ChapterStatus::NeedsReview => {
+                needs_review_chapters.push(label.clone());
+                warnings.push(format!(
+                    "{label} — still NeedsReview; run consistency scan / repair before EPUB export"
+                ));
+            }
             ChapterStatus::Failed => warnings.push(format!("{label} — failed run (partial)")),
             ChapterStatus::Pending => warnings.push(format!("{label} — still Pending (partial)")),
             ChapterStatus::Partial => {
@@ -167,6 +152,7 @@ pub async fn gather_for_language(
         images_dir,
         images: all_images.into_iter().collect(),
         warnings,
+        needs_review_chapters,
     }
 }
 
@@ -215,7 +201,16 @@ mod tests {
             chapter(2, "สอง", ChapterKind::Prose, ChapterStatus::Pending),
             chapter(3, "สาม", ChapterKind::Prose, ChapterStatus::Done),
         ];
-        let book = gather(&ws, "โปรเจกต์", "proj", 1, None, &chapters).await;
+        let book = gather_for_language(
+            &ws,
+            "โปรเจกต์",
+            "proj",
+            1,
+            None,
+            &chapters,
+            TargetLanguage::Thai,
+        )
+        .await;
 
         assert_eq!(book.chapters.len(), 2);
         let ch1 = &book.chapters[0];
@@ -224,6 +219,13 @@ mod tests {
         assert!(!ch1.markdown.contains("honya:chunk"));
         assert!(ch1.markdown.contains("เนื้อหาไทยที่ดี"));
         assert!(book.warnings.iter().any(|w| w.contains("NeedsReview")));
+        assert!(
+            book.needs_review_chapters
+                .iter()
+                .any(|c| c.contains("ch_001")),
+            "typed NeedsReview field carries the chapter label: {:?}",
+            book.needs_review_chapters
+        );
         assert!(
             book.warnings
                 .iter()
@@ -249,6 +251,7 @@ mod tests {
             images_dir: PathBuf::new(),
             images: Vec::new(),
             warnings: Vec::new(),
+            needs_review_chapters: Vec::new(),
         };
         assert_eq!(book.display_title(), "Night Shadow — Volume 02");
         assert_eq!(book.synopsis_heading(), "Synopsis");

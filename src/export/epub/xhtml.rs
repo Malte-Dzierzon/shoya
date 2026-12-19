@@ -184,6 +184,7 @@ mod tranche_one_tests {
             images_dir: std::path::PathBuf::from("/tmp/img"),
             images: vec!["a.png".to_string()],
             warnings: Vec::new(),
+            needs_review_chapters: Vec::new(),
         }
     }
 

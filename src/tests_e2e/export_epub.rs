@@ -136,6 +136,7 @@ fn hifi_epub_export_roundtrip() {
         images_dir: images_dir.clone(),
         images: vec![],
         warnings: vec![],
+        needs_review_chapters: vec![],
     };
     let out = root.join("out-a.epub");
     crate::export::epub::write_with_options(
@@ -231,6 +232,7 @@ fn hifi_epub_export_roundtrip() {
         images_dir: images_b,
         images: vec![],
         warnings: vec![],
+        needs_review_chapters: vec![],
     };
     assert!(!root_b.join("Vol_01").join("original.epub").is_file());
     let out_b = root_b.join("out-b.epub");
