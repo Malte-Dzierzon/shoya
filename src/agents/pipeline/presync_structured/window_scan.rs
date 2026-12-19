@@ -481,6 +481,7 @@ type WindowCollectResult = (u32, String, String, Option<(WindowPayload, Usage)>)
 /// Successful windows are reported on the outcome (`window_done`) for
 /// the caller to persist — this core never writes the cache itself, so
 /// injected-client tests stay free of VOLUME.md side effects.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn extract_and_apply(
     client: &dyn LlmClient,
     model: &AgentModel,

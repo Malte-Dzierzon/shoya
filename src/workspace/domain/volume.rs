@@ -68,6 +68,14 @@ pub fn add_window_scan_done(
     write(ws, &data)
 }
 
+/// Record the raw-chapter fingerprint of the last clean volume scan
+/// (S4) and persist.
+pub fn set_volume_scan_fingerprint(ws: &Workspace, fingerprint: &str) -> std::io::Result<()> {
+    let mut data = load(ws);
+    data.volume_scan_fingerprint = fingerprint.to_string();
+    write(ws, &data)
+}
+
 /// Merge freshly-extracted style exemplars into the volume's set (de-duplicated on
 /// the JP side, capped) and persist. Hand-edited entries are preserved.
 pub fn add_style_examples(ws: &Workspace, examples: Vec<StyleExample>) -> std::io::Result<()> {

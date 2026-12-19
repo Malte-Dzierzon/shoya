@@ -235,6 +235,12 @@ pub struct VolumeData {
     /// failed windows re-enter on the next run.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub window_scan_done: BTreeMap<String, Vec<String>>,
+    /// Fingerprint of the raw chapters at the last clean volume scan
+    /// (S4): an unchanged re-run skips the scan entirely. Only set after
+    /// a non-failed, non-deferred outcome, so equality implies the last
+    /// scan completed without deferrals.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub volume_scan_fingerprint: String,
     /// A few short Japanese→target exemplar pairs demonstrating the target register, injected
     /// into every Translator call as few-shot style anchors. Seeded by the
     /// pre-extraction pass and editable by hand in VOLUME.md.

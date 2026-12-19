@@ -7325,6 +7325,65 @@ async fn scanner_d_volume_scan_seeds_ch40_name_before_chapter1() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S4: a clean volume scan stores its raw fingerprint; an unchanged
+/// re-run resolves with zero calls. Editing one raw chapter changes
+/// the fingerprint and re-scans (the untouched chapter's window stays
+/// S3-cached, so exactly one new window call lands).
+#[tokio::test]
+async fn scanner_s4_fingerprint_skips_unchanged_rerun_and_rescans_on_edit() {
+    let (dir, ws) = temp_ws("scanner_s4_fingerprint");
+    write_raw_fixture(&ws, 1, "アリステアが来た。アリステアは笑った。");
+    write_raw_fixture(&ws, 40, "カサンドラが現れた。カサンドラは静かに笑った。");
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
+        window_responses: vec![
+            e1_window_payload(&[("アリステア", "アリステア")]),
+            e1_window_payload(&[("カサンドラ", "カサンドラ")]),
+        ],
+        scanner_response: e1_scanner_char("ゼフィリス"),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let first =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert!(first.applied >= 2, "both chapter windows seeded: {first:?}");
+    assert_eq!(client.window_calls.load(Ordering::SeqCst), 2);
+    let fp1 = volume::load(&ws).volume_scan_fingerprint;
+    assert!(!fp1.is_empty(), "clean scan stores its fingerprint");
+    let second =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(second.calls, 0, "unchanged raws: zero calls: {second:?}");
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        2,
+        "unchanged raws: no new window calls"
+    );
+    assert_eq!(volume::load(&ws).volume_scan_fingerprint, fp1);
+    // Edit chapter 40 only (new name): fingerprint moves, scan re-runs.
+    write_raw_fixture(
+        &ws,
+        40,
+        "カサンドラが現れた。カサンドラは静かに笑った。ゼフィリスが加わった。",
+    );
+    let third =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        3,
+        "edited chapter rescans; untouched chapter stays window-cached: {third:?}"
+    );
+    let fp2 = volume::load(&ws).volume_scan_fingerprint;
+    assert!(
+        !fp2.is_empty() && fp2 != fp1,
+        "marker updated to edited raws"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn scanner_d_volume_scan_kill_switch_off_makes_zero_calls() {
     let (dir, ws) = temp_ws("scanner_d_killswitch");
@@ -7395,6 +7454,10 @@ async fn scanner_d_volume_scan_failure_lets_chapter1_proceed() {
     assert!(
         !volume::load(&ws).prepass_done,
         "failed volume scan must not set prepass_done"
+    );
+    assert!(
+        volume::load(&ws).volume_scan_fingerprint.is_empty(),
+        "S4: failed volume scan must not mark the fingerprint done"
     );
     // Chapter 1 still runs: its foreground presync completes (and also
     // fails soft against the same mock) without aborting the chapter.
@@ -7597,6 +7660,10 @@ async fn scanner_e2_volume_window_budget_defers_surplus_windows() {
     assert!(
         characters::load(&ws).iter().any(|c| c.jp_name == "Иван"),
         "entries from the called windows are seeded; chapter 1 proceeds"
+    );
+    assert!(
+        volume::load(&ws).volume_scan_fingerprint.is_empty(),
+        "S4: deferred windows must not mark the fingerprint done"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
