@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { cacheSummary, callContext, formatCount, formatMs, toCallRows } from "../src/monitorModel.ts";
+import {
+  cacheSummary,
+  callContext,
+  chunkPercent,
+  filterLogLines,
+  formatCount,
+  formatMs,
+  pendingFromProgress,
+  stageModelLabel,
+  toCallRows,
+} from "../src/monitorModel.ts";
 import type { ActiveCallView, DebugSnapshot } from "../src/api.ts";
 
 function call(overrides: Partial<ActiveCallView> = {}): ActiveCallView {
@@ -114,5 +124,46 @@ describe("cacheSummary", () => {
       cachedTokens: "2,500",
       hitRate: "25.0 %",
     });
+  });
+});
+
+describe("chunkPercent / pendingFromProgress", () => {
+  it("rounds chunk percent and guards zero totals", () => {
+    assert.equal(chunkPercent(1, 3), 33);
+    assert.equal(chunkPercent(0, 0), 0);
+  });
+
+  it("derives pending without going negative", () => {
+    assert.equal(pendingFromProgress({ done: 3, total: 10, needs_review: 2 }), 5);
+    assert.equal(pendingFromProgress({ done: 10, total: 10, needs_review: 2 }), 0);
+  });
+});
+
+describe("filterLogLines", () => {
+  const lines = [
+    "pipeline: chunk 3/12 committed",
+    "WARN retrying chunk",
+    "error: provider failed",
+    "chapter done",
+  ];
+
+  it("all passes through", () => {
+    assert.deepEqual(filterLogLines(lines, "all"), lines);
+  });
+
+  it("pipeline keeps pipeline/chunk lines", () => {
+    assert.deepEqual(filterLogLines(lines, "pipeline"), [lines[0], lines[1]]);
+  });
+
+  it("problems keeps warn/error/failed lines", () => {
+    assert.deepEqual(filterLogLines(lines, "problems"), [lines[1], lines[2]]);
+  });
+});
+
+describe("stageModelLabel", () => {
+  it("labels auto repair via the reviewer", () => {
+    assert.equal(stageModelLabel("repair", "auto"), "auto (reviewer)");
+    assert.equal(stageModelLabel("repair", ""), "auto (reviewer)");
+    assert.equal(stageModelLabel("translator", "m1"), "m1");
   });
 });

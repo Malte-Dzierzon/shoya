@@ -12,7 +12,7 @@ function parseHash(hash: string): Route {
   const [path, query] = h.split("?");
   const seg = path.split("/").filter(Boolean);
   const params = new URLSearchParams(query ?? "");
-  if (seg[0] === "monitor") return { name: "monitor" };
+  if (seg[0] === "monitor") return { name: "monitor", id: params.get("id") ?? undefined };
   if (seg[0] === "project") return { name: "project", id: params.get("id") ?? undefined };
   return { name: "overview" };
 }
@@ -123,7 +123,7 @@ export function App(): JSX.Element {
           <Project initialId={r().name === "project" ? r().id : undefined} />
         </Show>
         <Show when={r().name === "monitor"} fallback={<Show when={r().name === "overview"}><Overview /></Show>}>
-          <Monitor />
+          <Monitor initialId={r().id} />
         </Show>
       </main>
     </div>

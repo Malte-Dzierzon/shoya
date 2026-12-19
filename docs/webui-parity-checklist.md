@@ -57,16 +57,16 @@ implizit) und bewusst so beauftragt.
 
 | Streamlit | Neu | Status |
 |---|---|---|
-| Projekt-/Volume-Selects (Default aus `_monitor_pick`), Refresh-Button | `Monitor.tsx` über `/api/projects` + Monitor-DTO; Refresh = Refetch | 🔨 |
-| Status-Hero (Running/Idle, pid·via bzw. „no live run“, Detailzeile), Start/Stop, Caption „Live · auto-refresh 2 s“ / „Idle · no background polling“ | `GET /api/projects/{id}/monitor?volume=`; Frontend pollt 2 s nur solange `run.running` (Übergang auf idle zeigt „Run finished — Back to idle view“) | 🔨 |
-| „Worker is on vol X“ wenn Checkpoint-Volume abweicht | `checkpoint.vol` im DTO | 🔨 |
-| Current state: aktives/neuestes Kapitel (chunk committed/total, %), Volume-Fortschritt + „needs review · pending“ | DTO `current` + `volume_progress`, Ableitung serverseitig aus `translated/ch_*.md`-Mtime + Markern | 🔨 |
-| Pipeline-Fluss orchestrator → translator (hot) → reviewer → repair („auto (reviewer)“), workers-Fakt | DTO `pipeline` aus frisch geladener Config (`config::load_at`) | 🔨 |
-| Live-Preview: neueste übersetzte Datei, Marker gestrippt, Heading + letzte 8 Absätze ohne `[REVIEW NEEDED]` | DTO `preview` | 🔨 |
-| Log-Panel: kombiniert Debug-Tail + Runner-Log (letzte 50), Filter All/Pipeline & Chunks/Warnings & Errors, Download `shoya-<id>.log`, Clear runner log | DTO `logs.lines` (ungefiltert; Filter im Frontend-Modell wie `_filter_lines`), Download als Blob, `POST .../monitor/clear-log` (409-Guard — Streamlit löscht auch im Lauf; Auftragsregel gewinnt) | 🔨 |
-| Diagnose-Expander: Run-State, Lock-Pfad, Runner-/Debug-Log-Pfade, Session-Checkpoint-JSON | DTO `diagnostics` (`session::load_for`) | 🔨 |
+| Projekt-/Volume-Selects (Default aus `_monitor_pick`), Refresh-Button | `Monitor.tsx` über `/api/projects` + Monitor-DTO; Refresh = Refetch | ✅ Frontend |
+| Status-Hero (Running/Idle, pid·via bzw. „no live run“, Detailzeile), Start/Stop, Caption „Live · auto-refresh 2 s“ / „Idle · no background polling“ | `GET /api/projects/{id}/monitor?volume=`; Frontend pollt 2 s nur solange `run.running` (Übergang auf idle zeigt „Run finished — Back to idle view“) | ✅ Frontend |
+| „Worker is on vol X“ wenn Checkpoint-Volume abweicht | `checkpoint.vol` im DTO | ✅ Frontend |
+| Current state: aktives/neuestes Kapitel (chunk committed/total, %), Volume-Fortschritt + „needs review · pending“ | DTO `current` + `volume_progress`, Ableitung serverseitig aus `translated/ch_*.md`-Mtime + Markern | ✅ Frontend |
+| Pipeline-Fluss orchestrator → translator (hot) → reviewer → repair („auto (reviewer)“), workers-Fakt | DTO `pipeline` aus frisch geladener Config (`config::load_at`) | ✅ Frontend |
+| Live-Preview: neueste übersetzte Datei, Marker gestrippt, Heading + letzte 8 Absätze ohne `[REVIEW NEEDED]` | DTO `preview` | ✅ Frontend |
+| Log-Panel: kombiniert Debug-Tail + Runner-Log (letzte 50), Filter All/Pipeline & Chunks/Warnings & Errors, Download `shoya-<id>.log`, Clear runner log | DTO `logs.lines` (ungefiltert; Filter im Frontend-Modell wie `_filter_lines`), Download als Blob, `POST .../monitor/clear-log` (409-Guard — Streamlit löscht auch im Lauf; Auftragsregel gewinnt) | ✅ Frontend |
+| Diagnose-Expander: Run-State, Lock-Pfad, Runner-/Debug-Log-Pfade, Session-Checkpoint-JSON | DTO `diagnostics` (`session::load_for`) | ✅ Frontend |
 | MVP: SSE-Calls-Tabelle + Prompt-Cache (`/api/monitor`) | bleibt unverändert als eigener Abschnitt; Transport bleibt SSE | ✅ MVP |
-| Overview-Live-Fragment (`live_status_widget`, 6 s) | s. Overview; gleiches DTO | 🔨 |
+| Overview-Live-Fragment (`live_status_widget`, 6 s) | s. Overview; gleiches DTO | ✅ Frontend |
 
 ## Lexikon (`web_ui/views/lexicon.py`)
 
