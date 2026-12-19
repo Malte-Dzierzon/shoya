@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 
 use crate::agents::entity_candidates;
-use crate::model::{LanguageCode, SourceLanguage, profile_for};
+use crate::model::{LanguageCode, ScannerKind, SourceLanguage, profile_for};
 
 /// One scanned name candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,15 +39,15 @@ struct Occ {
 /// Ordered by boost desc, then frequency desc, then first occurrence.
 pub fn scan_chapter(text: &str, source: SourceLanguage, chapter: u32) -> Vec<ScannedCandidate> {
     let code = source.resolve_for_text(text);
-    let occs = match code.primary_subtag() {
-        "ja" => scan_jp(text),
-        "zh" => scan_zh(text),
-        "ko" => scan_ko(text),
-        "th" => scan_th(text),
-        "de" => scan_de(text),
-        "fr" => scan_latin_title(text, entity_candidates::TITLE_BASES_FR),
-        "en" => scan_latin_title(text, entity_candidates::TITLE_BASES_EN),
-        _ => scan_generic(text, code.primary_subtag() == "und"),
+    let occs = match profile_for(&code).scanner {
+        ScannerKind::Japanese => scan_jp(text),
+        ScannerKind::Chinese => scan_zh(text),
+        ScannerKind::Korean => scan_ko(text),
+        ScannerKind::Thai => scan_th(text),
+        ScannerKind::German => scan_de(text),
+        ScannerKind::LatinTitleFr => scan_latin_title(text, entity_candidates::TITLE_BASES_FR),
+        ScannerKind::LatinTitleEn => scan_latin_title(text, entity_candidates::TITLE_BASES_EN),
+        ScannerKind::Generic { uppercase_harvest } => scan_generic(text, uppercase_harvest),
     };
     finish(occs, text, Some(chapter))
 }

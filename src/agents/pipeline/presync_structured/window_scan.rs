@@ -51,14 +51,14 @@ const WINDOW_EVIDENCE_PER_ENTRY: usize = 3;
 /// prompt and model id, so an edited extraction can never hit a stale
 /// done entry. Bump when window prompt/schema semantics change.
 const WINDOW_SCAN_PROMPT_VERSION: u32 = 1;
-
 /// True when `code` has no dedicated algorithmic scanner. Derived
-/// from the language registry (`profile_for(...).has_dedicated`)
-/// instead of a second hardcoded subtag list: dedicated profiles
-/// (ja/zh/ko/th/de/en/fr) carry `has_dedicated: true`, the generic
-/// fallback `false` — the same set the former match enumerated.
+/// from the language registry (`profile_for(...).scanner`) instead of
+/// a second hardcoded subtag list: the seven dedicated profiles
+/// (ja/zh/ko/th/de/en/fr) carry a dedicated `ScannerKind`, the
+/// generic fallback `Generic` — the same set the former match (and
+/// `has_dedicated`) enumerated.
 pub(in crate::agents::pipeline) fn is_scannerless_code(code: &LanguageCode) -> bool {
-    !profile_for(code).has_dedicated
+    !profile_for(code).scanner.has_scanner()
 }
 
 /// Scannerless check resolved against concrete chapter text (an

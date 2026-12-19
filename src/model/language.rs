@@ -259,6 +259,35 @@ pub enum MorphologyKind {
     German,
 }
 
+/// Algorithmic entity scanner a profile dispatches to (Phase B):
+/// the dedicated scanners (`entity_scan`) and the Latin title scanners
+/// keyed by their title-base sets. `Generic` is the fallback class:
+/// its text-script dispatch stays in `scan_generic`, and
+/// `uppercase_harvest` (UND only) additionally enables the capitalized-
+/// token harvester for cased scripts without a dedicated scanner.
+/// Eligibility and result stay separate: `Generic` profiles are
+/// scannerless (see [`ScannerKind::has_scanner`]) yet may still
+/// harvest candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScannerKind {
+    Japanese,
+    Chinese,
+    Korean,
+    Thai,
+    German,
+    LatinTitleEn,
+    LatinTitleFr,
+    Generic { uppercase_harvest: bool },
+}
+
+impl ScannerKind {
+    /// True when this kind carries a dedicated algorithmic scanner;
+    /// `false` for the `Generic` fallback class.
+    pub const fn has_scanner(self) -> bool {
+        !matches!(self, Self::Generic { .. })
+    }
+}
+
 /// Address-register word lists of a profile (U20): `formal` words are
 /// matched case-sensitively, `informal` words against the lowercased
 /// dialogue text — the guard's long-standing scan semantics. The
@@ -756,6 +785,9 @@ pub struct LanguageProfile {
     /// pipeline stem guard, risk score): `German` profiles match via
     /// the shared stem matcher, `Exact` profiles via substring.
     pub morphology: MorphologyKind,
+    /// Algorithmic entity scanner for this profile (`entity_scan`
+    /// dispatch); `Generic` for profiles without a dedicated scanner.
+    pub scanner: ScannerKind,
     pub sentence_terminators: &'static [char],
     pub closers: &'static [char],
     pub quotes: &'static [(&'static str, &'static str)],
@@ -845,6 +877,7 @@ Thai finishing check: ก่อนตอบ เทียบ SOURCE กับ tra
     coherence_rules: "- first-person self-pronoun (สรรพนามตัวเอง) changing mid-chapter without a justifying POV/scene switch\n- a known female `僕/ぼく/ボク` speaker drifting away from `เรา` to `ผม` or `โบคุ`",
     script: ScriptClass::Thai,
     morphology: MorphologyKind::Exact,
+    scanner: ScannerKind::Thai,
     sentence_terminators: TH_TERMINATORS,
     closers: TH_CLOSERS,
     quotes: TH_QUOTES,
@@ -884,6 +917,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     coherence_rules: "",
     script: ScriptClass::Latin,
     morphology: MorphologyKind::Exact,
+    scanner: ScannerKind::LatinTitleEn,
     sentence_terminators: EN_TERMINATORS,
     closers: EN_CLOSERS,
     quotes: EN_QUOTES,
@@ -929,6 +963,7 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     coherence_rules: "- a name rendered multiple ways, Sie/Du flips with the same person, glossary drift (locked terminology and Protected:yes terms)",
     script: ScriptClass::Latin,
     morphology: MorphologyKind::German,
+    scanner: ScannerKind::German,
     sentence_terminators: DE_TERMINATORS,
     closers: DE_CLOSERS,
     quotes: DE_QUOTES,
@@ -971,6 +1006,7 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     coherence_rules: "",
     script: ScriptClass::Latin,
     morphology: MorphologyKind::Exact,
+    scanner: ScannerKind::LatinTitleFr,
     sentence_terminators: EN_TERMINATORS,
     closers: FR_CLOSERS,
     quotes: FR_QUOTES,
@@ -1005,6 +1041,7 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     coherence_rules: "",
     script: ScriptClass::CjkKana,
     morphology: MorphologyKind::Exact,
+    scanner: ScannerKind::Japanese,
     sentence_terminators: JA_TERMINATORS,
     closers: JA_CLOSERS,
     quotes: JA_QUOTES,
@@ -1039,6 +1076,7 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     coherence_rules: "",
     script: ScriptClass::CjkHan,
     morphology: MorphologyKind::Exact,
+    scanner: ScannerKind::Chinese,
     sentence_terminators: ZH_TERMINATORS,
     closers: GLOBAL_CLOSERS,
     quotes: ZH_QUOTES,
@@ -1073,6 +1111,7 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     coherence_rules: "",
     script: ScriptClass::Hangul,
     morphology: MorphologyKind::Exact,
+    scanner: ScannerKind::Korean,
     sentence_terminators: KO_TERMINATORS,
     closers: KO_CLOSERS,
     quotes: KO_QUOTES,
@@ -1133,6 +1172,9 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         coherence_rules: "",
         script: ScriptClass::Other,
         morphology: MorphologyKind::Exact,
+        scanner: ScannerKind::Generic {
+            uppercase_harvest: code.primary_subtag() == LanguageCode::UND.primary_subtag(),
+        },
         sentence_terminators: GLOBAL_TERMINATORS,
         closers: GLOBAL_CLOSERS,
         quotes: GLOBAL_QUOTES,
@@ -1473,6 +1515,68 @@ mod tests {
             generic_profile(LanguageCode::new("es").unwrap()).morphology,
             MorphologyKind::Exact
         );
+    }
+    /// B1: the profile scanner kind reproduces the former literal
+    /// `entity_scan` dispatch table (ja/zh/ko/th/de/fr/en, UND harvest
+    /// in the generic fallback), and the scannerless set stays exactly
+    /// the non-dedicated set — ES keeps its register data on the
+    /// generic profile but gains no scanner.
+    #[test]
+    fn registry_scanner_kind_matches_entity_dispatch() {
+        for (code, kind) in [
+            (LanguageCode::JA, ScannerKind::Japanese),
+            (LanguageCode::ZH, ScannerKind::Chinese),
+            (LanguageCode::KO, ScannerKind::Korean),
+            (LanguageCode::TH, ScannerKind::Thai),
+            (LanguageCode::DE, ScannerKind::German),
+            (LanguageCode::EN, ScannerKind::LatinTitleEn),
+            (LanguageCode::FR, ScannerKind::LatinTitleFr),
+        ] {
+            assert_eq!(profile_for(&code).scanner, kind, "{code}");
+        }
+        // Regional variants inherit via the primary subtag.
+        assert_eq!(
+            profile_for(&LanguageCode::new("de-DE").unwrap()).scanner,
+            ScannerKind::German
+        );
+        for code in [
+            LanguageCode::new("ru").unwrap(),
+            LanguageCode::new("es").unwrap(),
+            LanguageCode::AR,
+        ] {
+            assert_eq!(
+                profile_for(&code).scanner,
+                ScannerKind::Generic {
+                    uppercase_harvest: false
+                },
+                "{code}"
+            );
+        }
+        assert_eq!(
+            profile_for(&LanguageCode::UND).scanner,
+            ScannerKind::Generic {
+                uppercase_harvest: true
+            }
+        );
+        assert_eq!(
+            generic_profile(LanguageCode::UND).scanner,
+            ScannerKind::Generic {
+                uppercase_harvest: true
+            }
+        );
+        // Set equality over the registry scope: has_scanner tracks
+        // has_dedicated exactly (7 dedicated kinds, generic rest).
+        for input in [
+            "ja", "zh", "ko", "th", "en", "fr", "de", "de-DE", "en-US", "ru", "ar", "es", "und",
+            "xx", "he", "hi",
+        ] {
+            let profile = profile_for(&LanguageCode::new(input).unwrap());
+            assert_eq!(
+                profile.scanner.has_scanner(),
+                profile.has_dedicated,
+                "{input}: scanner presence must match dedicated-profile presence"
+            );
+        }
     }
     /// U5: export labels come from the target profile; EN/TH keep their
     /// pre-U5 wording byte-identically, region variants resolve by
