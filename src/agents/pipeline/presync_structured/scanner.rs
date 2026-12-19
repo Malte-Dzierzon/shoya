@@ -92,6 +92,8 @@ pub(in crate::agents::pipeline) struct BatchReport {
     pub applied: usize,
     /// Returned entries withheld below the confidence threshold.
     pub below_confidence: usize,
+    /// Returned entries the apply path refused (either store).
+    pub refused: usize,
     /// Candidates sent in the single re-batch.
     pub rebached: usize,
     /// Candidates still missing after the re-batch (counted, dropped here;
@@ -117,6 +119,8 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     /// harmless.
     pub adjudicated_surfaces: Vec<String>,
     pub below_confidence: usize,
+    /// Entries refused by the apply path (both stores).
+    pub refused: usize,
     pub rebached: usize,
     pub discarded: usize,
     /// Window-scan (E1) spans rejected by verbatim reconciliation.
@@ -337,8 +341,10 @@ pub(super) async fn enrich_candidates_capped(
             .count();
         report.applied = applied_report.applied;
         report.below_confidence = applied_report.below_confidence;
+        report.refused = applied_report.refused;
         outcome.applied += report.applied;
         outcome.below_confidence += report.below_confidence;
+        outcome.refused += report.refused;
         for c in batch {
             let lower = c.surface.trim().to_lowercase();
             if returned.contains(&lower) {
@@ -361,8 +367,10 @@ pub(super) async fn enrich_candidates_capped(
                     outcome.usage.add(&usage);
                     report.applied += rebatch_report.applied;
                     report.below_confidence += rebatch_report.below_confidence;
+                    report.refused += rebatch_report.refused;
                     outcome.applied += rebatch_report.applied;
                     outcome.below_confidence += rebatch_report.below_confidence;
+                    outcome.refused += rebatch_report.refused;
                     let returned2: HashSet<String> =
                         rebatch_report.returned_surfaces.iter().cloned().collect();
                     let still_missing: Vec<&ScannedCandidate> =
@@ -428,12 +436,13 @@ pub(super) fn log_batch_reports(ctx: &PipelineCtx, prefix: &str, batches: &[Batc
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
             msg: format!(
-                "{prefix} batch {}: sent={} returned={} applied={} below_confidence={} rebached={} discarded={}",
+                "{prefix} batch {}: sent={} returned={} applied={} below_confidence={} refused={} rebached={} discarded={}",
                 i + 1,
                 b.sent,
                 b.returned,
                 b.applied,
                 b.below_confidence,
+                b.refused,
                 b.rebached,
                 b.discarded
             ),
@@ -525,12 +534,13 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment_for(
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "chapter {chapter}: scanner-enrichment: candidates={} deduped={} sent={} applied={} below_confidence={} rebached={} discarded={} deferred={} calls={}",
+            "chapter {chapter}: scanner-enrichment: candidates={} deduped={} sent={} applied={} below_confidence={} refused={} rebached={} discarded={} deferred={} calls={}",
             candidates.len(),
             outcome.deduped,
             outcome.sent,
             outcome.applied,
             outcome.below_confidence,
+            outcome.refused,
             outcome.rebached,
             outcome.discarded,
             outcome.deferred,
@@ -762,12 +772,13 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "volume {vol}: volume-scan: candidates={} deduped={} sent={} applied={} below_confidence={} rebached={} discarded={} deferred={} calls={} windows={} windows_deferred={} confirmed={} classification_calls={} dropped_classification={} classification_deferred={}",
+            "volume {vol}: volume-scan: candidates={} deduped={} sent={} applied={} below_confidence={} refused={} rebached={} discarded={} deferred={} calls={} windows={} windows_deferred={} confirmed={} classification_calls={} dropped_classification={} classification_deferred={}",
             candidates.len(),
             outcome.deduped,
             outcome.sent,
             outcome.applied,
             outcome.below_confidence,
+            outcome.refused,
             outcome.rebached,
             outcome.discarded,
             outcome.deferred,

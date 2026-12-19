@@ -373,6 +373,7 @@ pub(super) async fn union_scan_capped(
         outcome.deduped += enrich.deduped;
         outcome.deferred += enrich.deferred;
         outcome.below_confidence += enrich.below_confidence;
+        outcome.refused += enrich.refused;
         outcome.rebached += enrich.rebached;
         outcome.discarded += enrich.discarded;
         outcome.calls += enrich.calls;
@@ -476,7 +477,7 @@ pub(in crate::agents::pipeline) async fn run_union_scan_for_chapter(
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "chapter {chapter}: union-scan: windows={} confirmed={} classification_calls={} classification_accepted={} dropped_classification={} classification_deferred={} applied={} deduped={} deferred={} calls={}",
+            "chapter {chapter}: union-scan: windows={} confirmed={} classification_calls={} classification_accepted={} dropped_classification={} classification_deferred={} applied={} deduped={} refused={} deferred={} calls={}",
             outcome.windows,
             outcome.union_confirmed,
             outcome.classification_calls,
@@ -485,6 +486,7 @@ pub(in crate::agents::pipeline) async fn run_union_scan_for_chapter(
             outcome.classification_deferred,
             outcome.applied,
             outcome.deduped,
+            outcome.refused,
             outcome.deferred,
             outcome.calls
         ),
@@ -590,9 +592,9 @@ mod tests {
     fn window_entry(span: &str, lemma: &str) -> serde_json::Value {
         serde_json::json!({
             "span": span, "lemma": lemma, "kind": "character",
-            "translated_name": lemma, "translated_term": lemma,
+            "translated": lemma,
             "attrs": {"gender": "female", "aliases": [], "honorific": "", "speech_style": "", "romaji": ""},
-            "notes": "", "gloss": "", "confidence": 0.9
+            "note": "", "confidence": 0.9
         })
     }
 
