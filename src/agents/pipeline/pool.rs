@@ -4,9 +4,9 @@ use std::time::Instant;
 
 use super::PipelineCtx;
 use super::attempt::{
-    AttemptState, build_scoped_reference_ctx, classify_translator_fail, run_translator_attempt,
-    state_after_assessment, state_after_translator_fail, target_characters, target_glossary_terms,
-    translator_input,
+    AttemptState, REPETITION_RETRY_FEEDBACK, build_scoped_reference_ctx, classify_translator_fail,
+    run_translator_attempt, state_after_assessment, state_after_translator_fail, target_characters,
+    target_glossary_terms, translator_input,
 };
 use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
 use super::presync::{MAX_CHARACTERS_IN_CTX, MAX_GLOSSARY_IN_CTX};
@@ -733,6 +733,20 @@ async fn translate_chunk_parallel_worker_inner(
             TranslatorAttemptRun::Repeated(found) => {
                 span.add_stall();
                 span.add_retry_cause("repetition");
+                // A3: serial parity — retry with repetition feedback while
+                // attempts remain instead of returning needs-review at once.
+                // The last attempt keeps today's behavior.
+                if attempt_no < max {
+                    ctx.tx.send(AppEvent::ChunkRetry {
+                        chapter,
+                        chunk: chunk.index,
+                        attempt: attempt_no,
+                        max,
+                        feedback: REPETITION_RETRY_FEEDBACK.to_string(),
+                    });
+                    feedback = Some(REPETITION_RETRY_FEEDBACK.to_string());
+                    continue;
+                }
                 result.guard_errors = vec!["repetition guard tripped".to_string()];
                 result.out = found.map(|boxed| boxed.0);
                 return result;

@@ -2532,6 +2532,296 @@ async fn partial_speculative_stream_is_hidden_and_rerun_sequentially() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A4 mock: first translator call reports a discovery so the metadata
+/// turn really runs (slow non-schema chat); on the first metadata call
+/// it pauses the run for ~350 ms mid-turn, then resumes.
+struct PauseLookaheadClient {
+    translator_calls: AtomicU32,
+    metadata_started: AtomicBool,
+    ctl: RunControl,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for PauseLookaheadClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        match schema {
+            Some("translation_result") => {
+                let call = self.translator_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                let terms = if call == 1 {
+                    serde_json::json!([{
+                        "jp_term": "丘",
+                        "translated_term": "เนินเขา",
+                        "category": "place",
+                        "gloss": "hill"
+                    }])
+                } else {
+                    serde_json::json!([])
+                };
+                Ok(LookaheadTestClient::response(
+                    serde_json::json!({
+                        "thought_process": {
+                            "scene_analysis": "วิเคราะห์",
+                            "glossary_check": "ตรวจศัพท์"
+                        },
+                        "translated_text": "ข้อความแปลที่สะอาด",
+                        "pov": "",
+                        "new_characters": [],
+                        "new_terms": terms,
+                        "continuity_notes": []
+                    })
+                    .to_string(),
+                    Usage {
+                        prompt_tokens: 4,
+                        completion_tokens: 6,
+                        total_tokens: 10,
+                        ..Usage::default()
+                    },
+                ))
+            }
+            Some("review_result") => Ok(LookaheadTestClient::response(
+                serde_json::json!({"status": "approve", "feedback": []}).to_string(),
+                Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    total_tokens: 2,
+                    ..Usage::default()
+                },
+            )),
+            _ => {
+                if !self.metadata_started.swap(true, Ordering::Relaxed) {
+                    let ctl = self.ctl.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        ctl.toggle_pause();
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        ctl.toggle_pause();
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(LookaheadTestClient::response(
+                    "metadata complete".to_string(),
+                    Usage {
+                        prompt_tokens: 1,
+                        completion_tokens: 2,
+                        total_tokens: 3,
+                        ..Usage::default()
+                    },
+                ))
+            }
+        }
+    }
+}
+
+/// A4: a pause during the metadata turn must not abort the speculative
+/// lookahead call — after resume the prepared draft is reused via the
+/// canonical-match check (2 translator calls), not re-billed (3).
+#[tokio::test]
+async fn pause_during_metadata_turn_keeps_lookahead_for_reuse() {
+    let (base, ws) = temp_ws("lookahead_pause_reuse");
+    let ctl = RunControl::new();
+    let client = Arc::new(PauseLookaheadClient {
+        translator_calls: AtomicU32::new(0),
+        metadata_started: AtomicBool::new(false),
+        ctl: ctl.clone(),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig {
+        max_attempts: 1,
+        parallel_lookahead: true,
+        prepass_extract: false,
+        coherence_check: false,
+        ..AppConfig::default()
+    };
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::Thai,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl,
+        queue: ChapterQueue::default(),
+    };
+    let chunks = [
+        Chunk {
+            index: 0,
+            text: "丘の上に立った。".to_string(),
+            est_tokens: 5,
+            start: Default::default(),
+        },
+        Chunk {
+            index: 1,
+            text: "次の文を読んだ。".to_string(),
+            est_tokens: 5,
+            start: Default::default(),
+        },
+    ];
+    let wd = Watchdog::new(&cfg);
+    let owner = LookaheadOwner::default();
+    let mut state = LookaheadState::new(&cfg);
+    let mut acc = Acc::default();
+    let mut prepared = None;
+    let mut pov = None;
+    process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunks[0],
+        &mut acc,
+        &wd,
+        &mut pov,
+        None,
+        None,
+        Some(&chunks[1]),
+        None,
+        &mut state,
+        &mut prepared,
+        &owner,
+    )
+    .await
+    .unwrap();
+    assert!(
+        client.metadata_started.load(Ordering::Relaxed),
+        "metadata turn must have run for the pause to land inside it"
+    );
+    assert!(
+        prepared.is_some(),
+        "pause must not discard the prepared lookahead"
+    );
+    process_chunk_with_lookahead(
+        &ctx,
+        &chapter_snapshot(&ctx.ws, ctx.target_language),
+        1,
+        &chunks[1],
+        &mut acc,
+        &wd,
+        &mut pov,
+        Some(&chunks[0].text),
+        prepared.take(),
+        None,
+        None,
+        &mut state,
+        &mut prepared,
+        &owner,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client.translator_calls.load(Ordering::Relaxed),
+        2,
+        "speculative draft reused after resume, not re-billed"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A5 mock: every reviewer call fails with a generic (non-infra,
+/// non-rate-limit) error — no verdict ever arrives.
+struct NoVerdictReviewerClient {
+    reviewer_calls: AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for NoVerdictReviewerClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        if schema == Some("review_result") {
+            self.reviewer_calls.fetch_add(1, Ordering::Relaxed);
+            return Err(crate::llm::client::LlmError::Api {
+                status: 400,
+                message: "no verdict today".to_string(),
+            });
+        }
+        Ok(LookaheadTestClient::response(
+            "unused".to_string(),
+            Usage::default(),
+        ))
+    }
+}
+
+/// A5: generic no-verdict reviewer errors retry at most twice even
+/// with a larger attempt budget, then take the existing degrade path
+/// (commit needs-review) instead of burning all `max` attempts.
+#[tokio::test]
+async fn reviewer_generic_errors_cap_at_two_attempts() {
+    let (base, ws) = temp_ws("reviewer_no_verdict_cap");
+    let client = Arc::new(NoVerdictReviewerClient {
+        reviewer_calls: AtomicU32::new(0),
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AppConfig::default();
+    let ctx = PipelineCtx {
+        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        ws: ws.clone(),
+        models: ModelSet::default(),
+        cfg: cfg.clone(),
+        target_language: TargetLanguage::German,
+        source_language: SourceLanguage::Auto,
+        tx: EventTx(tx),
+        ctl: RunControl::new(),
+        queue: ChapterQueue::default(),
+    };
+    let snapshot = chapter_snapshot(&ctx.ws, ctx.target_language);
+    let chunk = Chunk {
+        index: 0,
+        text: "彼女は笑った。".to_string(),
+        est_tokens: 8,
+        start: Default::default(),
+    };
+    let wd = Watchdog::new(&cfg);
+    let mut span = crate::agents::pipeline::telemetry::ChunkSpan::new(1, 0, None);
+    let mut hold_failures = 0u32;
+    let outcome = crate::agents::pipeline::review::run_reviewer_attempts(
+        &ctx,
+        &snapshot,
+        &mut span,
+        &wd,
+        1,
+        &chunk,
+        1,
+        5,
+        "Sie lächelte.",
+        &[],
+        &[],
+        "",
+        &[],
+        "",
+        &mut hold_failures,
+    )
+    .await
+    .expect("reviewer loop must degrade, not error");
+    assert!(
+        matches!(
+            outcome,
+            crate::agents::pipeline::review::ReviewerLoopOutcome::Done(_)
+        ),
+        "capped retries must land in the existing degrade path"
+    );
+    assert_eq!(
+        client.reviewer_calls.load(Ordering::Relaxed),
+        2,
+        "exactly two reviewer calls despite max=5"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[derive(Default)]
 struct BenchmarkClient {
     translator_prompts: Mutex<Vec<String>>,
@@ -8132,7 +8422,7 @@ impl crate::llm::client::LlmClient for SpanWindowMockClient {
 /// `locked_term` is upserted before the snapshot when given.
 async fn run_pool_span_worker(
     name: &str,
-    client: Arc<SpanWindowMockClient>,
+    client: Arc<dyn LlmClient>,
     chunk_text: &str,
     locked_term: Option<GlossaryTerm>,
 ) -> ParallelChunkResult {
@@ -8147,7 +8437,7 @@ async fn run_pool_span_worker(
         ..AppConfig::default()
     };
     let ctx = PipelineCtx {
-        clients: ClientSet::single(client.clone() as Arc<dyn LlmClient>),
+        clients: ClientSet::single(client),
         ws: ws.clone(),
         models: ModelSet::default(),
         cfg: cfg.clone(),
@@ -8223,7 +8513,7 @@ async fn parallel_worker_span_repair_window_parity() {
     });
     let res = run_pool_span_worker(
         "worker_span_window",
-        client.clone(),
+        client.clone() as Arc<dyn LlmClient>,
         &src.join("\n\n"),
         Some(term("夜鷹", "Nachtschwinge")),
     )
@@ -8322,7 +8612,7 @@ async fn parallel_worker_span_fallback_full_repair_parity() {
     });
     let res = run_pool_span_worker(
         "worker_span_fallback",
-        client.clone(),
+        client.clone() as Arc<dyn LlmClient>,
         &src.join("\n\n"),
         Some(term("夜鷹", "Nachtschwinge")),
     )
@@ -8346,6 +8636,99 @@ async fn parallel_worker_span_fallback_full_repair_parity() {
     assert!(
         req.contains(dst_bad[0]) && req.contains("<b>läutete</b>"),
         "full repair ships the whole bad draft"
+    );
+}
+
+/// A3 mock: first translator call loops (repetition guard trips), the
+/// retry answers clean. Prompts are captured to prove the repetition
+/// feedback reached attempt 2.
+struct RepetitionThenCleanClient {
+    translator_calls: AtomicU32,
+    prompts: std::sync::Mutex<Vec<String>>,
+    clean: String,
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for RepetitionThenCleanClient {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        if schema != Some("translation_result") {
+            return Ok(RepairMockClient::response("metadata complete"));
+        }
+        let call = self.translator_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.prompts.lock().unwrap().push(
+            req.messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let translated = if call == 1 {
+            "Sie ging noch ein Stück weiter und weiter. ".repeat(20)
+        } else {
+            self.clean.clone()
+        };
+        let body = serde_json::json!({
+            "thought_process": {
+                "scene_analysis": "mock",
+                "glossary_check": "mock"
+            },
+            "translated_text": translated,
+            "pov": "",
+            "new_characters": [],
+            "new_terms": [],
+            "continuity_notes": []
+        });
+        Ok(RepairMockClient::response(&body.to_string()))
+    }
+}
+
+/// A3: pool repetition retries with `REPETITION_RETRY_FEEDBACK` while
+/// attempts remain (serial parity) instead of returning needs-review
+/// after the first loop; the clean second draft passes the guard.
+#[tokio::test]
+async fn pool_repetition_retries_with_feedback_then_cleans() {
+    let src = "彼女は丘の上に一人で立ち止まり、瞬く星々の海を静かに見上げていた。\n\n遠くの街から低い鐘の音が静かに響き渡り、窓の灯りが一つずつ瞬き始めた。\n\n夜鷹が暗い夜空を高く舞い、冷たい夜風が薄い雲を静かに運んでいった。\n\n川のせせらぎは岩の間を縫って静かに流れ、月明かりが水面を照らしていた。\n\n森の奥では梟の声が遠く近くに響き、村の人々はもう眠りについていた。\n\n夜明け前の空は深い藍色に沈み、星々は静かに瞬きを続けていた。";
+    let clean = "Sie stand allein auf dem Hügel.\n\nFern läutete eine Glocke.\n\nEin Vogel flog hoch durch die dunkle Nacht.\n\nDer Bach floss ruhig zwischen Felsen im Mondlicht.\n\nEine Eule rief im Wald, die Menschen schliefen.\n\nDer Himmel war vor der Dämmerung tiefblau.";
+    let client = Arc::new(RepetitionThenCleanClient {
+        translator_calls: AtomicU32::new(0),
+        prompts: std::sync::Mutex::new(Vec::new()),
+        clean: clean.to_string(),
+    });
+    let res = run_pool_span_worker(
+        "pool_repetition_retry",
+        client.clone() as Arc<dyn LlmClient>,
+        src,
+        None,
+    )
+    .await;
+    assert!(res.aborted.is_none(), "worker aborted: {:?}", res.aborted);
+    assert!(
+        res.guard_errors.is_empty(),
+        "second draft must pass the guard: {:?}",
+        res.guard_errors
+    );
+    assert!(res.is_clean(), "clean retry result must count as clean");
+    let out = res.out.expect("worker must produce output");
+    assert_eq!(out.translated_text, clean);
+    assert_eq!(
+        client.translator_calls.load(Ordering::SeqCst),
+        2,
+        "repetition retries once, then succeeds"
+    );
+    let prompts = client.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[1].contains("started repeating inside this chunk"),
+        "attempt 2 must carry the repetition retry feedback"
     );
 }
 

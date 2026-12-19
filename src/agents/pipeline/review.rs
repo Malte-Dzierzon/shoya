@@ -787,7 +787,7 @@ pub(super) async fn run_reviewer_attempts(
                         ctx, chapter, chunk, "reviewer", &e,
                     )));
                 }
-                if review_attempt < max {
+                if review_attempt < max.min(2) {
                     ctx.tx.send(AppEvent::ChunkRetry {
                         chapter,
                         chunk: chunk.index,
