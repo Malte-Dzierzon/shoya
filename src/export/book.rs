@@ -5,7 +5,10 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use crate::model::{Chapter, ChapterKind, ChapterStatus, TargetLanguage};
+use crate::model::{
+    Chapter, ChapterKind, ChapterStatus, DEFAULT_EXPORT_LABELS, ExportLabels, LanguageCode,
+    TargetLanguage, export_labels_for,
+};
 use crate::workspace::{Workspace, translation, volume};
 
 use super::blocks;
@@ -43,22 +46,27 @@ pub struct ExportChapter {
     pub spine_hrefs: Vec<String>,
 }
 
-/// `# {project} — เล่ม {NN}` style book title.
+/// Generated export labels for this book's language: the target
+/// profile's words (U5), or the default English wording when the code
+/// is generic or unparseable (the pre-U5 else-branch behaviour).
 impl ExportBook {
+    pub(crate) fn export_labels(&self) -> ExportLabels {
+        LanguageCode::new(&self.language)
+            .map(|code| export_labels_for(&code))
+            .unwrap_or(DEFAULT_EXPORT_LABELS)
+    }
+
     pub fn display_title(&self) -> String {
-        if self.language == "th" {
-            format!("{} — เล่ม {:02}", self.project_title, self.volume_number)
-        } else {
-            format!("{} — Volume {:02}", self.project_title, self.volume_number)
-        }
+        format!(
+            "{} — {} {:02}",
+            self.project_title,
+            self.export_labels().volume,
+            self.volume_number
+        )
     }
 
     pub fn synopsis_heading(&self) -> &'static str {
-        if self.language == "th" {
-            "เรื่องย่อ"
-        } else {
-            "Synopsis"
-        }
+        self.export_labels().synopsis
     }
 }
 
