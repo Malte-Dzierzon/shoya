@@ -39,12 +39,12 @@ sha debug        # live monitor in 2nd terminal
 
 | Layer | Software |
 |---|---|
-| Language | Rust 2024 core (Streamlit dashboard + ops helpers in Python) |
+| Language | Rust 2024 core (Streamlit dashboard in Python) |
 | Interface | Ratatui TUI (+ Streamlit dashboard in `web_ui/`) |
 | LLM | OpenAI-compatible: OpenRouter, Tokenrouter, OpenCode Go, Google, Cloudflare |
 | Import | EPUB spine-ordered, plus PDF, Word, HTML, Text, CSV, JSON, XML via converter |
 | Export | Markdown, EPUB3, DOCX (optional bilingual) |
-| Ops | `ops/` model rotation + shelf watchdog (Python stdlib) + systemd units |
+| Ops | `src/ops/` (`doctor`, `update`, `install-launcher`) + `sha` launcher script |
 | Upstream | [altqx/shoya](https://github.com/altqx/shoya) |
 
 ---

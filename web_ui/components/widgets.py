@@ -41,18 +41,6 @@ def progress_line(proj: dict) -> str:
             f"Total {proj.get('total', 0) or 0}")
 
 
-def watchdog_line(proj: dict) -> str:
-    # NOTE: the "watchdog: —" idle sentinel is kept on purpose:
-    # views/overview.py hides it via `if "—" not in wd` (out of scope here).
-    # The raw-dict dump is gone: unknown shapes report a plain status word.
-    wd = proj.get("watchdog")
-    if not isinstance(wd, dict) or not wd:
-        return "watchdog: —"
-    for key in ("status", "state", "healthy", "last_check", "last_run", "updated_at"):
-        if wd.get(key) is not None:
-            return f"watchdog: {wd[key]}"
-    return "watchdog: active"
-
 
 @st.fragment(run_every=6)
 def live_status_widget(proj_dir: str) -> None:

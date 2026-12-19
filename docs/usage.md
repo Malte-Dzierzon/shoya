@@ -233,20 +233,18 @@ Why headless runs exist: translation is a queue, and queues belong in scripts, t
 
 `--headless` translates the shelf queue with no TTY and exits: `--project` picks one shelf entry (otherwise the most recently modified project runs — matching id, directory name or title, exact first then case-insensitive substring), `--volume <n>` narrows to one volume, `--chapter <n>` / `--chapters a,b` / `--chapters-csv a,b` narrow to chapters. Queue rule (same as the TUI project plan): only prose chapters that are not terminal run — plus `Failed` ones and chapters incomplete on disk. An explicit `--chapter` list runs those prose chapters as-is regardless of status and requeues committed output first (`translated/ch_NNN.md` moved aside to `ch_NNN.md.bak`, the same convention the dashboard lane uses), so explicit chapters always retranslate from scratch; anything else resumes (clean chunks are skipped). One run per project: a live TUI/headless run holds `.honya.lock`, a second run refuses — see [Run locks](troubleshooting.md#run-locks).
 
-## Dashboard and ops
+## Dashboard
 
-Why two extra surfaces: the TUI is for translating; the dashboard is for watching, and `ops/` is for unattended machines.
+Why the extra surface: the TUI is for translating; the dashboard is for watching.
 
 `web_ui/` is a Streamlit dashboard (indigo theme, sidebar nav) over the same shelf, one tab per stage:
 
 - **Overview** — card grid with cover, progress and actions per project, plus the import box: loose shelf files with a supported extension and an upload field limited to `.epub .pdf .docx .html .txt .md` (narrower than the CLI importer above); importing shells out to `<bin> --import <file> [--project <name>]`, exit 0 means created.
 - **Project** — volumes and chapters with an `All · NeedsReview · Pending · Done` filter, volume-bible popover (first 2000 chars), per-chapter requeue/stop and progress bars; notices surface as a one-line banner above the list and toasts.
-- **Monitor** — read-only mirror of the Translate screen: run header with runtime from the `.honya.lock` age, a one-line pipeline bar (`translator / orchestrator / repair · workers N · pool H/T healthy`), a `ch NNN done/total` chapter line, live preview and combined log. It ticks every 2 s only while a live run holds the lock, otherwise it idles at ~0 CPU.
+- **Monitor** — read-only mirror of the Translate screen: run header with runtime from the `.honya.lock` age, a one-line pipeline bar (`translator / orchestrator / repair · workers N`), a `ch NNN done/total` chapter line, live preview and combined log. It ticks every 2 s only while a live run holds the lock, otherwise it idles at ~0 CPU.
 - **Lexicon** — native-table editors for `GLOSSARY.md` / `CHARACTERS.md` (main plus advanced columns) and rule cards for `STYLE.md`. Only the Markdown above the `<!-- honya:data … -->` block is edited; the machine block at the file end is preserved byte-identically (atomic temp → flush → rename), and saving with an active filter merges view rows back instead of dropping hidden ones.
 - **QA & Reader** — chapter reader with line gutters, marker toggle and review filter. Review banners, legacy auto-fail boilerplate and reviewer prefixes are stripped from display; glossary/character terms get the same blue highlights as the TUI reader (case-insensitive, stem-based).
-- **Settings** — Agents & Models, Providers & Keys, Pipeline, Rotation, General. Every save is read → merge → atomic write with mode `0600`; empty password fields never overwrite stored keys. The pipeline form offers the `guard-fallback` / `always` review modes and the `off` / `gate` / `standalone` review gates — `selective` review stays a config-file/TUI setting.
-
-`ops/` holds the Python-stdlib shelf tooling: `model_rotator.py` (free-model pool: `status`, `check-and-rotate`, `rotate-next`, `reset-cooldowns`, `failover`) and `health_watchdog.py` (locks, log, disk, optional rotator hook, per-project + global status JSON), plus `systemd/` units (`honya-worker.service` for `--headless`, `honya-watchdog.service`/`.timer` every ~2.5h). Details live in [ops/README.md](../ops/README.md), not here.
+- **Settings** — Agents & Models, Providers & Keys, Pipeline, General. Every save is read → merge → atomic write with mode `0600`; empty password fields never overwrite stored keys. The pipeline form offers the `guard-fallback` / `always` review modes and the `off` / `gate` / `standalone` review gates — `selective` review stays a config-file/TUI setting.
 
 ## See also
 

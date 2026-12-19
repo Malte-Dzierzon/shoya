@@ -17,7 +17,7 @@ from pathlib import Path
 import streamlit as st
 
 from components import ui
-from components.config_store import load_config, load_failover_state, load_pool_raw, pool_entries
+from components.config_store import load_config
 from components.fs import (
     CHUNK_RE,
     TOTAL_RE,
@@ -31,7 +31,7 @@ from components.fs import (
     session_checkpoint,
     shelf_projects,
 )
-from components.widgets import run_control_buttons, watchdog_line
+from components.widgets import run_control_buttons
 
 _MARKER_COMMENT_RE = re.compile(r"<!--\s*honya:.*?-->", re.DOTALL)
 _PIPE_KEYWORDS = ("chunk", "pipeline", "chapter", "worker", "translat",
@@ -117,29 +117,10 @@ def _pipeline_info() -> dict:
         if role == "repair" and not model:
             model = "auto (reviewer)"
         stages.append((role, model or "—"))
-    try:
-        entries, _meta = pool_entries(load_pool_raw())
-    except Exception:
-        entries = []
-    now = time.time()
-    healthy = sum(1 for e in entries if isinstance(e, dict)
-                  and float(e.get("cooldown_until", 0) or 0) <= now)
-    failover = ""
-    try:
-        active = load_failover_state().get("active") or {}
-        if isinstance(active, dict) and str(active.get("provider") or ""):
-            failover = str(active["provider"])
-            if str(active.get("model") or ""):
-                failover += ":" + str(active["model"])
-    except Exception:
-        failover = ""
     workers = cfg.get("parallel_workers")
     return {
         "stages": stages,
         "workers": workers if workers not in (None, "") else "—",
-        "healthy": healthy,
-        "pool_total": len(entries),
-        "failover": failover,
     }
 
 
@@ -157,10 +138,7 @@ def _pipeline_html(info: dict) -> str:
     flow = f'<div class="shoya-pipeline">{"".join(parts)}</div>'
     facts = [
         ("workers", str(info["workers"])),
-        ("pool", f'{info["healthy"]}/{info["pool_total"]} healthy'),
     ]
-    if info["failover"]:
-        facts.append(("failover", info["failover"]))
     return flow + _facts_html(facts, tight=True)
 
 
@@ -453,17 +431,6 @@ def _diagnostics(proj: dict, proj_dir: Path, pid: str) -> None:
         st.markdown(f"- Lock: `{proj_dir / '.honya.lock'}`")
         st.markdown(f"- Runner log: `{_runner_log_path(pid)}`")
         st.markdown(f"- Debug log: `{shoya_config_dir() / 'debug.log'}`")
-        st.markdown(f"- {watchdog_line(proj)}")
-        failover = load_failover_state()
-        active = failover.get("active") or {}
-        if isinstance(active, dict) and active.get("provider"):
-            name = str(active.get("provider"))
-            if active.get("model"):
-                name += ":" + str(active.get("model"))
-            reason = str(failover.get("reason") or "—").replace("`", "'")[:200]
-            st.markdown(f"- Serving: `{name}` — {reason}")
-        else:
-            st.markdown("- Serving: no failover yet")
         if cp:
             st.markdown("**Session checkpoint**")
             st.json(cp, expanded=False)

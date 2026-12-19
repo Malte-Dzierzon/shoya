@@ -1,7 +1,7 @@
 # Development
 
 Build, test, and contribution rules for `shoya`. Rust core (TUI + pipeline);
-the Streamlit dashboard (`web_ui/`) and shelf tooling (`ops/`) are Python.
+the Streamlit dashboard (`web_ui/`) is Python.
 
 ## Contents
 
@@ -85,8 +85,7 @@ a `CRATES_IO_TOKEN` repo secret. The publish step is idempotent.
   `tests/` (`m9_paths.rs`, `m9_fuzz_markers.rs`, `corpus/`) — milestone
   pins and parser fuzz.
 - `web_ui/` — Streamlit dashboard (Overview, Project, Monitor, Lexicon,
-  QA & Reader, Settings). `ops/` — model rotation, shelf watchdog, systemd
-  units (see `ops/README.md`).
+  QA & Reader, Settings).
 
 ## Agent guardrails
 

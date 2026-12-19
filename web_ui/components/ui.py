@@ -1026,30 +1026,22 @@ def render_empty_state(icon: str, title: str, description: str, *,
         )
 
 
-def sidebar_status_html(live: int, healthy: int, total: int) -> str:
+def sidebar_status_html(live: int) -> str:
     """Pure HTML sidebar status panel (no Streamlit call)."""
     worker = "Running" if live > 0 else "Idle"
-    pool_tone = ("Healthy" if healthy >= total
-                 else ("NeedsReview" if healthy > 0 else "Idle"))
     return (
         '<div class="shoya-sidebar-status">'
         '<div class="shoya-status-row">'
         '<span class="shoya-status-label">Worker</span>'
         f'<span class="shoya-status-value">{_badge_html(worker, worker)}</span>'
         "</div>"
-        '<div class="shoya-status-row">'
-        '<span class="shoya-status-label">Model Pool</span>'
-        f'<span class="shoya-status-value">{_badge_html(pool_tone, pool_tone)}'
-        f'<span class="shoya-status-meta"><span class="num">{_esc(healthy)}/{_esc(total)}</span> healthy</span>'
-        "</span>"
-        "</div>"
         "</div>"
     )
 
 
-def render_sidebar_status(live: int, healthy: int, total: int) -> None:
-    """Compact two-row status panel for the sidebar."""
-    st.sidebar.markdown(sidebar_status_html(live, healthy, total),
+def render_sidebar_status(live: int) -> None:
+    """Compact status panel for the sidebar."""
+    st.sidebar.markdown(sidebar_status_html(live),
                         unsafe_allow_html=True)
 
 
@@ -1128,8 +1120,8 @@ def pills(items: list[tuple[str, str]]) -> None:
     render_meta_pills(items)
 
 
-def status_line(live: int, healthy: int, total: int) -> None:
-    render_sidebar_status(live, healthy, total)
+def status_line(live: int) -> None:
+    render_sidebar_status(live)
 
 
 def empty_state(icon: str, title: str, description: str) -> None:

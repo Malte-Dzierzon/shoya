@@ -50,7 +50,6 @@ re scan         # rescan shelf
 | Interface | Ratatui TUI |
 | Import | EPUB (+ loose chapters) |
 | Export | Sorted library tree |
-| Ops | `ops/` shelf watchdog + systemd units |
 | Upstream | [altqx/shoya](https://github.com/altqx/shoya) |
 
 ---

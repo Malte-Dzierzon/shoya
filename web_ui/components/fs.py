@@ -70,10 +70,10 @@ def session_dir() -> Path:
     return shoya_config_dir() / "sessions"
 
 
-def config_paths() -> tuple[Path, Path, Path]:
-    """`(config.json, free_models.json, debug.log)` under the shoya config dir."""
+def config_paths() -> tuple[Path, Path]:
+    """`(config.json, debug.log)` under the shoya config dir."""
     base = shoya_config_dir()
-    return base / "config.json", base / "free_models.json", base / "debug.log"
+    return base / "config.json", base / "debug.log"
 
 
 def resolve_shelf(explicit: str = "") -> Path:
@@ -273,19 +273,6 @@ def _project_lang(proj_dir: Path) -> str:
     return "Thai"
 
 
-def _watchdog_status(proj_dir: Path):
-    candidates = [proj_dir / "watchdog-status.json"]
-    try:
-        candidates += sorted(proj_dir.glob("Vol_*/watchdog-status.json"))
-    except OSError:
-        pass
-    best, best_mtime = None, -1.0
-    for c in candidates:
-        mt = mtime(c)
-        if mt > best_mtime and mt > 0:
-            best, best_mtime = read_json(c), mt
-    return best
-
 
 def scan_project(proj_dir: Path) -> dict | None:
     if not (proj_dir.is_dir() and (proj_dir / "PROJECT.md").is_file()):
@@ -307,7 +294,6 @@ def scan_project(proj_dir: Path) -> dict | None:
             "target_language": _project_lang(proj_dir),
             "volumes": volumes, "done": done, "total": total,
             "needs_review": needs,
-            "watchdog": _watchdog_status(proj_dir),
             "cover": find_cover(proj_dir),
             "run": run_state(proj_dir)}
 

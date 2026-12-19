@@ -1,5 +1,5 @@
 """Settings: Agents & Models, Providers & Keys, Pipeline & Retries,
-Free Rotation, Export & General.
+Export & General.
 
 Every save is read -> merge -> atomic write, so unknown/existing fields in
 `config.json` survive. Empty password fields never overwrite stored keys.
@@ -10,9 +10,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import sys
-import time
-from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
@@ -33,13 +30,9 @@ from components.config_store import (
     clear_config_key,
     env_override,
     load_config,
-    load_failover_state,
-    load_pool_raw,
     opencode_key_file,
-    pool_entries,
     redacted_view,
     save_config,
-    save_pool,
 )
 
 # Wire values exactly as the Rust core (de)serializes them.
@@ -61,14 +54,6 @@ REVIEW_GATES = ("off", "gate", "standalone")
 LANGUAGES = ("thai", "english", "german")
 
 
-def _pool_state() -> tuple[list, int, dict]:
-    """`(entries, default_cooldown_secs, raw)` from `free_models.json`."""
-    raw = load_pool_raw()
-    entries, meta = pool_entries(raw)
-    default_cd = meta.get("default_cooldown_secs", 0) or 0
-    return entries, int(default_cd), raw if isinstance(raw, dict) else {}
-
-
 def _idx(options, value: str) -> int:
     try:
         return list(options).index(value)
@@ -87,22 +72,6 @@ def _options_with_current(options, value: str) -> list:
     return opts if value in opts else [value, *opts]
 
 
-def _rotator() -> Path:
-    return Path(__file__).resolve().parents[2] / "ops" / "model_rotator.py"
-
-
-def _run_rotator(args: list[str]) -> tuple[bool, str]:
-    try:
-        out = subprocess.run([sys.executable, str(_rotator()), *args],
-                             capture_output=True, text=True, timeout=300)
-    except OSError as exc:
-        return False, f"rotator failed: {exc}"
-    tail = ((out.stderr or out.stdout) or "").strip().splitlines()[-8:]
-    if out.returncode != 0:
-        return False, "rotator failed: " + (" / ".join(tail) if tail else f"exit {out.returncode}")
-    return True, (" / ".join(tail) if tail else "ok")
-
-
 def render(_shelf: Path) -> None:
     st.header(":material/tune: Settings")
     cfg = load_config()
@@ -110,7 +79,6 @@ def render(_shelf: Path) -> None:
         ":material/smart_toy: Agents & Models",
         ":material/key: Providers & Keys",
         ":material/settings_suggest: Pipeline & Retries",
-        ":material/autorenew: Free Rotation",
         ":material/tune: Export & General",
     ])
     with tabs[0]:
@@ -120,8 +88,6 @@ def render(_shelf: Path) -> None:
     with tabs[2]:
         _pipeline_tab(cfg)
     with tabs[3]:
-        _rotation_tab()
-    with tabs[4]:
         _general_tab(cfg)
 
 
@@ -226,7 +192,6 @@ def _agents_tab(cfg: dict) -> None:
     if not isinstance(models, dict):
         models = {}
     _catalog_status_row(_catalog_snapshot())
-    pool, _, _ = _pool_state()
     st.subheader("Agent roles")
     with st.container(border=True):
         for i, role in enumerate(ROLES):
@@ -249,7 +214,7 @@ def _agents_tab(cfg: dict) -> None:
                                 index=_idx(opts, cur_prov), key=f"ag-prov-{role}")
             cat = _catalog_snapshot().get(prov)
             options = build_options(role=role, provider=prov, models_cfg=models,
-                                    pool=pool, catalog_ids=cat.ids if cat else [])
+                                    catalog_ids=cat.ids if cat else [])
             contexts = cat.contexts if cat else {}
             mkey = f"ag-model-{role}-{prov}"
             state_val = st.session_state.get(mkey)
@@ -443,127 +408,6 @@ def _pipeline_tab(cfg: dict) -> None:
                 st.rerun()
 
 
-# ------------------------------------------------------ 4: rotation --------
-
-
-def _rotation_tab() -> None:
-    st.caption("Priority list for free-model rotation (top = tried first). "
-               "A model whose cooldown is in the future is skipped until it expires.")
-    try:
-        failover = load_failover_state()
-        active = failover.get("active") or {}
-        serving = (f"`{active['provider']}:{active.get('model', '?')}`"
-                   if isinstance(active, dict) and active.get("provider")
-                   else "no failover yet")
-        st.caption(f"Serving: {serving} — {failover.get('reason', '—')}")
-    except Exception:
-        pass
-    entries, default_cd, raw = _pool_state()
-    budgets = raw.get("daily_budget") if isinstance(raw, dict) else None
-    if isinstance(budgets, dict) and budgets:
-        st.caption("Daily failover budgets: " + ", ".join(
-            f"`{p}`: {b}/day" for p, b in budgets.items()))
-    st.subheader("Priority list")
-    with st.container(border=True):
-        if not entries:
-            st.info("pool is empty — add models below")
-        for i, e in enumerate(entries):
-            cd = e.get("cooldown_until", 0)
-            healthy = cd <= time.time()
-            state = "Healthy" if healthy else \
-                f"Cooldown until {datetime.fromtimestamp(cd).strftime('%Y-%m-%d %H:%M:%S')}"
-            icon = ":material/check_circle:" if healthy else ":material/schedule:"
-            c_info, c_up, c_dn, c_rm, c_rs = st.columns(
-                [6, 1, 1, 1, 1], vertical_alignment="center", gap="small")
-            with c_info:
-                st.markdown(f"{icon} `{e.get('provider', '?')}:{e.get('model', '?')}` — {state}")
-                if e.get("last_error"):
-                    err_line = (str(e["last_error"]).splitlines() or [""])[0][:100]
-                    st.caption(err_line, help=str(e["last_error"])[:500])
-            if c_up.button("", icon=":material/arrow_upward:", key=f"pool-up-{i}",
-                           disabled=i == 0, help="Move up", width="stretch"):
-                entries[i - 1], entries[i] = entries[i], entries[i - 1]
-                _persist_pool(entries, default_cd, raw)
-            if c_dn.button("", icon=":material/arrow_downward:", key=f"pool-dn-{i}",
-                           disabled=i == len(entries) - 1, help="Move down",
-                           width="stretch"):
-                entries[i + 1], entries[i] = entries[i], entries[i + 1]
-                _persist_pool(entries, default_cd, raw)
-            if c_rm.button("", icon=":material/delete:", key=f"pool-rm-{i}",
-                           help="Remove from pool", width="stretch"):
-                entries.pop(i)
-                _persist_pool(entries, default_cd, raw)
-            if c_rs.button("", icon=":material/restart_alt:", key=f"pool-rs-{i}",
-                           help="Clear cooldown for this model", width="stretch"):
-                entries[i]["cooldown_until"] = 0
-                entries[i]["last_error"] = ""
-                _persist_pool(entries, default_cd, raw)
-    st.subheader("Add model")
-    with st.container(border=True):
-        c1, c2, c3, c4 = st.columns([2, 3, 2, 1.2], vertical_alignment="bottom")
-        prov = c1.selectbox("Provider", PROVIDERS,
-                            format_func=lambda w: PROVIDER_LABELS.get(w, w),
-                            key="pool-add-prov")
-        model = c2.text_input("Model ID", placeholder=MODEL_PLACEHOLDERS.get(prov, ""),
-                              key="pool-add-model")
-        c3.number_input("Cooldown (min)", 0, 10080, 120, step=10, key="pool-add-min")
-        if c4.button("Add to pool", icon=":material/add:", key="pool-add",
-                     width="stretch"):
-            if not model.strip():
-                st.warning("model id is empty")
-            else:
-                entries.append({"provider": prov, "model": model.strip(),
-                                "cooldown_until": 0, "last_error": ""})
-                _persist_pool(entries, default_cd, raw)
-    st.subheader("Cooldown & rotator")
-    with st.container(border=True):
-        c_cd, c_save = st.columns([5, 1.2], vertical_alignment="bottom")
-        new_cd = c_cd.number_input("Default cooldown (s)", 0, 86400,
-                                   int(default_cd or 0), step=60,
-                                   key="pool-default-cd",
-                                   help="`default_cooldown_secs`")
-        if c_save.button("Save default", icon=":material/save:", key="pool-cd-save",
-                         width="stretch"):
-            _persist_pool(entries, int(new_cd), raw)
-        a1, a2, a3 = st.columns(3, gap="small")
-        if a1.button("Probe active model", icon=":material/network_check:", key="pool-probe",
-                     width="stretch"):
-            ok, msg = _run_rotator(["--probe", "status"])
-            if ok:
-                st.toast(msg, icon=":material/network_check:")
-            else:
-                st.warning(msg)
-            st.rerun()
-        if a2.button("Rotate next now", icon=":material/skip_next:", key="pool-rotate",
-                     width="stretch"):
-            ok, msg = _run_rotator(["rotate-next"])
-            if ok:
-                st.toast(msg, icon=":material/skip_next:")
-            else:
-                st.warning(msg)
-            st.rerun()
-        if a3.button("Reset cooldowns", icon=":material/restart_alt:", key="pool-reset",
-                     width="stretch"):
-            ok, msg = _run_rotator(["reset-cooldowns"])
-            if ok:
-                st.toast(msg, icon=":material/restart_alt:")
-            else:
-                st.warning(msg)
-            st.rerun()
-
-
-def _persist_pool(entries: list, default_cd: int, raw: dict) -> None:
-    meta = {k: v for k, v in raw.items() if k not in ("pool", "models")} if raw else {}
-    meta["default_cooldown_secs"] = int(default_cd)
-    try:
-        save_pool(entries, meta)
-    except OSError as exc:
-        st.error(f"save failed: {exc}")
-    else:
-        st.toast("pool saved", icon=":material/save:")
-        st.rerun()
-
-
 def _doctor_block() -> None:
     """Compact `shoya doctor` runner: click-to-run, output in an expander.
 
@@ -614,7 +458,7 @@ def _doctor_block() -> None:
             st.code(body, language="text")
 
 
-# ------------------------------------------------------ 5: general --------
+# ------------------------------------------------------ 4: general --------
 
 
 def _general_tab(cfg: dict) -> None:
@@ -645,5 +489,3 @@ def _general_tab(cfg: dict) -> None:
                      icon=":material/visibility:"):
         st.markdown("**config.json**")
         st.json(redacted_view(load_config()))
-        st.markdown("**free_models.json**")
-        st.json(load_pool_raw())

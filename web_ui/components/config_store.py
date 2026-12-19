@@ -1,4 +1,4 @@
-"""Load / merge / atomically save `config.json` and `free_models.json`.
+"""Load / merge / atomically save `config.json`.
 
 All writes are read -> merge -> temp-file -> flush -> fsync -> rename, so a
 crash never leaves a half-written config behind. `config.json` is always
@@ -97,7 +97,7 @@ TEXT_FIELDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 def load_config() -> dict:
     """Parse `config.json`; `{}` when missing or corrupt (never raises).
     Legacy provider names are normalized to canonical wire values."""
-    cfg_path, _, _ = config_paths()
+    cfg_path, _ = config_paths()
     data = _fresh_json(cfg_path)
     return _normalize_providers(data) if isinstance(data, dict) else {}
 
@@ -105,7 +105,7 @@ def load_config() -> dict:
 def _write_config(data: dict) -> None:
     """Write `data` to `config.json` atomically, always `chmod 0600`.
     A corrupt pre-existing file is backed up first, never silently lost."""
-    cfg_path, _, _ = config_paths()
+    cfg_path, _ = config_paths()
     _backup_if_corrupt(cfg_path)
     atomic_write_text(cfg_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     try:
@@ -134,60 +134,6 @@ def clear_config_key(key: str) -> None:
         del current[key]
         _write_config(current)
 
-
-def load_pool_raw() -> dict | list:
-    """Parse `free_models.json` verbatim; `{}` when missing or corrupt."""
-    _, free_path, _ = config_paths()
-    data = _fresh_json(free_path)
-    return data if isinstance(data, (dict, list)) else {}
-
-
-def load_failover_state() -> dict:
-    """Rotator-written `failover_state.json`; `{}` when missing or corrupt."""
-    base = config_paths()[0].parent
-    data = _fresh_json(base / "failover_state.json")
-    return data if isinstance(data, dict) else {}
-
-
-def pool_entries(raw: dict | list) -> tuple[list[dict], dict]:
-    """Normalize the pool file to `(entries, meta)`.
-
-    Supports the rotator shape (`{"pool": [...], "default_cooldown_secs"}`),
-    the legacy shapes (`[...]` / `{"models": [...]}`), and bare id strings.
-    """
-    meta: dict = {}
-    items: list = []
-    if isinstance(raw, dict):
-        meta = {k: v for k, v in raw.items() if k != "pool" and k != "models"}
-        items = raw.get("pool", raw.get("models", [])) or []
-    elif isinstance(raw, list):
-        items = raw
-    entries: list[dict] = []
-    for it in items:
-        if isinstance(it, dict):
-            entries.append({
-                "provider": str(it.get("provider", "") or ""),
-                "model": str(it.get("model", "") or it.get("id", "") or ""),
-                "cooldown_until": it.get("cooldown_until", 0) or 0,
-                "last_error": str(it.get("last_error", "") or ""),
-            })
-        elif isinstance(it, str) and it.strip():
-            entries.append({"provider": "", "model": it.strip(),
-                            "cooldown_until": 0, "last_error": ""})
-    return entries, meta
-
-
-def save_pool(entries: list[dict], meta: dict) -> None:
-    """Write the pool back, preserving non-pool keys (e.g. `role_map`)."""
-    _, free_path, _ = config_paths()
-    payload = dict(meta)
-    payload["pool"] = [
-        {"provider": e.get("provider", ""), "model": e.get("model", ""),
-         "cooldown_until": e.get("cooldown_until", 0) or 0,
-         "last_error": e.get("last_error", "") or ""}
-        for e in entries if (e.get("model") or "").strip()
-    ]
-    atomic_write_text(free_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def is_secret_key(key: str) -> bool:
