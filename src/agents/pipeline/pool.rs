@@ -193,9 +193,7 @@ pub(super) fn resolve_pool_speaker(
     pov: &str,
     lookup: impl FnOnce(&str) -> Vec<Character>,
 ) -> Option<Character> {
-    if profile_for(target.code()).register.is_none() {
-        return None;
-    }
+    profile_for(target.code()).register?;
     let speaker_name = pov.trim();
     if speaker_name.is_empty() {
         return None;

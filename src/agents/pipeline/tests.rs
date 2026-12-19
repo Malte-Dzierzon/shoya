@@ -9801,7 +9801,7 @@ fn pool_speaker_gate_is_register_driven_fr_flags_tu_and_en_resolves_none() {
         Le vent soufflait.";
     let verdict = guard_parallel_translation_with_speaker(
         &[],
-        &[formal.clone()],
+        std::slice::from_ref(&formal),
         TargetLanguage::French,
         source,
         draft_fr,
@@ -9822,7 +9822,7 @@ fn pool_speaker_gate_is_register_driven_fr_flags_tu_and_en_resolves_none() {
     assert!(en_speaker.is_none());
     let en_verdict = guard_parallel_translation_with_speaker(
         &[],
-        &[formal.clone()],
+        std::slice::from_ref(&formal),
         TargetLanguage::English,
         source,
         "She stood calmly. A cold wind blew from the distant hill.\n\n\
