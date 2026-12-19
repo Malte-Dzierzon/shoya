@@ -357,7 +357,7 @@ export function Project(props: { projectId?: string }): JSX.Element {
                   {(s) => (
                     <div class="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-2">
                       <StatTile label="Active" value={String(s().active)} />
-                      <StatTile label="Done" value={String(s().done)} tone="ok" />
+                      <StatTile label="Done" value={String(s().done)} tone={s().done > 0 ? "ok" : undefined} />
                       <StatTile label="Needs review" value={String(s().needsReview)} tone={s().needsReview > 0 ? "warn" : undefined} />
                       <StatTile label="Pending" value={String(s().pending)} />
                       <StatTile label="Skipped" value={String(s().skipped)} />

@@ -34,24 +34,43 @@ export interface StatTileProps {
   tone?: "ok" | "warn" | "bad" | "accent";
 }
 
-const TONE_CLASSES: Record<string, string> = {
-  ok: "border-(--ok-border) bg-(--ok-subtle)",
-  warn: "border-(--warn-border) bg-(--warn-subtle)",
-  bad: "border-(--bad-border) bg-(--bad-subtle)",
-  accent: "border-(--accent-border) bg-(--accent-subtle)",
+const TONE_VALUE_CLASSES: Record<string, string> = {
+  ok: "text-(--ok)",
+  warn: "text-(--warn)",
+  bad: "text-(--bad)",
+  accent: "text-(--accent)",
 };
 
-/** Compact stat tile (label + tabular value); tones use the triads. */
+const TONE_DOT_CLASSES: Record<string, string> = {
+  ok: "bg-(--ok)",
+  warn: "bg-(--warn)",
+  bad: "bg-(--bad)",
+  accent: "bg-(--accent)",
+};
+
+/**
+ * Compact stat tile (label + tabular value). Neutral by default
+ * (Scheibe 3): a tone never fills the tile — it only accents the
+ * value and a small dot, so callers pass a tone only when attention
+ * is due (e.g. count > 0), never for a plain zero.
+ */
 export function StatTile(props: StatTileProps): JSX.Element {
   return (
-    <div
-      class={[
-        "border rounded-(--radius-md) px-3.5 py-2.5",
-        props.tone ? TONE_CLASSES[props.tone] : "border-(--border) bg-(--surface)",
-      ].join(" ")}
-    >
-      <div class="text-[11px] font-medium uppercase tracking-[0.08em] text-(--muted)">{props.label}</div>
-      <div class="num text-[17px] font-semibold text-(--fg)">{props.value}</div>
+    <div class="border border-(--border) bg-(--surface) rounded-(--radius-md) px-3.5 py-2.5">
+      <div class="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.08em] text-(--muted)">
+        <Show when={props.tone}>
+          <span class={["size-1.5 shrink-0 rounded-full", TONE_DOT_CLASSES[props.tone ?? ""] ?? ""].join(" ")} />
+        </Show>
+        {props.label}
+      </div>
+      <div
+        class={[
+          "num text-[17px] font-semibold",
+          props.tone ? TONE_VALUE_CLASSES[props.tone] ?? "text-(--fg)" : "text-(--fg)",
+        ].join(" ")}
+      >
+        {props.value}
+      </div>
     </div>
   );
 }
