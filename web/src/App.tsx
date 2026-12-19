@@ -4,8 +4,15 @@ import { BrandMarkIcon, Button, MoonIcon, SunIcon } from "./components";
 import { Monitor } from "./views/Monitor";
 import { Overview } from "./views/Overview";
 import { Project } from "./views/Project";
+import { Qa } from "./views/Qa";
 
-type Route = { name: "overview" | "monitor" | "project"; id?: string };
+type Route = {
+  name: "overview" | "monitor" | "project" | "qa";
+  id?: string;
+  project?: string;
+  vol?: number;
+  ch?: number;
+};
 
 function parseHash(hash: string): Route {
   const h = hash.replace(/^#\/?/, "");
@@ -14,6 +21,14 @@ function parseHash(hash: string): Route {
   const params = new URLSearchParams(query ?? "");
   if (seg[0] === "monitor") return { name: "monitor", id: params.get("id") ?? undefined };
   if (seg[0] === "project") return { name: "project", id: params.get("id") ?? undefined };
+  if (seg[0] === "qa") {
+    return {
+      name: "qa",
+      project: params.get("project") ?? undefined,
+      vol: params.has("vol") ? Number(params.get("vol")) : undefined,
+      ch: params.has("ch") ? Number(params.get("ch")) : undefined,
+    };
+  }
   return { name: "overview" };
 }
 
@@ -99,7 +114,7 @@ export function App(): JSX.Element {
               <NavLink href="#/project" label="Project" active={r().name === "project"} />
               <NavLink href="#/monitor" label="Monitor" active={r().name === "monitor"} />
               <DisabledNavLink label="Settings" hint="Settings — coming in a later slice" />
-              <DisabledNavLink label="QA &amp; Reader" hint="QA & Reader — coming in a later slice" />
+              <NavLink href="#/qa" label="QA &amp; Reader" active={r().name === "qa"} />
               <DisabledNavLink label="Lexicon" hint="Lexicon — coming in a later slice" />
             </nav>
           </div>
@@ -121,6 +136,9 @@ export function App(): JSX.Element {
       <main class="flex-1 w-full max-w-[1560px] mx-auto px-5 sm:px-8 py-10 pb-24 min-w-0">
         <Show when={r().name === "project"}>
           <Project initialId={r().name === "project" ? r().id : undefined} />
+        </Show>
+        <Show when={r().name === "qa"}>
+          <Qa initial={r().name === "qa" ? { project: r().project, vol: r().vol, ch: r().ch } : undefined} />
         </Show>
         <Show when={r().name === "monitor"} fallback={<Show when={r().name === "overview"}><Overview /></Show>}>
           <Monitor initialId={r().id} />

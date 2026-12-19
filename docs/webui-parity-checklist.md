@@ -106,15 +106,15 @@ wie bei Streamlit verworfen.
 
 | Streamlit | Neu | Status |
 |---|---|---|
-| Kopf: Titel/Untertitel, Badge-Präzedenz NeedsReview > Done > Idle, Pills chapters/needs review (gesamte Shelf) | `GET /api/qa` (Übersicht aller Kapitel + Flag-Zähler) + Case-DTO | 🔨 |
-| Filter „NeedsReview only“ (Default) / „All chapters“, Markers-Toggle | Frontend-Modell + Tests | 🔨 |
-| Prev/Picker/Next mit Labels `id · Vol NN · ch NNN — Titel…`, `_monitor_pick`-Hint zuerst | Navigation im View-State; Präselektion aus Project-View (`?project&vol&ch`) | 🔨 |
-| Case-Kopf (Projekt · Vol · Chapter, Titel, Badge: Flags → NeedsReview) | DTO | 🔨 |
-| Diagnosen-Karte: Banner-Blöcke + Sidecar `review-reasons-NN.json` gemergt, Boilerplate bereinigt (DE/EN/TH-Sätze, Chunk-Label) | Anzeige-Logik in `qaModel.ts` (Port von `_clean_point` u. a.), Node-Tests; Banner-Erkennung serverseitig via `translation::is_review_banner_line` (Kern) für `has_flags` | 🔨 |
-| Read (Highlighted): nummerierte Zeilen Raw/Translated, Marker/Banner standardmäßig ausgeblendet | `displayLines` im Frontend-Modell | 🔨 |
-| Lexikon-Highlights blau mit Tooltip (Raw: Source-Terms; Translated: Targets + Aliases, Stem-Match inkl. `'s`, Fallback Raw-Terms) | Terms vom Server (`lexicon_highlights`-Äquivalent über Domain-Loads), Highlight im Frontend-Modell, Tests | 🔨 |
-| Edit Translation: Textarea, „Save Translation“ (trailing newline), „Approve & Clear Flag“ | `PUT …/translation`, `POST …/approve` (Flags bereinigen wie `_clear_review_flags`, Sidecar → `.json.cleared.bak`); beide 409-Guard | 🔨 |
-| Leere Zustände (keine Projekte, nichts markiert, fehlende Dateien „(missing)“) | DTO + Views | 🔨 |
+| Kopf: Titel/Untertitel, Badge-Präzedenz NeedsReview > Done > Idle, Pills chapters/needs review (gesamte Shelf) | `GET /api/qa` (Übersicht aller Kapitel + Flag-Zähler) + Case-DTO | ✅ Frontend |
+| Filter „NeedsReview only“ (Default) / „All chapters“, Markers-Toggle | Frontend-Modell + Tests | ✅ Frontend |
+| Prev/Picker/Next mit Labels `id · Vol NN · ch NNN — Titel…`, `_monitor_pick`-Hint zuerst | Navigation im View-State; Präselektion aus Project-View (`?project&vol&ch`) | ✅ Frontend |
+| Case-Kopf (Projekt · Vol · Chapter, Titel, Badge: Flags → NeedsReview) | DTO | ✅ Frontend |
+| Diagnosen-Karte: Banner-Blöcke + Sidecar `review-reasons-NN.json` gemergt, Boilerplate bereinigt (DE/EN/TH-Sätze, Chunk-Label) | Anzeige-Logik in `qaModel.ts` (Port von `_clean_point` u. a.), Node-Tests; Banner-Erkennung serverseitig via `translation::is_review_banner_line` (Kern) für `has_flags` | ✅ Frontend |
+| Read (Highlighted): nummerierte Zeilen Raw/Translated, Marker/Banner standardmäßig ausgeblendet | `displayLines` im Frontend-Modell | ✅ Frontend |
+| Lexikon-Highlights blau mit Tooltip (Raw: Source-Terms; Translated: Targets + Aliases, Stem-Match inkl. `'s`, Fallback Raw-Terms) | Terms vom Server (`lexicon_highlights`-Äquivalent über Domain-Loads), Highlight im Frontend-Modell, Tests | ✅ Frontend |
+| Edit Translation: Textarea, „Save Translation“ (trailing newline), „Approve & Clear Flag“ | `PUT …/translation`, `POST …/approve` (Flags bereinigen wie `_clear_review_flags`, Sidecar → `.json.cleared.bak`); beide 409-Guard | ✅ Frontend |
+| Leere Zustände (keine Projekte, nichts markiert, fehlende Dateien „(missing)“) | DTO + Views | ✅ Frontend |
 
 ## Settings (`web_ui/views/settings.py`)
 
