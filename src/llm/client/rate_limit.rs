@@ -455,4 +455,106 @@ mod tests {
             "cancelled acquire leaked translation_waiters (background lane would starve)"
         );
     }
+    #[tokio::test]
+    async fn scheduler_semaphore_cap_blocks_until_guard_drop() {
+        // `Some(2)` cap: the third Background acquire parks on the semaphore
+        // (no translation active, gate open — the semaphore is the only
+        // blocker). Proven like `translation_starves_background...`: a
+        // pinned pending acquire a short timeout cannot complete, then
+        // completes once a guard drops. `available_permits` pins the
+        // exhausted state itself with no timing at all.
+        let sched = Arc::new(ProviderScheduler::new(Some(2)));
+        let _g1 = sched.acquire(Lane::Background).await;
+        let _g2 = sched.acquire(Lane::Background).await;
+        assert_eq!(sched.sem.available_permits(), 0, "cap of 2 exhausted");
+        let pending = sched.acquire(Lane::Background);
+        tokio::pin!(pending);
+        let blocked = tokio::time::timeout(Duration::from_millis(80), &mut pending).await;
+        assert!(blocked.is_err(), "third acquire slipped past the cap");
+        drop(_g1);
+        let _g3 = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .expect("acquire must proceed after a guard drop");
+        assert_eq!(sched.sem.available_permits(), 0, "freed permit re-taken");
+        drop(_g3);
+        drop(_g2);
+        assert_eq!(sched.sem.available_permits(), 2, "all permits returned");
+    }
+
+    #[tokio::test]
+    async fn scheduler_zero_cap_clamps_to_one() {
+        // `new(Some(0))`: the `.max(1)` clamp in `new` must yield exactly
+        // one permit — never a permanently shut semaphore.
+        let sched = Arc::new(ProviderScheduler::new(Some(0)));
+        assert_eq!(sched.sem.available_permits(), 1, "Some(0) clamps to one");
+        let _g1 = tokio::time::timeout(Duration::from_secs(2), sched.acquire(Lane::Background))
+            .await
+            .expect("the clamped permit must grant");
+        let none = sched
+            .acquire_timeout(Lane::Background, Duration::from_millis(120))
+            .await;
+        assert!(none.is_none(), "second acquire must block at one permit");
+        drop(_g1);
+        let _g2 = tokio::time::timeout(Duration::from_secs(2), sched.acquire(Lane::Background))
+            .await
+            .expect("permit must grant again after drop");
+    }
+
+    #[test]
+    fn scheduler_for_same_endpoint_shares_instance() {
+        // The registry is process-global: unique endpoint strings per run
+        // (pid + sequence) keep this test independent of every other test
+        // that touches `scheduler_for` in the full suite.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let endpoint = format!(
+            "https://p32-sched-registry-{}-{n}.example/v1",
+            std::process::id()
+        );
+        let a = scheduler_for(&endpoint);
+        let b = scheduler_for(&endpoint);
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "same endpoint must resolve to the same scheduler instance"
+        );
+        let other = scheduler_for(&format!("{endpoint}-other"));
+        assert!(
+            !Arc::ptr_eq(&a, &other),
+            "distinct endpoints must not share an instance"
+        );
+    }
+
+    #[tokio::test]
+    async fn note_rate_limited_trylock_contention_loses_gate_bump() {
+        // Characterization (P3.2): `note_rate_limited` bumps the gate via
+        // `try_lock` — while `not_until` is held, the bump is lost and only
+        // `last_retry_after` is recorded. Contention is forced
+        // deterministically by holding the mutex here (no timing involved):
+        // in production the guard is held only to copy/compare an
+        // `Instant` (never across `.await`), so the loss window is a brief
+        // copy — but the bump is still best-effort, not guaranteed.
+        // Fix-vs-acceptance is decided in the P3.2 report; if fixed (e.g.
+        // a `std::sync::Mutex` deadline), this test flips.
+        let sched = ProviderScheduler::new(None);
+        let held = sched.not_until.lock().await;
+        let applied = sched.note_rate_limited(5);
+        assert_eq!(applied, 5);
+        assert_eq!(
+            sched.last_retry_after.load(Ordering::Relaxed),
+            5,
+            "hint is recorded even when the gate bump loses the race"
+        );
+        drop(held);
+        // Gate never moved: waiting on it returns immediately instead of
+        // parking ~5s, and the hint already reads stale (its window opener
+        // is the un-bumped construction deadline).
+        let t0 = Instant::now();
+        sched.wait_retry_gate().await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "contended note must have lost the gate bump: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(sched.retry_after_secs(), 0);
+    }
 }
