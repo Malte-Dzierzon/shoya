@@ -280,10 +280,14 @@ and `tests/m9_fuzz_markers.rs`):
   `stale_source_rebuilds_only_changed_chapter_and_bible`,
   `legacy_flat_digests_and_bible_are_rebuilt_once`,
   `failed_reduce_keeps_bible_stale_and_rereduces_next_run`).
-- **Presync budget:** presync is a single-shot strict-JSON call under
-  `cfg.timeout()` (default 120 s, no 45 s cap) after the local prefilter,
-  and 0 calls when every name-like token is already indexed; the ≤2
-  tool-round hard break belongs to the per-chunk metadata turn
+- **Presync budget:** presync seeding is the scanner chain only
+  (window extraction / union scan / enrichment, one strict-JSON call
+  per batch or window; the former G8 single-shot chapter call was
+  removed, `src/agents/pipeline/presync_structured.rs:6-10`) under
+  `cfg.timeout()` (default 180 s, `default_request_timeout_secs` in
+  `src/model/config.rs`) after the local prefilter, and 0 calls when
+  every name-like token is already indexed; the ≤2 tool-round hard
+  break belongs to the per-chunk metadata turn
   (`phase3_metadata_turn_capped_at_two_rounds`,
   `phase3_metadata_tool_loop_hard_breaks_after_two_rounds`), and the
   prefilter's stopword/speech-verb exceptions are pinned by
@@ -311,9 +315,12 @@ Verified against the code on this branch; the code wins:
   invalidate every chunk whenever the learned budget moves
   (`ChunkResumeKey` rationale, `src/workspace/io/translation/markers.rs`).
   Architecture now states the same binding as the code.
-- **Presync "exactly one turn".** The bundled single-shot call fires only
-  when the local prefilter finds uncovered candidates and the resume scan
-  left work; fully indexed chapters spend zero presync calls.
+- **Presync seeding path.** There is no bundled single-shot presync
+  call: seeding runs through the scanner chain only
+  (`run_chapter_presync_inner` in `src/agents/pipeline/presync.rs`),
+  fully indexed chapters spend zero presync calls, and every
+  non-applied outcome resolves uncovered/idle — the per-chunk
+  metadata turns catch up.
 
 ## Where the pipeline could get leaner
 

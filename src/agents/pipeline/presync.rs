@@ -804,7 +804,7 @@ async fn run_chapter_presync_inner(
     // scanner-only). Uncovered chapters resolve uncovered/idle here;
     // the per-chunk metadata turns catch up.
     let g7_outcome = if structured_active {
-        "disabled"
+        "uncovered"
     } else {
         "inactive"
     };

@@ -307,8 +307,8 @@ impl Default for ModelSet {
 }
 
 impl ModelSet {
-    /// Effective repair model: explicit `repair` slot, else reviewer, else
-    /// translator. Keeps old configs (no `repair` key) working unchanged.
+    /// Effective repair model: explicit `repair` slot, else reviewer.
+    /// Keeps old configs (no `repair` key) working unchanged.
     pub fn repair_model(&self) -> AgentModel {
         self.repair.clone().unwrap_or_else(|| self.reviewer.clone())
     }
