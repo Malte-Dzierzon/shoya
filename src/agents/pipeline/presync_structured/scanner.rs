@@ -50,6 +50,20 @@ pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_BATCHES: usize = 13;
 /// called; they count as `windows_deferred` and re-enter when their
 /// chapter's presync window-scans it again (batch-deferred semantics).
 pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_WINDOWS: usize = 50;
+/// Per-presync total-call guardrail (P2) for the volume scan: the sum of
+/// the stage caps above (50 windows + 13 classification batches + 13
+/// enrichment primary batches = 76) as a pure safety ceiling in counted
+/// `ScannerOutcome.calls`. Stages past the ceiling defer their rest
+/// (never a failure; re-entry via the chapter presync), so the ceiling
+/// only stops pathological spend, never clean work.
+pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_CALLS: usize = 76;
+/// Chapter-presync analogue: the chapter path caps classification and
+/// enrichment at 3 batches each but windows are uncapped (`None`), so
+/// 20 counted calls bound one chapter presync to the same order of
+/// magnitude as the volume guardrail instead of a single chapter's
+/// window count. Deferred windows/candidates re-enter on the next
+/// presync of that chapter (the S3 done-cache keeps the successes).
+pub(in crate::agents::pipeline) const SCANNER_CHAPTER_MAX_CALLS: usize = 20;
 /// Format version bound into [`volume_scan_fingerprint`] (`DIGEST_VERSION`
 /// pattern): bumping it invalidates every stored scan fingerprint once.
 const VOLUME_SCAN_VERSION: u32 = 1;
@@ -713,6 +727,7 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         Some(SCANNER_VOLUME_MAX_WINDOWS),
         SCANNER_VOLUME_MAX_BATCHES,
         SCANNER_VOLUME_MAX_BATCHES,
+        Some(SCANNER_VOLUME_MAX_CALLS),
     )
     .await;
     log_batch_reports(ctx, &format!("volume {vol}: volume-scan"), &outcome.batches);
