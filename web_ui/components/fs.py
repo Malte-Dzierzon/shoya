@@ -260,16 +260,29 @@ def _project_title(proj_dir: Path) -> str:
 
 
 def _project_lang(proj_dir: Path) -> str:
-    """Target language from the PROJECT.md honya:data block (default Thai)."""
+    """Target language from the PROJECT.md honya:data block.
+
+    Rust parity — two distinct defaults:
+    - No block / unparseable block -> "de": `ProjectMeta::default`
+      (`src/workspace/io/scaffold.rs:52-65`, target_language at :60 ->
+      `TargetLanguage::default` German, `src/model/settings.rs:242-246`),
+      returned for missing/corrupt blocks by
+      `src/workspace/io/data_block.rs:37-48`.
+    - Valid block without a language key -> "Thai": serde field default
+      `legacy_thai_language` (`src/workspace/io/scaffold.rs:16-18,38-39`).
+    """
     _, data = split_data_block(read_text(proj_dir / "PROJECT.md"))
-    if data:
-        try:
-            payload = json.loads(data)
-        except ValueError:
-            payload = {}
-        for key in ("target_language", "targetLanguage", "language"):
-            if isinstance(payload, dict) and payload.get(key):
-                return str(payload[key])
+    if not data:
+        return "de"
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        return "de"
+    if not isinstance(payload, dict):
+        return "de"
+    for key in ("target_language", "targetLanguage", "language"):
+        if payload.get(key):
+            return str(payload[key])
     return "Thai"
 
 
