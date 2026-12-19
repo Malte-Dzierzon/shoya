@@ -204,9 +204,15 @@ async fn m7_bible_path_is_arc_shared_and_concurrent() {
     std::fs::write(ws.vol_dir.join("VOLUME_BIBLE.md"), "# Bible\n- arc\n").expect("bible writes");
     assert_eq!(volume_bible::volume_bible_text(&ws, 1), "# Bible\n- arc\n");
     let client: std::sync::Arc<dyn LlmClient> = std::sync::Arc::new(NeverCalledClient);
-    let created = volume_bible::ensure_volume_bible(&ws, 1, &ModelSet::default(), client)
-        .await
-        .expect("ensure never fails on existing bible");
+    let created = volume_bible::ensure_volume_bible(
+        &ws,
+        1,
+        &ModelSet::default(),
+        client,
+        std::time::Duration::from_secs(120),
+    )
+    .await
+    .expect("ensure never fails on existing bible");
     assert!(!created, "existing bible means no model calls");
     let handles: Vec<_> = (0..8)
         .map(|_| {

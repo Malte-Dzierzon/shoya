@@ -444,8 +444,24 @@ pub(in crate::agents::pipeline) async fn run_scanner_enrichment_for(
         &style_block_for(&ctx.ws, ctx.target_language),
         &bible_for(ctx),
     );
-    // Background lane, like the structured pre-sync: never head-blocks.
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    // Background lane, like the structured pre-sync: never head-blocks,
+    // and bounded by `cfg.timeout()` — a lane held past the budget
+    // resolves to the same failed/skip outcome as a missing client.
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(orch_client.as_ref(), ctx.cfg.timeout()).await
+    else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: scanner-enrichment skipped after {}s (background lane busy); structured pre-sync / per-chunk turns catch up",
+                ctx.cfg.timeout().as_secs()
+            ),
+        });
+        return ScannerOutcome {
+            failed: true,
+            ..ScannerOutcome::default()
+        };
+    };
     let outcome = enrich_candidates(
         orch_client.as_ref(),
         &ctx.models.orchestrator,
@@ -601,8 +617,23 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         }
         None => String::new(),
     };
-    // Background lane, like the structured pre-sync: never head-blocks.
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    // Background lane, like the structured pre-sync: never head-blocks,
+    // bounded by `cfg.timeout()` like the chapter scanner above.
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(orch_client.as_ref(), ctx.cfg.timeout()).await
+    else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "volume {vol}: volume-scan skipped after {}s (background lane busy); chapter presync proceeds with the existing roster",
+                ctx.cfg.timeout().as_secs()
+            ),
+        });
+        return ScannerOutcome {
+            failed: true,
+            ..ScannerOutcome::default()
+        };
+    };
     let first_chapter = candidates
         .iter()
         .filter_map(|c| c.first_chapter)

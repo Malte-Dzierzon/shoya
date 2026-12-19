@@ -72,8 +72,21 @@ pub(super) async fn maybe_refine_style(ctx: &PipelineCtx, acc: &mut Acc, chapter
             return;
         }
     };
-    // M6: style refinement is background — translation preempts it.
-    let _lane_guard = crate::llm::client::background_guard(client.as_ref()).await;
+    // M6: style refinement is background — translation preempts it,
+    // bounded by `cfg.timeout()`; a lane held past the budget skips the
+    // pass like a missing client.
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(client.as_ref(), ctx.cfg.timeout()).await
+    else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: style refinement skipped after {}s (background lane busy)",
+                ctx.cfg.timeout().as_secs()
+            ),
+        });
+        return;
+    };
     let user = format!(
         "Chapter {chapter} just finished. Propose up to 3 NEW style rules for STYLE.md \
          (target-language voice, recurring terms, tone) based on this tail of the chapter:\n\

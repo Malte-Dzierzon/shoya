@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::task::JoinSet;
 
@@ -242,6 +243,7 @@ pub async fn ensure_volume_bible(
     vol: u32,
     models: &ModelSet,
     client: Arc<dyn LlmClient>,
+    background_timeout: Duration,
 ) -> anyhow::Result<bool> {
     let chapters = raw_chapters(ws, vol);
     if chapters.len() < 2 {
@@ -311,10 +313,12 @@ pub async fn ensure_volume_bible(
             // the prescan never fails on a single chapter.
             let digest: Option<ChapterDigest> = async move {
                 let _permit = sem.acquire_owned().await.ok()?;
-                // M6 background lane: wait while chunk translation runs.
+                // M6 background lane: wait while chunk translation runs,
+                // bounded by `background_timeout` (`?` degrades to the
+                // raw-excerpt fallback below like any other failure).
                 let _bg = crate::llm::client::scheduler_for(&sched_key_task)
-                    .acquire(crate::llm::client::Lane::Background)
-                    .await;
+                    .acquire_timeout(crate::llm::client::Lane::Background, background_timeout)
+                    .await?;
                 let req = ChatRequest {
                     model,
                     messages: vec![
@@ -381,8 +385,17 @@ pub async fn ensure_volume_bible(
         reasoning: reduce_model.reasoning_param(),
         ..ChatRequest::default()
     };
-    // M6: reduce is background too.
-    let _bg = crate::llm::client::background_guard(client.as_ref()).await;
+    // M6: reduce is background too, bounded like the map pass; a lane
+    // held past the budget fails the build into the caller's existing
+    // best-effort "continuing without" path (fingerprint not persisted).
+    let Some(_bg) =
+        crate::llm::client::background_guard_timeout(client.as_ref(), background_timeout).await
+    else {
+        anyhow::bail!(
+            "volume bible reduce skipped after {}s (background lane busy)",
+            background_timeout.as_secs()
+        )
+    };
     let resp = crate::debug::calls::with_scope(
         Some(crate::debug::bus::DebugScope::new("volume-bible")),
         client.chat(&req),
@@ -583,9 +596,15 @@ mod tests {
             reduce_calls: AtomicUsize::new(0),
             reduce_lines: 5,
         });
-        let created = ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-            .await
-            .unwrap();
+        let created = ensure_volume_bible(
+            &ws,
+            1,
+            &ModelSet::default(),
+            client.clone(),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
         assert!(created);
         assert_eq!(
             client.map_calls.load(Ordering::SeqCst),
@@ -628,9 +647,15 @@ mod tests {
             reduce_lines: 100,
         });
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         let bible = std::fs::read_to_string(root.join("Vol_01").join("VOLUME_BIBLE.md")).unwrap();
         assert!(
@@ -647,14 +672,26 @@ mod tests {
         let client = counting_client();
         // First run builds bible + fingerprint; the fresh bible is then a no-op.
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            !ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
@@ -670,9 +707,15 @@ mod tests {
             reduce_lines: 5,
         });
         assert!(
-            !ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            !ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&root);
@@ -690,17 +733,29 @@ mod tests {
         let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
         let client = counting_client();
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
         // Unchanged sources: fingerprint fresh, no model calls.
         assert!(
-            !ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            !ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
@@ -711,9 +766,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(
             client.map_calls.load(Ordering::SeqCst),
@@ -743,18 +804,30 @@ mod tests {
         .unwrap();
         let client = counting_client();
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap(),
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap(),
             "unfingerprinted bible is stale"
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
         // Rebuilt once: the new fingerprint makes the next run a no-op.
         assert!(
-            !ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            !ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
@@ -766,16 +839,28 @@ mod tests {
         let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two"), (3, "raw three")]);
         let client = counting_client();
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(client.map_calls.load(Ordering::SeqCst), 3);
         std::fs::remove_file(root.join("Vol_01").join("raw").join("ch_003.md")).unwrap();
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap(),
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap(),
             "fingerprint changed"
         );
         assert_eq!(
@@ -815,9 +900,15 @@ mod tests {
         let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
         let client = counting_client();
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), client.clone())
-                .await
-                .unwrap()
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                client.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         let bible_before =
             std::fs::read_to_string(root.join("Vol_01").join("VOLUME_BIBLE.md")).unwrap();
@@ -832,9 +923,15 @@ mod tests {
             armed: AtomicBool::new(true),
         });
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky.clone())
-                .await
-                .is_err()
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                flaky.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             std::fs::read_to_string(root.join("Vol_01").join("VOLUME_BIBLE.md")).unwrap(),
@@ -843,17 +940,29 @@ mod tests {
         );
         // Next run must NOT treat the stale bible as fresh: it re-reduces.
         assert!(
-            ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky.clone())
-                .await
-                .unwrap(),
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                flaky.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap(),
             "stale bible is re-reduced after a failed reduce"
         );
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
         // Only now is the bible fresh again.
         assert!(
-            !ensure_volume_bible(&ws, 1, &ModelSet::default(), flaky)
-                .await
-                .unwrap()
+            !ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                flaky,
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(&root);

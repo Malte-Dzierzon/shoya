@@ -26,7 +26,11 @@ pub struct GoogleInteractionsClient {
     /// Stream transport without a total timeout, mirroring
     /// `OpenRouterClient::http_stream`: chapter-scale streams legitimately
     /// run for minutes, so they are governed by the per-chunk idle
-    /// watchdog (`stream_idle`) instead of the wall-clock `timeout`.
+    /// watchdog (`stream_idle`) instead of the wall-clock `timeout`. The
+    /// connect and header phases are still bounded: `connect_timeout` on
+    /// the builder and a `min(first_token, timeout)` wrap around send +
+    /// classification in `send_stream_once` (a server that accepts but
+    /// never answers used to park the attempt before `IdleGate` existed).
     http_stream: reqwest::Client,
     cfg: ClientConfig,
 }
@@ -34,7 +38,9 @@ pub struct GoogleInteractionsClient {
 impl GoogleInteractionsClient {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(cfg.timeout).build()?;
-        let http_stream = reqwest::Client::builder().build()?;
+        let http_stream = reqwest::Client::builder()
+            .connect_timeout(cfg.first_token.min(cfg.timeout))
+            .build()?;
         Ok(Self {
             http,
             http_stream,
@@ -87,26 +93,49 @@ impl GoogleInteractionsClient {
         crate::llm::client::scheduler_for(&self.cfg.base_url)
             .wait_retry_gate()
             .await;
-        let resp = self
-            .request_builder(&self.http_stream, req, true)
-            .send()
-            .await?;
+        // Header phase bound, mirroring the OpenRouter transport:
+        // connect is capped on the builder, and send + classification
+        // (including reading an error body) run under
+        // `min(first_token, timeout)` — an endpoint that accepts but
+        // never sends headers previously parked here forever, before
+        // the body `IdleGate` could exist. A lapse is the existing
+        // retryable `StreamStall` shape (status 0 = no headers seen).
+        let header_budget = self.cfg.first_token.min(self.cfg.timeout);
+        let resp = match tokio::time::timeout(header_budget, async {
+            let resp = self
+                .request_builder(&self.http_stream, req, true)
+                .send()
+                .await?;
+            let status = resp.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = parse_retry_after(&resp);
+                crate::llm::client::scheduler_for(&self.cfg.base_url)
+                    .note_rate_limited(retry_after);
+                let message = google_error_message(resp.text().await.unwrap_or_default());
+                return Err(LlmError::rate_limited(retry_after, message));
+            }
+            if !status.is_success() {
+                let message = google_error_message(resp.text().await.unwrap_or_default());
+                return Err(LlmError::Api {
+                    status: status.as_u16(),
+                    message,
+                });
+            }
+            Ok(resp)
+        })
+        .await
+        {
+            Ok(resp) => resp?,
+            Err(_) => {
+                return Err(LlmError::StreamStall {
+                    status: 0,
+                    headers: String::new(),
+                    total_bytes: 0,
+                    idle_secs: header_budget.as_secs(),
+                });
+            }
+        };
         let status = resp.status();
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = parse_retry_after(&resp);
-            crate::llm::client::scheduler_for(&self.cfg.base_url).note_rate_limited(retry_after);
-            let message = google_error_message(resp.text().await.unwrap_or_default());
-            return Err(LlmError::rate_limited(retry_after, message));
-        }
-
-        if !status.is_success() {
-            let message = google_error_message(resp.text().await.unwrap_or_default());
-            return Err(LlmError::Api {
-                status: status.as_u16(),
-                message,
-            });
-        }
 
         let headers = resp.headers().clone();
         let mut bytes = resp.bytes_stream();
@@ -1029,6 +1058,66 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "bounded by the idle watchdog, got {:?}",
             started.elapsed()
+        );
+    }
+
+    /// Header-phase stall, mirroring the OpenRouter transport: the
+    /// endpoint accepts the POST but never sends response headers, so
+    /// send + classification trip at `min(first_token, timeout)` as a
+    /// retryable `StreamStall` (status 0) before any `IdleGate` exists.
+    #[tokio::test]
+    async fn silent_stream_headers_trip_header_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                if !admit_post(&mut sock).await {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    // Accept and hold: never write a status line or headers.
+                    // (`drop(sock)` keeps the socket captured — an
+                    // unreferenced `async move` capture would close it
+                    // at spawn time.)
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    drop(sock);
+                });
+            }
+        });
+        let client = google_test_client_with_idle(
+            &addr.to_string(),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(2),
+        );
+        let req = ChatRequest::new("gemini-test", vec![Message::user("hi")]);
+        let mut sink = |_d: StreamDelta| {};
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.chat_stream(&req, &mut sink),
+        )
+        .await
+        .expect("header budget must bound a header-silent endpoint, not hang")
+        .expect_err("header-silent stream must stall");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                err,
+                LlmError::StreamStall {
+                    status: 0,
+                    total_bytes: 0,
+                    ..
+                }
+            ),
+            "expected header-phase StreamStall (status 0), got: {err}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(150)
+                && elapsed < std::time::Duration::from_secs(5),
+            "bounded by the ≈300ms header budget, got {elapsed:?}"
         );
     }
 

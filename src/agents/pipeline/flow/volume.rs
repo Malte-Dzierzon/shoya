@@ -8,9 +8,8 @@ use super::super::commit::pop_contiguous_ready;
 use super::super::curator::{CuratorHandle, join_and_apply_curator, volume_end_condense};
 use super::super::lookahead::LookaheadState;
 use super::super::pool::SharedChapterPool;
-use super::super::presync::{
-    PresyncOutcome, fold_presync_outcome, join_presync_outcome, spawn_chapter_presync,
-};
+use super::super::presync::{PresyncOutcome, fold_presync_outcome, spawn_chapter_presync};
+use super::super::presync_structured::join_presync_outcome;
 use super::super::telemetry::TelemetryHandle;
 use super::super::watchdog::Watchdog;
 use super::super::{
@@ -56,7 +55,9 @@ pub(in crate::agents::pipeline) async fn ensure_bible_before_volume(ctx: &Pipeli
             return;
         }
     };
-    match volume_bible::ensure_volume_bible(&ctx.ws, vol, &ctx.models, client).await {
+    match volume_bible::ensure_volume_bible(&ctx.ws, vol, &ctx.models, client, ctx.cfg.timeout())
+        .await
+    {
         Ok(true) => {
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Info,
@@ -288,29 +289,7 @@ pub(in crate::agents::pipeline) async fn run_volume_chapters(
         // chapter drain); a queue move under us still folds, it just notes it.
         let mut bg_presync_covered = false;
         if let Some(handle) = next_presync.take() {
-            match handle.await {
-                Ok(outcome) => {
-                    if outcome.chapter != chapter {
-                        ctx.tx.send(AppEvent::Log {
-                            level: LogLevel::Warn,
-                            msg: format!(
-                                "chapter {chapter}: background pre-sync warmed chapter {}, folding its spend here",
-                                outcome.chapter
-                            ),
-                        });
-                    }
-                    bg_presync_covered = outcome.covered && outcome.chapter == chapter;
-                    fold_presync_outcome(ctx, acc, outcome);
-                }
-                Err(e) => {
-                    ctx.tx.send(AppEvent::Log {
-                        level: LogLevel::Warn,
-                        msg: format!(
-                            "chapter {chapter}: background pre-sync lost ({e}); foreground pre-sync covers it"
-                        ),
-                    });
-                }
-            }
+            bg_presync_covered = join_presync_outcome(ctx, acc, handle, chapter).await;
         }
         ctx.tx.send(AppEvent::ChapterStarted { chapter });
         ctx.tx.send(AppEvent::ChapterStateChanged {

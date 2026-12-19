@@ -203,9 +203,10 @@ pub type CuratorSpawnResult = Result<(CuratorDelta, Usage), String>;
 /// Spawn the curator turn as a `tokio` task and hand back its join handle.
 ///
 /// The future holds no `std::sync::Mutex` across `.await` and applies no
-/// total timeout — the flow bounds staleness by joining before commit(N+1)
-/// (see module docs). The caller owns the snapshot the digest was built
-/// from; on join/LLM failure the caller applies [`CuratorDelta::default()`].
+/// total timeout itself — the pipeline join bounds it by `cfg.timeout()`
+/// (abort + log-and-skip on expiry; see `pipeline::curator`). The caller
+/// owns the snapshot the digest was built from; on join/LLM failure the
+/// caller applies [`CuratorDelta::default()`].
 pub fn spawn_curate_join_handle(
     client: Arc<dyn LlmClient>,
     model: AgentModel,

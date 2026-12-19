@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::attempt::{
-    STALL_RETRY_FEEDBACK, build_scoped_reference_ctx,
+    STALL_RETRY_FEEDBACK, build_scoped_reference_ctx, ping_tick_budget, ping_tick_budget_exhausted,
     reviewer_rejected_without_actionable_feedback, target_glossary_terms,
 };
 use super::presync::MAX_GLOSSARY_IN_CTX;
@@ -400,7 +400,9 @@ async fn commit_chunk_needs_review_inner(
 /// Run the whole-chapter coherence sweep over the assembled Thai and persist any
 /// warning/conflict findings as continuity notes (surfaced in the QA inbox).
 /// Best-effort: a failed sweep logs and returns without affecting the outcome. A
-/// keep-alive pings the watchdog so this non-streaming call can't read as a stall.
+/// keep-alive pings the watchdog so this non-streaming call can't read as a stall,
+/// bounded by a `cfg.timeout()` ping budget — a wedged sweep logs and skips
+/// instead of holding the watchdog calm forever.
 pub(super) async fn run_coherence_sweep(
     ctx: &PipelineCtx,
     snapshot: &ChapterContextSnapshot,
@@ -439,11 +441,30 @@ pub(super) async fn run_coherence_sweep(
             ctx.target_language,
         );
         tokio::pin!(fut);
+        // Ping budget (`cfg.timeout()` at 500 ms ticks): pinging without
+        // a cap would hold the loop watchdog calm for a wedged sweep
+        // forever. Exhaustion takes the same log-and-skip exit as a
+        // failed sweep; the future is dropped (cancelled) on return.
+        let max_ticks = ping_tick_budget(ctx.cfg.timeout(), Duration::from_millis(500));
+        let mut ticks = 0u32;
         loop {
             tokio::select! {
                 biased;
                 r = &mut fut => break r,
-                _ = tokio::time::sleep(Duration::from_millis(500)) => wd.ping(),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    ticks += 1;
+                    if ping_tick_budget_exhausted(ticks, max_ticks) {
+                        ctx.tx.send(AppEvent::Log {
+                            level: LogLevel::Warn,
+                            msg: format!(
+                                "coherence sweep skipped for chapter {chapter}: exceeded its ping budget ({} ticks); findings lost",
+                                max_ticks
+                            ),
+                        });
+                        return;
+                    }
+                    wd.ping()
+                },
             }
         }
     };

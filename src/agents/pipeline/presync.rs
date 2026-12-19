@@ -649,45 +649,6 @@ pub(super) fn spawn_chapter_presync(
     }))
 }
 
-/// Join a spawned background pre-sync and fold its spend into the run
-/// total (never a chapter meter). A lost join only logs — the chapter's
-/// foreground pre-sync covers it, so a scanner failure never blocks or
-/// fails the chapter that was waiting on it.
-/// Returns true when the warmed chapter settled covered, so the
-/// caller can skip the foreground repeat for it.
-pub(super) async fn join_presync_outcome(
-    ctx: &PipelineCtx,
-    acc: &mut Acc,
-    handle: tokio::task::JoinHandle<PresyncOutcome>,
-    chapter: u32,
-) -> bool {
-    match handle.await {
-        Ok(outcome) => {
-            if outcome.chapter != chapter {
-                ctx.tx.send(AppEvent::Log {
-                    level: LogLevel::Warn,
-                    msg: format!(
-                        "chapter {chapter}: background pre-sync warmed chapter {}, folding its spend here",
-                        outcome.chapter
-                    ),
-                });
-            }
-            let covered = outcome.covered && outcome.chapter == chapter;
-            fold_presync_outcome(ctx, acc, outcome);
-            covered
-        }
-        Err(e) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!(
-                    "chapter {chapter}: background pre-sync lost ({e}); foreground pre-sync covers it"
-                ),
-            });
-            false
-        }
-    }
-}
-
 async fn run_chapter_presync_inner(
     ctx: &PipelineCtx,
     chapter: u32,
@@ -986,8 +947,17 @@ pub(super) async fn run_orchestrator_metadata_turn(
     );
 
     let orch_client = ctx.client_for(&ctx.models.orchestrator)?;
-    // M6: orchestrator metadata is background — translation preempts it.
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    // M6: orchestrator metadata is background — translation preempts it,
+    // bounded by `cfg.timeout()`; a lane held past the budget fails the
+    // turn into the callers' existing best-effort skip (chunk stays).
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(orch_client.as_ref(), ctx.cfg.timeout()).await
+    else {
+        anyhow::bail!(
+            "orchestrator metadata turn skipped after {}s (background lane busy)",
+            ctx.cfg.timeout().as_secs()
+        )
+    };
     // Cap: 2 rounds per chapter — round 1 batches upsert_glossary /
     // upsert_character calls, round 2 optionally advances the recap via
     // update_volume_recap, then the tool loop hard-breaks.

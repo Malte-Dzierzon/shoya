@@ -10124,6 +10124,140 @@ fn metadata_ping_budget_bounds_a_wedged_turn() {
 }
 
 #[test]
+fn ping_tick_budget_bounds_wedged_ping_loops() {
+    use super::attempt::{ping_tick_budget, ping_tick_budget_exhausted};
+    // Budgets derive from `cfg.timeout()` at each loop's cadence:
+    // coherence sweep 500 ms ticks, lookahead resolve 120 ms ticks.
+    assert_eq!(
+        ping_tick_budget(Duration::from_secs(120), Duration::from_millis(500)),
+        240
+    );
+    assert_eq!(
+        ping_tick_budget(Duration::from_secs(120), Duration::from_millis(120)),
+        1000
+    );
+    assert_eq!(
+        ping_tick_budget(Duration::from_millis(400), Duration::from_millis(500)),
+        1
+    );
+    assert_eq!(
+        ping_tick_budget(Duration::ZERO, Duration::from_millis(500)),
+        1
+    );
+    assert!(!ping_tick_budget_exhausted(239, 240));
+    assert!(ping_tick_budget_exhausted(240, 240));
+    // Wedged-loop simulation at the lookahead cadence: pinging stops at
+    // the budget instead of holding the loop watchdog calm forever.
+    let max_ticks = ping_tick_budget(Duration::from_secs(12), Duration::from_millis(120));
+    let mut ticks = 0u32;
+    let mut pings = 0u32;
+    loop {
+        ticks += 1;
+        assert!(ticks < 10_000, "wedged ping loop must stop at the budget");
+        if ping_tick_budget_exhausted(ticks, max_ticks) {
+            break;
+        }
+        pings += 1;
+    }
+    assert_eq!(ticks, 100);
+    assert_eq!(pings, 99);
+}
+
+#[tokio::test]
+async fn curator_join_times_out_and_aborts_a_wedged_turn() {
+    use crate::agents::lexicon::lore_curator::CuratorDelta;
+    let (dir, ws) = temp_ws("curator_join_timeout");
+    let (mut ctx, mut rx) = audit_only_ctx(&ws);
+    ctx.cfg.request_timeout_secs = 1;
+    let handle: super::curator::CuratorHandle = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok((CuratorDelta::default(), Usage::default()))
+    });
+    let abort_handle = handle.abort_handle();
+    let mut acc = Acc::default();
+    let started = Instant::now();
+    super::curator::join_and_apply_curator(&ctx, &mut acc, handle).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+        "curator join must return at its 1s cap: {elapsed:?}"
+    );
+    for _ in 0..200 {
+        if abort_handle.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        abort_handle.is_finished(),
+        "timed-out curator task must be aborted"
+    );
+    let mut logged = String::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::Log { msg, .. } = event {
+            logged.push_str(&msg);
+            logged.push('\n');
+        }
+    }
+    assert!(
+        logged.contains("lore curator timed out"),
+        "skip log missing: {logged}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn presync_join_times_out_and_foreground_covers() {
+    let (dir, ws) = temp_ws("presync_join_timeout");
+    let (mut ctx, mut rx) = audit_only_ctx(&ws);
+    ctx.cfg.request_timeout_secs = 1;
+    let handle = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        presync::PresyncOutcome {
+            chapter: 7,
+            spent: false,
+            covered: true,
+            usage: Usage::default(),
+        }
+    });
+    let abort_handle = handle.abort_handle();
+    let mut acc = Acc::default();
+    let started = Instant::now();
+    let covered = super::presync_structured::join_presync_outcome(&ctx, &mut acc, handle, 7).await;
+    let elapsed = started.elapsed();
+    assert!(
+        !covered,
+        "a timed-out warm-up must not cover the chapter (foreground covers it)"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+        "presync join must return at its 1s cap: {elapsed:?}"
+    );
+    for _ in 0..200 {
+        if abort_handle.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        abort_handle.is_finished(),
+        "timed-out presync task must be aborted"
+    );
+    let mut logged = String::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::Log { msg, .. } = event {
+            logged.push_str(&msg);
+            logged.push('\n');
+        }
+    }
+    assert!(
+        logged.contains("background pre-sync timed out"),
+        "skip log missing: {logged}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn dispatcher_stall_spends_chapter_retranslate_budget_before_abort() {
     // Default budget (`max_chapter_retranslates` = 2): a stalled chapter
     // gets both re-translates before the run aborts — previously the
