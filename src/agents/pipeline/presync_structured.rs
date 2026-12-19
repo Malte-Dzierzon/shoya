@@ -1,16 +1,15 @@
-//! Single-shot JSON chapter pre-sync (the only path for `ChapterPreSync`).
+//! Shared structured pre-sync payload, schema and apply path.
 //!
-//! One strict `json_schema` call decoded into [`PreSyncDelta`] applies
-//! straight to `CHARACTERS.md` / `GLOSSARY.md` with no tool round-trips.
-//! Every non-applied outcome (client missing, unparseable or evidence-free
-//! payload, window lapse) resolves to [`StructuredOutcome::Idle`]: the
-//! chapter is not seeded here and the per-chunk metadata turns catch up.
-//! Disable with `SHOYA_STRUCTURED_PRESYNC=0` to skip pre-sync seeding.
-//!
-//! Timeout discipline: the call window is endpoint-adapted from
-//! `AppConfig::timeout()` (the configured request timeout), not a hard
-//! 45 s cap — slow/free endpoints get their configured window. A lapse is
-//! **not** an error, same idle shape as a capped metadata turn.
+//! Scanner enrichment decodes one strict `json_schema` call per batch
+//! into [`PreSyncDelta`] and applies it straight to
+//! `CHARACTERS.md` / `GLOSSARY.md` with no tool round-trips. The former
+//! G8 single-shot chapter pre-sync was removed (R1): the scanner chain
+//! in `presync.rs` (window extraction / union scan / enrichment) is
+//! the only pre-sync seeding path now, and every non-applied outcome
+//! resolves idle — the chapter is not seeded here and the per-chunk
+//! metadata turns catch up.
+//! Disable with `SHOYA_STRUCTURED_PRESYNC=0` to skip scanner-chain
+//! seeding (see [`structured_presync_enabled`]).
 //!
 //! `chat_structured` clears `tool_choice` itself (structured output and
 //! `tool_choice` are mutually exclusive), so there is no schema/tool
@@ -19,12 +18,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::presync::{PresyncOutcome, fold_presync_outcome};
-use super::style_refine::style_block_for;
-use super::{Acc, PipelineCtx, bible_for};
+use super::{Acc, PipelineCtx};
 use crate::agents::context::prepass;
-use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
-use crate::llm::structured::chat_structured;
-use crate::llm::{ChatRequest, Message};
 use crate::model::{AppEvent, LogLevel};
 use crate::workspace::{Workspace, characters, glossary};
 
@@ -38,9 +33,10 @@ pub(super) mod union_scan;
 /// Scanner-E1 window extraction submodule: LLM spans for scannerless
 /// source languages, written through the same apply path as enrichment.
 pub(super) mod window_scan;
-/// Kill switch for the single-shot path: default on, disabled only when
-/// With it off, `presync.rs` skips seeding this chapter entirely — neither
-/// the structured pre-sync nor scanner enrichment runs (Scanner B).
+/// Kill switch for the scanner chain: default on, disabled only when
+/// `SHOYA_STRUCTURED_PRESYNC` is `0`/`false`/`off`/`no`. With it off,
+/// `presync.rs` makes no window/union/enrichment calls (Scanner B/E1/E3)
+/// and does not spawn a background pre-sync.
 pub(super) fn structured_presync_enabled() -> bool {
     !matches!(
         std::env::var("SHOYA_STRUCTURED_PRESYNC").as_deref(),
@@ -114,12 +110,12 @@ pub enum PresyncRegister {
     Unknown,
 }
 
-/// Entity kind of a pre-sync / scanner entry (Scanner B, S2).
+/// Entity kind of a scanner / window entry (Scanner B, S2).
 ///
 /// Decision (Scanner B): extend [`NewChar`]/[`NewTerm`] instead of adding a
 /// parallel scanner delta type, so exactly one apply path exists
-/// ([`apply_delta_detailed`]) for the single-shot pre-sync and for scanner
-/// enrichment. Routing is by kind, not by the array an entry arrived in:
+/// ([`apply_delta_detailed`]) for scanner enrichment and window extraction.
+/// Routing is by kind, not by the array an entry arrived in:
 /// person kinds (`character`, `deity`) land in the roster via
 /// `characters::upsert_aligned`, every other kind lands in the glossary via
 /// `glossary::upsert_from_orchestrator` with `category = kind` (unprotected,
@@ -170,9 +166,9 @@ fn confidence_passes(confidence: Option<f64>) -> bool {
     confidence.is_none_or(|c| c >= PRESYNC_CONFIDENCE_THRESHOLD)
 }
 
-/// One character discovered by the single-shot pre-sync. The attribute
-/// fields mirror `PrepassCharacter` (`prepass.rs`), plus `kind`/`confidence`
-/// for scanner adjudication and routing.
+/// One character discovered by scanner enrichment or window extraction.
+/// The attribute fields mirror `PrepassCharacter` (`prepass.rs`), plus
+/// `kind`/`confidence` for scanner adjudication and routing.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NewChar {
     /// Full display name (`Miss Justice`, never the bare `Justice`).
@@ -208,10 +204,10 @@ pub struct NewChar {
     pub confidence: Option<f64>,
 }
 
-/// One term discovered by the single-shot pre-sync. Mirrors
-/// `PrepassTerm`, plus `kind`/`confidence`/`notes` for scanner routing
-/// (`notes` folds into `gloss` when `gloss` is empty — glossary rows have
-/// no notes field).
+/// One term discovered by scanner enrichment or window extraction.
+/// Mirrors `PrepassTerm`, plus `kind`/`confidence`/`notes` for scanner
+/// routing (`notes` folds into `gloss` when `gloss` is empty — glossary
+/// rows have no notes field).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NewTerm {
     #[serde(default)]
@@ -231,7 +227,8 @@ pub struct NewTerm {
     pub confidence: Option<f64>,
 }
 
-/// Strict-schema payload of the single-shot pre-sync call.
+/// Strict-schema payload shared by scanner enrichment (`scanner_delta`)
+/// and the window-extraction apply path.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PreSyncDelta {
     #[serde(default)]
@@ -240,26 +237,8 @@ pub struct PreSyncDelta {
     pub new_terms: Vec<NewTerm>,
 }
 
-/// What the fast path decided.
-pub(super) enum StructuredOutcome {
-    Applied(PresyncOutcome),
-    Idle,
-}
-
-/// True when the delta carries at least one concrete entry. `{}` parses via
-/// `serde(default)` to an empty delta, and blank-only rows apply nothing —
-/// neither is evidence the single-shot call actually seeded the chapter, so
-/// both resolve to [`StructuredOutcome::Idle`] instead of `Applied`.
-fn delta_has_evidence(delta: &PreSyncDelta) -> bool {
-    delta
-        .new_characters
-        .iter()
-        .any(|c| !c.name.trim().is_empty())
-        || delta.new_terms.iter().any(|t| !t.jp_term.trim().is_empty())
-}
-
-/// Strict schema for [`PreSyncDelta`], shared by the single-shot pre-sync
-/// (`presync_delta`) and scanner enrichment (`scanner_delta`, Scanner B):
+/// Strict schema for [`PreSyncDelta`], used by scanner enrichment
+/// (`scanner_delta`, Scanner B) and applied by window extraction:
 /// one payload type, one apply path. Every field is required in the strict
 /// schema (unknowns are `""` / `0.0`); the Rust structs default-fill legacy
 /// payloads that omit the Scanner-B fields.
@@ -319,153 +298,6 @@ pub fn presync_schema() -> serde_json::Value {
             }
         },
         "required": ["new_characters", "new_terms"]
-    })
-}
-
-/// Try the single-shot JSON pre-sync for `chapter`.
-///
-/// Best-effort: empty-roster guard, idle cap and parse failures all resolve
-/// to [`StructuredOutcome::Idle`] — never an error — so the per-chunk turns
-/// catch up without failing the chapter.
-pub(super) async fn run_structured_presync(
-    ctx: &PipelineCtx,
-    chapter: u32,
-    raw: &str,
-) -> StructuredOutcome {
-    let orch_client = match ctx.client_for(&ctx.models.orchestrator) {
-        Ok(c) => c,
-        Err(e) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!("chapter {chapter}: structured pre-sync skipped: {e}"),
-            });
-            return StructuredOutcome::Idle;
-        }
-    };
-
-    const PRESYNC_SOURCE_CAP: usize = 8000;
-    // U9: excerpt hit clusters follow the source capitalization profile
-    // (German nouns are capitalized, so Latin capitals are no hits there).
-    let noun_capitalized = super::presync::profile_for_source(ctx.source_language).noun_capitalized;
-    let excerpt = crate::agents::context::excerpt::stratified_excerpt_for_source(
-        raw,
-        PRESYNC_SOURCE_CAP,
-        noun_capitalized,
-    );
-    let user = format!(
-        "Chapter {chapter} - list NEW characters and terminology as strict JSON (no prose). Seed only what is missing from GLOSSARY.md / CHARACTERS.md; empty arrays when nothing is new. Title-led names stay whole ('Miss Justice', never bare 'Justice'); variants incl. the bare given name go in aliases. Fill kind (character|deity|religion|location|organization|item|title|other), translated_name/translated_term, gender, romaji, honorific, speech_style, notes, gloss and confidence (0..1) for every entry; use \"\" for unknown text fields and never invent a translation — for a proper name carried over unchanged, return the surface as the explicit translation.{}\n<<CHAPTER_SOURCE_JP>>\n{}\n<<END_CHAPTER_SOURCE_JP>>",
-        excerpt.prompt_note(),
-        excerpt.text,
-    );
-    let req = ChatRequest {
-        model: ctx.models.orchestrator.model.clone(),
-        messages: vec![
-            Message::system(with_style_bible_block(
-                &orchestrator_system_for_source_domain(
-                    ctx.target_language,
-                    ctx.source_language,
-                    ctx.literary_profile(),
-                ),
-                &style_block_for(&ctx.ws, ctx.target_language),
-                &bible_for(ctx),
-            )),
-            Message::user(user),
-        ],
-        temperature: Some(0.2),
-        reasoning: ctx.models.orchestrator.reasoning_param(),
-        ..ChatRequest::default()
-    };
-
-    // Background lane: the pre-sync never head-blocks chunk translation.
-    // Bounded by the same window as the call below: a lane held by a
-    // whole chapter of translation (or a re-extended Retry-After gate)
-    // resolves to the same idle outcome as a lapsed call window.
-    let window = ctx.cfg.timeout();
-    let Some(_lane_guard) =
-        crate::llm::client::background_guard_timeout(orch_client.as_ref(), window).await
-    else {
-        ctx.tx.send(AppEvent::Log {
-            level: LogLevel::Warn,
-            msg: format!(
-                "chapter {chapter}: structured pre-sync idle after {}s (background lane busy); per-chunk turns catch up",
-                window.as_secs()
-            ),
-        });
-        return StructuredOutcome::Idle;
-    };
-    // Endpoint-adapted idle guard, not a failure: the window follows the
-    // configured request timeout, so slow/free endpoints are not cut at a
-    // hard 45 s. A lapse is an idle outcome and per-chunk turns catch up.
-    let capped = tokio::time::timeout(
-        window,
-        crate::debug::calls::with_scope(
-            Some(crate::debug::bus::DebugScope::new("presync").with_chapter(chapter)),
-            chat_structured::<PreSyncDelta>(
-                orch_client.as_ref(),
-                req,
-                "presync_delta",
-                presync_schema(),
-                0,
-            ),
-        ),
-    )
-    .await;
-    let (delta, usage) = match capped {
-        Ok(Ok((delta, usage))) => (delta, usage),
-        Ok(Err(e)) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!(
-                    "chapter {chapter}: structured pre-sync unusable ({e}); per-chunk turns catch up"
-                ),
-            });
-            return StructuredOutcome::Idle;
-        }
-        Err(_) => {
-            ctx.tx.send(AppEvent::Log {
-                level: LogLevel::Warn,
-                msg: format!(
-                    "chapter {chapter}: structured pre-sync idle after {}s; per-chunk turns catch up", window.as_secs()
-                ),
-            });
-            return StructuredOutcome::Idle;
-        }
-    };
-    // `{}` (and any evidence-free delta) must not report Applied/spent:
-    // nothing was seeded, so the chapter resolves to Idle instead.
-    if !delta_has_evidence(&delta) {
-        ctx.tx.send(AppEvent::Log {
-            level: LogLevel::Warn,
-            msg: format!(
-                "chapter {chapter}: structured pre-sync returned an empty delta; per-chunk turns catch up"
-            ),
-        });
-        return StructuredOutcome::Idle;
-    }
-
-    let report = apply_delta_detailed(&ctx.ws, chapter, &delta);
-    if report.applied == 0 {
-        ctx.tx.send(AppEvent::Log {
-            level: LogLevel::Warn,
-            msg: format!(
-                "chapter {chapter}: structured pre-sync applied 0 entries (below_confidence={}); per-chunk turns catch up",
-                report.below_confidence
-            ),
-        });
-        return StructuredOutcome::Idle;
-    }
-    ctx.tx.send(AppEvent::Log {
-        level: LogLevel::Info,
-        msg: format!(
-            "chapter {chapter}: structured pre-sync: {} entr(ies) from single-shot JSON (below_confidence={})",
-            report.applied, report.below_confidence
-        ),
-    });
-    StructuredOutcome::Applied(PresyncOutcome {
-        chapter,
-        spent: true,
-        usage,
-        covered: true,
     })
 }
 
@@ -801,36 +633,6 @@ mod tests {
                 || roster.iter().any(|c| c.jp_name == "Miss Justice")
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Repro: `{}` parses via `serde(default)` to an empty delta. It carries
-    /// no evidence, so it must not count as an applied (spent) pre-sync —
-    /// the chapter resolves to Idle instead.
-    #[test]
-    fn empty_delta_carries_no_evidence() {
-        let from_empty_object: PreSyncDelta =
-            serde_json::from_value(serde_json::json!({})).expect("{} parses via serde default");
-        assert!(!delta_has_evidence(&from_empty_object));
-        let explicit_empty: PreSyncDelta = serde_json::from_value(serde_json::json!({
-            "new_characters": [], "new_terms": []
-        }))
-        .expect("explicit empty arrays parse");
-        assert!(!delta_has_evidence(&explicit_empty));
-        // Blank-only rows are no evidence either.
-        let blank_rows = PreSyncDelta {
-            new_characters: vec![NewChar::default()],
-            new_terms: vec![NewTerm::default()],
-        };
-        assert!(!delta_has_evidence(&blank_rows));
-        // One concrete entry is evidence.
-        let seeded = PreSyncDelta {
-            new_terms: vec![NewTerm {
-                jp_term: "聖剣".to_string(),
-                ..NewTerm::default()
-            }],
-            ..PreSyncDelta::default()
-        };
-        assert!(delta_has_evidence(&seeded));
     }
 
     fn temp_ws(name: &str) -> (std::path::PathBuf, Workspace) {

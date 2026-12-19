@@ -12,11 +12,13 @@
 //! text, so a volume-deferred surface re-enters enrichment at its own
 //! chapter's presync (at the latest).
 //!
-//! Failure discipline mirrors the structured pre-sync: an LLM error or a
+//! Failure discipline mirrors the scanner chain: an LLM error or a
 //! window lapse aborts enrichment (`failed`), logs, and resolves idle — no
 //! retries beyond the single reconciliation re-batch and no hold loop. The
 //! ≤2-tool-round metadata-turn budget (guarantee #6) is untouched: these
-//! are single-shot calls in the presync phase, like `run_structured_presync`.
+//! are single-shot calls in the presync phase, like the window extraction
+//! in `super::window_scan` (the former G8 single-shot pre-sync was removed
+//! in R1; scanner enrichment is the only enrichment path now).
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
