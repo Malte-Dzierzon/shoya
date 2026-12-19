@@ -51,7 +51,18 @@ REVIEW_MODES = ("guard-fallback", "always", "selective")
 ORCH_MODES = ("chapter-pre-sync", "per-chunk")
 SERVICE_TIERS = ("off", "flex", "priority")
 REVIEW_GATES = ("off", "gate", "standalone")
-LANGUAGES = ("thai", "english", "german")
+# Mirror of TargetLanguage::ALL in src/model/settings.rs (cycle order
+# de -> en -> fr -> ja -> zh -> ko -> th): the dedicated-profile
+# target languages. Values are the legacy long forms the Rust
+# `LanguageCode` parser still accepts (`legacy_code` in
+# src/model/language.rs); existing th/en/de values are unchanged.
+LANGUAGES = ("german", "english", "french", "japanese", "chinese",
+             "korean", "thai")
+# Short codes as the Rust core serializes them -> the long forms
+# above, for reading Rust-written configs back.
+LANGUAGE_CODES = {"de": "german", "en": "english", "fr": "french",
+                  "ja": "japanese", "zh": "chinese", "ko": "korean",
+                  "th": "thai"}
 
 
 def _idx(options, value: str) -> int:
@@ -70,6 +81,25 @@ def _options_with_current(options, value: str) -> list:
     """
     opts = list(options)
     return opts if value in opts else [value, *opts]
+
+
+def _stored_language(cfg: dict) -> str:
+    """`preferred_language` as a `LANGUAGES` entry.
+
+    The Rust core serializes short codes ("de", ...) while this UI
+    writes long forms; accept both (any case) so a Rust-written
+    config reads back as itself instead of degrading via `_idx`
+    to index 0. Unknown/generic codes pass through untouched
+    (the Rust core handles them via its generic profile) and the
+    caller preserves them with `_options_with_current`. A missing
+    key maps to "german", the Rust default
+    (`TargetLanguage::default`).
+    """
+    raw = str(cfg.get("preferred_language", "german")).strip()
+    low = raw.lower()
+    if low in LANGUAGE_CODES:
+        return LANGUAGE_CODES[low]
+    return low if low in LANGUAGES else raw
 
 
 def render(_shelf: Path) -> None:
@@ -469,9 +499,10 @@ def _general_tab(cfg: dict) -> None:
                               value=bool(cfg.get("bilingual_epub", False)),
                               help="`bilingual_epub` — include the source text "
                                    "alongside the translation")
-        lang = c2.selectbox("Preferred language", LANGUAGES,
-                            index=_idx(LANGUAGES, str(cfg.get("preferred_language",
-                                                             "english"))),
+        stored_lang = _stored_language(cfg)
+        lang_opts = _options_with_current(LANGUAGES, stored_lang)
+        lang = c2.selectbox("Preferred language", lang_opts,
+                            index=_idx(lang_opts, stored_lang),
                             help="`preferred_language` — default target language "
                                  "for new projects")
         if st.form_submit_button("Save general", icon=":material/save:", type="primary"):
