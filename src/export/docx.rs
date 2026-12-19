@@ -125,28 +125,29 @@ fn document_rels(embedded: &HashMap<String, Embedded>) -> String {
 }
 
 fn document_xml(book: &ExportBook, embedded: &HashMap<String, Embedded>) -> String {
+    let lang = book.language.as_str();
     let mut body = String::new();
     let mut drawing_id = 1u32;
 
-    body.push_str(&heading_p(&book.display_title(), 36));
+    body.push_str(&heading_p(&book.display_title(), 36, lang));
     if let Some(label) = book.volume_label.as_ref().filter(|l| !l.trim().is_empty()) {
-        body.push_str(&para_runs(&[run(label.trim(), true, false)]));
+        body.push_str(&para_runs(&[run(label.trim(), true, false, lang)]));
     }
     let synopsis = book.translated_synopsis.trim();
     if !synopsis.is_empty() {
-        body.push_str(&heading_p(book.synopsis_heading(), 28));
+        body.push_str(&heading_p(book.synopsis_heading(), 28, lang));
         for para in synopsis.split("\n\n") {
             let p = para.trim();
             if !p.is_empty() {
-                body.push_str(&para_runs(&[run(p, false, false)]));
+                body.push_str(&para_runs(&[run(p, false, false, lang)]));
             }
         }
     }
 
     for ch in &book.chapters {
-        body.push_str(&heading_p(&ch.title, 32));
+        body.push_str(&heading_p(&ch.title, 32, lang));
         for block in parse_blocks(&ch.markdown) {
-            body.push_str(&block_xml(&block, embedded, &mut drawing_id));
+            body.push_str(&block_xml(&block, embedded, &mut drawing_id, lang));
         }
     }
 
@@ -161,7 +162,12 @@ fn document_xml(book: &ExportBook, embedded: &HashMap<String, Embedded>) -> Stri
     )
 }
 
-fn block_xml(block: &Block, embedded: &HashMap<String, Embedded>, did: &mut u32) -> String {
+fn block_xml(
+    block: &Block,
+    embedded: &HashMap<String, Embedded>,
+    did: &mut u32,
+    lang: &str,
+) -> String {
     match block {
         Block::Heading { level, spans } => {
             let sz = match level {
@@ -170,10 +176,10 @@ fn block_xml(block: &Block, embedded: &HashMap<String, Embedded>, did: &mut u32)
                 _ => 26,
             };
             let text = inline_plain(spans);
-            heading_p(&text, sz)
+            heading_p(&text, sz, lang)
         }
         Block::Para(spans) => {
-            let runs = inline_runs(spans, embedded, did);
+            let runs = inline_runs(spans, embedded, did, lang);
             if runs.trim().is_empty() {
                 String::new()
             } else {
@@ -181,27 +187,34 @@ fn block_xml(block: &Block, embedded: &HashMap<String, Embedded>, did: &mut u32)
             }
         }
         Block::Image { alt, file } => {
-            let inner = image_run(alt, file, embedded, did);
+            let inner = image_run(alt, file, embedded, did, lang);
             format!("    <w:p>{inner}</w:p>\n")
         }
-        Block::Rule => para_centered("* * *"),
+        Block::Rule => para_centered("* * *", lang),
     }
 }
 
 /// A heading paragraph: bold run at `half_pt` half-points, with spacing.
-fn heading_p(text: &str, half_pt: u32) -> String {
+fn heading_p(text: &str, half_pt: u32, lang: &str) -> String {
+    let lang_el = lang_el(lang);
     format!(
         "    <w:p><w:pPr><w:spacing w:before=\"240\" w:after=\"120\"/></w:pPr>\
-         <w:r><w:rPr><w:b/><w:sz w:val=\"{half_pt}\"/><w:szCs w:val=\"{half_pt}\"/></w:rPr>\
+         <w:r><w:rPr><w:b/><w:sz w:val=\"{half_pt}\"/><w:szCs w:val=\"{half_pt}\"/>{lang_el}</w:rPr>\
          <w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>\n",
         esc(text)
     )
 }
 
-fn para_centered(text: &str) -> String {
+fn para_centered(text: &str, lang: &str) -> String {
+    let lang_el = lang_el(lang);
+    let rpr = if lang_el.is_empty() {
+        String::new()
+    } else {
+        format!("<w:rPr>{lang_el}</w:rPr>")
+    };
     format!(
         "    <w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>\
-         <w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>\n",
+         <w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>\n",
         esc(text)
     )
 }
@@ -210,8 +223,18 @@ fn para_runs(runs: &[String]) -> String {
     format!("    <w:p>{}</w:p>\n", runs.concat())
 }
 
+/// `<w:lang w:val="…"/>` for `lang`, or empty when no language is set.
+/// Quote-aware escaping: the value lands in an attribute.
+fn lang_el(lang: &str) -> String {
+    if lang.is_empty() {
+        String::new()
+    } else {
+        format!("<w:lang w:val=\"{}\"/>", escape_xml(lang))
+    }
+}
+
 /// A single text run with optional bold/italic.
-fn run(text: &str, bold: bool, italic: bool) -> String {
+fn run(text: &str, bold: bool, italic: bool, lang: &str) -> String {
     let mut rpr = String::new();
     if bold {
         rpr.push_str("<w:b/>");
@@ -219,6 +242,7 @@ fn run(text: &str, bold: bool, italic: bool) -> String {
     if italic {
         rpr.push_str("<w:i/>");
     }
+    rpr.push_str(&lang_el(lang));
     let rpr = if rpr.is_empty() {
         String::new()
     } else {
@@ -231,26 +255,34 @@ fn run(text: &str, bold: bool, italic: bool) -> String {
 }
 
 /// Render inline runs (bold/italic/image) as concatenated `<w:r>`/drawings.
-fn inline_runs(spans: &[Inline], embedded: &HashMap<String, Embedded>, did: &mut u32) -> String {
+fn inline_runs(
+    spans: &[Inline],
+    embedded: &HashMap<String, Embedded>,
+    did: &mut u32,
+    lang: &str,
+) -> String {
     fn walk(
         spans: &[Inline],
         bold: bool,
         italic: bool,
         embedded: &HashMap<String, Embedded>,
         did: &mut u32,
+        lang: &str,
         out: &mut String,
     ) {
         for span in spans {
             match span {
-                Inline::Text(t) => out.push_str(&run(t, bold, italic)),
-                Inline::Bold(inner) => walk(inner, true, italic, embedded, did, out),
-                Inline::Italic(inner) => walk(inner, bold, true, embedded, did, out),
-                Inline::Image { alt, file } => out.push_str(&image_run(alt, file, embedded, did)),
+                Inline::Text(t) => out.push_str(&run(t, bold, italic, lang)),
+                Inline::Bold(inner) => walk(inner, true, italic, embedded, did, lang, out),
+                Inline::Italic(inner) => walk(inner, bold, true, embedded, did, lang, out),
+                Inline::Image { alt, file } => {
+                    out.push_str(&image_run(alt, file, embedded, did, lang))
+                }
             }
         }
     }
     let mut out = String::new();
-    walk(spans, false, false, embedded, did, &mut out);
+    walk(spans, false, false, embedded, did, lang, &mut out);
     out
 }
 
@@ -268,12 +300,18 @@ fn inline_plain(spans: &[Inline]) -> String {
 }
 
 /// An inline image drawing run, or the alt text when the image isn't embedded.
-fn image_run(alt: &str, file: &str, embedded: &HashMap<String, Embedded>, did: &mut u32) -> String {
+fn image_run(
+    alt: &str,
+    file: &str,
+    embedded: &HashMap<String, Embedded>,
+    did: &mut u32,
+    lang: &str,
+) -> String {
     let Some(e) = embedded.get(file) else {
         return if alt.is_empty() {
             String::new()
         } else {
-            run(alt, false, false)
+            run(alt, false, false, lang)
         };
     };
     let id = *did;
@@ -469,6 +507,123 @@ mod tests {
         assert!(doc.contains("r:embed="));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn render_document(tag: &str, language: &str, markdown: &str, with_image: bool) -> String {
+        use crate::export::book::{ExportBook, ExportChapter};
+        use std::io::Read;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "shoya_docx_lang_{}_{}_{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let images = dir.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let mut image_names = Vec::new();
+        if with_image {
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            png.extend_from_slice(&[0, 0, 0, 13]);
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&8u32.to_be_bytes());
+            png.extend_from_slice(&8u32.to_be_bytes());
+            std::fs::write(images.join("p.png"), &png).unwrap();
+            image_names.push("p.png".to_string());
+        }
+
+        let book = ExportBook {
+            project_title: "T".to_string(),
+            project_id: "t".to_string(),
+            volume_number: 1,
+            volume_label: None,
+            translated_synopsis: String::new(),
+            language: language.to_string(),
+            chapters: vec![ExportChapter {
+                number: 1,
+                title: "Kapitel".to_string(),
+                markdown: markdown.to_string(),
+                spine_hrefs: Vec::new(),
+            }],
+            images_dir: images,
+            images: image_names,
+            warnings: vec![],
+            needs_review_chapters: Vec::new(),
+        };
+        let out = dir.join("out.docx");
+        write(&book, &out).unwrap();
+
+        let file = std::fs::File::open(&out).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut doc = String::new();
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        doc
+    }
+
+    #[test]
+    fn docx_text_runs_carry_book_language() {
+        let doc = render_document("de", "de", "Hallo Welt\n\nAbsatz\n\n---\n\n**fett**", false);
+        assert!(doc.contains(r#"<w:lang w:val="de"/>"#), "{doc}");
+        assert_eq!(
+            doc.matches("<w:lang").count(),
+            doc.matches("<w:t ").count(),
+            "every text run carries lang: {doc}"
+        );
+        assert!(doc.contains(r#"<w:b/><w:lang w:val="de"/>"#), "{doc}");
+    }
+
+    #[test]
+    fn docx_runs_carry_thai_language() {
+        let doc = render_document("th", "th", "เนื้อหา", false);
+        assert!(doc.contains(r#"<w:lang w:val="th"/>"#), "{doc}");
+        assert_eq!(
+            doc.matches("<w:lang").count(),
+            doc.matches("<w:t ").count(),
+            "every text run carries lang: {doc}"
+        );
+    }
+
+    #[test]
+    fn docx_heading_runs_carry_language() {
+        let doc = render_document("heading", "de", "# Überschrift\n\nText", false);
+        assert!(
+            doc.contains(r#"<w:szCs w:val="32"/><w:lang w:val="de"/>"#),
+            "heading runs carry lang as last rPr child: {doc}"
+        );
+        assert!(doc.contains("Überschrift"), "{doc}");
+    }
+
+    #[test]
+    fn docx_image_drawing_run_carries_no_lang() {
+        let doc = render_document("image", "th", "![x](../../images/p.png)", true);
+        assert!(doc.contains(r#"<w:lang w:val="th"/>"#), "{doc}");
+        assert!(doc.contains("r:embed="), "{doc}");
+        let start = doc.find("<w:drawing>").expect("drawing run");
+        let end = doc.find("</w:drawing>").unwrap() + "</w:drawing>".len();
+        assert!(
+            !doc[start..end].contains("<w:lang"),
+            "drawing run must not carry lang: {}",
+            &doc[start..end]
+        );
+    }
+
+    #[test]
+    fn docx_generic_language_code_passes_through() {
+        let doc = render_document("es", "es", "Hola mundo", false);
+        assert!(doc.contains(r#"<w:lang w:val="es"/>"#), "{doc}");
+        assert_eq!(
+            doc.matches("<w:lang").count(),
+            doc.matches("<w:t ").count(),
+            "every text run carries lang: {doc}"
+        );
     }
 
     #[test]
