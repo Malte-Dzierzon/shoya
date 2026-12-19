@@ -7209,6 +7209,63 @@ async fn prepass_runs_on_orchestrator_lane_not_translator() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S2: when the volume scan already seeded the roster AND style
+/// exemplars exist (the prepass's unique contribution), `maybe_run_prepass`
+/// skips entirely — zero `prepass_result` calls.
+#[tokio::test]
+async fn prepass_skipped_when_roster_and_style_examples_present() {
+    let (dir, ws) = temp_ws("prepass_skip_seeded");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    characters::upsert(&ws, character("yuu", "有月勇", "Yuu")).unwrap();
+    volume::add_style_examples(
+        &ws,
+        vec![crate::model::StyleExample {
+            jp: "彼は笑った。".into(),
+            translated_text: "Er lachte.".into(),
+            note: None,
+        }],
+    )
+    .unwrap();
+    let orch = std::sync::Arc::new(LaneProbeMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert!(
+        !orch.seen().iter().any(|(_, s)| s == "prepass_result"),
+        "roster + exemplars present: prepass must not run: {:?}",
+        orch.seen()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S2 style guard: roster seeded but NO style exemplars — the scan never
+/// seeds exemplars, so the prepass must still run (and flags itself done).
+#[tokio::test]
+async fn prepass_runs_when_roster_present_without_style_examples() {
+    let (dir, ws) = temp_ws("prepass_no_examples");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    characters::upsert(&ws, character("yuu", "有月勇", "Yuu")).unwrap();
+    assert!(volume::load(&ws).style_examples.is_empty());
+    let orch = std::sync::Arc::new(LaneProbeMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert!(
+        orch.seen()
+            .iter()
+            .any(|(m, s)| m == "orch-lane-model" && s == "prepass_result"),
+        "no exemplars yet: prepass must still run: {:?}",
+        orch.seen()
+    );
+    assert!(
+        volume::load(&ws).prepass_done,
+        "prepass seeded and flagged done"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn empty_roster_seed_runs_on_orchestrator_lane_not_translator() {
     let (dir, ws) = temp_ws("prepass_orch_lane_seed");
