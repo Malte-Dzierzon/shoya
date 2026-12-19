@@ -422,6 +422,7 @@ impl ProjectScreen {
                 active.project.title.clone(),
                 active.project.translated_title.clone(),
                 active.project.target_language,
+                active.project.source_language,
             )),
             P_SYNOPSIS => {
                 let data = crate::workspace::volume::load(&active.workspace);
@@ -431,6 +432,7 @@ impl ProjectScreen {
                     active.vol,
                     active.project.title.clone(),
                     active.project.target_language,
+                    active.project.source_language,
                 ))
             }
             // The App rebuilds the report from the live project on show.

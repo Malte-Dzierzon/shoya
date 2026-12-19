@@ -13,7 +13,7 @@ use super::matching::{
     find_exact, find_match, norm_name, norm_romaji, reading_candidates, record_alias,
     suffix_candidates, union_relationships,
 };
-use super::render::render_table;
+use super::render::render_table_for_language;
 
 /// On-disk JSON payload wrapper for CHARACTERS.md.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -312,7 +312,7 @@ fn save_inner(
         ensure_id(character);
     }
     chars.sort_by(|a, b| a.id.cmp(&b.id));
-    let body = render_table(&chars);
+    let body = render_table_for_language(&chars, ws.target_language());
     let block = CharactersBlock {
         characters: chars,
         removed_ids,

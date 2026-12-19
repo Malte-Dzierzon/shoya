@@ -668,15 +668,24 @@ fn read_project_title(dir: &Path) -> Option<String> {
     None
 }
 
-/// Read a volume label from VOLUME.md's running recap header (`เล่ม: ...`).
+/// Read a volume label from VOLUME.md's running recap header
+/// (`{volume word}: ...`, e.g. `เล่ม: ...` / `Band: ...` — W3 seed label in
+/// the project's target language; the legacy TH/EN prefixes stay accepted).
 fn read_volume_label(vol_dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(vol_dir.join("VOLUME.md")).ok()?;
+    let mut prefixes: Vec<String> = crate::model::TargetLanguage::ALL
+        .iter()
+        .map(|l| format!("{}:", crate::model::export_labels_for(l.code()).volume))
+        .collect();
+    prefixes.push("Volume:".to_string());
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(label) = trimmed.strip_prefix("เล่ม:") {
-            let label = label.trim();
-            if !label.is_empty() {
-                return Some(label.to_string());
+        for prefix in &prefixes {
+            if let Some(label) = trimmed.strip_prefix(prefix.as_str()) {
+                let label = label.trim();
+                if !label.is_empty() {
+                    return Some(label.to_string());
+                }
             }
         }
     }

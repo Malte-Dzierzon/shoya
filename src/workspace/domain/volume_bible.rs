@@ -29,7 +29,7 @@ use crate::llm::client::LlmClient;
 use crate::llm::structured::strip_fences;
 use crate::llm::translation_memory::hash_fields;
 use crate::llm::{ChatRequest, Message};
-use crate::model::{CanonTier, MemoryMeta, ModelSet, Provenance};
+use crate::model::{CanonTier, MemoryMeta, ModelSet, Provenance, TargetLanguage, profile_for};
 
 use crate::workspace::Workspace;
 use crate::workspace::io::data_block;
@@ -188,6 +188,18 @@ const MAP_SYSTEM: &str = "You are a volume prescan mapper. Reply with ONLY a sin
 
 const REDUCE_SYSTEM: &str = "You condense chapter digests into VOLUME_BIBLE.md: at most 40 lines total. Cover the central arc, factions/paths, key names, and identity shifts. Plain Markdown, short bullets, no preamble. Reply with ONLY the file body.";
 
+/// Reduce system prompt (W3): the reply becomes VOLUME_BIBLE.md verbatim
+/// (a project artifact), so it must be written in the target language;
+/// the system instruction itself stays English-internal. The map pass
+/// above stays English — digests.json is an internal cache, not prose.
+fn reduce_system_for(target_language: TargetLanguage) -> String {
+    let profile = profile_for(target_language.code());
+    format!(
+        "{REDUCE_SYSTEM} Write the bible body in {} ({}), the project's target language.",
+        profile.label_en, profile.label_native
+    )
+}
+
 fn parse_digest(chapter: u32, raw: &str, content: &str) -> ChapterDigest {
     let cleaned = strip_fences(content.trim()).trim();
     // Tolerate leading/trailing prose around the JSON object.
@@ -220,8 +232,13 @@ fn parse_digest(chapter: u32, raw: &str, content: &str) -> ChapterDigest {
     }
 }
 
-fn fallback_bible(vol: u32, digests: &BTreeMap<u32, ChapterDigest>) -> String {
-    let mut lines = vec![format!("# Volume {vol} Bible")];
+fn fallback_bible(
+    vol: u32,
+    digests: &BTreeMap<u32, ChapterDigest>,
+    target_language: TargetLanguage,
+) -> String {
+    let labels = crate::model::artifact_labels_for(target_language.code());
+    let mut lines = vec![format!("# {} {vol}", labels.volume_title)];
     for d in digests.values() {
         lines.push(format!("- Ch {}: {}", d.chapter, d.summary_3_sentences));
         if !d.entities.is_empty() {
@@ -396,7 +413,7 @@ pub async fn ensure_volume_bible(
     let req = ChatRequest {
         model: reduce_model.model.clone(),
         messages: vec![
-            Message::system(REDUCE_SYSTEM),
+            Message::system(reduce_system_for(ws.target_language())),
             Message::user(format!(
                 "REDUCE_BIBLE\nVolume {vol} chapter digests (JSON):\n{digest_json}"
             )),
@@ -429,7 +446,7 @@ pub async fn ensure_volume_bible(
         .unwrap_or_default();
     let body = body.trim();
     let body = if body.is_empty() {
-        fallback_bible(vol, &digests)
+        fallback_bible(vol, &digests, ws.target_language())
     } else {
         let mut out: String = body
             .lines()
@@ -473,6 +490,19 @@ mod tests {
     use crate::llm::{ChatResponse, Choice, ResponseMessage};
 
     static TAG_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// W3: the reduce prompt instructs the bible body in the target
+    /// language (the reply is persisted verbatim as VOLUME_BIBLE.md).
+    #[test]
+    fn reduce_system_names_the_target_language() {
+        let fr = reduce_system_for(TargetLanguage::French);
+        assert!(
+            fr.contains("Write the bible body in French (Français)"),
+            "{fr}"
+        );
+        let th = reduce_system_for(TargetLanguage::Thai);
+        assert!(th.contains("Write the bible body in Thai (ไทย)"), "{th}");
+    }
 
     /// Counting mock: map calls (tagged `MAP_DIGEST`) return per-chapter JSON,
     /// reduce calls (tagged `REDUCE_BIBLE`) return `reduce_lines` lines.

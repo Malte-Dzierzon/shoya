@@ -234,8 +234,10 @@ mod tests {
                 "manuell prüfen",
             ),
             (TargetLanguage::English, "REVIEW NEEDED", "manual review"),
-            // Legacy Thai projects fall back to the English banner.
-            (TargetLanguage::Thai, "REVIEW NEEDED", "manual review"),
+            // W3: Thai projects get the Thai banner (was the English fallback).
+            (TargetLanguage::Thai, "ต้องตรวจสอบ", "2 ครั้ง"),
+            (TargetLanguage::French, "RÉVISION REQUISE", "tentatives"),
+            (TargetLanguage::Japanese, "要確認", "回の試行"),
         ] {
             let (base, ws) = temp_ws("needs_review_banner");
             append_chunk_needs_review(&ws, 2, 5, "draft text", 2, target)

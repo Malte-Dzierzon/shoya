@@ -469,6 +469,7 @@ impl ShelfScreen {
                     p.title.clone(),
                     p.translated_title.clone(),
                     p.target_language,
+                    p.source_language,
                 )),
                 None => Action::None,
             },

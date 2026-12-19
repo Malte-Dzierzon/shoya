@@ -1,9 +1,9 @@
 //! Character roster rendering: CHARACTERS.md table and translator-prompt blurbs.
 
-use crate::model::{Character, TargetLanguage};
+use crate::model::{Character, TargetLanguage, artifact_labels_for};
 
-use super::matching::source_side_alias;
 use super::super::{cell, opt_cell as opt};
+use super::matching::source_side_alias;
 
 /// Trimmed source-side aliases (JP surface forms tying bare mentions to this
 /// character); shared by the translator-prompt blurbs so they cannot drift.
@@ -15,17 +15,20 @@ fn source_aliases(c: &Character) -> Vec<&str> {
         .collect()
 }
 
-/// Render the human-readable Markdown body for CHARACTERS.md.
-pub fn render_table(chars: &[Character]) -> String {
+/// Render the human-readable Markdown body for CHARACTERS.md in the
+/// project's target language (W3: profile artifact labels).
+pub fn render_table_for_language(chars: &[Character], target_language: TargetLanguage) -> String {
+    let labels = artifact_labels_for(target_language.code());
     let mut s = String::new();
-    s.push_str("# ตัวละคร / Characters\n\n");
+    s.push_str(&format!("# {}\n\n", labels.characters_title));
 
     if chars.is_empty() {
-        s.push_str("_ยังไม่มีตัวละครที่บันทึกไว้ — เพิ่มได้ผ่านเครื่องมือของ Orchestrator หรือหน้าจอ Lexicon_\n");
+        s.push_str(&format!("_{}_\n", labels.characters_empty));
         return s;
     }
 
-    s.push_str("| ID | 日本語 | เป้าหมาย / Target | Romaji | เพศ | คำลงท้าย | สรรพนาม/น้ำเสียง | ความสัมพันธ์ | บทแรก | หมายเหตุ |\n");
+    s.push_str(labels.characters_header);
+    s.push('\n');
     s.push_str("|----|--------|-----|--------|-----|----------|------------------|---------------|-------|----------|\n");
     for c in chars {
         let rels = if c.relationships.is_empty() {
@@ -78,6 +81,12 @@ pub fn render_table(chars: &[Character]) -> String {
         ));
     }
     s
+}
+
+/// Legacy Thai rendering (byte-identical to the pre-W3 `render_table`):
+/// kept for bare workspaces without a PROJECT.md and existing callers.
+pub fn render_table(chars: &[Character]) -> String {
+    render_table_for_language(chars, TargetLanguage::Thai)
 }
 
 /// Render the character blurb for the Translator/Reviewer prompt: one `日本語 → ไทย`
@@ -180,11 +189,7 @@ fn push_detail_tail(s: &mut String, c: &Character, canonical: &str, labels: &Tai
         s.push_str(&format!(" [{}: {}]", labels.gender, gender));
     }
     if let Some(honorific) = c.honorific.as_deref().filter(|x| !x.trim().is_empty()) {
-        s.push_str(&format!(
-            " [{}: {}]",
-            labels.honorific,
-            honorific.trim()
-        ));
+        s.push_str(&format!(" [{}: {}]", labels.honorific, honorific.trim()));
     }
     if let Some(voice) = c.speech_style.as_deref().filter(|x| !x.trim().is_empty()) {
         s.push_str(&format!(" [{}: {}]", labels.voice, voice.trim()));
@@ -268,7 +273,6 @@ fn render_context_blurb_german(chars: &[Character]) -> String {
     }
     s
 }
-
 
 #[cfg(test)]
 mod tests;

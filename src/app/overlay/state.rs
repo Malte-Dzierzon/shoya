@@ -12,7 +12,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::export::ExportFormat;
 use crate::model::{
-    AppConfig, GlyphId, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode,
+    AppConfig, GlyphId, ReleaseChannel, ServiceTier, SourceLanguage, TargetLanguage, ThemeId,
+    UpdateMode,
 };
 use crate::theme::ALL_THEMES;
 use crate::ui::input::{self, EditOpts, Edited};
@@ -391,6 +392,7 @@ pub(super) fn handle_synopsis_keys(st: &mut SynopsisState, key: KeyEvent) -> Syn
 pub struct SynopsisEditState {
     pub vol: u32,
     pub title: String,
+    pub source_language: SourceLanguage,
     pub target_language: TargetLanguage,
     pub syn: SynopsisState,
 }
@@ -399,6 +401,7 @@ pub struct SynopsisEditState {
 #[derive(Debug, Clone)]
 pub struct TitleEditState {
     pub id: String,
+    pub source_language: SourceLanguage,
     pub target_language: TargetLanguage,
     pub syn: SynopsisState,
 }
@@ -1732,6 +1735,7 @@ pub struct ReaderNoteState {
 pub struct ReaderInspectState {
     pub chapter: u32,
     pub chunk: u32,
+    pub source_language: SourceLanguage,
     pub source_jp: String,
     pub translated_text: String,
     pub review: Option<String>,

@@ -1,0 +1,4 @@
+{
+  "review_needed_tag": "需要复核",
+  "review_needed_detail": "自动翻译在 {attempts} 次尝试后仍未获批准（需人工复核）"
+}

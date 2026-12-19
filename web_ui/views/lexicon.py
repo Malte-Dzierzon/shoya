@@ -21,6 +21,8 @@ from components.fs import (
     GLOSSARY_POLICIES,
     STYLE_LINE_CAP,
     REGISTERS,
+    _artifact_lang,
+    _project_lang,
     is_blank_row,
     mtime,
     parse_characters_body,
@@ -50,12 +52,59 @@ GLOSSARY_MAIN = ("Source", "Target", "Category", "Protected", "Policy", "Notes")
 GLOSSARY_ADV = ("Romaji", "DoNotTranslate", "Forbidden", "FirstCh")
 CHARACTER_MAIN = ("Character", "Target", "Aliases", "Register", "Notes")
 
-STYLE_TEMPLATES = {
-    "Erzählstimme & Tempus": "- Erzählstimme und Tempus dieses Buchs hier festhalten.",
-    "Anrede (Du/Sie)": "- Anrede: …",
-    "Deutsche Typografie": "- Wörtliche Rede in „…“, Zitate im Zitat in ‚…‘.",
-    "Eigennamen & Titel": "- Eigennamen und Titel: …",
-}
+def _style_templates(lang: str) -> dict[str, str]:
+    """Starter rule snippets in the project's target language (W3;
+    generic/unknown codes fall back to the English set)."""
+    de = {
+        "Erzählstimme & Tempus": "- Erzählstimme und Tempus dieses Buchs hier festhalten.",
+        "Anrede (Du/Sie)": "- Anrede: …",
+        "Deutsche Typografie": "- Wörtliche Rede in „…“, Zitate im Zitat in ‚…‘.",
+        "Eigennamen & Titel": "- Eigennamen und Titel: …",
+    }
+    en = {
+        "Voice & tense": "- Record this book's narrative voice and tense here.",
+        "Address forms": "- Address forms: … (honorifics, self-pronouns, forms of address)",
+        "Typography": "- Direct speech in “…” quotes; keep punctuation consistent.",
+        "Names & titles": "- Names and titles: … (spelling, order, established forms)",
+    }
+    table = {
+        "de": de,
+        "en": en,
+        "fr": {
+            "Voix et temps": "- Consignez ici la voix narrative et le temps de ce livre.",
+            "Formes d'adresse": "- Formes d'adresse : … (honorifiques, pronoms, appellations)",
+            "Typographie": "- Discours direct entre « … » ; ponctuation uniforme.",
+            "Noms et titres": "- Noms et titres : … (orthographe, ordre, formes établies)",
+        },
+        "ja": {
+            "語り口と時制": "- 本書の語り口と時制をここに記録してください。",
+            "呼称": "- 呼称：…（敬称、自称、呼びかけ）",
+            "表記": "- 会話文と引用符の規則、句読点を統一してください。",
+            "名前と題名": "- 名前と題名：…（表記、順序、定型）",
+        },
+        "zh": {
+            "叙述声音与时态": "- 在此记录本书的叙述声音与时态。",
+            "称呼形式": "- 称呼形式：…（敬称、自称、称谓）",
+            "排版标点": "- 直接引语与嵌套引号保持统一，标点一致。",
+            "名称与标题": "- 名称与标题：…（拼写、顺序、既定形式）",
+        },
+        "ko": {
+            "서술 목소리와 시제": "- 이 책의 서술 목소리와 시제를 여기에 기록하세요.",
+            "호칭 형태": "- 호칭 형태: …(경어, 1인칭, 호칭)",
+            "타이포그래피": "- 직접 화법과 중첩 인용 부호를 통일하고 구두점을 일관되게 유지하세요.",
+            "이름과 제목": "- 이름과 제목: …(철자, 순서, 확립된 형태)",
+        },
+        "th": {
+            "น้ำเสียงและกาล": "- บันทึกน้ำเสียงการเล่าและกาลของเรื่องไว้ที่นี่",
+            "รูปแบบการเรียกขาน": "- รูปแบบการเรียกขาน: … (คำลงท้าย สรรพนามบุรุษที่ 1)",
+            "ตัวพิมพ์และเครื่องหมายวรรคตอน": "- บทพูดใช้เครื่องหมายอัญประกาศอย่างสม่ำเสมอ",
+            "ชื่อและชื่อเรื่อง": "- ชื่อและชื่อเรื่อง: … (การสะกด ลำดับ รูปแบบที่กำหนด)",
+        },
+    }
+    return table.get(_artifact_lang(lang), en)
+
+
+STYLE_TEMPLATES = _style_templates("de")
 
 
 # ------------------------------------------------------------ state helpers ---
@@ -368,7 +417,7 @@ def _glossary_editor(path: Path, body: str, data: str | None, skey: str) -> None
                  disabled=merged is None, filtered=filtered) \
             and merged is not None:
         kept = [r for r in merged if not is_blank_row(r)]
-        _save_body(path, skey, render_glossary_body(kept))
+        _save_body(path, skey, render_glossary_body(kept, _artifact_lang(_project_lang(path.parent))))
 
 
 # ---------------------------------------------------------------- characters ---
@@ -481,7 +530,7 @@ def _characters_editor(path: Path, body: str, data: str | None, skey: str) -> No
                  disabled=merged is None, filtered=filtered) \
             and merged is not None:
         kept = [r for r in merged if not is_blank_row(r)]
-        _save_body(path, skey, render_characters_body(kept))
+        _save_body(path, skey, render_characters_body(kept, _artifact_lang(_project_lang(path.parent))))
 
 
 # --------------------------------------------------------------------- style ---
@@ -532,7 +581,7 @@ def _style_editor(path: Path, body: str, data: str | None, skey: str) -> None:
             new_key = f"{skey}-new-v{ver}"
             with st.popover(":material/add: Add Rule", width="stretch"):
                 st.caption("Start from a template or write a custom rule.")
-                for name, tpl in STYLE_TEMPLATES.items():
+                for name, tpl in _style_templates(_artifact_lang(_project_lang(path.parent))).items():
                     if st.button(name, key=f"{skey}-tpl-{ver}-{name}",
                                  width="stretch"):
                         st.session_state[new_key] = tpl

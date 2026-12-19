@@ -42,6 +42,15 @@ impl Workspace {
             .unwrap_or(1)
     }
 
+    /// The project's target language from PROJECT.md (W3): domain writers
+    /// that re-render artifact bodies (CHARACTERS/GLOSSARY/VOLUME) resolve
+    /// their labels from it. A missing PROJECT.md (bare/legacy test
+    /// workspaces) reads as Thai, matching the pre-W3 hardcoded bodies;
+    /// an existing file's stored language always wins.
+    pub fn target_language(&self) -> crate::model::TargetLanguage {
+        io::scaffold::read_target_language_or_thai(&self.root)
+    }
+
     /// `<root>/CHARACTERS.md`
     pub fn characters_md(&self) -> PathBuf {
         self.root.join("CHARACTERS.md")

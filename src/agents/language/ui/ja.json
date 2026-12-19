@@ -1,0 +1,4 @@
+{
+  "review_needed_tag": "要確認",
+  "review_needed_detail": "自動翻訳は {attempts} 回の試行後も承認されませんでした（手動確認が必要）"
+}

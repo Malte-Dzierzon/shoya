@@ -478,21 +478,28 @@ fn sorted_by_chapter<T>(map: &BTreeMap<String, T>) -> Vec<(&String, &T)> {
     entries
 }
 /// Render the human-readable Markdown body for VOLUME.md.
-pub fn render_body(data: &VolumeData) -> String {
+pub fn render_body_for_language(
+    data: &VolumeData,
+    target_language: crate::model::TargetLanguage,
+) -> String {
+    let labels = crate::model::artifact_labels_for(target_language.code());
     let mut s = String::new();
-    s.push_str("# บันทึกเล่ม / Volume Notes\n\n");
+    s.push_str(&format!("# {}\n\n", labels.volume_title));
 
-    // Volume synopsis (เรื่องย่อ): Thai used as context; raw source kept for reference/reroll.
-    s.push_str("## เรื่องย่อเล่ม / Volume Synopsis\n\n");
+    s.push_str(&format!("## {}\n\n", labels.volume_synopsis_heading));
     if data.translated_synopsis.trim().is_empty() && data.synopsis_raw.trim().is_empty() {
-        s.push_str("_ยังไม่มีเรื่องย่อ_\n");
+        s.push_str(labels.no_synopsis);
+        s.push('\n');
     } else {
         if !data.translated_synopsis.trim().is_empty() {
             s.push_str(data.translated_synopsis.trim());
             s.push('\n');
         }
         if !data.synopsis_raw.trim().is_empty() {
-            s.push_str("\n<details><summary>ต้นฉบับ / Source</summary>\n\n");
+            s.push_str(&format!(
+                "\n<details><summary>{}</summary>\n\n",
+                labels.source_label
+            ));
             s.push_str(data.synopsis_raw.trim());
             s.push_str("\n</details>\n");
         }
@@ -516,9 +523,12 @@ pub fn render_body(data: &VolumeData) -> String {
         .collect();
     push_table_section(
         &mut s,
-        "## ตัวอย่างสำนวน / Style Examples\n\n",
+        &format!("## {}\n\n", labels.style_examples_heading),
         None,
-        "| 日本語 | เป้าหมาย / Target | หมายเหตุ |\n|--------|-----|----------|\n",
+        &format!(
+            "| 日本語 | {} | {} |\n|--------|-----|----------|\n",
+            labels.target_column, labels.notes_column
+        ),
         &style_rows,
     );
 
@@ -529,15 +539,19 @@ pub fn render_body(data: &VolumeData) -> String {
         .collect();
     push_table_section(
         &mut s,
-        "## ข้อมูลต้นฉบับ / Source Metadata\n\n",
+        &format!("## {}\n\n", labels.source_metadata_heading),
         None,
-        "| Field | Value |\n|-------|-------|\n",
+        &format!(
+            "| {} | {} |\n|-------|-------|\n",
+            labels.field_column, labels.value_column
+        ),
         &source_rows,
     );
 
-    s.push_str("## เนื้อเรื่องสะสม (Running Recap)\n\n");
+    s.push_str(&format!("## {}\n\n", labels.running_recap_heading));
     if data.running_recap.trim().is_empty() {
-        s.push_str("_ยังไม่มีสรุปเนื้อเรื่อง_\n");
+        s.push_str(labels.no_recap);
+        s.push('\n');
     } else {
         s.push_str(data.running_recap.trim());
         s.push('\n');
@@ -550,13 +564,15 @@ pub fn render_body(data: &VolumeData) -> String {
         .collect();
     push_table_section(
         &mut s,
-        "## สรุปรายบท (Chapter Summaries)\n\n",
-        Some("_ยังไม่มีสรุปรายบท_\n"),
-        "| บท | สรุป |\n|----|------|\n",
+        &format!("## {}\n\n", labels.chapter_summaries_heading),
+        Some(&format!("{}\n", labels.no_chapter_summaries)),
+        &format!(
+            "| {} | {} |\n|----|------|\n",
+            labels.chapter_column, labels.summary_column
+        ),
         &summary_rows,
     );
 
-    // Usage & cost, per chapter, with a volume total row.
     let usage_rows: Vec<String> = if data.chapter_usage.values().all(UsageStats::is_zero) {
         Vec::new()
     } else {
@@ -580,7 +596,8 @@ pub fn render_body(data: &VolumeData) -> String {
             })
             .collect();
         rows.push(format!(
-            "| **รวม/Total** | {}/{}/{} | {} | ${:.4} |\n",
+            "| **{}** | {}/{}/{} | {} | ${:.4} |\n",
+            labels.total_label,
             total.tokens.prompt,
             total.tokens.completion,
             total.tokens.total,
@@ -591,9 +608,12 @@ pub fn render_body(data: &VolumeData) -> String {
     };
     push_table_section(
         &mut s,
-        "## การใช้งาน/ค่าใช้จ่าย (Usage & Cost)\n\n",
-        Some("_ยังไม่มีการใช้งาน_\n"),
-        "| บท | tokens (in/out/total) | tool calls | ค่าใช้จ่าย (USD) |\n|----|-----------------------|-----------:|----------------:|\n",
+        &format!("## {}\n\n", labels.usage_heading),
+        Some(&format!("{}\n", labels.no_usage)),
+        &format!(
+            "| {} | tokens (in/out/total) | {} | {} |\n|----|-----------------------|-----------:|----------------:|\n",
+            labels.chapter_column, labels.tool_calls_column, labels.cost_column
+        ),
         &usage_rows,
     );
 
@@ -611,24 +631,25 @@ pub fn render_body(data: &VolumeData) -> String {
                         .map(short_time)
                         .unwrap_or_else(|| "—".to_string())
                 ),
-                cell(run_status_label(run.status)),
+                cell(run_status_label(run.status, &labels)),
                 cell(&chapters_cell(&run.chapters)),
-                cell(&format!(
-                    "{} done · {} failed · {} review",
-                    run.chapters_done, run.chapters_failed, run.chapters_need_review
-                )),
-                cell(&format!(
-                    "{} tok · {} tools · ${:.4}",
-                    run.usage.tokens.total, run.usage.tool_calls, run.usage.cost_usd
-                )),
+                cell(&run_result_cell(run, &labels)),
+                cell(&run_usage_cell(run, &labels)),
             )
         })
         .collect();
     push_table_section(
         &mut s,
-        "## ประวัติรัน (Run History)\n\n",
-        Some("_ยังไม่มีประวัติรัน_\n"),
-        "| เริ่ม | จบ | สถานะ | บท | ผลลัพธ์ | usage |\n|------|----|--------|----|---------|-------|\n",
+        &format!("## {}\n\n", labels.run_history_heading),
+        Some(&format!("{}\n", labels.no_run_history)),
+        &format!(
+            "| {} | {} | {} | {} | {} | usage |\n|------|----|--------|----|---------|-------|\n",
+            labels.run_start_column,
+            labels.run_end_column,
+            labels.run_status_column,
+            labels.chapter_column,
+            labels.result_column
+        ),
         &run_rows,
     );
 
@@ -652,9 +673,12 @@ pub fn render_body(data: &VolumeData) -> String {
         .collect();
     push_table_section(
         &mut s,
-        "## บันทึกความต่อเนื่อง (Continuity Notes)\n\n",
-        Some("_ไม่มีประเด็นความต่อเนื่อง_\n"),
-        "| บท | ระดับ | ประเภท | บันทึก |\n|----|-------|--------|--------|\n",
+        &format!("## {}\n\n", labels.continuity_heading),
+        Some(&format!("{}\n", labels.no_continuity)),
+        &format!(
+            "| {} | {} | {} | {} |\n|----|-------|--------|--------|\n",
+            labels.chapter_column, labels.severity_column, labels.kind_column, labels.note_column
+        ),
         &note_rows,
     );
 
@@ -678,9 +702,12 @@ pub fn render_body(data: &VolumeData) -> String {
         .collect();
     push_table_section(
         &mut s,
-        "## บันทึกผู้อ่าน (Reader Annotations)\n\n",
-        Some("_ยังไม่มีโน้ตพิสูจน์อักษร_\n"),
-        "| บท | บรรทัด | เวลา | บันทึก |\n|----|---------:|------|--------|\n",
+        &format!("## {}\n\n", labels.reader_annotations_heading),
+        Some(&format!("{}\n", labels.no_reader_annotations)),
+        &format!(
+            "| {} | {} | {} | {} |\n|----|---------:|------|--------|\n",
+            labels.chapter_column, labels.line_column, labels.time_column, labels.note_column
+        ),
         &annotation_rows,
     );
 
@@ -692,17 +719,42 @@ pub fn render_body(data: &VolumeData) -> String {
         .collect();
     push_table_section(
         &mut s,
-        "## ที่คั่นหน้า (Bookmarks)\n\n",
-        Some("_ยังไม่มีที่คั่นหน้า_\n"),
-        "| บท | บรรทัด | ข้อความ |\n|----|---------:|--------|\n",
+        &format!("## {}\n\n", labels.bookmarks_heading),
+        Some(&format!("{}\n", labels.no_bookmarks)),
+        &format!(
+            "| {} | {} | {} |\n|----|---------:|--------|\n",
+            labels.chapter_column, labels.line_column, labels.bookmark_label_column
+        ),
         &bookmark_rows,
     );
 
     s
 }
 
+/// Legacy Thai rendering (byte-identical to the pre-W3 `render_body`):
+/// kept for bare workspaces without a PROJECT.md and existing callers.
+pub fn render_body(data: &VolumeData) -> String {
+    render_body_for_language(data, crate::model::TargetLanguage::Thai)
+}
+
+fn run_result_cell(run: &RunHistoryEntry, labels: &crate::model::ArtifactLabels) -> String {
+    labels
+        .run_result_template
+        .replace("{done}", &run.chapters_done.to_string())
+        .replace("{failed}", &run.chapters_failed.to_string())
+        .replace("{review}", &run.chapters_need_review.to_string())
+}
+
+fn run_usage_cell(run: &RunHistoryEntry, labels: &crate::model::ArtifactLabels) -> String {
+    labels
+        .run_usage_template
+        .replace("{tokens}", &run.usage.tokens.total.to_string())
+        .replace("{tools}", &run.usage.tool_calls.to_string())
+        .replace("{cost}", &format!("{:.4}", run.usage.cost_usd))
+}
+
 fn write(ws: &Workspace, data: &VolumeData) -> std::io::Result<()> {
-    let body = render_body(data);
+    let body = render_body_for_language(data, ws.target_language());
     data_block::write_with_data(&ws.volume_md(), &body, data)
 }
 
@@ -710,16 +762,20 @@ fn short_time(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M").to_string()
 }
 
-fn run_status_label(status: RunHistoryStatus) -> &'static str {
-    match status {
-        RunHistoryStatus::Running => "running",
-        RunHistoryStatus::Completed => "completed",
-        RunHistoryStatus::NeedsReview => "needs review",
-        RunHistoryStatus::Partial => "partial",
-        RunHistoryStatus::Failed => "failed",
-        RunHistoryStatus::Stopped => "stopped",
-        RunHistoryStatus::Discarded => "discarded",
-    }
+fn run_status_label(
+    status: RunHistoryStatus,
+    labels: &crate::model::ArtifactLabels,
+) -> &'static str {
+    let idx = match status {
+        RunHistoryStatus::Running => 0,
+        RunHistoryStatus::Completed => 1,
+        RunHistoryStatus::NeedsReview => 2,
+        RunHistoryStatus::Partial => 3,
+        RunHistoryStatus::Failed => 4,
+        RunHistoryStatus::Stopped => 5,
+        RunHistoryStatus::Discarded => 6,
+    };
+    labels.run_status_labels[idx]
 }
 
 fn chapters_cell(chapters: &[u32]) -> String {

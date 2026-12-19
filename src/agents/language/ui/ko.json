@@ -1,0 +1,4 @@
+{
+  "review_needed_tag": "검토 필요",
+  "review_needed_detail": "자동 번역이 {attempts}회 시도 후에도 승인되지 않았습니다(수동 검토 필요)"
+}

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     DomainProfile, GlossaryTerm, ModelSet, ProjectStatus, SourceLanguage, TargetLanguage,
+    artifact_labels_for, export_labels_for, profile_for,
 };
 use crate::workspace::Workspace;
 use crate::workspace::io::data_block;
@@ -75,12 +76,43 @@ struct StyleMeta {
     status: String,
 }
 
-/// Markdown bullet whose value [`sync_status`] rewrites in STYLE.md / PROJECT.md.
+/// Legacy Markdown status bullets whose value [`sync_status`] rewrites.
+/// New files write the target language's localized prefix (W3); these two
+/// legacy prefixes stay recognized so existing files are rewritten in the
+/// target language instead of being left in TH/EN.
 const STATUS_LINE_PREFIX: &str = "- **สถานะ / Status:**";
 const STATUS_LINE_PREFIX_EN: &str = "- **Status:**";
 
 const TITLE_TH_LINE_PREFIX: &str = "- **ชื่อไทย / Thai title:**";
 const TITLE_TARGET_LINE_PREFIX: &str = "- **Translated title:**";
+
+/// The localized status bullet for `target_language` (W3).
+fn status_line_prefix(target_language: TargetLanguage) -> String {
+    format!(
+        "- **{}:**",
+        artifact_labels_for(target_language.code()).status_label
+    )
+}
+
+/// Every status-bullet prefix ever written: the localized one plus the two
+/// legacy prefixes, so `rewrite_status_line` finds the bullet in files
+/// scaffolded before W3.
+fn known_status_prefixes(target_language: TargetLanguage) -> Vec<String> {
+    vec![
+        status_line_prefix(target_language),
+        STATUS_LINE_PREFIX.to_string(),
+        STATUS_LINE_PREFIX_EN.to_string(),
+    ]
+}
+
+/// The localized "translated title" bullet for `target_language` (W3);
+/// the Thai label reproduces the legacy `ชื่อไทย / Thai title` prefix.
+fn translated_title_line_prefix(target_language: TargetLanguage) -> String {
+    format!(
+        "- **{}:**",
+        artifact_labels_for(target_language.code()).translated_title_label
+    )
+}
 
 /// Rewrite PROJECT.md title fields while preserving unrelated body/data.
 pub fn set_title(ws: &Workspace, title: &str, translated_title: &str) -> std::io::Result<()> {
@@ -91,10 +123,12 @@ pub fn set_title(ws: &Workspace, title: &str, translated_title: &str) -> std::io
     let (body, mut meta) = data_block::read_parts::<ProjectMeta>(&path);
     meta.title = title.to_string();
     meta.translated_title = translated_title.to_string();
-    let title_prefix = match meta.target_language {
-        TargetLanguage::Thai => TITLE_TH_LINE_PREFIX,
-        _ => TITLE_TARGET_LINE_PREFIX,
-    };
+    let title_prefix = translated_title_line_prefix(meta.target_language);
+    let known_title_prefixes = [
+        title_prefix.clone(),
+        TITLE_TH_LINE_PREFIX.to_string(),
+        TITLE_TARGET_LINE_PREFIX.to_string(),
+    ];
 
     let mut heading_rewritten = false;
     let mut lines: Vec<String> = Vec::new();
@@ -107,8 +141,9 @@ pub fn set_title(ws: &Workspace, title: &str, translated_title: &str) -> std::io
             }
             continue;
         }
-        if line.trim_start().starts_with(TITLE_TH_LINE_PREFIX)
-            || line.trim_start().starts_with(TITLE_TARGET_LINE_PREFIX)
+        if known_title_prefixes
+            .iter()
+            .any(|p| line.trim_start().starts_with(p.as_str()))
         {
             continue;
         }
@@ -135,6 +170,17 @@ pub fn read_translated_title(project_dir: &Path) -> String {
 pub fn read_target_language(project_dir: &Path) -> TargetLanguage {
     let meta: ProjectMeta = data_block::read_data_block(&project_dir.join("PROJECT.md"));
     meta.target_language
+}
+
+/// Target language for domain artifact writers (W3): the stored language
+/// when PROJECT.md exists, else Thai — the pre-W3 hardcoded body language
+/// for bare/legacy workspaces that were never scaffolded.
+pub fn read_target_language_or_thai(project_dir: &Path) -> TargetLanguage {
+    if project_dir.join("PROJECT.md").exists() {
+        read_target_language(project_dir)
+    } else {
+        TargetLanguage::Thai
+    }
 }
 
 /// A missing/legacy PROJECT.md predates source detection and is Japanese.
@@ -180,24 +226,21 @@ pub fn set_domain_profile(project_dir: &Path, domain: DomainProfile) -> std::io:
     data_block::write_with_data(&path, &body, &meta)
 }
 
-/// Replace the value of the "สถานะ / Status:" bullet, preserving every other line
-/// (appended style notes, the synopsis, etc.). Returns the body unchanged when no
-/// such line is present.
-fn rewrite_status_line(body: &str, label: &str) -> String {
+/// Replace the status bullet (any known prefix, localized or legacy) with
+/// the target language's prefix + `label`, preserving every other line
+/// (appended style notes, the synopsis, etc.). Returns the body unchanged
+/// when no such line is present.
+fn rewrite_status_line(body: &str, new_prefix: &str, known: &[String], label: &str) -> String {
     let mut replaced = false;
     let lines: Vec<String> = body
         .lines()
         .map(|line| {
-            let prefix = if line.trim_start().starts_with(STATUS_LINE_PREFIX) {
-                Some(STATUS_LINE_PREFIX)
-            } else if line.trim_start().starts_with(STATUS_LINE_PREFIX_EN) {
-                Some(STATUS_LINE_PREFIX_EN)
-            } else {
-                None
-            };
-            if !replaced && let Some(prefix) = prefix {
+            let is_status = known
+                .iter()
+                .any(|p| line.trim_start().starts_with(p.as_str()));
+            if !replaced && is_status {
                 replaced = true;
-                format!("{prefix} {label}")
+                format!("{new_prefix} {label}")
             } else {
                 line.to_string()
             }
@@ -213,15 +256,19 @@ fn rewrite_status_line(body: &str, label: &str) -> String {
 pub fn sync_status(ws: &Workspace, status: ProjectStatus) -> std::io::Result<()> {
     let project_path = ws.project_md();
     let (project_body, project_meta) = data_block::read_parts::<ProjectMeta>(&project_path);
-    let label = match project_meta.target_language {
-        TargetLanguage::Thai => status.label_th(),
-        _ => status.label_en(),
+    let labels = artifact_labels_for(project_meta.target_language.code());
+    let label = match status {
+        ProjectStatus::Draft => labels.status_draft,
+        ProjectStatus::InProgress => labels.status_in_progress,
+        ProjectStatus::Done => labels.status_done,
     };
+    let new_prefix = status_line_prefix(project_meta.target_language);
+    let known = known_status_prefixes(project_meta.target_language);
     // STYLE.md: update both the human-readable line and the machine status field.
     let style_path = ws.style_md();
     if style_path.exists() {
         let (body, mut meta) = data_block::read_parts::<StyleMeta>(&style_path);
-        let new_body = rewrite_status_line(&body, label);
+        let new_body = rewrite_status_line(&body, &new_prefix, &known, label);
         if meta.status != status.slug() || new_body != body {
             meta.status = status.slug().to_string();
             data_block::write_with_data(&style_path, &new_body, &meta)?;
@@ -231,7 +278,7 @@ pub fn sync_status(ws: &Workspace, status: ProjectStatus) -> std::io::Result<()>
     // PROJECT.md: only the body line — its data block (title/synopsis/models) is
     // written back verbatim from the single read above so the synopsis is never clobbered.
     if project_path.exists() {
-        let new_body = rewrite_status_line(&project_body, label);
+        let new_body = rewrite_status_line(&project_body, &new_prefix, &known, label);
         if new_body != project_body {
             data_block::write_with_data(&project_path, &new_body, &project_meta)?;
         }
@@ -242,6 +289,11 @@ pub fn sync_status(ws: &Workspace, status: ProjectStatus) -> std::io::Result<()>
 
 /// Create the project tree and write all root metadata + the first volume.
 /// Dir creation is idempotent; root metadata is written only when absent.
+///
+/// Legacy Thai entry point (bundled sample project + tests): the target
+/// language is Thai by contract, so the starter artifacts are Thai via
+/// the profile labels. Language-selecting callers use
+/// [`create_project_for_language`] instead.
 pub fn create_project(
     root: &Path,
     title: &str,
@@ -323,7 +375,7 @@ pub fn create_project_for_language_domain(
     if domain.is_literary() && !ws.characters_md().exists() {
         data_block::write_with_data(
             &ws.characters_md(),
-            &characters::render_table(&[]),
+            &characters::render_table_for_language(&[], project_language),
             &EmptyCharacters::default(),
         )?;
     }
@@ -338,7 +390,7 @@ pub fn create_project_for_language_domain(
             .collect();
         data_block::write_with_data(
             &ws.glossary_md(),
-            &glossary::render_table(&seed),
+            &glossary::render_table_for_language(&seed, project_language),
             &EmptyTerms { terms: stored },
         )?;
     }
@@ -360,169 +412,92 @@ pub fn create_project_for_language_domain(
     Ok(())
 }
 
-fn render_project_body(title: &str, date: &str, models: &ModelSet) -> String {
-    format!(
-        "# {title}\n\
-         \n\
-         - **สร้างเมื่อ / Created:** {date}\n\
-         - **สถานะ / Status:** กำลังนำเข้า (importing)\n\
-         \n\
-         ## เรื่องย่อ / Synopsis\n\
-         \n\
-         _ยังไม่มีเรื่องย่อ — แก้ไขได้ที่นี่_\n\
-         \n\
-         ## โมเดลที่ใช้ / Models\n\
-         \n\
-         | บทบาท / Role | Model |\n\
-         |--------------|-------|\n\
-         | Orchestrator | `{orch}` |\n\
-         | Translator   | `{trans}` |\n\
-         | Reviewer     | `{rev}` |\n\
-         \n\
-         ## ไฟล์อ้างอิง / Reference files\n\
-         \n\
-         - `CHARACTERS.md` — ตัวละคร สรรพนาม น้ำเสียง\n\
-         - `GLOSSARY.md` — คำศัพท์เฉพาะ ชื่อสถานที่ สกิล\n\
-         - `STYLE.md` — แนวทางการเรียบเรียงและน้ำเสียงรวม\n",
-        title = title,
-        date = date,
-        orch = models.orchestrator.model,
-        trans = models.translator.model,
-        rev = models.reviewer.model,
-    )
-}
-
 fn render_project_body_for_language(
     title: &str,
     date: &str,
     models: &ModelSet,
     target_language: TargetLanguage,
 ) -> String {
-    if target_language == TargetLanguage::Thai {
-        return render_project_body(title, date, models);
-    }
-    let language = target_language.label();
+    let labels = artifact_labels_for(target_language.code());
+    let language = profile_for(target_language.code()).label_native.clone();
     format!(
         "# {title}\n\
          \n\
-         - **Created:** {date}\n\
-         - **Status:** importing\n\
-         - **Translation language:** {language}\n\
+         - **{created}:** {date}\n\
+         - **{status}:** {importing}\n\
+         - **{target_label}:** {language}\n\
          \n\
-         ## Synopsis\n\
+         ## {synopsis}\n\
          \n\
-         _No synopsis yet — edit this section at any time._\n\
+         _{synopsis_empty}_\n\
          \n\
-         ## Models\n\
+         ## {models}\n\
          \n\
-         | Role | Model |\n\
-         |------|-------|\n\
+         | {role} | Model |\n\
+         |--------------|-------|\n\
          | Orchestrator | `{orch}` |\n\
          | Translator   | `{trans}` |\n\
          | Reviewer     | `{rev}` |\n\
          \n\
-         ## Reference files\n\
+         ## {reference_files}\n\
          \n\
-         - `CHARACTERS.md` — cast, names, forms of address, and voice\n\
-         - `GLOSSARY.md` — terminology, places, organizations, and abilities\n\
-         - `STYLE.md` — target prose and localization conventions\n",
+         - `CHARACTERS.md` — {ref_characters}\n\
+         - `GLOSSARY.md` — {ref_glossary}\n\
+         - `STYLE.md` — {ref_style}\n",
+        created = labels.created_label,
+        status = labels.status_label,
+        importing = labels.status_importing,
+        target_label = labels.target_language_label,
+        synopsis = labels.synopsis_label,
+        synopsis_empty = labels.synopsis_empty,
+        models = labels.models_label,
+        role = labels.role_label,
+        reference_files = labels.reference_files_label,
+        ref_characters = labels.ref_characters,
+        ref_glossary = labels.ref_glossary,
+        ref_style = labels.ref_style,
         orch = models.orchestrator.model,
         trans = models.translator.model,
         rev = models.reviewer.model,
     )
 }
 
-fn render_style_body(date: &str) -> String {
-    format!(
-        "# แนวทางการแปล / Style Guide\n\
-         \n\
-         - **สร้างเมื่อ / Created:** {date}\n\
-         - **สถานะ / Status:** ฉบับร่าง (draft)\n\
-         \n\
-         ## น้ำเสียงรวม / Overall Tone\n\
-         \n\
-         _กำหนดน้ำเสียงโดยรวมของงานแปล เช่น ทางการ/กันเอง ระดับความลื่นไหล_\n\
-         \n\
-         ## หลักการเรียบเรียง / Rendering Principles\n\
-         \n\
-         1. รักษาอารมณ์ ความรู้สึก และบุคลิกของตัวละครต้นฉบับ เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ ไม่แปลตรงตัว\n\
-         2. คงองค์ประกอบ Markdown และคำทับศัพท์ตาม GLOSSARY\n\
-         3. คงบุคลิกตัวละครและน้ำเสียงตามต้นฉบับ ไม่ตัดทอนหรือเพิ่มเติม\n\
-         \n\
-         ## ข้อตกลงเฉพาะเรื่อง / Series-specific Conventions\n\
-         \n\
-         _บันทึกข้อตกลงเฉพาะของซีรีส์นี้ เช่น การทับศัพท์ คำลงท้าย ระบบเรียกขาน_\n",
-        date = date,
-    )
-}
-
 fn render_style_body_for_language(date: &str, target_language: TargetLanguage) -> String {
-    if target_language == TargetLanguage::Thai {
-        return render_style_body(date);
-    }
-    if target_language == TargetLanguage::German {
-        return render_style_body_german(date);
-    }
-    let language = target_language.label();
+    let labels = artifact_labels_for(target_language.code());
+    let language = profile_for(target_language.code()).label_native.clone();
     format!(
-        "# Translation Style Guide\n\
+        "# {style_title}\n\
          \n\
-         - **Created:** {date}\n\
-         - **Status:** draft\n\
-         - **Target language:** {language}\n\
+         - **{created}:** {date}\n\
+         - **{status}:** {draft}\n\
+         - **{target_label}:** {language}\n\
          \n\
-         ## Overall Tone\n\
+         ## {tone}\n\
          \n\
-         _Define the book's narrative voice, dialogue register, and degree of localization here._\n\
+         _{tone_hint}_\n\
          \n\
-         ## Rendering Principles\n\
+         ## {principles}\n\
          \n\
-         1. Preserve the source's emotion, characterization, POV, subtext, and information; write fluent, publication-ready {language} for native readers without literal Japanese syntax or transliteration.\n\
-         2. Keep Markdown, 
-         ## Series-specific Conventions\n\
+         1. {p1}\n\
+         2. {p2}\n\
+         3. {p3}\n\
          \n\
-         _Record romanization, honorific, naming-order, SFX, and dialogue conventions for this series._\n"
-    )
-}
-
-/// German starter STYLE.md: a neutral, editable template (tone placeholder,
-/// Sie/Du rule, terminology binding, German quotes). Adapt it to the book.
-/// Uses the English status line so [`sync_status`] keeps working.
-fn render_style_body_german(date: &str) -> String {
-    format!(
-        "# Übersetzungs-Stilguide\n\
+         ## {series}\n\
          \n\
-         - **Created:** {date}\n\
-         - **Status:** draft\n\
-         - **Target language:** German\n\
-         \n\
-         ## Ton\n\
-         \n\
-         - Erzählstimme und Register dieses Buchs hier festhalten (z. B. ruhig/lakonisch/üppig; modern/zeitlos/leicht archaisch).\n\
-         - Natürliches, flüssiges li
-         \n\
-         ## Anrede (Sie/Du)\n\
-         \n\
-         - Die Anrede folgt den `address forms` in CHARACTERS.md: Fremde, Vorgesetzte, Formelles → Sie; Vertraute je nach Epoche und Verhältnis → Du.\n\
-         - Pronomen/nominale Anrede aus CHARACTERS übernehmen, nicht normalisieren.\n\
-         \n\
-         ## Terminologie (GLOSSARY.md)\n\
-         \n\
-         - Alle GLOSSARY-Einträge erscheinen exakt in ihrer gesperrten deutschen Form, immer großgeschrieben.\n\
-         - Protected:yes-Einträge niemals abwandeln oder neu übersetzen; bei Konflikten einen Kontinuitätshinweis hinterlassen.\n\
-         - Keine neuen festen Begriffe ohne GLOSSARY-Eintrag einführen.\n\
-         \
-         \n\
-         ## Anführungszeichen und Rechtschreibung\n\
-         \n\
-         - Wörtliche Rede in „…“, Zitate im Zitat in ‚…‘; Gedanken kursiv oder in ‚…‘, einheitlich pro Projekt.\n\
-         - Korrektes ß/ä/ö/ü; Satzzeichen und Abstände nach Duden.\n\
-         - Keine englischen Anführungszeichen oder Einheiten.\n\
-         \
-         \n\
-         ## Konventionen dieser Reihe\n\
-         \n\
-         _Namen, Titel, Anredeformen, SFX und Dialogkonventionen dieser Reihe hier festhalten; Vorlage an das Buch anpassen._\n"
+         _{series_hint}_\n",
+        style_title = labels.style_title,
+        created = labels.created_label,
+        status = labels.status_label,
+        draft = labels.status_draft,
+        target_label = labels.target_language_label,
+        tone = labels.tone_heading,
+        tone_hint = labels.tone_hint,
+        principles = labels.principles_heading,
+        p1 = labels.principle_1,
+        p2 = labels.principle_2,
+        p3 = labels.principle_3,
+        series = labels.series_heading,
+        series_hint = labels.series_hint,
     )
 }
 
@@ -538,13 +513,14 @@ fn write_volume_md(
     if data.running_recap.trim().is_empty()
         && let Some(lbl) = label.filter(|l| !l.trim().is_empty())
     {
-        data.running_recap = match target_language {
-            TargetLanguage::Thai => format!("เล่ม: {}", lbl.trim()),
-            _ => format!("Volume: {}", lbl.trim()),
-        };
+        data.running_recap = format!(
+            "{}: {}",
+            export_labels_for(target_language.code()).volume,
+            lbl.trim()
+        );
     }
 
-    let body = volume::render_body(&data);
+    let body = volume::render_body_for_language(&data, target_language);
     data_block::write_with_data(&ws.volume_md(), &body, &data)
 }
 
@@ -566,23 +542,23 @@ mod status_tests {
 
     #[test]
     fn style_templates_stay_within_line_cap() {
-        for (label, body) in [
-            ("th", render_style_body("2026-01-01")),
-            (
-                "en",
-                render_style_body_for_language("2026-01-01", TargetLanguage::English),
-            ),
-            (
-                "de",
-                render_style_body_for_language("2026-01-01", TargetLanguage::German),
-            ),
-        ] {
+        for target in TargetLanguage::ALL {
+            let body = render_style_body_for_language("2026-01-01", target);
             assert!(
                 body.lines().count() <= 45,
-                "{label}: {} lines",
+                "{}: {} lines",
+                target.label(),
                 body.lines().count()
             );
         }
+        // Generic fallback (es): the English template, same cap.
+        let es = TargetLanguage::new(crate::model::LanguageCode::new("es").unwrap());
+        let body = render_style_body_for_language("2026-01-01", es);
+        assert!(
+            body.lines().count() <= 45,
+            "es: {} lines",
+            body.lines().count()
+        );
     }
 
     #[test]
@@ -964,8 +940,10 @@ mod status_tests {
         assert!(style.contains("Übersetzungs-Stilguide"));
         assert!(style.contains("an das Buch anpassen"));
         assert!(style.contains("Sie/Du"));
-        assert!(style.contains("Terminologie (GLOSSARY.md)"));
-        assert!(style.contains("- **Status:** draft"));
+        assert!(style.contains("GLOSSARY-Einträge"));
+        // W3: the status line is localized (was the English "draft" so the
+        // pre-W3 sync could find it; sync now knows every prefix).
+        assert!(style.contains("- **Status:** Entwurf"));
         assert!(!style.contains("เรียบเรียงให้เป็นภาษาไทย"));
         for banned in [
             "Seher-Pfad",
@@ -980,7 +958,7 @@ mod status_tests {
 
         sync_status(&ws, ProjectStatus::InProgress).unwrap();
         let project = std::fs::read_to_string(ws.project_md()).unwrap();
-        assert!(project.contains("Status:** in progress"));
+        assert!(project.contains("Status:** in Bearbeitung"));
 
         let glossary = std::fs::read_to_string(ws.glossary_md()).unwrap();
         // Empty starter: only the table header, no terms.
@@ -1004,6 +982,172 @@ mod status_tests {
         let characters = std::fs::read_to_string(ws.characters_md()).unwrap();
         assert!(!characters.contains("| ID |"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// W3: every dedicated target language scaffolds its starter artifacts
+    /// (PROJECT/STYLE/CHARACTERS/GLOSSARY/VOLUME) in that language from the
+    /// profile labels — no TH/DE foreign bodies in fr/en/ja files — and a
+    /// generic code (`es`) falls back to the English template.
+    #[test]
+    fn scaffold_artifacts_speak_the_target_language() {
+        use crate::model::LanguageCode;
+        // (target, style title, status prefix, characters title, glossary
+        // title, volume title, synopsis heading)
+        let cases: &[(TargetLanguage, &str, &str, &str, &str, &str, &str)] = &[
+            (
+                TargetLanguage::German,
+                "Übersetzungs-Stilguide",
+                "- **Status:** Entwurf",
+                "# Figuren",
+                "# Glossar",
+                "# Bandnotizen",
+                "## Klappentext",
+            ),
+            (
+                TargetLanguage::English,
+                "Translation Style Guide",
+                "- **Status:** draft",
+                "# Characters",
+                "# Glossary",
+                "# Volume Notes",
+                "## Synopsis",
+            ),
+            (
+                TargetLanguage::French,
+                "Guide de style de traduction",
+                "- **Statut:** brouillon",
+                "# Personnages",
+                "# Glossaire",
+                "# Notes du tome",
+                "## Résumé",
+            ),
+            (
+                TargetLanguage::Japanese,
+                "翻訳スタイルガイド",
+                "- **ステータス:** 下書き",
+                "# 登場人物",
+                "# 用語集",
+                "# 巻の記録",
+                "## あらすじ",
+            ),
+            (
+                TargetLanguage::Chinese,
+                "翻译风格指南",
+                "- **状态:** 草稿",
+                "# 角色",
+                "# 术语表",
+                "# 卷记录",
+                "## 简介",
+            ),
+            (
+                TargetLanguage::Korean,
+                "번역 스타일 가이드",
+                "- **상태:** 초안",
+                "# 인물",
+                "# 용어집",
+                "# 권 기록",
+                "## 줄거리",
+            ),
+            (
+                TargetLanguage::Thai,
+                "แนวทางการแปล / Style Guide",
+                "- **สถานะ / Status:** ฉบับร่าง (draft)",
+                "# ตัวละคร / Characters",
+                "# คลังคำศัพท์ / Glossary",
+                "# บันทึกเล่ม / Volume Notes",
+                "## เรื่องย่อ / Synopsis",
+            ),
+        ];
+        let thai_block = |s: &str| s.chars().any(|c| ('\u{0e00}'..='\u{0e7f}').contains(&c));
+        for (target, style_title, status, chars_title, gloss_title, vol_title, synopsis) in cases {
+            let root = temp_root(&format!("w3{}", target.label()));
+            let _ = std::fs::remove_dir_all(&root);
+            let ws = Workspace::new(root.clone(), 1);
+            create_project_for_language(&root, "Title", &ModelSet::default(), 1, *target).unwrap();
+            let style = std::fs::read_to_string(ws.style_md()).unwrap();
+            let project = std::fs::read_to_string(ws.project_md()).unwrap();
+            let chars = std::fs::read_to_string(ws.characters_md()).unwrap();
+            let gloss = std::fs::read_to_string(ws.glossary_md()).unwrap();
+            let volume = std::fs::read_to_string(ws.volume_md()).unwrap();
+            let tag = target.label();
+            assert!(style.contains(style_title), "{tag} style: {style_title}");
+            assert!(style.contains(status), "{tag} style status: {status}");
+            assert!(project.contains(synopsis), "{tag} project: {synopsis}");
+            assert!(chars.contains(chars_title), "{tag} chars: {chars_title}");
+            assert!(gloss.contains(gloss_title), "{tag} glossary: {gloss_title}");
+            assert!(volume.contains(vol_title), "{tag} volume: {vol_title}");
+            if *target != TargetLanguage::Thai {
+                for (name, body) in [
+                    ("STYLE", &style),
+                    ("PROJECT", &project),
+                    ("CHARACTERS", &chars),
+                    ("GLOSSARY", &gloss),
+                    ("VOLUME", &volume),
+                ] {
+                    assert!(!thai_block(body), "{tag} {name} leaks Thai: {body}");
+                }
+            }
+            if *target != TargetLanguage::German {
+                assert!(
+                    !style.contains("Übersetzungs-Stilguide"),
+                    "{tag} style leaks the German starter"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Generic fallback: `es` has no dedicated profile — English labels.
+        let es = TargetLanguage::new(LanguageCode::new("es").unwrap());
+        let root = temp_root("w3es");
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = Workspace::new(root.clone(), 1);
+        create_project_for_language(&root, "Title", &ModelSet::default(), 1, es).unwrap();
+        let style = std::fs::read_to_string(ws.style_md()).unwrap();
+        assert!(
+            style.contains("Translation Style Guide"),
+            "es style: {style}"
+        );
+        assert!(style.contains("- **Status:** draft"), "es status: {style}");
+        assert!(!thai_block(&style), "es style leaks Thai");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// W3/C: `sync_status` rewrites a legacy EN/TH status line in an FR
+    /// project to the localized FR prefix + label, other lines untouched;
+    /// `set_title` writes the localized translated-title bullet.
+    #[test]
+    fn sync_status_localizes_legacy_status_lines() {
+        let root = temp_root("w3syncfr");
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = Workspace::new(root.clone(), 1);
+        create_project_for_language(
+            &root,
+            "Titre",
+            &ModelSet::default(),
+            1,
+            TargetLanguage::French,
+        )
+        .unwrap();
+        // Simulate a pre-W3 file: English status bullet in STYLE + PROJECT.
+        for path in [ws.style_md(), ws.project_md()] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let text = text.replace("- **Statut:**", "- **Status:**");
+            std::fs::write(&path, text).unwrap();
+        }
+        set_title(&ws, "Titre", "Titel FR").unwrap();
+        sync_status(&ws, ProjectStatus::InProgress).unwrap();
+        let style = std::fs::read_to_string(ws.style_md()).unwrap();
+        assert!(style.contains("- **Statut:** en cours"), "style: {style}");
+        assert!(!style.contains("- **Status:**"), "style legacy EN remains");
+        let project = std::fs::read_to_string(ws.project_md()).unwrap();
+        assert!(
+            project.contains("- **Statut:** en cours"),
+            "project: {project}"
+        );
+        assert!(
+            project.contains("- **Titre traduit:** Titel FR"),
+            "project title bullet: {project}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
