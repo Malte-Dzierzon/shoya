@@ -9,12 +9,15 @@
 > **Basis:** Audit `docs/analysis/PIPELINE_CURRENT_STATE.md` (2026-12-19)
 > auf `main` @ `a32ca7a` (Audit-Stand `5d57016` + Merge `a32ca7a`);
 > Zielbild und Axiome: `GOAL.md`; harte Regeln: `AGENT.md` §2/§5.
-> **Fortschreibung U6 (2026-12-19):** Stand `main` @ `8e48c4c`. P0 und P4
-> sind vollständig erledigt, P1 in den Scheiben U1–U5 teilweise (§0 belegt
-> jede Scheibe mit Merge-Commit + Tests); offen ist nur, was §4–§8
-> ausdrücklich als offen führt. Test-Beleg der U6-Scheibe:
-> `cargo test --all-targets --locked` = 1886 passed, EXIT=0 (Lib
-> 1875 passed/5 ignored + `main` 1 + `m9_fuzz_markers` 2 + `m9_paths` 8).
+> **Fortschreibung 2 (2026-12-19):** Stand `main` @ `01fb8e0`. P0 und P4
+> sind vollständig erledigt, P1 in U1–U5 plus B1/S1/E1/E2/S4 und der
+> DOCX-Scheibe teilweise, P2-Minimalcut erledigt, P3.1–P3.3 erledigt
+> (§0 belegt jede Scheibe mit Merge-Commit); offen/vertagt ist nur, was
+> §4–§9 ausdrücklich als offen oder vertagt mit Grund führt.
+> Test-Beleg Fortschreibung 2: `cargo test --all-targets --locked` =
+> 1916 passed, EXIT=0 (Lib 1905 passed/5 ignored + `main` 1 +
+> `m9_fuzz_markers` 2 + `m9_paths` 8). Die U6-Fortschreibung führte
+> `main` @ `8e48c4c` mit 1886 passed (Lib 1875/5 ignored).
 
 **Verhältnis zu `PLAN.md` (Repo-Root).** Die Root-`PLAN.md` (456 Zeilen,
 Verifikationsstand `main` @ `7eccea5`, 2026-12-17) ist mit Status
@@ -29,10 +32,11 @@ Arbeitsgrundlage; wo Freeze-Entscheidungen der Root-Datei weiter gelten
 
 ---
 
-## 0. Erledigt-Stand (U6-Fortschreibung, 2026-12-19)
+## 0. Erledigt-Stand (Fortschreibung 2, 2026-12-19; U6-Basis mitgeführt)
 
 Alle Merge-Referenzen per `git log` gegengeprüft (existiert, Titel passt);
-Testnamen aus den Merge-Diffs. Reihenfolge chronologisch nach Merge.
+Testnamen aus den Merge-Diffs bzw. dem Gesamtlauf. Reihenfolge
+chronologisch nach Merge.
 
 | Scheibe | Merge | Beleg |
 |---|---|---|
@@ -44,6 +48,16 @@ Testnamen aus den Merge-Diffs. Reihenfolge chronologisch nach Merge.
 | U2 TargetLanguage-Zyklus: `TargetLanguage::ALL` de→en→fr→ja→zh→ko→th, `cycled(forward)` beidseitig verdrahtet | `b07d750` | Test `target_language_cycle_walks_dedicated_languages_both_ways`; TH-Ausschluss war Alt-UI-Entscheidung (`90c43f4`), ohne funktionalen Grund (Kommentar in `settings.rs`) |
 | U5 Export-Labels: `ExportLabels`-Profilfeld; DE→Band/Klappentext/Inhalt, FR→Tome/Résumé/Sommaire, EN/generisch Fallback byte-identisch | `630551b` | Tests `registry_export_labels_come_from_profiles_with_generic_fallback`, `french_book_head_uses_french_profile_labels_and_lang`, `generic_language_falls_back_to_default_labels_without_crashing` |
 | U4 WebUI-Parität: WebUI-`LANGUAGES` = 7 dedizierte | `8e48c4c` | Nebenfund gefixt: Rust-`legacy_code` kannte `french` nicht (Parse-Bug) → `french→fr`; Tests `code_canonicalizes_and_maps_legacy_forms`, `code_serde_round_trips_short_form_and_legacy_input` (erweitert) |
+| S4 WebUI-`_project_lang` Zwei-Defaults: kein Block/korrupt = `de`, valider Block ohne Sprach-Key = `Thai` | `4beab3e` | `web_ui/components/fs.py` (`_project_lang`, Docstring mit Rust-Ankern: `data_block.rs`, `scaffold.rs`, `settings.rs`) |
+| B1 Phase-B `ScannerKind`-Profilfeld: `entity_scan`/`window_scan` profilgetrieben; `has_dedicated` bleibt wegen Prompt-Pack-Semantik; `scan_generic`-Script-Dispatch bleibt | `0f4107f` | `ScannerKind` in `model/language.rs`; Dispatch in `agents/context/entity_scan.rs`, Eligibility in `presync_structured/window_scan.rs` (Stichprobe Fortschreibung 2) |
+| S1 Thai-Legacy-Cleanup script-getrieben: `profile.script == ScriptClass::Thai` statt `TargetLanguage::Thai`-Literal | `d601efa` | `agents/pipeline/attempt.rs`, `style_refine.rs` |
+| E1 NeedsReview typisiert (`needs_review_chapters`-Feld statt String-Contains-Gate) + E2 `localize_plain` via `MorphologyKind` | `9011e8b` | `export/book.rs`, `export/epub/render.rs`, `epub/transform/patch/inline.rs`; Gegenprobe: `contains("NeedsReview")`-Gate in Prod = 0 (Rest = Test-Asserts auf den Meldungstext) |
+| P3.1 Writer/Bus/Monitor-Tests mit injizierbarem Snapshot-Intervall | `5f07dc8` | `src/debug/writer.rs`, `src/debug/monitor.rs` |
+| DOCX `w:lang` auf allen Text-Runs (EPUB unberührt) | `30b53aa` | `src/export/docx.rs` (`<w:lang w:val="…"/>` je Text-Run) |
+| P3.2 Scheduler/Deadline-Tests (Semaphore/Registry, Zero-Timeout) | `021aef8` | `llm/client/rate_limit.rs`, `llm/client/client_set.rs` |
+| P2 DomainProfile-Minimalcut: `DomainProfile::{Literary,Generic}`, Legacy-Bool wird gelesen (fehlend = Literary), Prompt-/Gate-Parität bewiesen | `3c1bf10` | Tests `gates_match_legacy_bool_parametrized`, `project_meta_legacy_bool_true_reads_literary`, `project_meta_legacy_bool_false_reads_generic`, `project_meta_missing_field_reads_literary`; Gegenprobe: `literary_profile` in Prod nur noch Serde-Alias/Kommentare, Bool-Fälle nur in Legacy-Tests (`workspace/io/scaffold.rs`) |
+| P3.3 Export-Gather DE/FR/generisch + FR-Target-E2E + ZH/KO-Source-Fixtures; E2E-Tests auf `DomainProfile`-API gefixt | `d19787e` + `4815cc3` | `src/tests_e2e/pipeline.rs`, `src/llm/providers/mock.rs` |
+| P3.2b try_lock-Fix: std-Deadline-Mutex, Gate-Bump überlebt Contention, deterministischer Test | `01fb8e0` | `llm/client/rate_limit.rs` |
 
 ## 1. Prinzipien
 
@@ -77,10 +91,12 @@ organisatorisch entkoppelt und läuft parallel, ohne die Engine-Priorität
 zu verschieben. Alles mit unklarer Evidenz oder eigenem Designbedarf
 landet in P5 statt die P0–P3-Folge zu verwässern.
 
-**Stand nach U6:** P0 (§3) und P4 (§7) sind vollständig erledigt; P1 (§4)
-ist in U1–U5 teilweise erledigt — der ehrliche Rest steht dort explizit.
-Die Begründung oben bleibt als Rationale der ursprünglichen Reihenfolge
-stehen; die operative Folge für das Verbleibende steht in §9.
+**Stand nach Fortschreibung 2 (`01fb8e0`):** P0 (§3) und P4 (§7) sind
+vollständig erledigt; P1 (§4) ist in U1–U5 plus B1/S1/E1/E2/S4 und der
+DOCX-Scheibe teilweise erledigt; P2-Minimalcut ist erledigt (§5, nur der
+UI-Setter ist offen); P3.1–P3.3 sind erledigt (§6). Die Begründung
+oben bleibt als Rationale der ursprünglichen Reihenfolge stehen; die
+operative Folge für das Verbleibende steht in §9.
 
 ## 3. P0 — Stabilität / Resume-Härtung ✅ erledigt (Merge `1fdd5dc`)
 
@@ -152,10 +168,13 @@ Abweichung ist unten festgehalten, nicht stillschweigend.
 Erledigt in U1–U5 (s. §0): Registry-Scannerless-Set (U1), Pool-Speaker
 (U1), DE-Morphologie als Profilfeld (U3), TargetLanguage-Zyklus in beiden
 Richtungen (U2), WebUI-Zielsprachenliste (U4), Export-Labels (U5).
-Verhaltensgleichheit für die engagierten Sprachen (`th, en, de, fr, ja,
-zh, ko`) ist je Scheibe per Test belegt. Was offen bleibt, steht in
-P1.1/P1.2 explizit; JP-Naming wird nur bei Berührung angefasst (P1.3) —
-kein Rename-Wave.
+Fortschreibung 2 ergänzt: Phase-B `ScannerKind` (B1), Thai-Legacy-
+Cleanup script-getrieben (S1), NeedsReview typisiert + `localize_plain`
+über `MorphologyKind` (E1/E2), DOCX-`w:lang`, WebUI-`_project_lang`-
+Zwei-Defaults (S4). Verhaltensgleichheit für die engagierten Sprachen
+(`th, en, de, fr, ja, zh, ko`) ist je Scheibe per Test belegt. Was offen
+bleibt, steht in P1.1/P1.2 explizit als vertagt mit Grund; JP-Naming
+(P1.3) ist vertagt — kein Rename-Wave.
 
 ### P1.1 Geschlossene Scanner-Liste aus der Registry ableiten — teilweise erledigt
 
@@ -169,17 +188,21 @@ kein Rename-Wave.
   Mengen-Gleichheit mit der früheren Siebener-Liste per Test
   `scannerless_set_matches_dedicated_registry` (inkl. Regionalvarianten
   `de-DE` und scannerloser Codes ru/ar/es/und).
-- **Offen — Phase B `ScannerKind` (in U1 explizit aufgeschoben):** kein
-  `ScannerKind`-Profilfeld (Grep in `src/` = 0 Treffer); der Dispatch in
-  `agents/context/entity_scan.rs:40-51` bleibt ein Literal-`match` auf
-  `primary_subtag()` mit pro-Sprach-Algorithmen (`scan_jp/zh/ko/th/de`,
-  Latin-Titel für fr/en, generischer Fallback). Ein neuer dedizierter
-  Scanner braucht weiterhin einen Algorithmus + eine Dispatch-Zeile;
-  nur die Eligibility (window-scan) kommt aus der Registry. Zielbild
-  unverändert: Scanner-Eligibility aus `profile_for` ableiten,
-  algorithmische Scanner bleiben Beschleuniger ohne Gate-Funktion
-  (GOAL.md Axiom 3) — der Dispatch selbst wird profilgesteuert erst in
-  Phase B.
+- **Erledigt Phase B (B1, Merge `0f4107f`):** `ScannerKind` ist
+  Profilfeld (`model/language.rs`); der Dispatch in
+  `agents/context/entity_scan.rs` und die Eligibility in
+  `presync_structured/window_scan.rs` sind profilgetrieben
+  (dedizierte Kinds + `Generic{uppercase_harvest}`-Fallback).
+  `has_dedicated` bleibt wegen der Prompt-Pack-Semantik bestehen
+  (`agents/lexicon/prompts/language.rs`); der Script-Dispatch im
+  `scan_generic`-Fallback bleibt unverändert. Ein neuer dedizierter
+  Scanner braucht Algorithmus + Profil-Eintrag; algorithmische
+  Scanner bleiben Beschleuniger ohne Gate-Funktion (GOAL.md Axiom 3).
+- **Phase-B-Reste verworfen:** `has_dedicated` streichen /
+  `TITLE_BASES` ins Profil (`agents/lexicon/entity_candidates.rs`,
+  weiterhin Code-Konstanten) / `PresyncProfile`-Umbau — verworfen
+  (Semantik/Layer/Byte-Freeze); erst nach B1-Bewertung neu
+  entscheiden, nichts davon ist offen angelegt.
 
 ### P1.2 Harte Target-/Sprach-Branches in Profile/Daten überführen — teilweise erledigt
 
@@ -223,148 +246,175 @@ kein Rename-Wave.
     — mitgefixt (`french→fr`), Tests
     `code_canonicalizes_and_maps_legacy_forms` und
     `code_serde_round_trips_short_form_and_legacy_input` erweitert.
-- **Offen (ehrlicher Rest — nichts davon ist in U1–U5 angefasst):**
-  - **Thai-Sanitization hart:** `agents/pipeline/attempt.rs:241,260`
-    (`TargetLanguage::Thai` + `contains_thai_script`),
-    `style_refine.rs:17`.
-  - **DE-Branch in der Charakter-Darstellung:**
-    `workspace/domain/characters/render.rs:95` (`== German`).
-  - **Seed-/Style-Daten (`workspace/io/scaffold.rs`):** TH-Titelprefix
-    (`:93`), `render_style_body_german` (`:455,:482`). Erledigt darin
-    nur der tote DE-Starter-Terms-Branch (`20398a3`:
-    `german_starter_terms()` war immer leer; TH/DE-Template-Bodies
-    unberührt).
-  - **Export-Reste:** Test-only-`gather()` in `export/book.rs:90` hart
-    auf Thai verdrahtet (Produktivpfad `gather_for_language` ist
-    parametrisiert); DE Quote/Dash in `localize_plain` hart
-    `lang == "de"` (`epub/transform/patch/inline.rs:105`, Test
-    `localize_plain_only_localizes_german`); **NeedsReview-
-    Warnstring-Kopplung (R-7) weiterhin offen:**
-    `export/epub/render.rs:105-119` filtert per `contains("NeedsReview")`
-    auf Warnstrings — nicht auf ein typisiertes Ergebnis entkoppelt.
-  - **UI-Kataloge (App-Sprache):** `agents/language/ui/{en,de,th}.json`
-    weiterhin nur drei Kataloge, `th.json` leer (EN-Fallback). Davon
-    unberührt: die Zielsprachen-Auswahl (U2/U4 oben).
-  - **WebUI-Anzeige-Default Thai:** `web_ui/components/fs.py:262-273`
-    (`_project_lang` fällt auf `"Thai"` zurück; Rust-Default ist DE) —
-    Anzeige-, kein Auswahl-Gate; in U4 nicht angefasst.
-  - **Morphologien weiterer Sprachen:** Profilfeld existiert (U3), aber
-    nur DE = `German`; alle übrigen Profile `Exact`. Weitere
-    Morphologie-Klassen sind offen.
-  - **DOCX `w:lang`:** offen/vertagt. U5 hat EPUB-`xml:lang` aus dem
-    Profil; DOCX schreibt kein `w:lang` (Grep in `export/docx.rs` = 0
-    Produktiv-Treffer). Bewusst nicht in U5: byte-ändernde Änderung
-    ohne funktionalen Bedarf — nur bei Bedarf nachziehen.
+  - **Thai-Legacy-Cleanup script-getrieben (S1, `d601efa`):** Die
+    Thai-Sanitization in `agents/pipeline/attempt.rs` und
+    `style_refine.rs` gatet jetzt auf
+    `profile.script == ScriptClass::Thai` (Profilfeld) statt auf das
+    `TargetLanguage::Thai`-Literal.
+  - **NeedsReview typisiert + `localize_plain` (E1/E2, `9011e8b`):**
+    `needs_review_chapters`-Feld am Export-Ergebnis statt des
+    String-Contains-Gates auf Warnstrings (`export/book.rs`,
+    `export/epub/render.rs`); `localize_plain` liest die
+    DE-Lokalisierung (Quote/Dash) jetzt über `MorphologyKind`
+    (`epub/transform/patch/inline.rs`) statt `lang == "de"`.
+  - **DOCX `w:lang` (DOCX-Scheibe, `30b53aa`):** Alle Text-Runs im
+    DOCX-Export tragen die Buchsprache via `<w:lang w:val="…"/>`
+    (`export/docx.rs`); der EPUB-Pfad bleibt unberührt.
+  - **WebUI-`_project_lang` Zwei-Defaults (S4, `4beab3e`):**
+    `web_ui/components/fs.py` spiegelt jetzt die Rust-Semantik — kein
+    Block/korrupt = `de`, valider Block ohne Sprach-Key = `Thai`
+    (zwei verschiedene Defaults, im Docstring mit Rust-Ankern belegt;
+    Anzeige-Default, kein Auswahl-Gate).
+- **Offen / vertagt (ehrlicher Rest — mit Grund, nichts gestrichen):**
+  - **characters/glossary-Render-Lokalisierung: vertagt (L).**
+    `workspace/domain/characters/render.rs:95` verzweigt weiterhin auf
+    `== German`; eine Lokalisierung ist Aufwandsgröße L und berührt
+    die Byte-Stabilität des KV-Cache — nur den DE-Branch herauszulösen
+    würde die DE-Bytes brechen. Erst als geschlossene Scheibe mit
+    Paritäts-Beleg angehen.
+  - **Seed-/Style-Daten (`workspace/io/scaffold.rs`): legitim
+    sprachspezifisch, kein Fix.** TH-Titelprefix und
+    `render_style_body_german` bleiben Profildaten im Effekt; nur bei
+    Bedarf an FR/JA-Templates als Profil-Daten nachziehen. Erledigt
+    darin bleibt nur der tote DE-Starter-Terms-Branch (`20398a3`).
+  - **UI-Kataloge (App-Sprache): vertagt.** `agents/language/ui/
+    {en,de,th}.json` weiterhin nur drei Kataloge, `th.json` leer
+    (EN-Fallback) — das ist Content-Arbeit, kein Code-Gate. Davon
+    unberührt: die Zielsprachen-Auswahl (U2/U4, S4 unten).
+  - **Morphologien weiterer Sprachen: vertagt bzw. begründet
+    `Exact`.** Profilfeld existiert (U3), nur DE = `German`, alle
+    übrigen Profile `Exact` (Stichprobe `model/language.rs`).
+    EN-Morphologie erst mit FP-Evidenz aus echten Läufen; FR bleibt
+    `Exact` (Gewinn klein/Risiko), JA/ZH/KO/TH bleiben `Exact`
+    (fachlich korrekt).
 - **Verifikation (Rest-Scheiben):** je Berührungspunkt Positive-Tests
-  für die betroffene Sprache *und* ein generischer-Code-Test (neutrales
-  Verhalten, kein Fehlabbruch); Export-Gather-Fälle DE/FR/generisch
-  ergänzen P3.3 (Unit-Belege aus U5 vorhanden, E2E offen).
+  für die betroffene Sprache *und* ein generischer-Code-Test
+  (neutrales Verhalten, kein Fehlabbruch); Export-Gather-Fälle
+  DE/FR/generisch sind mit P3.3 erledigt (§6).
 
-### P1.3 JP-Naming nur bei Berührung — offen (opportunistisch)
+### P1.3 JP-Naming nur bei Berührung — vertagt (opportunistisch, nur Schicht (c))
 
-- **Anker:** Audit §10 Cat 4 (Ende), §13 R-10 [INFERENCE] —
+- **Anker (historisch):** Audit §10 Cat 4 (Ende), §13 R-10 [INFERENCE] —
   `source_jp` (Watchdog), `jp_name`/`jp_term` (Curator) in einer
   mehrsprachigen Pipeline; Konfusions-, kein Funktionsrisiko.
-- **Ziel:** Kein eigener Rename; wird ein Berührungspunkt in P0/P1/P2
-  angefasst, Naming im selben Diff sprachneutral benennen.
+- **Vertagt mit Grund (Fortschreibung 2): kein eigener Rename.** Ein
+  Rename berührt die Persistenz-JSON-Keys dieser Felder und würde
+  Prompt-Hashes invalidieren (Resume/TM) — deshalb wird nur
+  Schicht (c) opportunistisch bei Berührung angefasst, kein Rename-
+  Wave. Wird ein Berührungspunkt in P0/P1/P2 angefasst, Naming im
+  selben Diff sprachneutral benennen.
 - **Dateien:** je Berührung (Watchdog/Curator-Felder).
 - **Verifikation:** Verhaltensneutrale Umbenennung — Bestandstests
   grün, keine Persistenz-/Marker-Brüche (`AGENT.md` §2.1: `honya`-Tags
   und Runtime-Pfade bleiben unangetastet).
-- **Abhängigkeit:** keine; opportunistisch. Stand U6: `jp_name`/
-  `jp_term`/`source_jp` weiterhin breit vorhanden (z. B.
+- **Abhängigkeit:** keine; opportunistisch. Stand Fortschreibung 2:
+  `jp_name`/`jp_term`/`source_jp` weiterhin breit vorhanden (z. B.
   `agents/context/prepass.rs`, `agents/guard/audit.rs`) — kein Rename
   erfolgt, nichts gestrichen.
 
-## 5. P2 — Domain Profiles (Design-Scheibe zuerst) — offen
+## 5. P2 — Domain Profiles — Minimalcut ✅ erledigt (Merge `3c1bf10`), UI-Setter offen
 
-- **Status (P2-Minimalcut):** Enum `DomainProfile { Literary,
-  Generic }` statt `literary_profile: bool` gelandet — Persistenz
-  als `domain`-String mit Legacy-Bool-Alias (fehlend = Literary),
-  Generic = Literary-minus-Gates wie bisher (kein Policy-Bündel).
-  TUI/WebUI-Domain-Auswahl (UI-Setter) ist eine Folgescheibe und
-  wurde in dieser Scheibe bewusst nicht gebaut.
-- **Anker:** Audit §10 Cat 3 [SCOUT-RECONSTRUCTED] — einziger
-  Domänen-Schalter ist `literary_profile: bool` (PROJECT.md,
-  Legacy-Default `true`, `scaffold.rs:20-45,161-177`; gelesen in
-  `pipeline.rs:325-332`); er gated Bible (`flow/volume.rs:42-46`),
-  Prepass (`:120`), Coherence/POV (`flow/chapter.rs:681-706`) und
-  Scanner-Prompt-Varianten (`scanner.rs:469,679`). Die
-  Prompt-Komposition kennt bereits `domain_for(literary_profile)`
+- **Status (P2-Minimalcut, Merge `3c1bf10`):** Enum
+  `DomainProfile::{Literary, Generic}` (`src/model/language.rs`)
+  statt `literary_profile: bool` — Persistenz als `domain`-String,
+  Legacy-Bool wird gelesen (`true` → Literary, `false` → Generic),
+  fehlend = Literary; Generic = Literary-minus-Gates wie bisher,
+  kein Policy-Bündel. Prompt-/Gate-Parität per Test bewiesen
+  (`gates_match_legacy_bool_parametrized`, s. Verifikation unten).
+  TUI/WebUI-Domain-Auswahl (UI-Setter) ist eine Folgescheibe (§9)
+  und wurde in dieser Scheibe bewusst nicht gebaut.
+- **Anker (historisch, vor dem Minimalcut):** Audit §10 Cat 3
+  [SCOUT-RECONSTRUCTED] — einziger Domänen-Schalter war
+  `literary_profile: bool` (PROJECT.md, Legacy-Default `true`,
+  `scaffold.rs:20-45,161-177`; gelesen in `pipeline.rs:325-332`); er
+  gatete Bible (`flow/volume.rs:42-46`), Prepass (`:120`),
+  Coherence/POV (`flow/chapter.rs:681-706`) und Scanner-Prompt-
+  Varianten (`scanner.rs:469,679`). Die Prompt-Komposition kannte
+  bereits `domain_for(literary_profile)`
   (`lexicon/prompts/language.rs:54`).
-- **Zielbild:** Erweiterbares Domain-Profil-Konzept (Typ + Profile
-  `literary`/`generic` mit identischem Verhalten) —
-  kleinster Schnitt zuerst: neuer Typ (Enum/Struct) an genau den
-  heutigen Bool-Gate-Stellen, Legacy-Bool in PROJECT.md bleibt
-  parsebar (Migrationsmuster wie bei `LanguageCode`,
-  `language.rs:69-169`). Design-Frage vor Code: Kompositionsordnung
-  Sprachprofil × Domain-Profil in Prompts/TM-/Resume-Kontext.
+- **Zielbild (im Minimalcut erreicht, ohne Policy-Bündel):**
+  Erweiterbares Domain-Profil-Konzept (Typ + Profile
+  `literary`/`generic` mit identischem Verhalten) — kleinster Schnitt
+  zuerst: neuer Typ (Enum) an genau den Bool-Gate-Stellen,
+  Legacy-Bool in PROJECT.md bleibt parsebar (Migrationsmuster wie
+  bei `LanguageCode`, `language.rs:69-169`).
 - **Dateien:** `workspace/io/scaffold.rs` (Persistenz),
   `agents/pipeline.rs` (`literary_profile()`-Zugriff),
   `lexicon/prompts/language.rs` (`domain_for`),
   Gate-Stellen `flow/{volume,chapter}.rs`, `scanner.rs`;
   Konsumenten `guard/reviewer.rs`, `runtime/translator.rs`
   (nur falls Signaturen den Typ durchreichen müssen).
-- **Verifikation:** (a) Legacy-PROJECT.md-Round-trip-Tests (Bool →
-  Profil), (b) Verhaltensparität: `literary`/`generic` gaten
-  Bible/Prepass/Coherence/Scanner identisch wie heute Bool
-  `true`/`false`, (c) volle Suite grün.
-- **Abhängigkeit:** Design-Scheibe (kurzes Design-Dokument im PR bzw.
-  in dieser Datei) vor Implementierung; nach P0 (stabile Gates —
-  erledigt), unabhängig von P1 — bei Berührung der Prompt-Komposition
-  P1.2 einplanen.
+- **Verifikation (erledigt):** (a) Legacy-PROJECT.md-Round-trip-Tests
+  (`project_meta_legacy_bool_true_reads_literary`,
+  `project_meta_legacy_bool_false_reads_generic`,
+  `project_meta_missing_field_reads_literary`,
+  `domain_string_round_trips_literary_and_generic`), (b)
+  Verhaltensparität per `gates_match_legacy_bool_parametrized`
+  (Prompt-/Gate-Parität), (c) Gesamtlauf grün (Zahlen im Kopf).
+- **Abhängigkeit / Rest:** Minimalcut ist ohne Policy-Bündel gelandet;
+  offen ist nur der UI-Setter (TUI/WebUI-Domain-Auswahl) als
+  Folgescheibe (§9). Bei Berührung der Prompt-Komposition P1.2
+  einplanen.
 
-## 6. P3 — Testexpansion (Audit §11) — offen
+## 6. P3 — Testexpansion (Audit §11) — teilweise erledigt (P3.1–P3.3 ✅, P3.4-Standard bleibt)
 
-- **Status U6:** unberührt/offen, bis auf Unit-Belege der U1–U5-Scheiben
-  selbst (in §0/§4 zitiert) und den U5-Export-Unit-Tests (s. P3.3).
+- **Status Fortschreibung 2:** P3.1, P3.2 (+ Nachfix P3.2b) und P3.3
+  sind mit den in §0 geführten Merges erledigt und abgehakt; offen
+  bleibt nur der Bench-Vergleichsstandard P3.4 als Dauerregel für
+  Scheiben mit Laufzeit-/Kostenwirkung.
 
-### P3.1 Debug-Bus- und Theme-Tests
+### P3.1 Debug-Bus- und Theme-Tests ✅ erledigt (Merge `5f07dc8`)
 
-- **Anker:** Audit §11 Gaps [SCOUT] — keine dedizierten Testdateien für
-  `debug/{bus,writer,monitor}` und `theme/quantize` (Inline-Bestand
-  [UNVERIFIED] — zuerst inventarisieren). `ops/doctor` entfällt:
-  nach dem P4-Rückbau (§7, erledigt) gibt es den Ops-Code nicht mehr.
-- **Dateien:** `src/debug/{bus,writer,monitor}.rs`,
-  `src/theme/quantize.rs`.
-- **Verifikation:** Neue Testdateien laufen in
-  `cargo test --all-targets --locked`; Rotation/Drop-Verhalten des
-  Bus (5-MiB-Dateigrenze, `try_send`-Drop, Audit §12) per Test gepinnt.
-- **Abhängigkeit:** unabhängig; parallel zu P1/P2 möglich.
+- **Anker (historisch):** Audit §11 Gaps [SCOUT] — keine dedizierten
+  Testdateien für `debug/{bus,writer,monitor}` und `theme/quantize`
+  (Inline-Bestand [UNVERIFIED] — zuerst inventarisieren). `ops/doctor`
+  entfällt nach dem P4-Rückbau (§7, erledigt).
+- **Erledigt (`5f07dc8`):** Writer-Loop-, Bus-Drop- und
+  Monitor-Finish-Tests mit injizierbarem Snapshot-Intervall
+  (`src/debug/writer.rs`, `src/debug/monitor.rs`); Rotation/Drop-
+  Verhalten des Bus (5-MiB-Dateigrenze, `try_send`-Drop, Audit §12)
+  per Test gepinnt. Der Theme-Anteil war bereits inline getestet
+  (`src/theme/quantize.rs`; Inventar-Stichprobe Fortschreibung 2) —
+  die Scheibe schloss die Debug-Lücke, kein Theme-Umbau nötig.
+- **Verifikation:** Neue Tests laufen im Gesamtlauf im Kopf
+  (`cargo test --all-targets --locked` grün auf `01fb8e0`).
 
-### P3.2 ProviderScheduler-Kantenfälle + DeadlineClient-Stream
+### P3.2 ProviderScheduler-Kantenfälle + DeadlineClient-Stream ✅ erledigt (Merges `021aef8` + `01fb8e0`)
 
-- **Anker:** Audit §11 Gaps [UNVERIFIED] — ProviderScheduler-Notation
-  (Starvation) und DeadlineClient-Stream-Ausnahme ohne Tiefen-Tests.
-  Standorte: `llm/client/rate_limit.rs:48` (`ProviderScheduler`),
-  `llm/client/client_set.rs:42` (`DeadlineClient`; Replay-Tests in
-  `llm/client/tests.rs:640,677` als Ausgangspunkt).
-- **Verifikation:** Deterministische Scheduler-Tests (keine
-  Starvation bei gemischten Endpoints, AIMD-Pfad unberührt);
-  DeadlineClient-Test — Stream bleibt von der Budget-Kill-Semantik
-  ausgenommen wie spezifiziert, Non-Stream-Calls nicht.
-- **Abhängigkeit:** keine fachliche; einplanbar.
+- **Anker (historisch):** Audit §11 Gaps [UNVERIFIED] — ProviderScheduler-
+  Notation (Starvation) und DeadlineClient-Stream-Ausnahme ohne
+  Tiefen-Tests. Standorte: `llm/client/rate_limit.rs:48`
+  (`ProviderScheduler`), `llm/client/client_set.rs:42`
+  (`DeadlineClient`; Replay-Tests als Ausgangspunkt).
+- **Erledigt (`021aef8`):** Scheduler-Semaphore/Registry- und
+  Deadline-Zero-Timeout-Tests (`llm/client/rate_limit.rs`,
+  `llm/client/client_set.rs`) — deterministische Kantenfälle statt
+  Starvation-Notation. **Nachfix P3.2b (`01fb8e0`):** std-Deadline-
+  Mutex statt `try_lock`-Pfad; der Gate-Bump überlebt Contention,
+  deterministischer Test (`llm/client/rate_limit.rs`).
+- **Verifikation:** Deterministische Scheduler-/Deadline-Tests;
+  Gesamtlauf im Kopf grün auf `01fb8e0`.
 
-### P3.3 Mehrsprachige E2E-Fixtures
+### P3.3 Mehrsprachige E2E-Fixtures ✅ erledigt (Merges `d19787e` + `4815cc3`)
 
-- **Anker:** Audit §11 [SCOUT] — E2E über Mock-Clients/Temp-Workspaces
-  (`tests_e2e/`); Export-Gather-Tests heute Thai-only (+1 EN-Metadata)
-  ; Zielsprachen jenseits DE/EN/TH ohne E2E-Beleg. Teil-Beleg aus U5:
-  FR/generisch-Labels per Unit-Test in `export/epub/xhtml.rs` —
-  E2E-Fixtures selbst bleiben offen.
-- **Ziel:** Mindestens je eine Fixture für (a) eine
-  Scanner-Sprache (engagiert, algorithmischer Pfad), (b) eine
-  Window-only-Sprache (generischer Code ohne dediziertes Profil),
-  (c) eine nicht-literarische Textsorte (`generic`-Domäne, P2) —
-  plus Export-Gather-Fälle DE/FR/generisch (Anbindung an P1.2).
-- **Dateien:** `src/tests_e2e/` (pipeline/corpus/export_epub),
-  Fixture-Texte unter `tests_e2e/` bzw. `benches/fixtures/` (keine
-  echten Buchtexte/Keys im Repo, `AGENT.md` §2.4).
-- **Verifikation:** E2E läuft mit Mock-Clients ohne echte Keys;
-  je Fixture ein klarer Erwartungs-Assert (Import-Erkennung, Pfad,
-  Export-Gate).
-- **Abhängigkeit:** (b) nach P0.3-Entscheidung (erledigt), (c) nach P2;
-  Export-Fälle nach P1.2-Export-Scheibe.
+- **Erledigt (`d19787e`):** Export-Gather DE/FR/generisch, FR-Target-E2E
+  und ZH/KO-Source-Fixtures (`src/tests_e2e/pipeline.rs`,
+  `src/llm/providers/mock.rs`) — (a) Scanner-Sprache über die
+  ZH/KO-Sources, generischer Code auf der Export-Seite über den
+  generischen Gather-Fall. (c) Die generic-Domäne ist über die
+  `DomainProfile::Generic`-E2E in `tests_e2e/pipeline.rs` abgedeckt
+  (Gesamtlauf grün). **API-Fix (`4815cc3`):** E2E-Tests auf die
+  `DomainProfile`-API nach dem P2/P3.3-Merge gezogen.
+- **Anker (historisch):** Audit §11 [SCOUT] — E2E über Mock-Clients/
+  Temp-Workspaces (`tests_e2e/`); Export-Gather war Thai-only
+  (+1 EN-Metadata), Zielsprachen jenseits DE/EN/TH ohne E2E-Beleg.
+- **Dateien:** `src/tests_e2e/` (pipeline/export_epub), Fixture-Texte
+  synthetisch (keine echten Buchtexte/Keys im Repo, `AGENT.md` §2.4).
+- **Verifikation:** E2E läuft mit Mock-Clients ohne echte Keys; Beleg
+  ist der Gesamtlauf im Kopf (`cargo test --all-targets --locked`
+  grün auf `01fb8e0`).
+- **Abhängigkeit:** (b) nach P0.3 (erledigt), (c) nach P2 (Minimalcut
+  erledigt, §5), Export-Fälle nach P1.2-Export-Scheibe (erledigt).
 
 ### P3.4 Bench-Vergleichsstandard pro Scheibe
 
@@ -414,9 +464,10 @@ kein Rename-Wave.
 - **Automation/Schedule-Feature für beide UIs** — eigenes Design,
   separates Feature (GOAL.md Nicht-Ziel). Auslöser: explizite
   Produktentscheidung nach P4 (inzwischen erledigt, §7).
-- **Release/CHANGELOG für den Gesamtstand `main` @ `8e48c4c`** —
-  separater Schritt (Version/CHANGELOG), nicht Teil dieser
-  Doku-Fortschreibung und in keiner der U1–U5/P0-Scheiben enthalten.
+- **Release/CHANGELOG für den Gesamtstand `01fb8e0`** — separater
+  Schritt (Version/CHANGELOG) direkt im Anschluss an diese
+  Fortschreibung; nicht Teil dieser Doku-Scheibe und in keiner der
+  hier geführten Scheiben enthalten.
 - **Slow-Drip-Gesamtbudget** — erst bei Bus-Evidenz (§12-Metriken),
   nicht auf Verdacht. Anker: Per-Chunk-Tempo heute nur lokal begrenzt
   (Audit §9).
@@ -433,18 +484,22 @@ kein Rename-Wave.
   Q15 (Bench-Bericht-Ablageort) werden bei Berührung in der jeweiligen
   Scheibe mitgeklärt, nicht als eigene Arbeitspakete.
 
-## 9. Reihenfolge im Überblick (Stand U6)
+## 9. Reihenfolge im Überblick (Stand Fortschreibung 2, `01fb8e0`)
 
-1. **P1-Reste:** Phase-B `ScannerKind` (P1.1) und die übrigen Cat-4-
-   Punkte aus P1.2 (Thai-Sanitization, `characters/render.rs`,
-   Scaffold-Daten, Export-Reste inkl. NeedsReview-Typisierung,
-   UI-Kataloge, weitere Morphologien; DOCX `w:lang` nur bei
-   Bedarf) — je Berührungspunkt eine Scheibe. P1.3 opportunistisch.
-2. **P2** (Design → kleinster Schnitt) und **P3** (Tests/Bench-Standard)
-   vertiefen danach; P3-Fixtures für P1/P2-Schnittstellen terminieren
-   deren Scheiben.
-3. **P5** erst auf expliziten Auslöser; **Release/CHANGELOG** für den
-   Stand `8e48c4c` als separater Schritt.
+1. **P1-Reste — vertagt, je mit Grund in §4:** EN-Morphologie erst mit
+   FP-Evidenz aus echten Läufen (FR/JA/ZH/KO/TH bleiben begründet bei
+   `Exact`); characters/glossary-Render-Lokalisierung (L;
+   Byte-Stabilität/KV-Cache); Scaffold-Daten ohne Fix (legitim
+   sprachspezifisch); UI-Kataloge als Content-Arbeit; P1.3 JP-Naming
+   nur Schicht (c) opportunistisch (Persistenz-JSON-Keys +
+   Prompt-Hash-Invalidierung). Phase-B-Reste (`has_dedicated`
+   streichen / `TITLE_BASES` ins Profil / `PresyncProfile`-Umbau) sind
+   verworfen und werden erst nach B1-Bewertung neu entschieden.
+2. **P2-UI-Setter** (TUI/WebUI-Domain-Auswahl) als Folgescheibe nach
+   dem Minimalcut (§5). **P3.4:** Der Bench-Vergleichsstandard bleibt
+   für Scheiben mit Laufzeit-/Kostenwirkung verbindlich (§6).
+3. **Release/CHANGELOG** für den Gesamtstand `01fb8e0` als separater
+   Schritt direkt im Anschluss — nicht Teil dieser Fortschreibung.
 
 Jede Scheibe endet mit dem Gate aus `AGENT.md` §5
 (`cargo test --all-targets --locked`, Clippy `-D warnings`,

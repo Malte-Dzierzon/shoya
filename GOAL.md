@@ -4,7 +4,7 @@
 > Keine operative Aufgabenliste — die Priorisierung steht in
 > `docs/plan/PLAN.md`. Engineering-Vertrag und Konventionen bleiben
 > `AGENT.md` (Single Source of Truth, §2 Hard Rules, §3 Navigationskarte).
-> **Stand:** 2026-12-19, `main` @ `8e48c4c` (U6-Fortschreibung, s.
+> **Stand:** 2026-12-19, `main` @ `01fb8e0` (Fortschreibung 2, s.
 > PLAN.md §0); Evidenzbasis ist der Read-only-Audit
 > `docs/analysis/PIPELINE_CURRENT_STATE.md` (2026-12-19).
 
@@ -57,10 +57,11 @@ Projektdatum ausdrückbar sein, nicht als Code-Pfad.
    Erweiterbarkeit über Registry und Profile statt neuer Branches;
    öffentliche Tauglichkeit heißt: keine Secrets/Keys in Repo oder
    Config-Defaults, dokumentierte Schnittstellen (`AGENT.md` §3),
-   Tests als Regressionsnetz (Stand U6: Lib 1.875 + übrige Targets =
-   1.886 Tests grün am 2026-12-19, `cargo test --all-targets --locked`
-   EXIT=0). Architektur-freie Aussagen wie „schneller um jeden
-   Preis" sind kein Ziel; jede Scheibe braucht einen Bench-Beleg.
+   Tests als Regressionsnetz (Stand Fortschreibung 2: Lib 1.905 +
+   übrige Targets = 1.916 Tests grün am 2026-12-19,
+   `cargo test --all-targets --locked` EXIT=0). Architektur-freie
+   Aussagen wie „schneller um jeden Preis" sind kein Ziel; jede
+   Scheibe braucht einen Bench-Beleg.
 
 ## 3. Nicht-Ziele (explizit)
 
