@@ -9756,6 +9756,84 @@ fn dialogue_span_plan_builds_source_neighbour_window() {
 }
 
 #[test]
+fn pool_speaker_gate_is_register_driven_fr_flags_tu_and_en_resolves_none() {
+    use super::pool::resolve_pool_speaker;
+    use super::repair::guard_parallel_translation_with_speaker;
+
+    let formal = Character {
+        speech_style: Some("Register: formal".to_string()),
+        ..character("marie", "マリー", "Marie")
+    };
+    // FR profile carries register terms (tu/vous) -> speaker resolved;
+    // the former German-only gate resolved `None` here, so the FR
+    // dialogue-register audit on the pool path was dead.
+    let fr_speaker = resolve_pool_speaker(TargetLanguage::French, "Marie", |name| {
+        if name == "Marie" {
+            vec![formal.clone()]
+        } else {
+            Vec::new()
+        }
+    });
+    assert!(fr_speaker.is_some(), "FR must resolve a dialogue speaker");
+    // DE behaviour unchanged: register profile -> speaker resolved.
+    assert!(
+        resolve_pool_speaker(TargetLanguage::German, "Marie", |_| vec![formal.clone()]).is_some()
+    );
+    // EN/TH profiles carry no register terms -> speaker stays `None`
+    // even when the POV tag names a roster character.
+    assert!(
+        resolve_pool_speaker(TargetLanguage::English, "Marie", |_| vec![formal.clone()]).is_none()
+    );
+    assert!(
+        resolve_pool_speaker(TargetLanguage::Thai, "Marie", |_| vec![formal.clone()]).is_none()
+    );
+    assert!(
+        resolve_pool_speaker(TargetLanguage::French, "  ", |_| vec![formal.clone()]).is_none(),
+        "blank POV tag resolves no speaker"
+    );
+
+    // Pool guard path: formal (vous) speaker, draft addresses with tu.
+    let source = "彼女は静かに立った。遠くの丘から冷たい風が吹いてきた。\n\n\
+        「今すぐ行かなければならない」と彼女は言った。声は震えていた。\n\n\
+        風が吹いた。";
+    let draft_fr = "Elle se tenait calmement. Un vent froid soufflait depuis la colline lointaine.\n\n\
+        « Tu dois partir maintenant », dit-elle. Sa voix tremblait.\n\n\
+        Le vent soufflait.";
+    let verdict = guard_parallel_translation_with_speaker(
+        &[],
+        &[formal.clone()],
+        TargetLanguage::French,
+        source,
+        draft_fr,
+        fr_speaker.as_ref(),
+    );
+    assert!(
+        !verdict.dialogue_violations.is_empty(),
+        "tu for a vous speaker must flag on the pool path: {:?}",
+        verdict.dialogue_violations
+    );
+    let plan = dialogue_span_plan(source, draft_fr, &verdict.dialogue_violations)
+        .expect("single-paragraph dialogue violation must route to span repair");
+    assert_eq!(plan.p_idx, 1);
+
+    // EN: resolved speaker is `None`, so the register audit stays inert.
+    let en_speaker =
+        resolve_pool_speaker(TargetLanguage::English, "Marie", |_| vec![formal.clone()]);
+    assert!(en_speaker.is_none());
+    let en_verdict = guard_parallel_translation_with_speaker(
+        &[],
+        &[formal.clone()],
+        TargetLanguage::English,
+        source,
+        "She stood calmly. A cold wind blew from the distant hill.\n\n\
+        \"You must leave now,\" she said. Her voice trembled.\n\n\
+        The wind blew.",
+        en_speaker.as_ref(),
+    );
+    assert!(en_verdict.dialogue_violations.is_empty());
+}
+
+#[test]
 fn splice_paragraph_replaces_only_target_paragraph() {
     let draft = "Erste Zeile.\n\nZweite Zeile.\n\nDritte Zeile.";
     let out = splice_paragraph(draft, 1, "NEUE zweite Zeile.").unwrap();

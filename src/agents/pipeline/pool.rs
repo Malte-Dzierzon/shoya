@@ -23,8 +23,8 @@ use crate::agents::continuity;
 use crate::agents::translator::TranslatorStreamError;
 use crate::llm::Usage;
 use crate::model::{
-    AgentModel, AppEvent, ChapterStatus, ChunkState, LogLevel, TargetLanguage, ThoughtProcess,
-    TranslatorOut, profile_for,
+    AgentModel, AppEvent, ChapterStatus, Character, ChunkState, LogLevel, TargetLanguage,
+    ThoughtProcess, TranslatorOut, profile_for,
 };
 
 /// Volume-wide parallel-pool budget shared by concurrently running
@@ -181,6 +181,26 @@ impl Drop for ActiveAttemptGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Resolve the pool dialogue speaker from the translator POV tag.
+/// Register-driven like the audit side (`audit_dialogue_register`
+/// reads `profile.register`): only targets whose profile carries
+/// register terms resolve a speaker; profile-less targets stay
+/// `None`. `lookup` is the snapshot roster lookup (`Some(name)`).
+pub(super) fn resolve_pool_speaker(
+    target: TargetLanguage,
+    pov: &str,
+    lookup: impl FnOnce(&str) -> Vec<Character>,
+) -> Option<Character> {
+    if profile_for(target.code()).register.is_none() {
+        return None;
+    }
+    let speaker_name = pov.trim();
+    if speaker_name.is_empty() {
+        return None;
+    }
+    lookup(speaker_name).into_iter().next()
 }
 
 /// M1 wrapper: creates the per-chunk telemetry span, derives the outcome
@@ -402,26 +422,17 @@ async fn translate_chunk_parallel_worker_inner(
                         ),
                         ctx.target_language,
                     );
-                    // TEIL 3: dialogue register for German rides the shared
-                    // `assess` core (pool flags). The pipeline only resolves
-                    // a speaker (translator POV tag → snapshot roster); the
-                    // addressee is untracked, so it stays `None` inside the
-                    // guard. Violations already sit in `verdict.errors`; a
-                    // single implicated paragraph routes to the narrowed
-                    // span repair below.
-                    let speaker = if ctx.target_language == TargetLanguage::German {
-                        let speaker_name = out.pov.trim();
-                        if speaker_name.is_empty() {
-                            None
-                        } else {
-                            context
-                                .character_lookup(Some(speaker_name), None)
-                                .into_iter()
-                                .next()
-                        }
-                    } else {
-                        None
-                    };
+                    // TEIL 3: dialogue register rides the shared `assess`
+                    // core (pool flags), driven by the target profile's
+                    // register terms. The pipeline only resolves a speaker
+                    // (translator POV tag → snapshot roster) for register
+                    // profiles; the addressee is untracked, so it stays
+                    // `None` inside the guard. Violations already sit in
+                    // `verdict.errors`; a single implicated paragraph routes
+                    // to the narrowed span repair below.
+                    let speaker = resolve_pool_speaker(ctx.target_language, &out.pov, |name| {
+                        context.character_lookup(Some(name), None)
+                    });
                     let verdict = guard_parallel_translation_with_speaker(
                         &guard_terms,
                         &guard_characters,
