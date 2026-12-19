@@ -26,18 +26,18 @@ implizit) und bewusst so beauftragt.
 
 | Streamlit | Neu | Status |
 |---|---|---|
-| Header „Books & Projects“, Zähler + „· N running“ | `Overview.tsx` Kopfzeile über `/api/projects` | 🔨 |
-| Import-Popover: Upload (`.epub/.pdf/.docx/.html/.txt/.md`), lose Shelf-Datei wählen,optionaler Projektname, Copy-Paste-Fallback bei Fehler | `POST /api/import/upload?name=&project=` (Rohbytes) + `POST /api/import/shelf`; Spawn `--import` wie `actions.run_import`, Fehlertext inkl. Kommandozeile | 🔨 |
-| Projekt-Cards: Cover 300×450 (PIL-Center-Crop), sonst „no cover“ | `GET /api/projects/{id}/cover` (erstes Bild in `images/`, wie `find_cover`); CSS `object-fit: cover` im 2:3-Rahmen statt PIL-Crop (gleiche Anzeige, keine Bildverarbeitung serverseitig) | 🔨 |
-| Titel, Running/Idle-Badge, Direction-Pills, Volumen, Slug | DTO-Felder `run`, Bio-Auszug; `ProjectSummary` in `src/web/projects.rs` | 🔨 |
-| Bio-Auszug (Scaffold-Zeilen gefiltert, 280 Zeichen) / „No synopsis yet“ | `bio_excerpt` im DTO (gleiche Filterliste wie `clean_bio_body`) | 🔨 |
-| Edit-Synopsis-Popover: voller PROJECT.md-Body, Save erhält `honya:data` byte-identisch | `PUT /api/projects/{id}/bio` via `data_block::write_body`, 409-Guard | 🔨 |
-| Progressbar „done/total chapters · pct%“, Pills Done/Needs review/Pending | vorhanden (MVP), Pending-Formel identisch | ✅ MVP |
-| Start/Resume (disabled wenn running), Stop (disabled wenn idle) | `POST /api/projects/{id}/run` (detached `--headless`, 2s-Fast-Exit-Check, Log `runner-<id>.log` wie `runner.py`), `POST .../stop` (SIGTERM auf Lock-PID) | 🔨 |
-| Open Project / Open Monitor (switch_page mit Pick) | Hash-Links mit `?id=`-Präselektion | 🔨 |
-| Export-Popover: Bilingual-Toggle, „Export all formats“, Download neueste `exports/*.{epub,md,docx}` | `POST .../export` (Spawn `export --project … [--bilingual]`), `GET /api/projects/{id}/exports/{file}` (nur Dateien direkt in `exports/`) | 🔨 |
-| Live-Status-Expander (nur running): pid/vol/queue + Debug-Tail 12 + Re-scan | Monitor-DTO (`checkpoint`, `logs_tail`) in der Card aufklappbar | 🔨 |
-| Leerer Zustand „No projects“ | vorhanden (MVP), Text angeglichen | ✅ MVP |
+| Header „Books & Projects“, Zähler + „· N running“ | `Overview.tsx` Kopfzeile über `/api/projects` | ✅ Frontend |
+| Import-Popover: Upload (`.epub/.pdf/.docx/.html/.txt/.md`), lose Shelf-Datei wählen,optionaler Projektname, Copy-Paste-Fallback bei Fehler | `POST /api/import/upload?name=&project=` (Rohbytes) + `POST /api/import/shelf`; Spawn `--import` wie `actions.run_import`, Fehlertext inkl. Kommandozeile | ✅ Frontend |
+| Projekt-Cards: Cover 300×450 (PIL-Center-Crop), sonst „no cover“ | `GET /api/projects/{id}/cover` (erstes Bild in `images/`, wie `find_cover`); CSS `object-fit: cover` im 2:3-Rahmen statt PIL-Crop (gleiche Anzeige, keine Bildverarbeitung serverseitig) | ✅ Frontend |
+| Titel, Running/Idle-Badge, Direction-Pills, Volumen, Slug | DTO-Felder `run`, Bio-Auszug; `ProjectSummary` in `src/web/projects.rs` | ✅ Frontend |
+| Bio-Auszug (Scaffold-Zeilen gefiltert, 280 Zeichen) / „No synopsis yet“ | `bio_excerpt` im DTO (gleiche Filterliste wie `clean_bio_body`) | ✅ Frontend |
+| Edit-Synopsis-Popover: voller PROJECT.md-Body, Save erhält `honya:data` byte-identisch | `PUT /api/projects/{id}/bio` via `data_block::write_body`, 409-Guard | ✅ Frontend |
+| Progressbar „done/total chapters · pct%“, Pills Done/Needs review/Pending | `overviewModel.ts` (Pending-Formel identisch), Node-Tests | ✅ Frontend |
+| Start/Resume (disabled wenn running), Stop (disabled wenn idle) | `POST /api/projects/{id}/run` (detached `--headless`, 2s-Fast-Exit-Check, Log `runner-<id>.log` wie `runner.py`), `POST .../stop` (SIGTERM auf Lock-PID) | ✅ Frontend |
+| Open Project / Open Monitor (switch_page mit Pick) | Hash-Links mit `?id=`-Präselektion | ✅ Frontend |
+| Export-Popover: Bilingual-Toggle, „Export all formats“, Download neueste `exports/*.{epub,md,docx}` | `POST .../export` (Spawn `export --project … [--bilingual]`), `GET /api/projects/{id}/exports/{file}` (nur Dateien direkt in `exports/`) | ✅ Frontend |
+| Live-Status-Expander (nur running): pid/vol/queue + Debug-Tail 12 + Re-scan | Monitor-DTO (`checkpoint`, `logs_tail`) in der Card aufgeklappt, Poll 6 s | ✅ Frontend |
+| Leerer Zustand „No projects“ | Text angeglichen (`EmptyState`) | ✅ Frontend |
 
 ## Project (`web_ui/views/project.py`)
 
