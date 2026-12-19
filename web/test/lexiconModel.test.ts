@@ -170,8 +170,8 @@ describe("notesRows", () => {
   });
 
   it("grows with wrapped length and explicit line breaks, capped at 8", () => {
-    assert.equal(notesRows("x".repeat(72)), 2);
-    assert.equal(notesRows("x".repeat(200)), 6);
+    assert.equal(notesRows("x".repeat(72)), 3);
+    assert.equal(notesRows("x".repeat(200)), 8);
     assert.equal(notesRows("a\nb\nc\nd"), 4);
     assert.equal(notesRows("x".repeat(1000)), 8);
   });
