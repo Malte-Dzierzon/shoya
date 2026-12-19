@@ -7499,6 +7499,63 @@ async fn prepass_runs_on_orchestrator_lane_not_translator() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// S2: when the volume scan already seeded the roster AND style
+/// exemplars exist (the prepass's unique contribution), `maybe_run_prepass`
+/// skips entirely — zero `prepass_result` calls.
+#[tokio::test]
+async fn prepass_skipped_when_roster_and_style_examples_present() {
+    let (dir, ws) = temp_ws("prepass_skip_seeded");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    characters::upsert(&ws, character("yuu", "有月勇", "Yuu")).unwrap();
+    volume::add_style_examples(
+        &ws,
+        vec![crate::model::StyleExample {
+            jp: "彼は笑った。".into(),
+            translated_text: "Er lachte.".into(),
+            note: None,
+        }],
+    )
+    .unwrap();
+    let orch = std::sync::Arc::new(LaneProbeMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert!(
+        !orch.seen().iter().any(|(_, s)| s == "prepass_result"),
+        "roster + exemplars present: prepass must not run: {:?}",
+        orch.seen()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S2 style guard: roster seeded but NO style exemplars — the scan never
+/// seeds exemplars, so the prepass must still run (and flags itself done).
+#[tokio::test]
+async fn prepass_runs_when_roster_present_without_style_examples() {
+    let (dir, ws) = temp_ws("prepass_no_examples");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    characters::upsert(&ws, character("yuu", "有月勇", "Yuu")).unwrap();
+    assert!(volume::load(&ws).style_examples.is_empty());
+    let orch = std::sync::Arc::new(LaneProbeMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert!(
+        orch.seen()
+            .iter()
+            .any(|(m, s)| m == "orch-lane-model" && s == "prepass_result"),
+        "no exemplars yet: prepass must still run: {:?}",
+        orch.seen()
+    );
+    assert!(
+        volume::load(&ws).prepass_done,
+        "prepass seeded and flagged done"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn empty_roster_seed_runs_on_orchestrator_lane_not_translator() {
     let (dir, ws) = temp_ws("prepass_orch_lane_seed");
@@ -7554,6 +7611,65 @@ async fn scanner_d_volume_scan_seeds_ch40_name_before_chapter1() {
     assert!(
         acc.run.tokens.total > 0,
         "volume spend folds into the run total"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S4: a clean volume scan stores its raw fingerprint; an unchanged
+/// re-run resolves with zero calls. Editing one raw chapter changes
+/// the fingerprint and re-scans (the untouched chapter's window stays
+/// S3-cached, so exactly one new window call lands).
+#[tokio::test]
+async fn scanner_s4_fingerprint_skips_unchanged_rerun_and_rescans_on_edit() {
+    let (dir, ws) = temp_ws("scanner_s4_fingerprint");
+    write_raw_fixture(&ws, 1, "アリステアが来た。アリステアは笑った。");
+    write_raw_fixture(&ws, 40, "カサンドラが現れた。カサンドラは静かに笑った。");
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
+        window_responses: vec![
+            e1_window_payload(&[("アリステア", "アリステア")]),
+            e1_window_payload(&[("カサンドラ", "カサンドラ")]),
+        ],
+        scanner_response: e1_scanner_char("ゼフィリス"),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let mut acc = Acc::default();
+    let first =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert!(first.applied >= 2, "both chapter windows seeded: {first:?}");
+    assert_eq!(client.window_calls.load(Ordering::SeqCst), 2);
+    let fp1 = volume::load(&ws).volume_scan_fingerprint;
+    assert!(!fp1.is_empty(), "clean scan stores its fingerprint");
+    let second =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(second.calls, 0, "unchanged raws: zero calls: {second:?}");
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        2,
+        "unchanged raws: no new window calls"
+    );
+    assert_eq!(volume::load(&ws).volume_scan_fingerprint, fp1);
+    // Edit chapter 40 only (new name): fingerprint moves, scan re-runs.
+    write_raw_fixture(
+        &ws,
+        40,
+        "カサンドラが現れた。カサンドラは静かに笑った。ゼフィリスが加わった。",
+    );
+    let third =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        3,
+        "edited chapter rescans; untouched chapter stays window-cached: {third:?}"
+    );
+    let fp2 = volume::load(&ws).volume_scan_fingerprint;
+    assert!(
+        !fp2.is_empty() && fp2 != fp1,
+        "marker updated to edited raws"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -7628,6 +7744,10 @@ async fn scanner_d_volume_scan_failure_lets_chapter1_proceed() {
     assert!(
         !volume::load(&ws).prepass_done,
         "failed volume scan must not set prepass_done"
+    );
+    assert!(
+        volume::load(&ws).volume_scan_fingerprint.is_empty(),
+        "S4: failed volume scan must not mark the fingerprint done"
     );
     // Chapter 1 still runs: its foreground presync completes (and also
     // fails soft against the same mock) without aborting the chapter.
@@ -7831,6 +7951,10 @@ async fn scanner_e2_volume_window_budget_defers_surplus_windows() {
         characters::load(&ws).iter().any(|c| c.jp_name == "Иван"),
         "entries from the called windows are seeded; chapter 1 proceeds"
     );
+    assert!(
+        volume::load(&ws).volume_scan_fingerprint.is_empty(),
+        "S4: deferred windows must not mark the fingerprint done"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7977,6 +8101,47 @@ async fn scanner_e1_ru_chapter_presync_seeds_lemmas_via_window() {
         acc.run.tokens.total > 0,
         "window spend folds into the run total"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// S3 end-to-end (chapter runner): the first window run persists its
+/// successful hashes to VOLUME.md; an identical second run is fully
+/// cached — zero new window calls.
+#[tokio::test]
+async fn scanner_s3_window_done_cache_persists_and_skips_second_run() {
+    let (dir, ws) = temp_ws("scanner_s3_done_persist");
+    let client = std::sync::Arc::new(WindowQueueMock {
+        window_calls: AtomicU32::new(0),
+        scanner_calls: AtomicU32::new(0),
+        presync_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+        classification_response: String::new(),
+        window_responses: vec![e1_window_payload(&[("Иван", "Иван")])],
+        scanner_response: "{}".to_string(),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    let raw = "Иван вошёл в дом и сел у окна.";
+    let first =
+        super::presync_structured::window_scan::run_window_scan_for_chapter(&ctx, 1, raw, true)
+            .await;
+    assert_eq!(client.window_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(first.window_done[&1].len(), 1, "{first:?}");
+    let data = volume::load(&ws);
+    assert_eq!(
+        data.window_scan_done["1"].len(),
+        1,
+        "successful hash persisted to VOLUME.md: {data:?}"
+    );
+    let second =
+        super::presync_structured::window_scan::run_window_scan_for_chapter(&ctx, 1, raw, true)
+            .await;
+    assert_eq!(
+        client.window_calls.load(Ordering::SeqCst),
+        1,
+        "second identical run makes no window call"
+    );
+    assert_eq!(second.windows_cached, 1);
+    assert_eq!(second.calls, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

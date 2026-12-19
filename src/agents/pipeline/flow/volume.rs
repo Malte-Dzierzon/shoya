@@ -114,7 +114,15 @@ pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, ac
     if !ctx.cfg.prepass_extract || !ctx.literary_profile() || ctx.ctl.is_stopped() {
         return;
     }
-    if volume::load(&ctx.ws).prepass_done {
+    let volume_data = volume::load(&ctx.ws);
+    if volume_data.prepass_done {
+        return;
+    }
+    // S2: the volume scan above already seeded the roster; when style
+    // exemplars are present too, the prepass would only re-extract what
+    // exists. The style guard is mandatory — the scan never seeds
+    // exemplars, the prepass does.
+    if !prepass::roster_is_empty(&ctx.ws) && !volume_data.style_examples.is_empty() {
         return;
     }
     let vol = ctx.vol_number();

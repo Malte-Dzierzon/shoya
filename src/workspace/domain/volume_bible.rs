@@ -6,9 +6,12 @@
 //! atomically). The envelope also stores a fingerprint over all chapter
 //! source hashes + the digest version, so a changed/added/removed chapter
 //! (or a legacy file without fingerprint) re-runs the reduce instead of
-//! accepting a stale bible. The envelope is persisted only after the
-//! bible write succeeded, so a failed reduce cannot mark a stale bible
-//! fresh. Reduce: a single refine-model call over all digests →
+//! accepting a stale bible. Digests are persisted incrementally during
+//! the map pass under the OLD fingerprint (a failed reduce re-reduces
+//! but never re-maps finished chapters); only the new fingerprint is
+//! persisted after the bible write succeeded, so a failed reduce cannot
+//! mark a stale bible fresh. Reduce: a single refine-model call over
+//! all digests →
 //! `Vol_NN/VOLUME_BIBLE.md` (max 40 lines, atomic write).
 //!
 //! The bible is consumed as a STATIC system-prompt prefix (directly after
@@ -35,7 +38,9 @@ use crate::workspace::io::data_block;
 const BIBLE_MAX_LINES: usize = 40;
 /// Bounded map fan-out (JoinSet + Semaphore pattern); `ensure_volume_bible`
 /// takes no config, so the width is a constant, not `parallel_workers`.
-const MAP_WORKERS: usize = 4;
+/// 8 since the P1 presync-economy slice (bus: 274 map calls / 690s wall
+/// at width 4); the background lane still throttles against translation.
+const MAP_WORKERS: usize = 8;
 /// Raw chapter chars sent per map call (keeps the fast-model call cheap).
 const MAP_CLIP_CHARS: usize = 6000;
 /// On-disk digest format version, stored in `digests.json` and bound into
@@ -266,6 +271,10 @@ pub async fn ensure_volume_bible(
     let fingerprint_fresh = stored.version == DIGEST_VERSION
         && !stored.fingerprint.is_empty()
         && stored.fingerprint == current_fingerprint;
+    // Captured before the partial move below: incremental map-pass writes
+    // (S1) must carry this OLD fingerprint so `fingerprint_fresh` stays
+    // false until a successful reduce stores the new one.
+    let stored_fingerprint = stored.fingerprint.clone();
     // Only digests whose source hash still matches survive; everything else
     // (changed, legacy/unhashed, removed chapters) is remapped below.
     let mut digests: BTreeMap<u32, ChapterDigest> = stored
@@ -359,6 +368,18 @@ pub async fn ensure_volume_bible(
             && ch != 0
         {
             digests.insert(ch, digest);
+            // S1: persist each finished digest immediately (best-effort)
+            // under the OLD fingerprint — a crash or failed reduce loses
+            // no completed map work, while the bible can never read fresh
+            // (the per-chapter `source_hash` filter reuses the digests).
+            let _ = data_block::atomic_write_json(
+                &digests_file,
+                &DigestsFile {
+                    version: DIGEST_VERSION,
+                    fingerprint: stored_fingerprint.clone(),
+                    chapters: digests.clone(),
+                },
+            );
         }
     }
     if digests.is_empty() {
@@ -965,6 +986,88 @@ mod tests {
             .unwrap()
         );
         assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S1: a failed first reduce must not lose the completed map pass —
+    /// digests were persisted incrementally (under the old, empty
+    /// fingerprint), so the retry re-reduces with 0 map calls and the
+    /// bible only then becomes fresh.
+    #[tokio::test]
+    async fn failed_first_reduce_reuses_incrementally_persisted_digests() {
+        let (ws, root) = test_workspace(&[(1, "raw one"), (2, "raw two")]);
+        let client = counting_client();
+        let flaky: Arc<dyn LlmClient> = Arc::new(FailOnceReduceClient {
+            inner: Arc::clone(&client),
+            armed: AtomicBool::new(true),
+        });
+        assert!(
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                flaky.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .is_err(),
+            "first reduce fails"
+        );
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 2, "map pass ran");
+        assert_eq!(
+            client.reduce_calls.load(Ordering::SeqCst),
+            0,
+            "failed reduce never reached the inner mock"
+        );
+        let file: DigestsFile = serde_json::from_str(
+            &std::fs::read_to_string(root.join("Vol_01").join("digests.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            file.chapters.len(),
+            2,
+            "both digests persisted incrementally"
+        );
+        assert!(
+            file.fingerprint.is_empty(),
+            "old fingerprint carried: bible must not read fresh"
+        );
+        assert!(
+            !root.join("Vol_01").join("VOLUME_BIBLE.md").exists(),
+            "no bible written before a successful reduce"
+        );
+        // Retry: digests reused (0 map calls), exactly one reduce.
+        assert!(
+            ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                flaky.clone(),
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            client.map_calls.load(Ordering::SeqCst),
+            2,
+            "retry maps nothing: incremental digests reused"
+        );
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
+        // Fresh now: a third run is a no-op.
+        assert!(
+            !ensure_volume_bible(
+                &ws,
+                1,
+                &ModelSet::default(),
+                flaky,
+                Duration::from_secs(120)
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(client.map_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.reduce_calls.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

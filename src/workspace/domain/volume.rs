@@ -46,6 +46,36 @@ pub fn set_prepass_done(ws: &Workspace, done: bool) -> std::io::Result<()> {
     write(ws, &data)
 }
 
+/// Merge successfully completed window-extraction hashes (S3 done-cache)
+/// into the volume's per-chapter record and persist. Existing hashes are
+/// kept; duplicates are not repeated.
+pub fn add_window_scan_done(
+    ws: &Workspace,
+    done: &BTreeMap<u32, Vec<String>>,
+) -> std::io::Result<()> {
+    let mut data = load(ws);
+    for (chapter, hashes) in done {
+        let entry = data
+            .window_scan_done
+            .entry(chapter.to_string())
+            .or_default();
+        for hash in hashes {
+            if !entry.contains(hash) {
+                entry.push(hash.clone());
+            }
+        }
+    }
+    write(ws, &data)
+}
+
+/// Record the raw-chapter fingerprint of the last clean volume scan
+/// (S4) and persist.
+pub fn set_volume_scan_fingerprint(ws: &Workspace, fingerprint: &str) -> std::io::Result<()> {
+    let mut data = load(ws);
+    data.volume_scan_fingerprint = fingerprint.to_string();
+    write(ws, &data)
+}
+
 /// Merge freshly-extracted style exemplars into the volume's set (de-duplicated on
 /// the JP side, capped) and persist. Hand-edited entries are preserved.
 pub fn add_style_examples(ws: &Workspace, examples: Vec<StyleExample>) -> std::io::Result<()> {

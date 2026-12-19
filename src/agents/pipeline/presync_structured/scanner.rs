@@ -18,7 +18,7 @@
 //! ≤2-tool-round metadata-turn budget (guarantee #6) is untouched: these
 //! are single-shot calls in the presync phase, like `run_structured_presync`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use super::super::style_refine::style_block_for;
@@ -28,6 +28,7 @@ use crate::agents::context::entity_scan::{ScannedCandidate, aggregate_volume, sc
 use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
 use crate::llm::client::LlmClient;
 use crate::llm::structured::chat_structured;
+use crate::llm::translation_memory::hash_fields;
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::{AgentModel, AppEvent, GlossaryTerm, LogLevel, TranslatorOut};
 use crate::workspace::{Workspace, characters, glossary};
@@ -49,6 +50,9 @@ pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_BATCHES: usize = 13;
 /// called; they count as `windows_deferred` and re-enter when their
 /// chapter's presync window-scans it again (batch-deferred semantics).
 pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_WINDOWS: usize = 50;
+/// Format version bound into [`volume_scan_fingerprint`] (`DIGEST_VERSION`
+/// pattern): bumping it invalidates every stored scan fingerprint once.
+const VOLUME_SCAN_VERSION: u32 = 1;
 /// Evidence snippets forwarded per candidate (the scanner keeps ≤3).
 const SCANNER_EVIDENCE_PER_CANDIDATE: usize = 2;
 
@@ -100,6 +104,12 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     pub windows: usize,
     /// Window-scan windows past the volume budget, never called (E2).
     pub windows_deferred: usize,
+    /// Window-scan windows skipped because their salted hash is already
+    /// persisted as done (S3); they consume no volume budget and no call.
+    pub windows_cached: usize,
+    /// Salted hashes of windows whose extraction completed this run,
+    /// per chapter (S3 persist set; failed windows are excluded).
+    pub window_done: BTreeMap<u32, Vec<String>>,
     /// Window-scan windows that failed after their one retry.
     pub failed_windows: usize,
     /// NFC-casefolded keys of every accepted extraction span + lemma
@@ -117,7 +127,8 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     /// Candidates past the classification batch budget (E3); also
     /// folded into `deferred`.
     pub classification_deferred: usize,
-    /// SHA-256 hex of each processed window text (E1 cache-ready).
+    /// Salted hashes of windows that completed successfully this run
+    /// (S3; plan-time hashes of failed/deferred windows are not kept).
     pub window_hashes: Vec<String>,
     /// LLM calls made (primary + re-batches).
     pub calls: usize,
@@ -526,6 +537,38 @@ fn volume_raw_chapters(ws: &Workspace) -> Vec<u32> {
     chapters
 }
 
+/// S4 fingerprint over every raw chapter ((number, content hash) pairs,
+/// ascending — the `digests_fingerprint` Bible pattern applied to the
+/// texts already read for this scan.
+fn volume_scan_fingerprint(texts: &[(u32, String)]) -> String {
+    let mut owned: Vec<String> = vec![
+        "shoya-volume-scan-v1".to_string(),
+        VOLUME_SCAN_VERSION.to_string(),
+    ];
+    for (chapter, text) in texts {
+        owned.push(chapter.to_string());
+        owned.push(hash_fields(&["shoya-volume-scan-chapter-v1", text]));
+    }
+    let fields: Vec<&str> = owned.iter().map(String::as_str).collect();
+    hash_fields(&fields)
+}
+
+/// S4 marker: only a clean, complete outcome may mark the current
+/// fingerprint done. Failed or partially deferred runs (batch, window
+/// or classification surplus re-enters via chapter presync by design)
+/// and runs with an unreadable chapter never mark — the next run
+/// re-scans instead of trusting a partial result.
+fn mark_volume_scan_done(
+    ws: &Workspace,
+    fingerprint: &str,
+    incomplete: bool,
+    outcome: &ScannerOutcome,
+) {
+    if !incomplete && !outcome.failed && outcome.windows_deferred == 0 && outcome.deferred == 0 {
+        let _ = crate::workspace::volume::set_volume_scan_fingerprint(ws, fingerprint);
+    }
+}
+
 /// S4 volume-first scan: algorithmically scan every `raw/ch_*.md` of the
 /// volume (CPU-only, no sampling loss), aggregate by surface with
 /// `first_seen_chapter`, dedup against roster/glossary, then LLM-enrich
@@ -558,10 +601,12 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         }
     };
     let mut texts: Vec<(u32, String)> = Vec::new();
+    let mut incomplete = false;
     for chapter in volume_raw_chapters(&ctx.ws) {
         match std::fs::read_to_string(ctx.ws.raw(chapter)) {
             Ok(text) => texts.push((chapter, text)),
             Err(e) => {
+                incomplete = true;
                 ctx.tx.send(AppEvent::Log {
                     level: LogLevel::Warn,
                     msg: format!(
@@ -570,6 +615,20 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
                 });
             }
         }
+    }
+    // S4 fingerprint gate: the marker is only ever stored after a clean,
+    // non-deferred outcome (see `mark_volume_scan_done`), so equality
+    // with the fingerprint of the texts just read means the last
+    // complete scan already covered exactly these raws — skip, 0 calls.
+    let fingerprint = volume_scan_fingerprint(&texts);
+    if crate::workspace::volume::load(&ctx.ws).volume_scan_fingerprint == fingerprint {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "volume {vol}: volume-scan skipped: raw chapters unchanged since last scan"
+            ),
+        });
+        return ScannerOutcome::default();
     }
     // E1: scannerless languages have no algorithmic candidates;
     // extract from the raw texts by LLM windows instead (the same
@@ -589,6 +648,7 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
                 ),
             });
         }
+        mark_volume_scan_done(&ctx.ws, &fingerprint, incomplete, &outcome);
         return outcome;
     }
     let per_chapter: Vec<(u32, Vec<ScannedCandidate>)> = texts
@@ -686,6 +746,7 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             outcome.classification_deferred
         ),
     });
+    mark_volume_scan_done(&ctx.ws, &fingerprint, incomplete, &outcome);
     outcome
 }
 
@@ -698,8 +759,10 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
 /// anchor is reached in every mode/profile. Never sets
 /// `prepass_done`; `prepass_done=true` never blocks it — the prepass
 /// stays an independent fallback path and roster dedup makes any
-/// double work cheap. Spend folds into the run total only (like the
-/// prepass), never a chapter meter. Best-effort: [`run_volume_scan`]
+/// double work cheap. S4 fingerprint gate: unchanged raws resolve to
+/// the default outcome with zero calls (see `run_volume_scan`). Spend
+/// folds into the run total only (like the prepass), never a chapter
+/// meter. Best-effort: [`run_volume_scan`]
 /// failures resolve to a partial/failed outcome and chapter 1 proceeds.
 pub(in crate::agents::pipeline) async fn maybe_run_volume_scan(
     ctx: &PipelineCtx,
