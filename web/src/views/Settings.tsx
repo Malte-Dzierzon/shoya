@@ -8,6 +8,7 @@ import {
   CheckLine,
   Field,
   GearIcon,
+  MaterialIcon,
   Notice,
   PageHeader,
   RefreshIcon,
@@ -523,14 +524,26 @@ export function Settings(): JSX.Element {
                 {(_draft) => (
                   <div class="mt-5 flex flex-col gap-4">
                     <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                      <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Concurrency &amp; chunking</h2>
+                      <div class="flex items-center gap-3">
+                        <span class="grid size-9 shrink-0 place-items-center rounded-(--radius-md) border border-(--border) bg-(--surface-subtle) text-(--accent)"><MaterialIcon name="layers" size={18} /></span>
+                        <div>
+                          <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Concurrency &amp; chunking</h2>
+                          <p class="m-0 mt-0.5 text-[12.5px] text-(--muted)">Workers and chunk sizing for parallel translation.</p>
+                        </div>
+                      </div>
                       <div class="mt-3 grid gap-3 sm:grid-cols-2">
                         {PIPELINE_FIELDS.slice(0, 4).map((spec) => numberField(spec))}
                       </div>
                     </section>
 
                     <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                      <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Quality &amp; orchestration</h2>
+                      <div class="flex items-center gap-3">
+                        <span class="grid size-9 shrink-0 place-items-center rounded-(--radius-md) border border-(--border) bg-(--surface-subtle) text-(--accent)"><MaterialIcon name="fact-check" size={18} /></span>
+                        <div>
+                          <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Quality &amp; orchestration</h2>
+                          <p class="m-0 mt-0.5 text-[12.5px] text-(--muted)">Review, orchestration and coherence gates.</p>
+                        </div>
+                      </div>
                       <div class="mt-3 grid gap-3 sm:grid-cols-2">
                         <Field label="Review mode" hint="`review_mode`">
                           <SelectInput
@@ -602,7 +615,13 @@ export function Settings(): JSX.Element {
                     </section>
 
                     <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                      <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Timeouts &amp; resilience</h2>
+                      <div class="flex items-center gap-3">
+                        <span class="grid size-9 shrink-0 place-items-center rounded-(--radius-md) border border-(--border) bg-(--surface-subtle) text-(--accent)"><MaterialIcon name="timer" size={18} /></span>
+                        <div>
+                          <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Timeouts &amp; resilience</h2>
+                          <p class="m-0 mt-0.5 text-[12.5px] text-(--muted)">Request deadlines and retry resilience.</p>
+                        </div>
+                      </div>
                       <div class="mt-3 grid gap-3 sm:grid-cols-2">
                         {PIPELINE_FIELDS.slice(4).map((spec) => numberField(spec))}
                       </div>

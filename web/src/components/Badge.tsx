@@ -29,7 +29,7 @@ export function Badge(props: BadgeProps): JSX.Element {
   return (
     <span
       class={[
-        "inline-flex items-center gap-1.5 border rounded-full whitespace-nowrap leading-[1.35]",
+        "inline-flex items-center gap-1.5 border rounded-(--radius-sm) whitespace-nowrap leading-[1.35]",
         VARIANT_CLASSES[props.variant ?? "neutral"],
         SIZE_CLASSES[props.size ?? "sm"],
         props.mono ? "font-mono" : "",

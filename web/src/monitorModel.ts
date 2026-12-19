@@ -23,6 +23,8 @@ export interface CacheSummary {
   cachedTokens: string;
   /** One decimal, e.g. `25.0 %`. */
   hitRate: string;
+  /** Raw 0..1 hit rate for the progress bar. */
+  hitRateFraction: number;
 }
 
 const countFormatter = new Intl.NumberFormat("en-US");
@@ -74,6 +76,7 @@ export function cacheSummary(snapshot: DebugSnapshot): CacheSummary | null {
     promptTokens: formatCount(snapshot.cache.prompt_tokens),
     cachedTokens: formatCount(snapshot.cache.cached_tokens),
     hitRate: `${(snapshot.cache.cache_hit_rate * 100).toFixed(1)} %`,
+    hitRateFraction: snapshot.cache.cache_hit_rate,
   };
 }
 
@@ -113,4 +116,135 @@ export function filterLogLines(lines: string[], mode: LogFilter): string[] {
 export function stageModelLabel(role: string, model: string): string {
   if (role === "repair" && (!model || model === "auto")) return "auto (reviewer)";
   return model || "—";
+}
+
+// ------------------------------------------------------- pipeline flow ---
+
+export type PipelineFlowState = "done" | "active" | "waiting" | "unknown";
+
+export interface PipelineFlowStep {
+  key: "presync" | "translation" | "review" | "commit";
+  label: string;
+  detail: string;
+  state: PipelineFlowState;
+}
+
+export interface PipelineFlowInput {
+  running: boolean;
+  stages: { role: string; model: string }[];
+  current: { chapter: number | null; chunk_done: number; chunk_total: number };
+  volumeProgress: { done: number; total: number; needs_review: number } | null;
+  /** Agent names with a call in flight right now (debug-bus snapshot). */
+  activeAgents: readonly string[];
+}
+
+/**
+ * The four pipeline stations as a visual flow, derived ONLY from fields
+ * the snapshot already carries (stage list, current chapter/chunks,
+ * volume progress, in-flight call agents). A state with no evidence in
+ * those fields is `unknown` — e.g. review outcome for the current
+ * chapter is not in the snapshot, and an idle shelf with no run has no
+ * derivable station states at all.
+ */
+export function pipelineFlow(input: PipelineFlowInput): PipelineFlowStep[] {
+  const agents = input.activeAgents.map((a) => a.toLowerCase());
+  const agentActive = (...names: string[]): boolean =>
+    names.some((name) => agents.some((agent) => agent.includes(name)));
+  const modelOf = (role: string): string => {
+    const stage = input.stages.find((s) => s.role === role);
+    return stage ? stageModelLabel(role, stage.model) : "—";
+  };
+  const { running, current, volumeProgress } = input;
+  const chunkStarted = current.chapter !== null;
+  const chunkComplete = current.chunk_total > 0 && current.chunk_done >= current.chunk_total;
+  const volumeDone = volumeProgress?.done ?? 0;
+  const needsReview = volumeProgress?.needs_review ?? 0;
+  const chunkLabel = chunkStarted
+    ? `ch ${current.chapter} · ${current.chunk_done}/${current.chunk_total} chunks`
+    : "no active chapter";
+
+  const presync: PipelineFlowStep = {
+    key: "presync",
+    label: "Presync / window scan",
+    detail: agentActive("orchestrator")
+      ? `${modelOf("orchestrator")} · in flight`
+      : chunkStarted || volumeDone > 0
+        ? `${modelOf("orchestrator")} · ${chunkLabel}`
+        : modelOf("orchestrator"),
+    state: agentActive("orchestrator")
+      ? "active"
+      : chunkStarted || volumeDone > 0
+        ? "done"
+        : running
+          ? "waiting"
+          : "unknown",
+  };
+
+  const translation: PipelineFlowStep = {
+    key: "translation",
+    label: "Chunk translation",
+    detail: agentActive("translator")
+      ? `${modelOf("translator")} · in flight`
+      : `${modelOf("translator")} · ${chunkLabel}`,
+    state: agentActive("translator")
+      ? "active"
+      : chunkComplete
+        ? "done"
+        : running && chunkStarted
+          ? "active"
+          : running
+            ? "waiting"
+            : volumeDone > 0
+              ? "done"
+              : "unknown",
+  };
+
+  const review: PipelineFlowStep = {
+    key: "review",
+    label: "Review / guard",
+    detail: agentActive("reviewer", "repair")
+      ? `${modelOf("reviewer")} · in flight`
+      : volumeDone > 0
+        ? `${modelOf("reviewer")} · ${volumeDone} done · ${needsReview} needs review`
+        : `${modelOf("reviewer")} · outcome not in snapshot`,
+    state: agentActive("reviewer", "repair")
+      ? "active"
+      : volumeDone > 0
+        ? "done"
+        : running && !chunkComplete
+          ? "waiting"
+          : "unknown",
+  };
+
+  const commit: PipelineFlowStep = {
+    key: "commit",
+    label: "Commit",
+    detail:
+      current.chunk_done > 0
+        ? `${current.chunk_done}/${current.chunk_total} chunks committed`
+        : volumeDone > 0
+          ? `${volumeDone} chapters committed`
+          : "no committed chunks in snapshot",
+    state: chunkComplete
+      ? "done"
+      : current.chunk_done > 0 && running
+        ? "active"
+        : current.chunk_done > 0 || volumeDone > 0
+          ? "done"
+          : running
+            ? "waiting"
+            : "unknown",
+  };
+
+  return [presync, translation, review, commit];
+}
+
+export type LogLineLevel = "error" | "warn" | "info";
+
+/** Display level for a log line (same substrings as the problems filter). */
+export function logLineLevel(line: string): LogLineLevel {
+  const upper = line.toUpperCase();
+  if (upper.includes("ERROR") || upper.includes("FAILED")) return "error";
+  if (upper.includes("WARN")) return "warn";
+  return "info";
 }

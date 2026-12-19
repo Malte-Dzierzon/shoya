@@ -22,6 +22,7 @@ import {
   RefreshIcon,
   SelectInput,
   StatusBadge,
+  StatTile,
   StopIcon,
   TextArea,
   TextInput,
@@ -252,13 +253,13 @@ function ProjectCard(props: {
   };
 
   return (
-    <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-      <div class="grid gap-4 md:grid-cols-[150px_1fr_208px] items-start">
+    <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
+      <div class="grid gap-5 md:grid-cols-[132px_1fr] items-start">
         <div class="min-w-0">
           <Show
             when={!coverFailed()}
             fallback={
-              <div class="flex aspect-[2/3] w-[150px] max-w-full flex-col items-center justify-center gap-2 rounded-(--radius-sm) border border-dashed border-(--border-strong) bg-(--surface-subtle) text-(--muted)">
+              <div class="flex aspect-[2/3] w-[132px] max-w-full flex-col items-center justify-center gap-2 rounded-(--radius-md) border border-dashed border-(--border-strong) bg-(--surface-subtle) text-(--muted)">
                 <BookIcon size={22} />
                 <span class="text-[12px]">no cover</span>
               </div>
@@ -267,7 +268,7 @@ function ProjectCard(props: {
             <img
               src={api.coverUrl(p.id)}
               alt={`Cover of ${p.title}`}
-              class="aspect-[2/3] w-[150px] max-w-full object-cover rounded-(--radius-sm) border border-(--border)"
+              class="aspect-[2/3] w-[132px] max-w-full object-cover rounded-(--radius-md) border border-(--border)"
               onError={() => setCoverFailed(true)}
             />
           </Show>
@@ -275,11 +276,12 @@ function ProjectCard(props: {
 
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2.5">
-            <h2 class="m-0 min-w-0 truncate text-[19px] font-semibold text-(--fg)">{p.title}</h2>
+            <h2 class="m-0 min-w-0 truncate text-[20px] font-semibold text-(--fg)">{p.title}</h2>
             <StatusBadge status={p.run.running ? "running" : "idle"} />
             <Button
               variant="ghost"
               size="sm"
+              class="ml-auto"
               aria-label="Edit synopsis"
               onClick={() => {
                 setBioDraft(p.bio_body);
@@ -289,62 +291,50 @@ function ProjectCard(props: {
               <PenIcon size={14} /> Edit synopsis
             </Button>
           </div>
-          <div class="mt-2">
-            <MetaPills
-              items={[
-                ["direction", directionLabel(p)],
-                ["volumes", String(p.volume_count)],
-                ["slug", p.id],
-              ]}
-            />
-          </div>
+          <Show when={p.translated_title}>
+            <p class="m-0 mt-1 text-[14px] text-(--muted)">{p.translated_title}</p>
+          </Show>
+          <p class="num m-0 mt-1.5 text-[12.5px] text-(--muted)">
+            {directionLabel(p)} · {p.id} · {p.volume_count} volume{p.volume_count === 1 ? "" : "s"}
+          </p>
           <Show
             when={p.bio_excerpt}
-            fallback={<p class="m-0 mt-2.5 text-[13.5px] italic text-(--muted)">No synopsis yet — add one via Edit Synopsis.</p>}
+            fallback={<p class="m-0 mt-3 text-[13.5px] italic text-(--muted)">No synopsis yet — add one via Edit Synopsis.</p>}
           >
-            <p class="m-0 mt-2.5 text-[13.5px] leading-[1.55] text-(--fg-secondary)">{p.bio_excerpt}</p>
+            <p class="m-0 mt-3 line-clamp-3 text-[13.5px] leading-[1.55] text-(--fg-secondary)">{p.bio_excerpt}</p>
           </Show>
-          <div class="mt-3 max-w-[560px]">
+          <div class="mt-4 max-w-[560px]">
             <ProgressBar fraction={progressFraction(p.progress)} label={progressCaption(p.progress)} />
           </div>
-          <div class="mt-2.5">
-            <MetaPills
-              items={[
-                ["Done", String(p.progress.done)],
-                ["Needs review", String(p.counts.needs_review)],
-                ["Pending", String(pendingCount(p.counts))],
-              ]}
-            />
+          <div class="mt-4 grid max-w-[560px] grid-cols-3 gap-2.5">
+            <StatTile label="Done" value={String(p.progress.done)} tone="ok" />
+            <StatTile label="Needs review" value={String(p.counts.needs_review)} tone={p.counts.needs_review > 0 ? "warn" : undefined} />
+            <StatTile label="Pending" value={String(pendingCount(p.counts))} />
           </div>
-        </div>
-
-        <div class="flex flex-col gap-2">
-          <Button
-            variant="primary"
-            disabled={p.run.running || busy()}
-            onClick={() => void act(() => api.run(p.id))}
-            class="w-full justify-start"
-          >
-            <PlayIcon size={15} /> Start / Resume
-          </Button>
-          <Button
-            variant="danger"
-            disabled={!p.run.running || busy()}
-            onClick={() => void act(() => api.stop(p.id))}
-            class="w-full justify-start"
-          >
-            <StopIcon size={14} /> Stop
-          </Button>
-          <LinkButton variant="ghost" size="md" href={`#/project?id=${encodeURIComponent(p.id)}`} class="w-full justify-start">
-            <BookIcon size={15} /> Open Project
-          </LinkButton>
-          <LinkButton variant="ghost" size="md" href={`#/monitor?id=${encodeURIComponent(p.id)}`} class="w-full justify-start">
-            <TranslateIcon size={15} /> Open Monitor
-          </LinkButton>
-          <div>
+          <div class="mt-5 flex flex-wrap items-center gap-2 border-t border-(--border) pt-4">
+            <Button
+              variant="primary"
+              disabled={p.run.running || busy()}
+              onClick={() => void act(() => api.run(p.id))}
+            >
+              <PlayIcon size={15} /> Start / Resume
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!p.run.running || busy()}
+              onClick={() => void act(() => api.stop(p.id))}
+            >
+              <StopIcon size={14} /> Stop
+            </Button>
+            <LinkButton variant="secondary" href={`#/project?id=${encodeURIComponent(p.id)}`}>
+              <BookIcon size={15} /> Open Project
+            </LinkButton>
+            <LinkButton variant="secondary" href={`#/monitor?id=${encodeURIComponent(p.id)}`}>
+              <TranslateIcon size={15} /> Open Monitor
+            </LinkButton>
             <PopoverPanel
               label="Export"
-              variant="ghost"
+              variant="secondary"
               icon={<DownloadIcon size={15} />}
               align="right"
               widthClass="w-[min(320px,92vw)]"
@@ -376,6 +366,7 @@ function ProjectCard(props: {
           </div>
         </div>
       </div>
+
 
       <Show when={p.run.running}>
         <LiveStatus project={p} />

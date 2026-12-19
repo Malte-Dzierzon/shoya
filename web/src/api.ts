@@ -386,8 +386,6 @@ export const api = {
   qaList: (): Promise<QaListView> => req<QaListView>("/api/qa"),
   qaCase: (id: string, volume: number, chapter: number): Promise<QaCaseView> =>
     req<QaCaseView>(`/api/projects/${encodeURIComponent(id)}/chapters/${volume}/${chapter}/case`),
-  saveTranslation: (id: string, volume: number, chapter: number, text: string): Promise<MessageView> =>
-    req<MessageView>(`/api/projects/${encodeURIComponent(id)}/chapters/${volume}/${chapter}/translation`, jsonInit({ text })),
   approve: (id: string, volume: number, chapter: number): Promise<MessageView> =>
     req<MessageView>(`/api/projects/${encodeURIComponent(id)}/chapters/${volume}/${chapter}/approve`, postInit({})),
   settings: (): Promise<SettingsView> => req<SettingsView>("/api/settings"),

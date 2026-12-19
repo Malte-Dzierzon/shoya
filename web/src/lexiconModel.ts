@@ -331,3 +331,20 @@ const STYLE_TEMPLATES: Record<string, Record<string, string>> = {
 export function styleTemplatesFor(targetLanguage: string | undefined): Record<string, string> {
   return STYLE_TEMPLATES[artifactLang(targetLanguage)] ?? STYLE_TEMPLATES.en;
 }
+
+/**
+ * Textarea rows for a Notes cell: estimated wrapped lines at the grid's
+ * Notes column width, clamped to a readable 3–8 rows so long notes stay
+ * fully visible without a drag (Scheibe 2). Manual resize stays allowed.
+ */
+export function notesRows(text: string, charsPerLine = 36): number {
+  const wrapped = (text ?? "")
+    .split("\n")
+    .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
+  return Math.min(8, Math.max(3, wrapped));
+}
+
+/** Textarea rows for a Style rule: its own line count, at least 4 visible. */
+export function styleRuleRows(text: string): number {
+  return Math.min(8, Math.max(4, (text ?? "").split("\n").length));
+}

@@ -1,7 +1,9 @@
-import { Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { api } from "./api";
-import { BrandMarkIcon, Button, MoonIcon, PopoverPanel, SunIcon, TextInput } from "./components";
+import { BookIcon, BrandMarkIcon, Button, MoonIcon, PopoverPanel, ProjectAvatar, SelectInput, SunIcon, TextInput } from "./components";
+import { contextMetaLine, findProject, hashForContext, resolveContextProjectId } from "./projectContextModel";
+import type { ContextRouteName } from "./projectContextModel";
 import { Lexicon } from "./views/Lexicon";
 import { Monitor } from "./views/Monitor";
 import { Overview } from "./views/Overview";
@@ -33,7 +35,7 @@ function parseHash(hash: string): Route {
       ch: params.has("ch") ? Number(params.get("ch")) : undefined,
     };
   }
-  if (seg[0] === "lexicon") return { name: "lexicon" };
+  if (seg[0] === "lexicon") return { name: "lexicon", id: params.get("id") ?? undefined };
   if (seg[0] === "settings") return { name: "settings" };
   return { name: "overview" };
 }
@@ -122,6 +124,71 @@ function ShelfControl(): JSX.Element {
   );
 }
 
+/**
+ * Global project context (Scheibe 2): ONE always-visible identity card
+ * above every project-scoped view (Overview/Project/Monitor/Lexicon/QA).
+ * Cover + explicit "Project: X" naming + a single switcher. Changing it
+ * re-keys the current route's existing `?id=`/`?project=` param (see
+ * `hashForContext`) and is remembered in localStorage, so Project,
+ * Monitor, Lexicon and QA always agree on the current project. The
+ * per-view project selects this replaces were the ones that left the
+ * context invisible (and QA without any choice at all).
+ */
+function ProjectContextBar(props: {
+  projectId: string | undefined;
+  onPick: (id: string) => void;
+}): JSX.Element {
+  const [projects] = createStaticQuery(() => api.projects());
+  const list = () => projects() ?? [];
+  const current = () => findProject(list(), resolveContextProjectId(list(), props.projectId));
+  return (
+    <section
+      aria-label="Project context"
+      class="mb-5 flex flex-wrap items-center gap-4 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-4 py-3 shadow-(--shadow-sm)"
+    >
+      <ProjectAvatar
+        src={current() ? api.coverUrl(current()!.id) : undefined}
+        alt={current() ? `Cover of ${current()!.title}` : "No project cover"}
+        fallback={<BookIcon size={18} />}
+        class="h-14 w-[42px]"
+      />
+      <div class="min-w-0 flex-1">
+        <Show
+          when={current()}
+          fallback={<p class="m-0 text-[14px] text-(--muted)">No project selected</p>}
+        >
+          {(p) => (
+            <>
+              <p class="m-0 truncate text-[16px] font-semibold text-(--fg)">
+                <span class="font-medium text-(--muted)">Project:</span> {p().title}
+              </p>
+              <p class="num m-0 mt-0.5 truncate text-[12.5px] text-(--muted)">{contextMetaLine(p())}</p>
+            </>
+          )}
+        </Show>
+      </div>
+      <SelectInput
+        class="w-full max-w-[320px] shrink-0"
+        value={current()?.id ?? ""}
+        aria-label="Project context"
+        disabled={list().length === 0}
+        onChange={(e) => props.onPick(e.currentTarget.value)}
+      >
+        <Show when={list().length === 0}>
+          <option value="">No projects</option>
+        </Show>
+        <For each={list()}>
+          {(p) => (
+            <option value={p.id}>
+              {p.title} ({p.id})
+            </option>
+          )}
+        </For>
+      </SelectInput>
+    </section>
+  );
+}
+
 
 
 export function App(): JSX.Element {
@@ -129,6 +196,39 @@ export function App(): JSX.Element {
   const [theme, setTheme] = createSignal<"light" | "dark">(
     localStorage.getItem("shoya-theme") === "dark" ? "dark" : "light",
   );
+
+  // Global project context: remembered across views (localStorage),
+  // re-keyed by any route `?id=`/`?project=` param when present.
+  const [contextId, setContextId] = createSignal<string | undefined>(
+    (() => {
+      try {
+        return localStorage.getItem("shoya-project") ?? undefined;
+      } catch {
+        return undefined;
+      }
+    })(),
+  );
+  const routeProjectId = (): string | undefined => {
+    const current = route();
+    if (current.name === "project" || current.name === "monitor" || current.name === "lexicon") return current.id;
+    if (current.name === "qa") return current.project;
+    return undefined;
+  };
+  createEffect(
+    () => routeProjectId(),
+    (fromRoute) => {
+      if (fromRoute && fromRoute !== contextId()) setContextId(fromRoute);
+    },
+  );
+  const pickContext = (id: string) => {
+    if (!id) return;
+    setContextId(id);
+    try {
+      localStorage.setItem("shoya-project", id);
+    } catch {}
+    const hash = hashForContext(route().name as ContextRouteName, id);
+    if (hash && hash !== location.hash) location.hash = hash;
+  };
 
   createEffect(
     () => theme(),
@@ -190,20 +290,26 @@ export function App(): JSX.Element {
       </header>
 
       <main class="flex-1 w-full max-w-[1560px] mx-auto px-5 sm:px-8 py-10 pb-24 min-w-0">
+        <Show when={r().name !== "settings"}>
+          <ProjectContextBar projectId={contextId()} onPick={pickContext} />
+        </Show>
         <Show when={r().name === "project"}>
-          <Project initialId={r().name === "project" ? r().id : undefined} />
+          <Project projectId={contextId()} />
         </Show>
         <Show when={r().name === "qa"}>
-          <Qa initial={r().name === "qa" ? { project: r().project, vol: r().vol, ch: r().ch } : undefined} />
+          <Qa
+            projectId={contextId()}
+            initial={r().name === "qa" ? { project: r().project, vol: r().vol, ch: r().ch } : undefined}
+          />
         </Show>
         <Show when={r().name === "lexicon"}>
-          <Lexicon />
+          <Lexicon projectId={contextId()} />
         </Show>
         <Show when={r().name === "settings"}>
           <Settings />
         </Show>
         <Show when={r().name === "monitor"} fallback={<Show when={r().name === "overview"}><Overview /></Show>}>
-          <Monitor initialId={r().id} />
+          <Monitor projectId={contextId()} />
         </Show>
       </main>
     </div>

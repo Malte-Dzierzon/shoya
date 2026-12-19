@@ -6,9 +6,11 @@ import {
   Badge,
   BookIcon,
   Button,
-  ChevronRightIcon,
+  Disclosure,
   DownloadIcon,
   EmptyState,
+  FlowSteps,
+  MaterialIcon,
   MetaPills,
   Notice,
   PageHeader,
@@ -29,7 +31,9 @@ import {
   chunkPercent,
   filterLogLines,
   formatCount,
+  logLineLevel,
   pendingFromProgress,
+  pipelineFlow,
   stageModelLabel,
   toCallRows,
 } from "../monitorModel";
@@ -60,7 +64,20 @@ const LOG_FILTERS: { value: string; label: string }[] = [
   { value: "problems", label: "Warnings & Errors" },
 ];
 
-export function Monitor(props: { initialId?: string }): JSX.Element {
+const LOG_LEVEL_CLASSES: Record<string, string> = {
+  error: "text-(--bad)",
+  warn: "text-(--warn)",
+  info: "text-(--muted)",
+};
+
+const FLOW_ICONS: Record<string, "sync" | "translate" | "fact-check" | "check-circle"> = {
+  presync: "sync",
+  translation: "translate",
+  review: "fact-check",
+  commit: "check-circle",
+};
+
+export function Monitor(props: { projectId?: string }): JSX.Element {
   // ---------------------------------------------------------- SSE telemetry ---
   const [snapshot, setSnapshot] = createSignal<DebugSnapshot | undefined>(undefined);
   const [conn, setConn] = createSignal<ConnState>("connecting");
@@ -98,8 +115,8 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
     (list) => {
       if (!list || list.length === 0) return;
       const current = selectedId();
-      if (props.initialId && list.some((p) => p.id === props.initialId) && current !== props.initialId) {
-        setSelectedId(props.initialId);
+      if (props.projectId && list.some((p) => p.id === props.projectId) && current !== props.projectId) {
+        setSelectedId(props.projectId);
       } else if (!current || !list.some((p) => p.id === current)) {
         setSelectedId(list[0].id);
       }
@@ -211,30 +228,10 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
         }
       >
         <div class="mt-5 flex flex-wrap items-end gap-3">
-          <label class="flex flex-col gap-1.5">
-            <span class="text-[12px] font-medium text-(--fg-secondary)">Project</span>
-            <SelectInput
-              class="w-[min(360px,86vw)]"
-              value={selectedId()}
-              onChange={(e) => {
-                setSelectedId(e.currentTarget.value);
-                setVolumeNumber(undefined);
-              }}
-              aria-label="Project"
-            >
-              <For each={projects() ?? []}>
-                {(p) => (
-                  <option value={p.id}>
-                    {p.title} ({p.id})
-                  </option>
-                )}
-              </For>
-            </SelectInput>
-          </label>
-          <label class="flex flex-col gap-1.5">
+          <label class="flex w-full max-w-[220px] flex-col gap-1.5">
             <span class="text-[12px] font-medium text-(--fg-secondary)">Volume</span>
             <SelectInput
-              class="w-[220px]"
+              class="w-full max-w-[220px]"
               value={String(effectiveVolume() ?? "")}
               onChange={(e) => setVolumeNumber(Number(e.currentTarget.value))}
               aria-label="Volume"
@@ -311,29 +308,74 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
                 </div>
               </section>
 
+              {/* Pipeline flow: stations derived from the snapshot only;
+                  underivable states render as Unknown (see pipelineFlow). */}
+              <section class="mt-4 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Pipeline</h2>
+                  <Show when={dto().pipeline.workers !== null && dto().pipeline.workers !== undefined}>
+                    <Badge variant="neutral" class="num">{dto().pipeline.workers} workers</Badge>
+                  </Show>
+                </div>
+                <div class="mt-4">
+                  <FlowSteps
+                    steps={pipelineFlow({
+                      running: running(),
+                      stages: dto().pipeline.stages,
+                      current: dto().current,
+                      volumeProgress: dto().volume_progress,
+                      activeAgents: rows().map((row) => row.phase),
+                    }).map((step) => ({
+                      ...step,
+                      icon: <MaterialIcon name={FLOW_ICONS[step.key]} size={17} />,
+                    }))}
+                  />
+                </div>
+                <p class="m-0 mt-3 text-[12px] text-(--muted)">
+                  Configured stages:{" "}
+                  <For each={dto().pipeline.stages}>
+                    {(stage, index) => (
+                      <span class="num">
+                        {index() > 0 ? " → " : ""}
+                        {stage.role} ({stageModelLabel(stage.role, stage.model)})
+                      </span>
+                    )}
+                  </For>
+                </p>
+              </section>
+
               <div class="mt-4 grid gap-4 lg:grid-cols-2">
                 {/* Current state */}
-                <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
+                <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
                   <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Current state</h2>
                   <Show
                     when={dto().current.chapter !== null}
                     fallback={<p class="m-0 mt-2 text-[13.5px] text-(--muted)">No active chapter in this volume yet.</p>}
                   >
-                    <p class="m-0 mt-2 text-[14.5px] font-medium text-(--fg)">
+                    <p class="m-0 mt-2.5 text-[17px] font-semibold text-(--fg)">
                       Chapter {dto().current.chapter}
                       <Show when={dto().current.title}>
                         {" "}
-                        <span class="font-normal text-(--fg-secondary)">— {dto().current.title}</span>
+                        <span class="text-[14px] font-normal text-(--fg-secondary)">— {dto().current.title}</span>
                       </Show>
                     </p>
                     <p class="num m-0 mt-1 text-[13px] text-(--muted)">
                       chunks {dto().current.chunk_done}/{dto().current.chunk_total} ·{" "}
                       {chunkPercent(dto().current.chunk_done, dto().current.chunk_total)}%
                     </p>
+                    <Show when={dto().current.chunk_total > 0}>
+                      <div class="mt-2.5">
+                        <ProgressBar
+                          height="sm"
+                          fraction={dto().current.chunk_done / dto().current.chunk_total}
+                          label="Chunk progress"
+                        />
+                      </div>
+                    </Show>
                   </Show>
                   <Show when={dto().volume_progress}>
                     {(vp) => (
-                      <div class="mt-3">
+                      <div class="mt-4">
                         <ProgressBar
                           fraction={progressFraction({ status: "", done: vp().done, total: vp().total })}
                           label={`${vp().done}/${vp().total} chapters done`}
@@ -346,48 +388,28 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
                   </Show>
                 </section>
 
-                {/* Pipeline */}
-                <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                  <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Pipeline</h2>
-                  <div class="mt-3 flex flex-wrap items-center gap-1.5">
-                    <For each={dto().pipeline.stages}>
-                      {(stage, index) => (
-                        <>
-                          <Show when={index() > 0}>
-                            <ChevronRightIcon size={14} class="text-(--muted) shrink-0" />
-                          </Show>
-                          <span class="inline-flex items-center gap-1.5 rounded-(--radius-sm) border border-(--border) bg-(--surface-subtle) px-2.5 py-1 text-[12.5px]">
-                            <span class="font-medium text-(--fg)">{stage.role}</span>
-                            <span class="num text-(--muted)">{stageModelLabel(stage.role, stage.model)}</span>
-                          </span>
-                        </>
-                      )}
-                    </For>
-                  </div>
-                  <Show when={dto().pipeline.workers !== null && dto().pipeline.workers !== undefined}>
-                    <p class="num m-0 mt-2.5 text-[13px] text-(--muted)">{dto().pipeline.workers} workers</p>
+                {/* Live preview */}
+                <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
+                  <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Live preview</h2>
+                  <Show
+                    when={dto().preview.body}
+                    fallback={<p class="m-0 mt-2 text-[13.5px] text-(--muted)">No translated preview yet.</p>}
+                  >
+                    <h3 class="m-0 mt-2.5 text-[17px] font-semibold text-(--fg)">{dto().preview.heading}</h3>
+                    <div class="mt-2 max-h-[380px] overflow-y-auto whitespace-pre-wrap text-[14.5px] leading-[1.7] text-(--fg-secondary)">
+                      {dto().preview.body}
+                    </div>
                   </Show>
                 </section>
               </div>
 
-              {/* Live preview */}
-              <section class="mt-4 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Live preview</h2>
-                <Show
-                  when={dto().preview.body}
-                  fallback={<p class="m-0 mt-2 text-[13.5px] text-(--muted)">No translated preview yet.</p>}
-                >
-                  <h3 class="m-0 mt-2.5 text-[16px] font-semibold text-(--fg)">{dto().preview.heading}</h3>
-                  <div class="mt-2 max-h-[320px] overflow-y-auto whitespace-pre-wrap text-[14px] leading-[1.65] text-(--fg-secondary)">
-                    {dto().preview.body}
-                  </div>
-                </Show>
-              </section>
-
               {/* Logs */}
-              <section class="mt-4 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
+              <section class="mt-4 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
                 <div class="flex flex-wrap items-center justify-between gap-3">
-                  <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Logs</h2>
+                  <h2 class="m-0 inline-flex items-center gap-2 text-[15px] font-semibold text-(--fg)">
+                    Logs
+                    <Badge variant="neutral" class="num">{filteredLogs().length} lines</Badge>
+                  </h2>
                   <div class="flex flex-wrap items-center gap-2">
                     <Button variant="ghost" size="sm" onClick={downloadLogs}>
                       <DownloadIcon size={14} /> Download log
@@ -415,18 +437,30 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
                   when={filteredLogs().length > 0}
                   fallback={<p class="m-0 mt-3 text-[13.5px] text-(--muted)">No log lines for this filter.</p>}
                 >
-                  <pre class="num m-0 mt-3 max-h-[340px] overflow-auto rounded-(--radius-sm) border border-(--border) bg-(--surface-subtle) px-3.5 py-3 text-[12px] leading-[1.6] whitespace-pre-wrap break-all text-(--fg-secondary)">
-                    {filteredLogs().join("\n")}
-                  </pre>
+                  <div class="mt-3 max-h-[340px] overflow-auto rounded-(--radius-md) border border-(--border) bg-(--surface-subtle)">
+                    <For each={filteredLogs()}>
+                      {(line) => {
+                        const level = logLineLevel(line);
+                        return (
+                          <div class="flex items-baseline gap-3 border-b border-(--border) px-3.5 py-1.5 last:border-b-0">
+                            <span class={["num w-12 shrink-0 text-[10.5px] font-semibold uppercase tracking-[0.06em]", LOG_LEVEL_CLASSES[level] ?? ""].join(" ")}>
+                              {level === "info" ? "info" : level}
+                            </span>
+                            <span class="num min-w-0 whitespace-pre-wrap break-all text-[12px] leading-[1.55] text-(--fg-secondary)">{line}</span>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
                 </Show>
               </section>
 
               {/* Diagnostics */}
-              <details class="mt-4 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-3.5 shadow-(--shadow-sm)">
-                <summary class="cursor-pointer text-[14px] font-medium text-(--fg-secondary) list-none">
-                  Diagnostics
-                </summary>
-                <div class="mt-3 flex flex-col gap-3">
+              <Disclosure
+                label="Diagnostics"
+                class="mt-4 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)"
+              >
+                <div class="flex flex-col gap-3">
                   <MetaPills
                     items={[
                       ["state", running() ? "running" : "idle"],
@@ -457,7 +491,7 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
                     </div>
                   </Show>
                 </div>
-              </details>
+              </Disclosure>
             </>
           )}
         </Show>
@@ -506,37 +540,39 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
               </p>
             }
           >
-            <div class="mt-3 overflow-x-auto border border-(--border) rounded-(--radius-md) bg-(--surface)">
-              <table class="w-full border-collapse text-[14px]">
-                <thead class="bg-(--surface-subtle) border-b border-(--border)">
-                  <tr>
-                    <th class="text-left font-medium text-(--fg-secondary) px-4 py-2.5">Phase (agent)</th>
-                    <th class="text-left font-medium text-(--fg-secondary) px-4 py-2.5">Model</th>
-                    <th class="text-left font-medium text-(--fg-secondary) px-4 py-2.5">Provider</th>
-                    <th class="text-left font-medium text-(--fg-secondary) px-4 py-2.5">Context</th>
-                    <th class="text-right font-medium text-(--fg-secondary) px-4 py-2.5">Elapsed</th>
-                    <th class="text-right font-medium text-(--fg-secondary) px-4 py-2.5">TTFT</th>
-                    <th class="text-right font-medium text-(--fg-secondary) px-4 py-2.5">Streamed chars</th>
-                    <th class="text-right font-medium text-(--fg-secondary) px-4 py-2.5">Est. tok/s</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={rows()}>
-                    {(row) => (
-                      <tr class="border-b border-(--border) last:border-b-0">
-                        <td class="px-4 py-2.5 text-(--fg) font-medium">{row.phase}</td>
-                        <td class="px-4 py-2.5 text-(--fg-secondary)">{row.model}</td>
-                        <td class="px-4 py-2.5 text-(--muted)">{row.provider}</td>
-                        <td class="num px-4 py-2.5 text-(--fg-secondary)">{row.context}</td>
-                        <td class="num px-4 py-2.5 text-right text-(--fg)">{row.elapsed}</td>
-                        <td class="num px-4 py-2.5 text-right text-(--fg-secondary)">{row.ttft}</td>
-                        <td class="num px-4 py-2.5 text-right text-(--fg-secondary)">{row.streamChars}</td>
-                        <td class="num px-4 py-2.5 text-right text-(--fg-secondary)">{row.estTokS}</td>
-                      </tr>
-                    )}
-                  </For>
-                </tbody>
-              </table>
+            <div class="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              <For each={rows()}>
+                {(row) => (
+                  <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-4 py-3.5 shadow-(--shadow-sm)">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <Badge variant="accent">{row.phase}</Badge>
+                      <span class="num ml-auto text-[12.5px] text-(--muted)">{row.context}</span>
+                    </div>
+                    <p class="m-0 mt-2 truncate text-[13.5px] text-(--fg)" title={`${row.model} · ${row.provider}`}>
+                      {row.model} <span class="text-(--muted)">· {row.provider}</span>
+                    </p>
+                    <ProgressBar fraction={null} height="sm" label={`Call in flight since ${row.elapsed}`} class="mt-3" />
+                    <div class="mt-3 grid grid-cols-4 gap-2 border-t border-(--border) pt-2.5">
+                      <div>
+                        <div class="text-[10.5px] font-medium uppercase tracking-[0.06em] text-(--muted)">Elapsed</div>
+                        <div class="num text-[13.5px] font-medium text-(--fg)">{row.elapsed}</div>
+                      </div>
+                      <div>
+                        <div class="text-[10.5px] font-medium uppercase tracking-[0.06em] text-(--muted)">TTFT</div>
+                        <div class="num text-[13.5px] text-(--fg-secondary)">{row.ttft}</div>
+                      </div>
+                      <div>
+                        <div class="text-[10.5px] font-medium uppercase tracking-[0.06em] text-(--muted)">Streamed</div>
+                        <div class="num text-[13.5px] text-(--fg-secondary)">{row.streamChars}</div>
+                      </div>
+                      <div>
+                        <div class="text-[10.5px] font-medium uppercase tracking-[0.06em] text-(--muted)">Tok/s</div>
+                        <div class="num text-[13.5px] text-(--fg-secondary)">{row.estTokS}</div>
+                      </div>
+                    </div>
+                  </section>
+                )}
+              </For>
             </div>
           </Show>
         </section>
@@ -549,6 +585,13 @@ export function Monitor(props: { initialId?: string }): JSX.Element {
                 <StatTile label="Prompt tokens" value={summary().promptTokens} />
                 <StatTile label="Cached tokens" value={summary().cachedTokens} />
                 <StatTile label="Hit rate" value={summary().hitRate} />
+              </div>
+              <div class="mt-3 max-w-[640px]">
+                <ProgressBar
+                  fraction={summary().hitRateFraction}
+                  tone="ok"
+                  label={`Hit rate ${summary().hitRate} of prompt tokens`}
+                />
               </div>
             </section>
           )}
