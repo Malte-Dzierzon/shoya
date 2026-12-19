@@ -60,12 +60,21 @@ pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_WINDOWS: usize = 50;
 /// only stops pathological spend, never clean work.
 pub(in crate::agents::pipeline) const SCANNER_VOLUME_MAX_CALLS: usize = 76;
 /// Chapter-presync analogue: the chapter path caps classification and
-/// enrichment at 3 batches each but windows are uncapped (`None`), so
-/// 20 counted calls bound one chapter presync to the same order of
-/// magnitude as the volume guardrail instead of a single chapter's
-/// window count. Deferred windows/candidates re-enter on the next
-/// presync of that chapter (the S3 done-cache keeps the successes).
+/// enrichment at 3 batches each and window-only extraction at
+/// [`SCANNER_CHAPTER_MAX_WINDOWS`] windows, so 20 counted calls bound
+/// one chapter presync to the same order of magnitude as the volume
+/// guardrail instead of a single chapter's window count. Deferred
+/// windows/candidates re-enter on the next presync of that chapter
+/// (the S3 done-cache keeps the successes).
 pub(in crate::agents::pipeline) const SCANNER_CHAPTER_MAX_CALLS: usize = 20;
+/// Windows per window-only chapter presync (E1 chapter path): the
+/// per-chapter share of the [`SCANNER_VOLUME_MAX_WINDOWS`] volume
+/// budget — the volume scan seeds the whole volume up front, a
+/// chapter presync only tops up its own chapter, so it gets the
+/// smaller cap (the union chapter path's 20-counted-call order).
+/// Windows past the cap count as `windows_deferred`, never called;
+/// the S3 done-cache re-enters them on the next presync run.
+pub(in crate::agents::pipeline) const SCANNER_CHAPTER_MAX_WINDOWS: usize = 20;
 /// Format version bound into [`volume_scan_fingerprint`] (`DIGEST_VERSION`
 /// pattern): bumping it invalidates every stored scan fingerprint once.
 const VOLUME_SCAN_VERSION: u32 = 1;
@@ -649,10 +658,18 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
     // E1: scannerless languages have no algorithmic candidates;
     // extract from the raw texts by LLM windows instead (the same
     // entry point, gating and outcome shape as the scan below).
-    if texts
-        .first()
-        .is_some_and(|(_, text)| super::window_scan::is_scannerless_text(ctx.source_language, text))
-    {
+    // P0/S3 (Q5): the branch decision samples the first up to 3
+    // chapters — scannerless only when every sampled chapter is
+    // scannerless. A mixed-script volume falls through to the union
+    // path, whose first step (window extraction) runs for all
+    // chapters anyway, so union is the mixed-script-safe default;
+    // deciding by chapter 1 alone would misroute later chapters.
+    let scannerless_sample = !texts.is_empty()
+        && texts
+            .iter()
+            .take(3)
+            .all(|(_, text)| super::window_scan::is_scannerless_text(ctx.source_language, text));
+    if scannerless_sample {
         drop(orch_client);
         let outcome = super::window_scan::run_window_scan_volume(ctx, enabled, &texts).await;
         if outcome.failed {

@@ -730,7 +730,7 @@ pub(in crate::agents::pipeline) async fn run_window_scan_for_chapter(
         &[(chapter, raw)],
         &system,
         ctx.cfg.timeout(),
-        None,
+        Some(super::scanner::SCANNER_CHAPTER_MAX_WINDOWS),
         &done,
     )
     .await;
