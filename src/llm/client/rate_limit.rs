@@ -42,12 +42,12 @@ pub enum Lane {
     Background,
 }
 
-/// Central per-endpoint scheduler. Atomics + Tokio sync only — never held
-/// across `.await` while holding a `std` lock (registry lock is dropped
-/// before any await).
+/// Central per-endpoint scheduler. Atomics + a `std` deadline mutex whose
+/// guard is never held across `.await` (copy the deadline, drop the guard,
+/// then sleep; the registry lock is dropped before any await either).
 pub struct ProviderScheduler {
     sem: Arc<Semaphore>,
-    not_until: tokio::sync::Mutex<Instant>,
+    not_until: std::sync::Mutex<Instant>,
     last_retry_after: AtomicU64,
     translation_waiters: AtomicUsize,
     translation_active: AtomicUsize,
@@ -60,7 +60,7 @@ impl ProviderScheduler {
         let permits = max_inflight.unwrap_or(DEFAULT_INFLIGHT).max(1);
         Self {
             sem: Arc::new(Semaphore::new(permits)),
-            not_until: tokio::sync::Mutex::new(Instant::now()),
+            not_until: std::sync::Mutex::new(Instant::now()),
             last_retry_after: AtomicU64::new(0),
             translation_waiters: AtomicUsize::new(0),
             translation_active: AtomicUsize::new(0),
@@ -76,12 +76,12 @@ impl ProviderScheduler {
         if hint == 0 {
             return 0;
         }
-        match self.not_until.try_lock() {
-            Ok(guard) if *guard <= Instant::now() => {
-                self.last_retry_after.store(0, Ordering::Relaxed);
-                0
-            }
-            _ => hint,
+        let expired = *self.not_until.lock().unwrap_or_else(|e| e.into_inner()) <= Instant::now();
+        if expired {
+            self.last_retry_after.store(0, Ordering::Relaxed);
+            0
+        } else {
+            hint
         }
     }
 
@@ -91,13 +91,13 @@ impl ProviderScheduler {
     pub fn note_rate_limited(&self, retry_after: u64) -> u64 {
         let capped = retry_after.min(SCHEDULER_HOLD_MAX_SECS);
         self.last_retry_after.fetch_max(capped, Ordering::Relaxed);
-        // Best-effort gate bump: only fails when the mutex is poisoned-equivalent
-        // (closed); a failed bump just leaves the old deadline in place.
-        if let Ok(mut guard) = self.not_until.try_lock() {
-            let next = Instant::now() + Duration::from_secs(capped);
-            if next > *guard {
-                *guard = next;
-            }
+        // Gate bump under the deadline lock (guard held only for the
+        // compare/assign, never across `.await`): a contended note blocks
+        // briefly and always lands — no `try_lock` loss.
+        let mut guard = self.not_until.lock().unwrap_or_else(|e| e.into_inner());
+        let next = Instant::now() + Duration::from_secs(capped);
+        if next > *guard {
+            *guard = next;
         }
         capped
     }
@@ -129,7 +129,9 @@ impl ProviderScheduler {
     /// transports before every attempt (including retries).
     pub async fn wait_retry_gate(&self) {
         loop {
-            let deadline = *self.not_until.lock().await;
+            // Copy the deadline under the lock; the guard drops at the end
+            // of this statement, before the sleep — never held across `.await`.
+            let deadline = *self.not_until.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if deadline <= now {
                 return;
@@ -524,37 +526,44 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn note_rate_limited_trylock_contention_loses_gate_bump() {
-        // Characterization (P3.2): `note_rate_limited` bumps the gate via
-        // `try_lock` — while `not_until` is held, the bump is lost and only
-        // `last_retry_after` is recorded. Contention is forced
-        // deterministically by holding the mutex here (no timing involved):
-        // in production the guard is held only to copy/compare an
-        // `Instant` (never across `.await`), so the loss window is a brief
-        // copy — but the bump is still best-effort, not guaranteed.
-        // Fix-vs-acceptance is decided in the P3.2 report; if fixed (e.g.
-        // a `std::sync::Mutex` deadline), this test flips.
-        let sched = ProviderScheduler::new(None);
-        let held = sched.not_until.lock().await;
-        let applied = sched.note_rate_limited(5);
-        assert_eq!(applied, 5);
-        assert_eq!(
-            sched.last_retry_after.load(Ordering::Relaxed),
-            5,
-            "hint is recorded even when the gate bump loses the race"
-        );
-        drop(held);
-        // Gate never moved: waiting on it returns immediately instead of
-        // parking ~5s, and the hint already reads stale (its window opener
-        // is the un-bumped construction deadline).
-        let t0 = Instant::now();
-        sched.wait_retry_gate().await;
+    #[test]
+    fn note_rate_limited_gate_bump_survives_contention() {
+        // `not_until` is a `std::sync::Mutex`: a note issued while another
+        // thread holds the deadline lock blocks briefly and then lands
+        // its bump — it can no longer silently lose the gate the way the
+        // old tokio `try_lock` bump could. Deterministic, no sleeps:
+        // channels order holder → noter → release, and `lock()`
+        // serialization makes the bump land in every interleaving.
+        use std::sync::mpsc;
+        let sched = Arc::new(ProviderScheduler::new(None));
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = {
+            let sched = Arc::clone(&sched);
+            std::thread::spawn(move || {
+                let _guard = sched.not_until.lock().unwrap_or_else(|e| e.into_inner());
+                locked_tx.send(()).expect("main thread listening");
+                release_rx.recv().expect("release signal");
+            })
+        };
+        locked_rx.recv().expect("holder took the lock");
+        let noter = {
+            let sched = Arc::clone(&sched);
+            std::thread::spawn(move || sched.note_rate_limited(5))
+        };
+        release_tx.send(()).expect("holder listening");
+        assert_eq!(noter.join().expect("noter thread"), 5);
+        holder.join().expect("holder thread");
+        // Bump landed despite the contention: hint live, gate ~5s out.
+        // (Lower bound 3s tolerates scheduling stalls between the note
+        // landing and the read below; an un-bumped gate would read in
+        // the past, so the bound still discriminates.)
+        assert_eq!(sched.retry_after_secs(), 5);
+        let deadline = *sched.not_until.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         assert!(
-            t0.elapsed() < Duration::from_millis(300),
-            "contended note must have lost the gate bump: {:?}",
-            t0.elapsed()
+            deadline > now + Duration::from_secs(3) && deadline <= now + Duration::from_secs(5),
+            "gate bump must survive contention: deadline {deadline:?} vs now {now:?}"
         );
-        assert_eq!(sched.retry_after_secs(), 0);
     }
 }
