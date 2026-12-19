@@ -819,15 +819,21 @@ pub(super) async fn commit_approved_chunk(
                 r = &mut turn => break r,
                 _ = tokio::time::sleep(Duration::from_millis(120)) => {
                     wd.ping();
-                    if (ctx.ctl.is_paused() || ctx.ctl.is_stopped())
+                    if ctx.ctl.is_stopped()
                         && let Some(draft) = spawned_lookahead.take()
                     {
-                        let reason = if ctx.ctl.is_stopped() {
-                            "the run stopped"
-                        } else {
-                            "the run paused"
-                        };
-                        discard_prepared_lookahead(ctx, draft, acc, lookahead, reason).await;
+                        // A4: only a stop discards the speculative call
+                        // here. A pause lets the owner task finish; the
+                        // canonical-match check at resolve time reuses or
+                        // discards it after resume instead of re-billing.
+                        discard_prepared_lookahead(
+                            ctx,
+                            draft,
+                            acc,
+                            lookahead,
+                            "the run stopped",
+                        )
+                        .await;
                     }
                 },
             }
