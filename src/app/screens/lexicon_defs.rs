@@ -261,12 +261,31 @@ pub const ORDER: &[Def] = &[
     ),
 ];
 
-/// The project's source-language name for display, or `None` for `Auto`
-/// (unresolved — shown as plain "source", never assumed to be Japanese).
-fn source_name(source: SourceLanguage) -> Option<String> {
+/// The project's source-language name for display, or `None` when the
+/// source is unresolved (`Auto`), undetermined (`und`), or a generic code
+/// without a dedicated profile — shown as plain "source", never assumed
+/// to be Japanese (W3-Zusatz: EN/DE/FR/JA sources name their language via
+/// the profile `label_en`; und/unknown stay neutral).
+pub fn source_name(source: SourceLanguage) -> Option<String> {
     match source {
         SourceLanguage::Auto => None,
-        SourceLanguage::Known(code) => Some(crate::model::profile_label_en(&code).to_string()),
+        SourceLanguage::Known(code) => {
+            let profile = crate::model::profile_for(&code);
+            if profile.has_dedicated {
+                Some(profile.label_en.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Header for a source-side editor pane (`"{lang} source"` for a dedicated
+/// source profile, else the neutral `fallback` — overlay headers, W3).
+pub fn source_header(source: SourceLanguage, what: &str, fallback: &str) -> String {
+    match source_name(source) {
+        Some(lang) => format!("{lang} {what}"),
+        None => fallback.to_string(),
     }
 }
 
@@ -734,5 +753,30 @@ mod tests {
         assert!(display_help(LexField::GJpTerm, SourceLanguage::Auto).contains("source-language"));
         // Unaffected rows keep their declared text.
         assert_eq!(display_label(LexField::GTargetTerm, th), "Target term");
+    }
+
+    /// W3-Zusatz: FR names French; `und` and generic codes stay neutral
+    /// ("Source term") instead of rendering the raw code ("und term").
+    #[test]
+    fn labels_for_french_und_and_generic_sources() {
+        use crate::model::LanguageCode;
+        let fr = SourceLanguage::known(LanguageCode::FR);
+        assert_eq!(display_label(LexField::GJpTerm, fr), "French term");
+        assert_eq!(display_label(LexField::CJpName, fr), "French name");
+        assert_eq!(source_header(fr, "source", "Source text"), "French source");
+        let und = SourceLanguage::known(LanguageCode::UND);
+        assert_eq!(display_label(LexField::GJpTerm, und), "Source term");
+        assert_eq!(display_label(LexField::CJpName, und), "Source name");
+        assert_eq!(source_header(und, "source", "Source text"), "Source text");
+        assert_eq!(
+            source_header(SourceLanguage::Auto, "title", "Source title"),
+            "Source title"
+        );
+        let es = SourceLanguage::known(LanguageCode::new("es").unwrap());
+        assert_eq!(display_label(LexField::GJpTerm, es), "Source term");
+        let en = SourceLanguage::known(LanguageCode::EN);
+        assert_eq!(display_label(LexField::GJpTerm, en), "English term");
+        let de = SourceLanguage::known(LanguageCode::DE);
+        assert_eq!(display_label(LexField::GJpTerm, de), "German term");
     }
 }

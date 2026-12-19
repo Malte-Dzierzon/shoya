@@ -811,6 +811,7 @@ impl ReaderScreen {
             source_jp,
             translated,
             review,
+            self.source,
         ))
     }
 

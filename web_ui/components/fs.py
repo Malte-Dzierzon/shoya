@@ -567,6 +567,96 @@ CHARACTERS_SEP = ("|----|--------|-----|--------|-----|----------|--------------
                   "---------------|-------|----------|")
 CHARACTERS_EMPTY = ("_ยังไม่มีตัวละครที่บันทึกไว้ — เพิ่มได้ผ่านเครื่องมือของ "
                     "Orchestrator หรือหน้าจอ Lexicon_")
+
+# W3 mirrors of the Rust profile `ArtifactLabels`
+# (`src/model/language.rs`): title/header/empty wording per target
+# language. `th` reproduces the legacy constants above byte-for-byte;
+# unknown/generic codes fall back to the English set (Rust
+# `DEFAULT_ARTIFACT_LABELS`).
+_ARTIFACT_TABLES = {
+    "th": {
+        "glossary": (GLOSSARY_TITLE, GLOSSARY_EMPTY, GLOSSARY_HEAD, GLOSSARY_SEP),
+        "characters": (CHARACTERS_TITLE, CHARACTERS_EMPTY, CHARACTERS_HEAD, CHARACTERS_SEP),
+    },
+    "en": {
+        "glossary": ("# Glossary",
+                     "_No terms recorded yet — add them via the Orchestrator tools or the Lexicon screen._",
+                     "| 日本語 | Target | Romaji | Category | Policy | Do not translate | Forbidden | First chapter | Context/notes |",
+                     GLOSSARY_SEP),
+        "characters": ("# Characters",
+                       "_No characters recorded yet — add them via the Orchestrator tools or the Lexicon screen._",
+                       "| ID | 日本語 | Target | Romaji | Gender | Address form | Pronoun/voice | Relationships | First chapter | Notes |",
+                       CHARACTERS_SEP),
+    },
+    "de": {
+        "glossary": ("# Glossar",
+                     "_Noch keine Begriffe gespeichert — über Orchestrator-Werkzeuge oder den Lexicon-Bildschirm hinzufügen._",
+                     "| 日本語 | Ziel | Romaji | Kategorie | Richtlinie | Nicht übersetzen | Verboten | Erstes Kapitel | Kontext/Hinweise |",
+                     GLOSSARY_SEP),
+        "characters": ("# Figuren",
+                       "_Noch keine Figuren gespeichert — über Orchestrator-Werkzeuge oder den Lexicon-Bildschirm hinzufügen._",
+                       "| ID | 日本語 | Ziel | Romaji | Geschlecht | Anrede | Pronomen/Stimme | Beziehungen | Erstes Kapitel | Hinweise |",
+                       CHARACTERS_SEP),
+    },
+    "fr": {
+        "glossary": ("# Glossaire",
+                     "_Aucun terme enregistré pour l'instant — ajoutez-en via les outils de l'Orchestrator ou l'écran Lexicon._",
+                     "| 日本語 | Cible | Romaji | Catégorie | Politique | Ne pas traduire | Interdit | Premier chapitre | Contexte/remarques |",
+                     GLOSSARY_SEP),
+        "characters": ("# Personnages",
+                       "_Aucun personnage enregistré pour l'instant — ajoutez-en via les outils de l'Orchestrator ou l'écran Lexicon._",
+                       "| ID | 日本語 | Cible | Romaji | Genre | Formule d'adresse | Pronoms/voix | Relations | Premier chapitre | Notes |",
+                       CHARACTERS_SEP),
+    },
+    "ja": {
+        "glossary": ("# 用語集",
+                     "_登録されている用語はまだありません — Orchestrator のツールまたは Lexicon 画面から追加できます._",
+                     "| 日本語 | 対象 | Romaji | 分類 | ポリシー | 翻訳禁止 | 使用禁止 | 初登場 | 文脈/注記 |",
+                     GLOSSARY_SEP),
+        "characters": ("# 登場人物",
+                       "_登録されている人物はまだありません — Orchestrator のツールまたは Lexicon 画面から追加できます._",
+                       "| ID | 日本語 | 対象 | Romaji | 性別 | 敬称・呼びかけ | 一人称/口調 | 関係 | 初登場 | 備考 |",
+                       CHARACTERS_SEP),
+    },
+    "zh": {
+        "glossary": ("# 术语表",
+                     "_尚无已记录术语——可通过 Orchestrator 工具或 Lexicon 界面添加._",
+                     "| 日本語 | 目标 | Romaji | 类别 | 策略 | 不翻译 | 禁用 | 首现章节 | 语境/说明 |",
+                     GLOSSARY_SEP),
+        "characters": ("# 角色",
+                       "_尚无已记录角色——可通过 Orchestrator 工具或 Lexicon 界面添加._",
+                       "| ID | 日本語 | 目标 | Romaji | 性别 | 敬称/称呼 | 自称/语气 | 关系 | 首现章节 | 备注 |",
+                       CHARACTERS_SEP),
+    },
+    "ko": {
+        "glossary": ("# 용어집",
+                     "_기록된 용어가 아직 없습니다 — Orchestrator 도구나 Lexicon 화면에서 추가할 수 있습니다._",
+                     "| 日本語 | 대상 | Romaji | 분류 | 정책 | 번역 금지 | 금지 표기 | 첫 등장 | 맥락/설명 |",
+                     GLOSSARY_SEP),
+        "characters": ("# 인물",
+                       "_기록된 인물이 아직 없습니다 — Orchestrator 도구나 Lexicon 화면에서 추가할 수 있습니다._",
+                       "| ID | 日本語 | 대상 | Romaji | 성별 | 경어/호칭 | 1인칭/어투 | 관계 | 첫 등장 | 비고 |",
+                       CHARACTERS_SEP),
+    },
+}
+
+_LEGACY_LANG_CODES = {"thai": "th", "english": "en", "german": "de",
+                      "french": "fr", "chinese": "zh", "japanese": "ja",
+                      "korean": "ko"}
+
+
+def _artifact_lang(raw: str) -> str:
+    """Normalize a stored target-language value to a `_ARTIFACT_TABLES` key:
+    primary subtag only (`zh-Hans-CN` -> `zh`), legacy long forms mapped,
+    unknown/generic codes -> `en` (Rust `DEFAULT_ARTIFACT_LABELS`)."""
+    code = str(raw or "").strip().lower().replace("_", "-")
+    code = _LEGACY_LANG_CODES.get(code, code.split("-")[0])
+    return code if code in _ARTIFACT_TABLES else "en"
+
+
+def _artifact_table(kind: str, lang: str) -> tuple[str, str, str, str]:
+    return _ARTIFACT_TABLES.get(_artifact_lang(lang), _ARTIFACT_TABLES["en"])[kind]
+
 STYLE_LINE_CAP = 45
 
 GLOSSARY_POLICIES = ("preferred", "strict", "do-not-translate")
@@ -698,6 +788,16 @@ def _policy_cell(row: dict) -> tuple[str, str]:
     return "preferred", "✓" if dnt else DASH
 
 
+def _header_rows(kind: str) -> set[tuple[str, ...]]:
+    """Every localized header row for `kind` (any target language): the
+    parser must skip whichever header the body was rendered with."""
+    return {tuple(_split_md_row(tbl[kind][2]))
+            for tbl in _ARTIFACT_TABLES.values()}
+
+
+_GLOSSARY_HEADER_ROWS = _header_rows("glossary")
+_CHARACTERS_HEADER_ROWS = _header_rows("characters")
+
 def parse_glossary_body(body: str) -> list[dict]:
     """Body table -> row dicts. Protected is derived (the Rust table only shows
     the effective policy, so `hard locked` reads back as strict + protected)."""
@@ -709,7 +809,7 @@ def parse_glossary_body(body: str) -> list[dict]:
         if _is_sep_line(s) or ("日本語" in s and "Target" in s):
             continue
         cells = _split_md_row(s)
-        if len(cells) != 9:
+        if len(cells) != 9 or tuple(cells) in _GLOSSARY_HEADER_ROWS:
             continue
         jp, tgt, romaji, cat, pol, dnt, forb, first, notes = cells
         pol = normalize_policy(pol)
@@ -720,13 +820,15 @@ def parse_glossary_body(body: str) -> list[dict]:
     return rows
 
 
-def render_glossary_body(rows: list[dict]) -> str:
-    """Row dicts -> exact Rust `render_table` format (header/separator/escapes)."""
-    out = [GLOSSARY_TITLE, ""]
+def render_glossary_body(rows: list[dict], lang: str = "th") -> str:
+    """Row dicts -> Rust `render_table_for_language` format for `lang`
+    (default `th` = the legacy mirror)."""
+    title, empty, head, sep = _artifact_table("glossary", lang)
+    out = [title, ""]
     if not rows:
-        out.append(GLOSSARY_EMPTY)
+        out.append(empty)
         return "\n".join(out) + "\n"
-    out += [GLOSSARY_HEAD, GLOSSARY_SEP]
+    out += [head, sep]
     for r in rows:
         if is_blank_row(r):
             continue
@@ -784,7 +886,7 @@ def parse_characters_body(body: str) -> list[dict]:
         if _is_sep_line(s) or ("日本語" in s and "Target" in s):
             continue
         cells = _split_md_row(s)
-        if len(cells) != 10:
+        if len(cells) != 10 or tuple(cells) in _CHARACTERS_HEADER_ROWS:
             continue
         cid, jp, tr, romaji, gender, honor, reg, rel, first, notes = cells
         char, a0 = _split_jp_aliases(jp)
@@ -798,13 +900,15 @@ def parse_characters_body(body: str) -> list[dict]:
     return rows
 
 
-def render_characters_body(rows: list[dict]) -> str:
-    """Row dicts -> exact Rust `render_table` format."""
-    out = [CHARACTERS_TITLE, ""]
+def render_characters_body(rows: list[dict], lang: str = "th") -> str:
+    """Row dicts -> Rust `render_table_for_language` format for `lang`
+    (default `th` = the legacy mirror)."""
+    title, empty, head, sep = _artifact_table("characters", lang)
+    out = [title, ""]
     if not rows:
-        out.append(CHARACTERS_EMPTY)
+        out.append(empty)
         return "\n".join(out) + "\n"
-    out += [CHARACTERS_HEAD, CHARACTERS_SEP]
+    out += [head, sep]
     for r in rows:
         if is_blank_row(r):
             continue
@@ -824,7 +928,7 @@ def render_characters_body(rows: list[dict]) -> str:
 
 
 STYLE_META_RE = re.compile(
-    r"^-\s+\*\*(Created|Status|Target language|Zielsprache|Erstellt)\b[^*]*\*\*")
+    r"^-\s+\*\*(Created|Status|Target language|Zielsprache|Erstellt|Statut|Langue cible|Créé le|ステータス|作成日|対象言語|状態|创建日期|目标语言|상태|작성일|대상 언어|สถานะ|สร้างเมื่อ|ภาษาเป้าหมาย)\b[^*]*\*\*")
 
 
 def _is_style_fixed(line: str) -> bool:

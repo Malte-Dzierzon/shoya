@@ -12,7 +12,8 @@ use ratatui::text::{Line, Span};
 
 use crate::export::ExportFormat;
 use crate::model::{
-    AppConfig, GlyphId, ReleaseChannel, ServiceTier, TargetLanguage, ThemeId, UpdateMode,
+    AppConfig, GlyphId, ReleaseChannel, ServiceTier, SourceLanguage, TargetLanguage, ThemeId,
+    UpdateMode,
 };
 use crate::theme::{ALL_THEMES, Theme};
 use crate::ui::input::{self, EditOpts, Edited};
@@ -187,11 +188,13 @@ impl Overlay {
         vol: u32,
         title: String,
         target_language: TargetLanguage,
+        source_language: SourceLanguage,
     ) -> Self {
         Overlay::Synopsis(SynopsisEditState {
             vol,
             title,
             target_language,
+            source_language,
             syn: SynopsisState::new(raw, translated_text),
         })
     }
@@ -201,10 +204,12 @@ impl Overlay {
         title: String,
         translated_title: String,
         target_language: TargetLanguage,
+        source_language: SourceLanguage,
     ) -> Self {
         Overlay::ProjectTitle(TitleEditState {
             id,
             target_language,
+            source_language,
             syn: SynopsisState::new_title(title, translated_title),
         })
     }
@@ -231,6 +236,7 @@ impl Overlay {
         source_jp: String,
         translated_text: String,
         review: Option<String>,
+        source_language: SourceLanguage,
     ) -> Self {
         Overlay::ReaderInspect(ReaderInspectState {
             chapter,
@@ -238,6 +244,7 @@ impl Overlay {
             source_jp,
             translated_text,
             review,
+            source_language,
             scroll: 0,
         })
     }
@@ -1969,6 +1976,7 @@ mod tests {
             vol: 1,
             title: "t".into(),
             target_language: TargetLanguage::Thai,
+            source_language: SourceLanguage::Japanese,
             syn: st.clone(),
         });
         let mut ov = ov;
@@ -2049,12 +2057,14 @@ mod tests {
                 2,
                 "ある夏".into(),
                 TargetLanguage::Thai,
+                SourceLanguage::Japanese,
             ),
             Overlay::project_title_edit(
                 "natsu".into(),
                 "ある夏の物語".into(),
                 "เรื่องราวฤดูร้อนหนึ่ง".into(),
                 TargetLanguage::Thai,
+                SourceLanguage::Japanese,
             ),
             Overlay::reader_inspect(
                 3,
@@ -2062,6 +2072,7 @@ mod tests {
                 "「月が綺麗ですね。」".into(),
                 "พระจันทร์คืนนี้สวยนะ".into(),
                 Some("tone drifts formal here".into()),
+                SourceLanguage::Japanese,
             ),
             Overlay::reader_edit(3, 1, "พระจันทร์คืนนี้สวยนะ".into()),
             Overlay::reader_jump(
@@ -2906,6 +2917,7 @@ mod tests {
             "夜の影".into(),
             String::new(),
             TargetLanguage::Thai,
+            SourceLanguage::Japanese,
         );
 
         // The editor starts focused on the translated field — type the name by hand.
@@ -2944,6 +2956,7 @@ mod tests {
             1,
             "Novel".into(),
             TargetLanguage::Thai,
+            SourceLanguage::Japanese,
         );
         for c in "あらすじ".chars() {
             ov.handle_key(key(KeyCode::Char(c)));
@@ -2968,6 +2981,7 @@ mod tests {
             1,
             "Novel".into(),
             TargetLanguage::Thai,
+            SourceLanguage::Japanese,
         );
         // 'e' focuses the translated field for hand-editing.
         ov.handle_key(key(KeyCode::Char('e')));
@@ -3002,6 +3016,7 @@ mod tests {
             "夜の影".into(),
             String::new(),
             TargetLanguage::Thai,
+            SourceLanguage::Japanese,
         );
 
         // Tab hands the source off to the translator agent.
@@ -3046,6 +3061,7 @@ mod tests {
             "夜の影".into(),
             "เงาแห่งราตรี".into(),
             TargetLanguage::Thai,
+            SourceLanguage::Japanese,
         );
         let Overlay::ProjectTitle(st) = &ov else {
             panic!("wrong variant");

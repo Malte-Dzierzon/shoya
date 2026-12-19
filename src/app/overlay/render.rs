@@ -736,8 +736,13 @@ impl Overlay {
         let panes_h = frame.body.height.saturating_sub(note_rows);
         let half = frame.body.width / 2;
 
+        let source_title = crate::app::screens::lexicon_defs::source_header(
+            st.source_language,
+            "source",
+            "Source text",
+        );
         for (n, (title, text)) in [
-            ("Japanese source", &st.source_jp),
+            (source_title.as_str(), &st.source_jp),
             ("Translation", &st.translated_text),
         ]
         .into_iter()
@@ -891,7 +896,16 @@ impl Overlay {
             )),
             1,
         );
-        self.render_syn_body(ui, frame.body, &st.syn, "Japanese source");
+        self.render_syn_body(
+            ui,
+            frame.body,
+            &st.syn,
+            &crate::app::screens::lexicon_defs::source_header(
+                st.source_language,
+                "synopsis",
+                "Source synopsis",
+            ),
+        );
         self.render_syn_footer(ui, frame.footer, &st.syn);
     }
 
@@ -905,7 +919,16 @@ impl Overlay {
         use crate::ui::kit::modal::Sizing;
 
         let frame = modal_frame(ui, area, "Project title", Sizing::medium(), None, 1);
-        self.render_syn_body(ui, frame.body, &st.syn, "Japanese title");
+        self.render_syn_body(
+            ui,
+            frame.body,
+            &st.syn,
+            &crate::app::screens::lexicon_defs::source_header(
+                st.source_language,
+                "title",
+                "Source title",
+            ),
+        );
         self.render_syn_footer(ui, frame.footer, &st.syn);
     }
 
@@ -1328,7 +1351,7 @@ impl Overlay {
                 }
             }
             ImportStep::Title => {
-                self.render_syn_body(ui, body, &st.title_syn, "Japanese title");
+                self.render_syn_body(ui, body, &st.title_syn, "Source title");
             }
             ImportStep::Volume => {
                 ui.text(row_at(body, 0), "Which volume is this?", dim);
@@ -1358,7 +1381,7 @@ impl Overlay {
                 }
             }
             ImportStep::Synopsis => {
-                self.render_syn_body(ui, body, &st.syn, "Japanese synopsis");
+                self.render_syn_body(ui, body, &st.syn, "Source synopsis");
             }
             ImportStep::Importing => {
                 let (done, total, what) = st.progress.clone().unwrap_or((0, 0, "starting".into()));
