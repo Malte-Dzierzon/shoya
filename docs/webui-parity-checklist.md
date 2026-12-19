@@ -17,10 +17,10 @@ implizit) und bewusst so beauftragt.
 
 | Streamlit | Neu | Status |
 |---|---|---|
-| Sidebar-Nav: Overview/Project/Monitor/Lexicon/QA/Settings | Top-Nav in `web/src/App.tsx`, Hash-Routen `#/overview #/project #/monitor #/lexicon #/qa #/settings`, Platzhalter aktiviert sobald View steht | 🔨 |
-| Shelf-Picker (Apply/Rescan), `?shelf=`-Query-Persist, Live-Count-Badge | `GET/POST /api/shelf` (State in `WebState`), Header zeigt Shelf-Pfad + Live-Anzahl, `?shelf=` wird beim Mount übernommen; Rescan = Refetch der View (kein Cache wie Streamlit nötig, Rust-Scan liest frisch) | 🔨 |
+| Sidebar-Nav: Overview/Project/Monitor/Lexicon/QA/Settings | Top-Nav in `web/src/App.tsx`, Hash-Routen `#/overview #/project #/monitor #/lexicon #/qa #/settings`, Platzhalter aktiviert sobald View steht | ✅ Frontend |
+| Shelf-Picker (Apply/Rescan), `?shelf=`-Query-Persist, Live-Count-Badge | `GET/POST /api/shelf` (State in `WebState`), Header zeigt Shelf-Pfad + Live-Anzahl, `?shelf=` wird beim Mount übernommen; Rescan = Refetch der View (kein Cache wie Streamlit nötig, Rust-Scan liest frisch) | ✅ Frontend |
 | `resolve_shelf`: explizit > `SHOYA_SHELF` > cwd | `web::resolve_shelf` (MVP, unverändert) | ✅ MVP |
-| Status-Sidebar (`render_sidebar_status`) | Live-Count im Header (`run.running` aus Projekt-DTOs) | 🔨 |
+| Status-Sidebar (`render_sidebar_status`) | Live-Count im Header (`run.running` aus Projekt-DTOs) | ✅ Frontend |
 
 ## Overview (`web_ui/views/overview.py`)
 
