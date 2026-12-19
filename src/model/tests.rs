@@ -643,8 +643,8 @@ fn curator_slot_remembers_active_model_per_provider() {
 #[test]
 fn app_config_timeout_defaults_and_clamps() {
     let cfg = AppConfig::default();
-    assert_eq!(cfg.request_timeout_secs, 120);
-    assert_eq!(cfg.timeout(), std::time::Duration::from_secs(120));
+    assert_eq!(cfg.request_timeout_secs, 180);
+    assert_eq!(cfg.timeout(), std::time::Duration::from_secs(180));
     let zero = AppConfig {
         request_timeout_secs: 0,
         ..AppConfig::default()

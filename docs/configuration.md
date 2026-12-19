@@ -85,9 +85,9 @@ whoever fetches first (TUI or backend) supplies both UIs.
 | `parallel_lookahead` | `true` | legacy serial-path draft lookahead |
 | `retry_attempts` | `2` | sends per HTTP call on transient faults (rate limits get a deeper budget) |
 | `retry_cooldown_secs` | `5` | longest single backoff; caps `Retry-After` |
-| `loop_stall_secs` | `180` | no-progress watchdog per chapter (`0` disables the time arm) |
+| `loop_stall_secs` | `240` | no-progress watchdog per chapter (`0` disables the time arm) |
 | `max_chapter_retranslates` | `2` | whole-chapter retranslates after watchdog trips |
-| `request_timeout_secs` | `120` | per-request HTTP timeout |
+| `request_timeout_secs` | `180` | per-request HTTP timeout |
 | `first_token_timeout_secs` | `35` | first-byte watchdog on SSE streams |
 | `service_tier` | Off | provider queue: Off · Flex (cheaper/slower) · Priority |
 | `fallback_models` | — (empty) | model ids tried in order after an upstream 429 fails over, comma separated |

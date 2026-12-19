@@ -44,9 +44,10 @@ use super::{PipelineCtx, RunControl};
 pub(super) const MAX_METADATA_HOLD_FAILURES: u32 = 12;
 
 /// Watchdog-ping budget inside one metadata turn, in 120 ms ticks:
-/// 1500 ticks ≈ 180 s, the default `loop_stall_secs` window. Pinging
-/// beyond it would keep the watchdog calm for a wedged turn forever;
-/// on exhaustion the turn is abandoned (same semantics as above).
+/// 1500 ticks ≈ 180 s, inside the default 240 s `loop_stall_secs`
+/// window, so exhaustion abandons the turn before the watchdog
+/// trips (same semantics as above). Pinging beyond the stall
+/// window would keep the watchdog calm for a wedged turn forever;
 pub(super) const MAX_METADATA_PING_TICKS: u32 = 1500;
 
 /// Whether the metadata hold budget is spent (`hold_failures` counts

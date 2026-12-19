@@ -145,7 +145,7 @@ payload; retired-model 410s surface as actionable errors.
   cannot belong to the target (UTF-8-as-Latin-1 mojibake, replacement
   characters) as hard findings.
 - Loop watchdog: a chapter with no pipeline progress for `loop_stall_secs`
-  (default 180 s) is abandoned and re-translated whole, at most
+  (default 240 s) is abandoned and re-translated whole, at most
   `max_chapter_retranslates` times (default 2). This is separate from the
   pool dispatcher-stall abort in stage 9, which consumes zero watchdog
   retranslates.
