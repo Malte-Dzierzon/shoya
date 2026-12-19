@@ -699,7 +699,12 @@ async fn run_chapter_presync_inner(
     // vacuously covered (script-blind profile, empty roster => covered=true),
     // otherwise the seed prepass is unreachable for such chapters.
     if structured_active {
-        super::presync_structured::ensure_new_project_seed(ctx, chapter).await;
+        super::presync_structured::ensure_new_project_seed(
+            ctx,
+            chapter,
+            super::presync_structured::structured_presync_enabled(),
+        )
+        .await;
     }
     // G6 seed gate: roster transition counts what the seed applied without
     // threading a return value through ensure_new_project_seed.

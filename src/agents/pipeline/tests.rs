@@ -7705,7 +7705,7 @@ async fn empty_roster_seed_runs_on_orchestrator_lane_not_translator() {
     let orch = std::sync::Arc::new(LaneProbeMock::new());
     let trans = std::sync::Arc::new(LaneProbeMock::new());
     let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans.clone());
-    super::presync_structured::ensure_new_project_seed(&ctx, 1).await;
+    super::presync_structured::ensure_new_project_seed(&ctx, 1, true).await;
     assert!(
         trans.seen().is_empty(),
         "translator lane must not serve the seed prepass: {:?}",
@@ -7719,6 +7719,50 @@ async fn empty_roster_seed_runs_on_orchestrator_lane_not_translator() {
         orch.seen()
     );
     assert!(volume::load(&ws).prepass_done, "seed prepass flagged done");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P0/S1 (Q2): a persistently failing seed shares the
+/// `prepass_attempts` budget with `maybe_run_prepass` — over three
+/// chapter calls it pays exactly the ceiling (2), the counter
+/// persists at 2, and the third chapter makes no seed call even
+/// though the roster stays empty (deliberate deviation from the
+/// empty-roster exemption; the scanner chain fills the roster).
+/// First phase: with the scanner kill switch off (the caller passes
+/// `structured_presync_enabled()` as `scanner_enabled`; driven
+/// directly here so parallel tests cannot race an env window) the
+/// seed makes zero calls and consumes no budget.
+#[tokio::test]
+async fn failing_seed_stops_at_prepass_attempt_ceiling() {
+    let (dir, ws) = temp_ws("seed_attempt_ceiling");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    let orch = std::sync::Arc::new(FailingPrepassMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans);
+    super::presync_structured::ensure_new_project_seed(&ctx, 1, false).await;
+    assert_eq!(orch.prepass_calls(), 0, "kill switch off: zero seed calls");
+    assert_eq!(
+        volume::load(&ws).prepass_attempts,
+        0,
+        "kill switch off: no attempt consumed"
+    );
+    for chapter in 1..=3 {
+        super::presync_structured::ensure_new_project_seed(&ctx, chapter, true).await;
+    }
+    assert_eq!(
+        orch.prepass_calls(),
+        2,
+        "seed pays at most PREPASS_MAX_ATTEMPTS over 3 chapters"
+    );
+    assert_eq!(volume::load(&ws).prepass_attempts, 2, "attempts persist");
+    assert!(
+        !volume::load(&ws).prepass_done,
+        "failure must not flip prepass_done"
+    );
+    assert!(
+        characters::load(&ws).is_empty(),
+        "roster stayed empty (ceiling applies despite empty roster)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
