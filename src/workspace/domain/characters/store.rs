@@ -113,6 +113,28 @@ pub fn replace(ws: &Workspace, mut c: Character) -> std::io::Result<()> {
     save_inner(ws, chars, &[], &[restored_id.as_str()])
 }
 
+/// Replace the whole stored roster outright (human grid edit: the caller
+/// already merged deletions/insertions against a fresh load). Ids in
+/// `add_removed` are tombstoned so an automatic upsert never resurrects
+/// them; ids present in the new roster have their tombstone cleared.
+/// Same per-entry confirmation as [`replace`], one locked cycle.
+pub fn replace_all(
+    ws: &Workspace,
+    mut chars: Vec<Character>,
+    add_removed: &[String],
+) -> std::io::Result<()> {
+    let lock = lexicon_lock::lock_for(&ws.characters_md());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    for character in &mut chars {
+        ensure_id(character);
+        character.memory.confirm();
+    }
+    let present: Vec<String> = chars.iter().map(|c| c.id.clone()).collect();
+    let present_refs: Vec<&str> = present.iter().map(String::as_str).collect();
+    let removed_refs: Vec<&str> = add_removed.iter().map(String::as_str).collect();
+    save_inner(ws, chars, &removed_refs, &present_refs)
+}
+
 /// [`upsert`], with a caller-supplied verdict folded into the uncertain tiers.
 pub fn upsert_aligned(
     ws: &Workspace,

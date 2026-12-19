@@ -135,10 +135,10 @@ wie bei Streamlit verworfen.
 
 | Punkt | Umsetzung | Status |
 |---|---|---|
-| Dist ins Binary embedden, `--dist`-Override bleibt | `build.rs` generiert die Datei-Liste aus `web/dist` (`include_bytes!` je Datei; fehlt dist → leere Liste + Build-Hinweis). Auf-Platte-`dist` (Flag/Env/cwd/exe) gewinnt vor Embed. Kein neues Crate-Dep (offline-fähig, `Cargo.lock` unberührt) | 🔨 |
-| Run-Lock-Guard 409 für **jede** Mutation (Bio, Run-Start/-Stop, Requeue, Export, Import, Lexikon, QA, Log-Clear) | `src/web/guard.rs`: `require_idle` auf `RunLock::check_live`; Settings-Schreibzugriffe sind projektunabhängig (kein Run-Bezug) und werden nicht gegated — Streamlit gated sie auch nicht; **Ausnahme dokumentiert**: Alle Settings-Writes gelten nicht als projektgebunden | 🔨 |
-| Frisch von Platte lesen vor jedem Write | Handler laden Scan/Config/Domain jeweils neu (keine Render-Snapshots) | 🔨 |
-| Mutationen-Tests inkl. 409-Beleg | `src/web/tests.rs` (Temp-Fixtures, simulierter lebender Run via `.honya.lock` mit eigenem lebenden PID) | 🔨 |
+| Dist ins Binary embedden, `--dist`-Override bleibt | `build.rs` generiert die Datei-Liste aus `web/dist` (`include_bytes!` je Datei; fehlt dist → leere Liste + Build-Hinweis). Auf-Platte-`dist` (Flag/Env/cwd/exe) gewinnt vor Embed. Kein neues Crate-Dep (offline-fähig, `Cargo.lock` unberührt) | ✅ Backend-Commit |
+| Run-Lock-Guard 409 für **jede** Mutation (Bio, Run-Start/-Stop, Requeue, Export, Import, Lexikon, QA, Log-Clear) | `src/web/guard.rs`: `require_idle` auf `RunLock::check_live`; Settings-Schreibzugriffe sind projektunabhängig (kein Run-Bezug) und werden nicht gegated — Streamlit gated sie auch nicht; **Ausnahme dokumentiert**: Alle Settings-Writes gelten nicht als projektgebunden | ✅ Backend-Commit |
+| Frisch von Platte lesen vor jedem Write | Handler laden Scan/Config/Domain jeweils neu (keine Render-Snapshots) | ✅ Backend-Commit |
+| Mutationen-Tests inkl. 409-Beleg | `src/web/tests.rs` (Temp-Fixtures, simulierter lebender Run via `.honya.lock` mit eigenem lebenden PID) | ✅ Backend-Commit |
 | Session-Run-Queue (`runner.py: queued_runs/enqueue_run`) | ⏭ **entfällt**: in Streamlit-Views nie aufgerufen (toter Code; `start_run` meldet „queued“ nur im Text). Neue UI bildet sichtbare Queue nicht nach, weil Streamlit keine anzeigt | ⏭ |
 | Streamlit-Theme-CSS (`ui.py`, 1128 Zeilen unsafe HTML-CSS) | ⏭ entfällt ersatzlos: Designsystem aus `web/uno.config.ts` + `styles.css` (MVP-Tokens) | ⏭ |
 | `sha`-Provisionierung / venv | unverändert (Streamlit-Fallback bleibt) | ✅ |

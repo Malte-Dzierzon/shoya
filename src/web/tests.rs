@@ -259,7 +259,8 @@ async fn static_traversal_never_escapes_root() {
 async fn static_missing_dist_answers_build_hint_but_api_works() {
     let shelf = fixture_shelf();
     let config = TempDir::new("config");
-    let (status, _, body) = get_text("/", state_for(&shelf, &config, None)).await;
+    let state = state_for(&shelf, &config, None).without_embedded();
+    let (status, _, body) = get_text("/", state).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("frontend not built"), "{body}");
 }
@@ -359,4 +360,295 @@ async fn monitor_sse_first_event_carries_snapshot() {
     assert!(received.contains("event: snapshot"), "got: {received}");
     assert!(received.contains("fixture-model"), "got: {received}");
     assert!(received.contains("\"run_active\":true"), "got: {received}");
+}
+async fn send_json(method: &str, path: &str, state: WebState, body: &Value) -> (StatusCode, Value) {
+    let response = router(state)
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(body).expect("body json")))
+                .expect("request"),
+        )
+        .await
+        .expect("oneshot response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+/// Simulated live run: `.honya.lock` held by this (alive) test process.
+fn write_live_lock(proj_dir: &Path) {
+    write(
+        &proj_dir.join(".honya.lock"),
+        &serde_json::json!({
+            "pid": std::process::id(),
+            "mode": "headless",
+            "started_at": "2026-01-01T00:00:00Z",
+        })
+        .to_string(),
+    );
+}
+
+#[tokio::test]
+async fn put_bio_preserves_data_block_and_409s_while_running() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let proj = shelf.path().join("demo-book");
+    let data_block = "<!-- honya:data\n{\"target_language\":\"de\"}\nhonya:data -->";
+    write(
+        &proj.join("PROJECT.md"),
+        &format!("# Demo Book\n\nOld synopsis.\n\n{data_block}\n"),
+    );
+    let state = || state_for(&shelf, &config, None);
+    let (status, body) = send_json(
+        "PUT",
+        "/api/projects/demo-book/bio",
+        state(),
+        &serde_json::json!({"body": "# Demo Book\n\nNew synopsis.\n"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let saved = std::fs::read_to_string(proj.join("PROJECT.md")).expect("project md");
+    assert!(saved.contains("New synopsis."), "{saved}");
+    assert!(saved.contains(data_block), "data block preserved: {saved}");
+    write_live_lock(&proj);
+    let (status, body) = send_json(
+        "PUT",
+        "/api/projects/demo-book/bio",
+        state(),
+        &serde_json::json!({"body": "# Demo Book\n\nMust not land.\n"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("run in progress")
+    );
+    let after = std::fs::read_to_string(proj.join("PROJECT.md")).expect("project md");
+    assert!(after.contains("New synopsis."), "{after}");
+    assert!(!after.contains("Must not land"), "{after}");
+}
+
+#[tokio::test]
+async fn settings_key_never_leaks_and_clear_needs_confirm() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let state = || state_for(&shelf, &config, None);
+    let (status, body) = send_json(
+        "PUT",
+        "/api/settings/key",
+        state(),
+        &serde_json::json!({"field": "api_key", "value": "sekret-123"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["unchanged"], false);
+    let (status, settings) = get_json("/api/settings", state()).await;
+    assert_eq!(status, StatusCode::OK);
+    let serialized = settings.to_string();
+    assert!(
+        !serialized.contains("sekret-123"),
+        "secret leaked: {serialized}"
+    );
+    let api_key = settings["keys"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .find(|k| k["field"] == "api_key")
+        .expect("api_key key view");
+    assert_eq!(api_key["stored"], true);
+    let (status, redacted) = get_json("/api/settings/redacted", state()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(redacted["api_key"], "••• hidden");
+    assert!(!redacted.to_string().contains("sekret-123"));
+    let (status, body) = send_json(
+        "PUT",
+        "/api/settings/key",
+        state(),
+        &serde_json::json!({"field": "api_key", "value": ""}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["unchanged"], true);
+    let (status, _) = send_json(
+        "POST",
+        "/api/settings/key/clear",
+        state(),
+        &serde_json::json!({"field": "api_key"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = send_json(
+        "POST",
+        "/api/settings/key/clear",
+        state(),
+        &serde_json::json!({"field": "api_key", "confirm": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let (_, settings) = get_json("/api/settings", state()).await;
+    let api_key = settings["keys"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .find(|k| k["field"] == "api_key")
+        .expect("api_key key view");
+    assert_eq!(api_key["stored"], false);
+}
+
+fn fixture_lexicon_shelf() -> TempDir {
+    let shelf = TempDir::new("lex-shelf");
+    let proj = shelf.path().join("demo-book");
+    write(
+        &proj.join("PROJECT.md"),
+        "# Demo Book\n\nFixture.\n\n<!-- honya:data\n{\"target_language\":\"de\"}\nhonya:data -->\n",
+    );
+    let terms = serde_json::json!({
+        "terms": [
+            {"jp_term": "Alpha", "translated_term": "Alpha-DE", "category": "character", "id": "term-alpha"},
+            {"jp_term": "Beta", "translated_term": "Beta-DE", "category": "concept", "id": "term-beta"},
+        ]
+    });
+    write(
+        &proj.join("GLOSSARY.md"),
+        &format!(
+            "# Glossar\n\n| 日本語 | Ziel | Romaji | Kategorie | Richtlinie | Nicht übersetzen | Verboten | Erstes Kapitel | Kontext/Hinweise |\n|--------|-----|--------|------|--------|---------|---------|-------|----------------|\n| Alpha | Alpha-DE | — | character | preferred | — | — | — | — |\n\n<!-- honya:data\n{}\nhonya:data -->\n",
+            serde_json::to_string_pretty(&terms).expect("terms json")
+        ),
+    );
+    let vol = proj.join("Vol_01");
+    write(&vol.join("raw").join("ch_001.md"), PROSE);
+    write(
+        &vol.join("translated").join("ch_001.md"),
+        "<!-- honya:chunks-total 1 -->\n<!-- honya:chunk 0 -->\n<!-- honya:review-needed -->\n> ⚠️ **[REVIEW NEEDED]** chunk 1\n>\n> เหตุผลจากผู้ตรวจ: drift\n\nProsa.\n",
+    );
+    write(
+        &vol.join("review-reasons-01.json"),
+        "{\"0\": \"drift reason\"}\n",
+    );
+    shelf
+}
+
+#[tokio::test]
+async fn lexicon_glossary_root_save_merges_edits_deletes_and_inserts() {
+    let shelf = fixture_lexicon_shelf();
+    let config = TempDir::new("config");
+    let state = || state_for(&shelf, &config, None);
+    let (status, view) = get_json("/api/projects/demo-book/lexicon", state()).await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    let rows = view["glossary"].as_array().expect("glossary rows").clone();
+    assert_eq!(rows.len(), 2, "rows: {rows:?}");
+    let mut edited = rows.clone();
+    edited[0]["target"] = serde_json::json!("Alpha-Edited");
+    let beta_key = rows[1]["key"].as_str().expect("beta key").to_string();
+    edited.retain(|r| r["key"] != beta_key);
+    edited.push(serde_json::json!({
+        "key": "new-1", "source": "Gamma", "target": "Gamma-DE", "category": "item",
+        "policy": "preferred", "protected": false, "do_not_translate": false,
+        "forbidden": "", "first_ch": "", "notes": "", "term_policy": "preferred",
+        "context_rule": "",
+    }));
+    let (status, body) = send_json(
+        "PUT",
+        "/api/projects/demo-book/lexicon",
+        state(),
+        &serde_json::json!({"glossary": edited, "deleted_keys": [beta_key]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let (status, view) = get_json("/api/projects/demo-book/lexicon", state()).await;
+    assert_eq!(status, StatusCode::OK, "body: {view}");
+    let rows = view["glossary"].as_array().expect("glossary rows");
+    let sources: Vec<&str> = rows.iter().filter_map(|r| r["source"].as_str()).collect();
+    assert!(sources.contains(&"Alpha"), "rows: {rows:?}");
+    assert!(sources.contains(&"Gamma"), "rows: {rows:?}");
+    assert!(!sources.contains(&"Beta"), "beta must be deleted: {rows:?}");
+    let alpha = rows
+        .iter()
+        .find(|r| r["source"] == "Alpha")
+        .expect("alpha row");
+    assert_eq!(alpha["target"], "Alpha-Edited");
+}
+
+#[tokio::test]
+async fn qa_approve_clears_flags_backs_up_sidecar_and_409s_while_running() {
+    let shelf = fixture_lexicon_shelf();
+    let config = TempDir::new("config");
+    let state = || state_for(&shelf, &config, None);
+    let proj = shelf.path().join("demo-book");
+    let tra_path = proj.join("Vol_01").join("translated").join("ch_001.md");
+    let reasons_path = proj.join("Vol_01").join("review-reasons-01.json");
+    let (status, case) = get_json("/api/projects/demo-book/chapters/1/1/case", state()).await;
+    assert_eq!(status, StatusCode::OK, "body: {case}");
+    assert_eq!(case["has_flags"], true);
+    write_live_lock(&proj);
+    let (status, _) = send_json(
+        "POST",
+        "/api/projects/demo-book/chapters/1/1/approve",
+        state(),
+        &Value::Object(Default::default()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    std::fs::remove_file(proj.join(".honya.lock")).expect("remove lock");
+    let (status, body) = send_json(
+        "POST",
+        "/api/projects/demo-book/chapters/1/1/approve",
+        state(),
+        &Value::Object(Default::default()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let translated = std::fs::read_to_string(&tra_path).expect("translated");
+    assert!(!translated.contains("review-needed"), "{translated}");
+    assert!(!translated.contains("REVIEW NEEDED"), "{translated}");
+    assert!(translated.contains("Prosa."), "{translated}");
+    assert!(!reasons_path.exists());
+    assert!(
+        proj.join("Vol_01")
+            .join("review-reasons-01.json.cleared.bak")
+            .is_file()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_run_refuses_while_running_and_reports_fast_exit() {
+    let shelf = fixture_shelf();
+    let config = TempDir::new("config");
+    let state = || state_for(&shelf, &config, None);
+    let proj = shelf.path().join("demo-book");
+    write_live_lock(&proj);
+    let (status, body) = send_json(
+        "POST",
+        "/api/projects/demo-book/run",
+        state(),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    std::fs::remove_file(proj.join(".honya.lock")).expect("remove lock");
+    let fast = state_for(&shelf, &config, None).with_cli_bin(PathBuf::from("/bin/true"));
+    let (status, body) = send_json(
+        "POST",
+        "/api/projects/demo-book/run",
+        fast,
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exited at once"),
+        "body: {body}"
+    );
 }

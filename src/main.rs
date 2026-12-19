@@ -299,7 +299,9 @@ fn print_export_help() {
     println!("    Exit 0 = done, 1 = fatal error.");
 }
 fn print_web_help() {
-    println!("shoya web — read-only Solid web UI (Overview + live Monitor)\n");
+    println!(
+        "shoya web — Solid web UI (Overview, Project, Monitor, Lexicon, QA & Reader, Settings)\n"
+    );
     println!("USAGE:");
     println!("    shoya web [--port <n>] [--shelf <dir>] [--dist <dir>]");
     println!("    Binds 127.0.0.1 (default port 4317; 0 picks a free port).");
@@ -309,7 +311,8 @@ fn print_web_help() {
 }
 
 /// `shoya web` entry: parse flags, resolve shelf/config/dist, serve.
-/// Read-only slice 0 — no writes, no runs, no key handling.
+/// Full-parity UI (Scheibe 1): reads plus guarded writes, runs via
+/// detached headless spawns; dist embedded at build time when absent.
 async fn run_web(rest: &[String]) -> anyhow::Result<()> {
     if rest.iter().any(|a| a == "--help" || a == "-h") {
         print_web_help();
@@ -348,7 +351,7 @@ async fn run_web(rest: &[String]) -> anyhow::Result<()> {
         i += 1;
     }
     let static_dir = shoya::web::resolve_static_dir(dist.as_deref());
-    if static_dir.is_none() {
+    if static_dir.is_none() && shoya::web::static_files::EMBEDDED_DIST.is_empty() {
         eprintln!(
             "shoya web: no frontend build found — APIs still serve, pages need `npm run build` in web/ (or --dist)"
         );
@@ -407,7 +410,9 @@ fn print_help() {
         "                      Second-terminal live monitor (events, API calls, tool calls); started via `sha debug`"
     );
     println!("    shoya web [--port <n>] [--shelf <dir>] [--dist <dir>]");
-    println!("                      Read-only web UI (Overview + live Monitor) on 127.0.0.1:4317");
+    println!(
+        "                      Solid web UI (Overview/Project/Monitor/Lexicon/QA/Settings) on 127.0.0.1:4317"
+    );
     println!("    shoya --help      Show this help\n");
     println!("FIRST RUN:");
     println!("    No API key? Just launch — the in-app Welcome guides you through setup,");
