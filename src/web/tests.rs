@@ -437,6 +437,70 @@ async fn put_bio_preserves_data_block_and_409s_while_running() {
 }
 
 #[tokio::test]
+async fn put_shelf_moves_shelf_projects_follow_and_post_alias_stays() {
+    let shelf_a = fixture_shelf();
+    let shelf_b = TempDir::new("shelf-b");
+    let proj_b = shelf_b.path().join("other-book");
+    write(
+        &proj_b.join("PROJECT.md"),
+        "# Other Book\n\nSecond fixture shelf.\n",
+    );
+    write(&proj_b.join("Vol_01").join("raw").join("ch_001.md"), PROSE);
+    let config = TempDir::new("config");
+    let state = state_for(&shelf_a, &config, None);
+    let shelf_a_str = shelf_a.path().display().to_string();
+    let shelf_b_str = shelf_b.path().display().to_string();
+
+    // Empty PUT is rejected and leaves the shelf untouched. (The frontend
+    // sends PUT via `jsonInit`; a 405 here broke Apply & Reload.)
+    let (status, body) = send_json(
+        "PUT",
+        "/api/shelf",
+        state.clone(),
+        &serde_json::json!({"shelf": "  "}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    let (status, body) = get_json("/api/shelf", state.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["shelf"], shelf_a_str);
+
+    let (status, body) = send_json(
+        "PUT",
+        "/api/shelf",
+        state.clone(),
+        &serde_json::json!({"shelf": shelf_b_str}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["shelf"], shelf_b_str);
+    assert_eq!(body["live_running"], 0);
+
+    let (status, body) = get_json("/api/projects", state.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let projects = body["projects"].as_array().expect("projects array");
+    assert_eq!(projects.len(), 1, "{body}");
+    assert_eq!(projects[0]["id"], "other-book");
+    assert_eq!(projects[0]["title"], "Other Book");
+
+    // POST remains a compatible alias for the same handler.
+    let (status, body) = send_json(
+        "POST",
+        "/api/shelf",
+        state.clone(),
+        &serde_json::json!({"shelf": shelf_a_str}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["shelf"], shelf_a_str);
+    let (status, body) = get_json("/api/projects", state).await;
+    assert_eq!(status, StatusCode::OK);
+    let projects = body["projects"].as_array().expect("projects array");
+    assert_eq!(projects.len(), 1, "{body}");
+    assert_eq!(projects[0]["id"], "demo-book");
+}
+
+#[tokio::test]
 async fn settings_key_never_leaks_and_clear_needs_confirm() {
     let shelf = fixture_shelf();
     let config = TempDir::new("config");

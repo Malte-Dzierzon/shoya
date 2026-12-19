@@ -110,7 +110,10 @@ impl WebState {
 /// Build the full router: API routes first, static/SPA fallback last.
 pub fn router(state: WebState) -> Router {
     Router::new()
-        .route("/api/shelf", get(get_shelf).post(post_shelf))
+        .route(
+            "/api/shelf",
+            get(get_shelf).post(post_shelf).put(post_shelf),
+        )
         .route("/api/projects", get(projects::list_projects))
         .route(
             "/api/projects/{id}/overview",
@@ -225,8 +228,9 @@ pub struct ShelfPatch {
     pub shelf: String,
 }
 
-/// `POST /api/shelf` — move the shelf root (sidebar Apply). Empty paths
-/// are rejected; the directory need not exist (scan degrades to empty).
+/// `PUT /api/shelf` (POST kept as a compatible alias) — move the shelf
+/// root (sidebar Apply). Empty paths are rejected; the directory need
+/// not exist (scan degrades to empty).
 async fn post_shelf(
     axum::extract::State(state): axum::extract::State<WebState>,
     Json(body): Json<ShelfPatch>,
