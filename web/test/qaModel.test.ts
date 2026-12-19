@@ -129,7 +129,8 @@ describe("qaStatus / filter / label", () => {
     assert.equal(filterQaChapters(list, false).length, 2);
   });
 
-  it("labels with ids, padded numbers and truncated title", () => {
-    assert.equal(chapterLabel(qaChapter()), "demo · Vol 02 · ch 007 — The Long Road Homeward Bound Again And A…");
+  it("labels title-first (picker is context-scoped), padded numbers, truncated title", () => {
+    assert.equal(chapterLabel(qaChapter()), "Vol 02 · ch 007 — The Long Road Homeward Bound Again And A…");
+    assert.equal(chapterLabel(qaChapter({ title: "" })), "demo · Vol 02 · ch 007");
   });
 });
