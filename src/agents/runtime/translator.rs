@@ -108,6 +108,15 @@ impl TranslatorStreamError {
     pub fn llm_error(&self) -> &LlmError {
         &self.source
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(source: LlmError) -> Self {
+        Self {
+            source,
+            partial_translated_text: String::new(),
+            length_truncated: false,
+        }
+    }
 }
 
 pub async fn translate_chunk_streaming<F>(
@@ -627,7 +636,7 @@ fn translator_request_for_language(
         // measured prompt (which already holds the M4 snapshot overhead).
         max_tokens: Some(adaptive_max_tokens(
             &model.model,
-            estimate_tokens(raw_chunk).saturating_mul(attempt.max(1) as usize),
+            estimate_tokens(raw_chunk).saturating_mul(attempt.max(2) as usize),
             None,
             prompt_estimate,
             None,
@@ -767,6 +776,43 @@ mod tests {
 
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.temperature, Some(0.3));
+    }
+
+    #[test]
+    fn first_attempt_starts_at_the_escalated_output_budget() {
+        // A1: attempt 1 already sizes like the old attempt 2 (×2). The
+        // 4096 floor used to kill first attempts on floor-sized chunks
+        // (measured ≥7 chunks dying at exactly 4096); the ceiling clamp
+        // in `adaptive_max_tokens` is unchanged.
+        let raw = "これはテストの文です。".repeat(90);
+        let req_for = |attempt: u32| {
+            translator_request_for_language(
+                &AgentModel::openrouter("test/model"),
+                TargetLanguage::German,
+                SourceLanguage::Japanese,
+                true,
+                "",
+                "",
+                "",
+                &[],
+                None,
+                &SourceWindow::empty(),
+                &raw,
+                None,
+                attempt,
+            )
+            .max_tokens
+        };
+        let (a1, a2, a3) = (req_for(1), req_for(2), req_for(3));
+        assert_eq!(a1, a2, "attempt 1 must equal the old attempt-2 budget");
+        assert!(
+            a1.is_some_and(|v| v > 4096),
+            "budget must clear the 4096 floor, got {a1:?}"
+        );
+        assert!(
+            a3.is_some_and(|v| Some(v) > a2),
+            "attempt 3 still escalates: {a2:?} -> {a3:?}"
+        );
     }
 
     #[test]

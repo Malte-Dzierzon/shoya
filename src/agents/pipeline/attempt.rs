@@ -362,8 +362,10 @@ pub(super) enum TranslatorFail {
     Retry {
         feedback: String,
         cause: &'static str,
-        /// Serial path stores pointed feedback for the next attempt; the
-        /// generic-error retry only emits it (pool always stores it).
+        // Feedback stored into the next attempt's prompt. The generic
+        // translator-error retry stores a one-line, ≤300-char detail
+        // (bus error texts carry header lines that must not enter the
+        // prompt verbatim); pointed retries store their fixed text.
         store_feedback: bool,
     },
     RateLimited,
@@ -406,8 +408,9 @@ pub(super) fn classify_translator_fail(
 pub(super) enum AttemptState {
     /// A usable draft exists: proceed to assessment / review / repair.
     Draft,
-    /// Re-attempt with feedback. `store_feedback=false` is the serial
-    /// generic-error case (emit only); the pool always stores it.
+    /// Re-attempt with feedback. `store_feedback=false` only emits the
+    /// event; every current producer stores (generic errors store the
+    /// truncated one-line detail, see `salvage_decision`).
     Retry {
         feedback: String,
         cause: &'static str,
@@ -465,6 +468,18 @@ pub(super) fn state_after_assessment(clean: bool, attempts_remain: bool) -> Atte
     }
 }
 
+/// Error detail safe to store into the next prompt: one line (newlines
+/// become spaces), at most 300 chars. Bus error texts carry header
+/// lines that must not enter prompts verbatim (A2).
+fn one_line_error_detail(text: &str) -> String {
+    let detail: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .take(300)
+        .collect();
+    detail.trim().to_string()
+}
+
 fn salvage_decision(
     e: &TranslatorStreamError,
     has_partial: bool,
@@ -506,9 +521,12 @@ fn salvage_decision(
             }
         } else {
             TranslatorFail::Retry {
-                feedback: format!("translator error, retrying: {e}"),
+                feedback: format!(
+                    "translator error, retrying: {}",
+                    one_line_error_detail(&e.to_string())
+                ),
                 cause: "translator_error",
-                store_feedback: false,
+                store_feedback: true,
             }
         }
     } else {
@@ -839,5 +857,38 @@ mod tests {
             ),
             "<<STYLE_EXAMPLES: Japanese→French examples defining the desired voice; imitate the style, never copy their text>>"
         );
+    }
+
+    /// A2: the generic translator-error branch now stores feedback for
+    /// the next attempt (serial parity with the pool), truncated to one
+    /// line / ≤300 chars of detail so bus header lines never enter the
+    /// prompt verbatim.
+    #[test]
+    fn generic_translator_error_stores_truncated_one_line_feedback() {
+        let raw = format!("HTTP 400\nx-request-id: abc\n{}", "detail ".repeat(60));
+        let e = TranslatorStreamError::for_test(crate::llm::client::LlmError::Api {
+            status: 400,
+            message: raw,
+        });
+        match salvage_decision(&e, false, 1, 3) {
+            TranslatorFail::Retry {
+                feedback,
+                cause,
+                store_feedback,
+            } => {
+                assert!(store_feedback, "generic errors must store feedback");
+                assert_eq!(cause, "translator_error");
+                assert!(!feedback.contains('\n'), "feedback must be one line");
+                let prefix = "translator error, retrying: ";
+                let detail = feedback.strip_prefix(prefix).expect("prefix");
+                assert!(
+                    detail.chars().count() <= 300,
+                    "detail truncated to 300 chars, got {}",
+                    detail.chars().count()
+                );
+                assert!(detail.contains("HTTP 400"), "detail kept: {detail}");
+            }
+            _ => panic!("generic error with attempts left must retry"),
+        }
     }
 }
