@@ -28,8 +28,8 @@ use serde::Deserialize;
 use super::super::style_refine::style_block_for;
 use super::super::{PipelineCtx, bible_for};
 use super::scanner::{
-    SCANNER_BATCH_SIZE, SCANNER_MAX_BATCHES, ScannerOutcome, enrich_candidates_capped,
-    known_surfaces, log_batch_reports, surface_known,
+    SCANNER_BATCH_SIZE, SCANNER_CHAPTER_MAX_CALLS, SCANNER_MAX_BATCHES, ScannerOutcome,
+    enrich_candidates_capped, known_surfaces, log_batch_reports, surface_known,
 };
 use super::window_scan::{
     dedup_key, extract_and_apply, nfc, persist_window_done, sentence_ranges, window_done_hashes,
@@ -191,9 +191,12 @@ async fn classify_batch(
 
 /// Classification core over the unconfirmed candidates (client
 /// injected): batches of ≤[`SCANNER_BATCH_SIZE`], at most
-/// `max_batches` calls; the surplus counts deferred. Acceptance is
-/// `entity=true` plus a non-empty span passing the NFC-verbatim check
-/// against the candidate's chapter text.
+/// `max_batches` calls; the surplus counts deferred. The presync total
+/// budget (`max_calls` = calls this stage may still make) additionally
+/// breaks the loop with the rest deferred. Acceptance is `entity=true`
+/// plus a non-empty span passing the NFC-verbatim check against the
+/// candidate's chapter text.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn classify_candidates(
     client: &dyn LlmClient,
     model: &AgentModel,
@@ -202,6 +205,7 @@ pub(super) async fn classify_candidates(
     candidates: &[ScannedCandidate],
     timeout: Duration,
     max_batches: usize,
+    max_calls: Option<usize>,
 ) -> ClassificationReport {
     let mut report = ClassificationReport::default();
     if candidates.is_empty() {
@@ -217,6 +221,10 @@ pub(super) async fn classify_candidates(
     report.deferred = candidates.len().saturating_sub(taken * SCANNER_BATCH_SIZE);
     let mut processed = 0usize;
     for batch in &batches[..taken] {
+        if max_calls.is_some_and(|budget| report.calls >= budget) {
+            report.deferred += candidates.len() - processed;
+            break;
+        }
         match classify_batch(client, model, default_chapter, chapters, batch, timeout).await {
             Ok((payload, usage)) => {
                 report.calls += 1;
@@ -274,7 +282,11 @@ pub(super) async fn union_scan_capped(
     max_windows: Option<usize>,
     max_class_batches: usize,
     max_enrich_batches: usize,
+    max_calls: Option<usize>,
 ) -> ScannerOutcome {
+    // P2 total budget: windows count against it through the existing
+    // `max_windows` path — the tighter of the stage cap and the total.
+    let effective_max_windows = [max_windows, max_calls].into_iter().flatten().min();
     let chapter_numbers: Vec<u32> = chapters.iter().map(|(ch, _)| *ch).collect();
     let done = window_done_hashes(ws, &chapter_numbers);
     let mut outcome = extract_and_apply(
@@ -284,7 +296,7 @@ pub(super) async fn union_scan_capped(
         chapters,
         window_system,
         timeout,
-        max_windows,
+        effective_max_windows,
         &done,
     )
     .await;
@@ -306,16 +318,26 @@ pub(super) async fn union_scan_capped(
             unconfirmed.push(cand.clone());
         }
     }
-    let report = classify_candidates(
-        client,
-        model,
-        default_chapter,
-        chapters,
-        &unconfirmed,
-        timeout,
-        max_class_batches,
-    )
-    .await;
+    // P2 total budget: exhausted before classification ⇒ skip the stage
+    // and defer every unconfirmed candidate (never a failure).
+    let report = if max_calls.is_some_and(|budget| outcome.calls >= budget) {
+        ClassificationReport {
+            deferred: unconfirmed.len(),
+            ..ClassificationReport::default()
+        }
+    } else {
+        classify_candidates(
+            client,
+            model,
+            default_chapter,
+            chapters,
+            &unconfirmed,
+            timeout,
+            max_class_batches,
+            max_calls.map(|budget| budget - outcome.calls),
+        )
+        .await
+    };
     outcome.classification_calls = report.calls;
     outcome.calls += report.calls;
     outcome.usage.add(&report.usage);
@@ -329,7 +351,11 @@ pub(super) async fn union_scan_capped(
             .push(surface.trim().to_lowercase());
     }
     let mut enrich_failed = false;
-    if !report.accepted.is_empty() {
+    if !report.accepted.is_empty() && max_calls.is_some_and(|budget| outcome.calls >= budget) {
+        // P2 total budget: exhausted before enrichment ⇒ defer the
+        // accepted rest (never a failure).
+        outcome.deferred += report.accepted.len();
+    } else if !report.accepted.is_empty() {
         let enrich = enrich_candidates_capped(
             client,
             model,
@@ -439,6 +465,7 @@ pub(in crate::agents::pipeline) async fn run_union_scan_for_chapter(
         None,
         SCANNER_MAX_BATCHES,
         SCANNER_MAX_BATCHES,
+        Some(SCANNER_CHAPTER_MAX_CALLS),
     )
     .await;
     log_batch_reports(
@@ -592,6 +619,7 @@ mod tests {
         ws: &Workspace,
         text: &str,
         source: SourceLanguage,
+        budget: Option<usize>,
     ) -> ScannerOutcome {
         let candidates = scan_chapter(text, source, 1);
         union_scan_capped(
@@ -607,6 +635,7 @@ mod tests {
             None,
             3,
             3,
+            budget,
         )
         .await
     }
@@ -635,7 +664,7 @@ mod tests {
             classification_response: String::new(),
             scanner_response: scanner_char("鈴木花子"),
         };
-        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese).await;
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese, None).await;
         assert!(
             client.classification_calls.load(Ordering::SeqCst) >= 1,
             "classification call ran for the unconfirmed candidate"
@@ -678,7 +707,7 @@ mod tests {
             .to_string(),
             scanner_response: scanner_char("Hoffmann"),
         };
-        let outcome = run_union(&client, &ws, text, SourceLanguage::German).await;
+        let outcome = run_union(&client, &ws, text, SourceLanguage::German, None).await;
         assert_eq!(outcome.classification_accepted, 1, "{outcome:?}");
         assert!(
             outcome.dropped_classification >= 3,
@@ -711,7 +740,7 @@ mod tests {
             classification_response: String::new(),
             scanner_response: "{}".to_string(),
         };
-        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese).await;
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese, None).await;
         assert_eq!(
             client.classification_calls.load(Ordering::SeqCst),
             0,
@@ -748,7 +777,7 @@ mod tests {
             .to_string(),
             scanner_response: scanner_char("鈴木花子"),
         };
-        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese).await;
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese, None).await;
         assert!(
             outcome.dropped_classification >= 1,
             "span not in the chapter text: dropped and counted: {outcome:?}"
@@ -762,5 +791,120 @@ mod tests {
         assert!(characters::load(&ws).is_empty());
         assert!(glossary::load(&ws).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2: with a total budget of 2, the window call + classification
+    /// call spend it; enrichment is deferred (never a failure) and the
+    /// accepted candidate counts in `deferred`.
+    #[tokio::test]
+    async fn union_total_budget_defers_enrichment() {
+        let (dir, ws) = temp_ws("budget_enrich");
+        let text = "鈴木花子は静かに笑った。鈴木花子は窓の外を見た。";
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: String::new(),
+            scanner_response: scanner_char("鈴木花子"),
+        };
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese, Some(2)).await;
+        let total = client.window_calls.load(Ordering::SeqCst)
+            + client.classification_calls.load(Ordering::SeqCst)
+            + client.scanner_calls.load(Ordering::SeqCst);
+        assert!(total <= 2, "total calls {total} over budget: {outcome:?}");
+        assert_eq!(
+            client.scanner_calls.load(Ordering::SeqCst),
+            0,
+            "enrichment deferred at the budget ceiling"
+        );
+        assert!(
+            outcome.classification_accepted >= 1,
+            "classification still accepted: {outcome:?}"
+        );
+        assert!(outcome.deferred >= 1, "accepted rest deferred: {outcome:?}");
+        assert!(outcome.calls <= 2, "counted calls over budget: {outcome:?}");
+        assert!(
+            !outcome.failed,
+            "budget deferral is not a failure: {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2: budget spent by the window call alone ⇒ the classification
+    /// stage is skipped entirely and every unconfirmed candidate counts
+    /// as classification-deferred.
+    #[tokio::test]
+    async fn union_total_budget_exhausted_before_classification() {
+        let (dir, ws) = temp_ws("budget_class");
+        let text = "鈴木花子は静かに笑った。鈴木花子は窓の外を見た。";
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: String::new(),
+            scanner_response: scanner_char("鈴木花子"),
+        };
+        let outcome = run_union(&client, &ws, text, SourceLanguage::Japanese, Some(1)).await;
+        assert_eq!(
+            client.classification_calls.load(Ordering::SeqCst),
+            0,
+            "classification stage skipped at the budget ceiling"
+        );
+        assert!(
+            outcome.classification_deferred >= 1,
+            "unconfirmed candidates deferred: {outcome:?}"
+        );
+        assert!(outcome.calls <= 1, "counted calls over budget: {outcome:?}");
+        assert!(
+            !outcome.failed,
+            "budget deferral is not a failure: {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2: the classify loop breaks at the call budget with the rest
+    /// deferred (mirrors the failure path), even when the batch budget
+    /// would allow more batches. 45 candidates = 2 batches of ≤40.
+    #[tokio::test]
+    async fn classify_candidates_stops_at_call_budget() {
+        let text: String = (0..45)
+            .map(|i| format!("第{i}鈴木花子は静かに笑った。"))
+            .collect();
+        let candidates: Vec<ScannedCandidate> = (0..45)
+            .map(|i| ScannedCandidate {
+                surface: format!("鈴木花子{i}"),
+                frequency: 1,
+                evidence: vec![format!("鈴木花子{i}は静かに笑った。")],
+                first_chapter: Some(1),
+            })
+            .collect();
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: String::new(),
+            scanner_response: "{}".to_string(),
+        };
+        let report = classify_candidates(
+            &client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            Some(1),
+        )
+        .await;
+        assert_eq!(report.calls, 1, "one classification call under budget 1");
+        assert!(!report.failed, "budget break is not a failure: {report:?}");
+        assert_eq!(
+            report.deferred, 5,
+            "the second batch's candidates deferred: {report:?}"
+        );
+        assert_eq!(client.classification_calls.load(Ordering::SeqCst), 1);
     }
 }

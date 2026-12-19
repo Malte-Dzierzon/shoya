@@ -7451,25 +7451,69 @@ impl crate::llm::client::LlmClient for LaneProbeMock {
     }
 }
 
+/// Like [`LaneProbeMock`], but every `prepass_result` call fails — the
+/// persistently failing prepass of the P2 attempted-marker tests.
+struct FailingPrepassMock {
+    seen: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl FailingPrepassMock {
+    fn new() -> Self {
+        Self {
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn prepass_calls(&self) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s == "prepass_result")
+            .count()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for FailingPrepassMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                json_schema.name.clone()
+            }
+            _ => String::new(),
+        };
+        self.seen
+            .lock()
+            .unwrap()
+            .push((req.model.clone(), schema.clone()));
+        if schema == "prepass_result" {
+            return Err(crate::llm::client::LlmError::EmptyChoices);
+        }
+        let content = match schema.as_str() {
+            "union_classification" => echo_classification_answers(req),
+            _ => r#"{"new_characters":[],"new_terms":[]}"#.to_string(),
+        };
+        Ok(NoToolOrchestrator::response(&content))
+    }
+}
+
 /// PipelineCtx with the orchestrator on OpenRouter and the translator on
 /// Tokenrouter, each served by its own probe mock, so a lane mix-up is
 /// observable as a call on the wrong mock (and the wrong model name).
 fn prepass_lane_ctx(
     ws: Workspace,
-    orch: std::sync::Arc<LaneProbeMock>,
-    trans: std::sync::Arc<LaneProbeMock>,
+    orch: std::sync::Arc<dyn crate::llm::client::LlmClient>,
+    trans: std::sync::Arc<dyn crate::llm::client::LlmClient>,
 ) -> PipelineCtx {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     PipelineCtx {
         clients: ClientSet::default()
-            .with_provider(
-                crate::model::Provider::OpenRouter,
-                orch as std::sync::Arc<dyn crate::llm::client::LlmClient>,
-            )
-            .with_provider(
-                crate::model::Provider::Tokenrouter,
-                trans as std::sync::Arc<dyn crate::llm::client::LlmClient>,
-            ),
+            .with_provider(crate::model::Provider::OpenRouter, orch)
+            .with_provider(crate::model::Provider::Tokenrouter, trans),
         ws,
         models: ModelSet {
             orchestrator: crate::model::AgentModel::new(
@@ -7583,6 +7627,74 @@ async fn prepass_runs_when_roster_present_without_style_examples() {
         volume::load(&ws).prepass_done,
         "prepass seeded and flagged done"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P2: a persistently failing prepass with a non-empty roster is
+/// attempted twice (each attempt counted before the call), then the
+/// attempted-marker gate skips it — run 3 makes zero prepass calls and
+/// `prepass_done` stays false (a failure is not "done").
+#[tokio::test]
+async fn failing_prepass_stops_after_max_attempts_with_seeded_roster() {
+    let (dir, ws) = temp_ws("prepass_attempt_gate");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    characters::upsert(&ws, character("yuu", "有月勇", "Yuu")).unwrap();
+    let orch = std::sync::Arc::new(FailingPrepassMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans);
+    let mut acc = Acc::default();
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert_eq!(orch.prepass_calls(), 1, "run 1 attempts the prepass");
+    assert_eq!(volume::load(&ws).prepass_attempts, 1, "attempt counted");
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert_eq!(orch.prepass_calls(), 2, "run 2 attempts the prepass");
+    assert_eq!(volume::load(&ws).prepass_attempts, 2, "attempt counted");
+    maybe_run_prepass(&ctx, &mut acc).await;
+    assert_eq!(
+        orch.prepass_calls(),
+        2,
+        "run 3 skips at the attempt ceiling: {:?}",
+        orch.seen.lock().unwrap()
+    );
+    assert_eq!(
+        volume::load(&ws).prepass_attempts,
+        2,
+        "a skipped run consumes no attempt"
+    );
+    assert!(
+        !volume::load(&ws).prepass_done,
+        "failure must not flip prepass_done (seed path stays live)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P2: the attempt ceiling exempts an empty roster — the prepass keeps
+/// being attempted so the new-project seed path retains its chance.
+/// (Via `maybe_run_prepass` directly: with no raw-driven seeding the
+/// volume scan answers empty, the roster stays empty.)
+#[tokio::test]
+async fn failing_prepass_keeps_attempting_with_empty_roster() {
+    let (dir, ws) = temp_ws("prepass_attempt_exempt");
+    write_raw_fixture(&ws, 1, "有月勇は聖剣を抜いた。彼は笑った。");
+    let orch = std::sync::Arc::new(FailingPrepassMock::new());
+    let trans = std::sync::Arc::new(LaneProbeMock::new());
+    let ctx = prepass_lane_ctx(ws.clone(), orch.clone(), trans);
+    let mut acc = Acc::default();
+    for run in 1..=3 {
+        maybe_run_prepass(&ctx, &mut acc).await;
+        assert_eq!(
+            orch.prepass_calls(),
+            run,
+            "empty roster stays exempt: run {run} still attempts"
+        );
+    }
+    assert!(
+        characters::load(&ws).is_empty(),
+        "roster stayed empty (exemption precondition): {:?}",
+        characters::load(&ws)
+    );
+    let attempts: u32 = volume::load(&ws).prepass_attempts;
+    assert_eq!(attempts, 3, "every attempt counted");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

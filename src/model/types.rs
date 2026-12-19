@@ -229,6 +229,14 @@ pub struct VolumeData {
     /// volume, so a re-run or resume does not repeat it.
     #[serde(default)]
     pub prepass_done: bool,
+    /// Prepass attempts spent (P2): incremented before each attempt by
+    /// `maybe_run_prepass`; at the attempt ceiling with a non-empty
+    /// roster the prepass is skipped instead of re-paying a failing call
+    /// on every follow-up run. Deliberately separate from `prepass_done`
+    /// — a failure must not read as done (the empty-roster seed path
+    /// keys on `prepass_done`).
+    #[serde(default)]
+    pub prepass_attempts: u32,
     /// Salted window-extraction hashes already completed successfully,
     /// per chapter (S3 done-cache): a re-run skips extraction calls for
     /// windows whose hash is recorded here. Only successes are stored —

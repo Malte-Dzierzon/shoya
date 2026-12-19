@@ -46,6 +46,14 @@ pub fn set_prepass_done(ws: &Workspace, done: bool) -> std::io::Result<()> {
     write(ws, &data)
 }
 
+/// Record the number of prepass attempts spent for this volume and persist
+/// (P2 attempted-marker; counts attempts, unlike `set_prepass_done`).
+pub fn set_prepass_attempts(ws: &Workspace, attempts: u32) -> std::io::Result<()> {
+    let mut data = load(ws);
+    data.prepass_attempts = attempts;
+    write(ws, &data)
+}
+
 /// Merge successfully completed window-extraction hashes (S3 done-cache)
 /// into the volume's per-chapter record and persist. Existing hashes are
 /// kept; duplicates are not repeated.
