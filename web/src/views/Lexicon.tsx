@@ -13,7 +13,6 @@ import {
   ChevronUpIcon,
   EmptyState,
   Field,
-  MetaPills,
   Notice,
   PageHeader,
   PopoverPanel,
@@ -74,7 +73,7 @@ function thClass(): string {
   return "px-2 py-2 text-left text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) whitespace-nowrap";
 }
 function tdClass(): string {
-  return "px-2 py-1.5 align-middle";
+  return "px-2 py-2 align-top";
 }
 
 export function Lexicon(props: { projectId?: string }): JSX.Element {
@@ -628,7 +627,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                                     <For each={GLOSSARY_POLICIES}>{(p) => <option value={p}>{p}</option>}</For>
                                   </SelectInput>
                                 </td>
-                                <td class="px-2 py-2 align-top">
+                                <td class={tdClass()}>
                                   <CellTextArea rows={notesRows(row.notes)} value={row.notes} aria-label="Notes" onInput={(e) => updateGlossary(index, { notes: e.currentTarget.value })} />
                                 </td>
                                 <Show when={advanced()}>
@@ -755,7 +754,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                                     </SelectInput>
                                   </Show>
                                 </td>
-                                <td class="px-2 py-2 align-top">
+                                <td class={tdClass()}>
                                   <CellTextArea rows={notesRows(row.notes)} value={row.notes} aria-label="Notes" onInput={(e) => updateCharacter(index, { notes: e.currentTarget.value })} />
                                 </td>
                                 <td class={tdClass()}>
@@ -888,9 +887,12 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
           )}
         </Show>
 
-        {/* Save bar */}
+        {/* Save bar: static under the tables (Scheibe 3) — a sticky
+            bottom bar in document flow always covers the viewport
+            strip behind it (it hid the first glossary row); static
+            guarantees no row is ever covered at any scroll position. */}
         <Show when={lexicon()?.exists}>
-          <div class="sticky bottom-4 mt-5 flex flex-wrap items-center gap-3 rounded-(--radius-md) border border-(--border) bg-(--surface) px-4 py-3 shadow-(--shadow-pop)">
+          <div class="mt-5 flex flex-wrap items-center gap-3 rounded-(--radius-md) border border-(--border) bg-(--surface) px-4 py-3 shadow-(--shadow-sm)">
             <span class="text-[13px] text-(--muted)">
               {mode() === "raw"
                 ? "Raw body edit — data block preserved."
@@ -899,13 +901,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                   : "All changes saved."}
             </span>
             <Badge variant={dirty() ? "warn" : "ok"}>{dirty() ? "Unsaved" : "Metadata synced"}</Badge>
-            <span class="ml-auto flex items-center gap-2">
-              <MetaPills
-                items={[
-                  ["scope", scope() === "root" ? "Project root" : `Vol ${scopeVol()}`],
-                  ["section", section()],
-                ]}
-              />
+            <span class="ml-auto">
               <Button variant="primary" disabled={busy()} onClick={() => void save()}>
                 {section() === "style" && mode() === "grid" ? "Save style" : "Save"}
               </Button>
