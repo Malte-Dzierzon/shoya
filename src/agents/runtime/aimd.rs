@@ -1,11 +1,27 @@
 //! AIMD concurrency limiter for the parallel chunk pool: halve admission
 //! immediately on provider pressure (HTTP 429 / stream stall), regrow +1
-//! every 4th clean chunk. Atomics only — shared via `Arc`, no lock needed
+//! every 4th clean chunk, or once per [`REGROWTH_WINDOW_MS`] after at
+//! least 2 clean chunks since the last pressure event (whichever path
+//! earns a slot first). Atomics only — shared via `Arc`, no lock needed
 //! for the slot policy; the semaphore reconciliation below takes a short
 //! synchronous mutex (never held across an await) so concurrent
 //! shrink/grow reconciliations cannot double-forget or double-add.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Wall-clock window after a pressure event before the time-based
+/// regrowth path may earn a slot back (with >= 2 clean chunks). At
+/// ~25 s per serial call the streak-only policy needed ~100 s per
+/// regained slot at `slots == 1`; this path regrows after ~2 clean
+/// completions once the window has elapsed since the pressure anchor.
+pub const REGROWTH_WINDOW_MS: u64 = 45_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 /// Additive-increase / multiplicative-decrease slot limiter. `max` is the
 /// configured worker ceiling; `slots` starts at `max`.
@@ -13,6 +29,10 @@ pub struct AimdLimiter {
     pub slots: AtomicUsize,
     pub max: usize,
     pub clean_streak: AtomicUsize,
+    /// Wall-clock ms of the last pressure event; re-anchored at every
+    /// growth so the time-based path paces one slot per window.
+    /// 0 = no pressure seen yet.
+    last_pressure_at_ms: AtomicU64,
     /// Total permits currently handed out to the admission semaphore
     /// (`available + held`); starts at `max` because the semaphore is
     /// constructed with `max` permits alongside this limiter. Invariant:
@@ -30,6 +50,7 @@ impl AimdLimiter {
             slots: AtomicUsize::new(max),
             max,
             clean_streak: AtomicUsize::new(0),
+            last_pressure_at_ms: AtomicU64::new(0),
             permits_total: AtomicUsize::new(max),
             sync_lock: std::sync::Mutex::new(()),
         }
@@ -106,14 +127,37 @@ impl AimdLimiter {
         changed
     }
 
-    /// One chunk completed without provider pressure. Every 4th consecutive
-    /// clean chunk earns a slot back (up to `max`). Returns `(old, new)`
-    /// when slots grew. CAS loop: concurrent growers never lose an update.
+    /// One chunk completed without provider pressure. Growth paths:
+    /// every 4th consecutive clean chunk earns a slot back (up to `max`),
+    /// and a clean chunk with `streak >= 2` earns one once
+    /// [`REGROWTH_WINDOW_MS`] has elapsed since the pressure anchor
+    /// (the anchor is reset at that growth). Returns `(old, new)` when
+    /// slots grew. CAS loop: concurrent growers never lose an update.
     pub fn on_clean_chunk(&self) -> Option<(usize, usize)> {
+        self.on_clean_chunk_at(now_ms())
+    }
+
+    /// [`Self::on_clean_chunk`] with an explicit clock (deterministic tests).
+    fn on_clean_chunk_at(&self, now: u64) -> Option<(usize, usize)> {
         let streak = self.clean_streak.fetch_add(1, Ordering::Relaxed) + 1;
-        if !streak.is_multiple_of(4) {
+        let last_pressure = self.last_pressure_at_ms.load(Ordering::Relaxed);
+        let time_based = last_pressure != 0
+            && streak >= 2
+            && now.saturating_sub(last_pressure) >= REGROWTH_WINDOW_MS;
+        if !time_based && !streak.is_multiple_of(4) {
             return None;
         }
+        let grown = self.try_grow_one()?;
+        self.last_pressure_at_ms.store(now, Ordering::Relaxed);
+        if time_based {
+            // Fresh proof for the next slot: count cleans from here.
+            self.clean_streak.store(0, Ordering::Relaxed);
+        }
+        Some(grown)
+    }
+
+    /// CAS-increment slots by one (never above `max`).
+    fn try_grow_one(&self) -> Option<(usize, usize)> {
         loop {
             let old = self.slots.load(Ordering::Relaxed);
             if old >= self.max {
@@ -140,7 +184,13 @@ impl AimdLimiter {
     /// Returns `(old, new)` when slots changed. CAS loop: concurrent
     /// pressures serialize instead of all storing from the same `old`.
     pub fn on_pressure(&self) -> Option<(usize, usize)> {
+        self.on_pressure_at(now_ms())
+    }
+
+    /// [`Self::on_pressure`] with an explicit clock (deterministic tests).
+    fn on_pressure_at(&self, now: u64) -> Option<(usize, usize)> {
         self.clean_streak.store(0, Ordering::Relaxed);
+        self.last_pressure_at_ms.store(now, Ordering::Relaxed);
         loop {
             let old = self.slots.load(Ordering::Relaxed);
             if old <= 1 {
@@ -187,27 +237,60 @@ mod tests {
     #[test]
     fn regrows_one_slot_every_fourth_clean_chunk() {
         let l = AimdLimiter::new(4);
-        assert_eq!(l.on_pressure(), Some((4, 2)));
-        assert_eq!(l.on_clean_chunk(), None);
-        assert_eq!(l.on_clean_chunk(), None);
-        assert_eq!(l.on_clean_chunk(), None);
-        assert_eq!(l.on_clean_chunk(), Some((2, 3)));
+        assert_eq!(l.on_pressure_at(100_000), Some((4, 2)));
+        // All cleans inside the regrowth window: only the streak path fires.
+        assert_eq!(l.on_clean_chunk_at(101_000), None);
+        assert_eq!(l.on_clean_chunk_at(102_000), None);
+        assert_eq!(l.on_clean_chunk_at(103_000), None);
+        assert_eq!(l.on_clean_chunk_at(104_000), Some((2, 3)));
         assert_eq!(l.slots(), 3);
     }
 
     #[test]
     fn pressure_resets_the_clean_streak() {
         let l = AimdLimiter::new(4);
-        assert_eq!(l.on_pressure(), Some((4, 2)));
-        l.on_clean_chunk();
-        l.on_clean_chunk();
-        l.on_clean_chunk();
-        // Streak was 3; pressure resets it, so the next 3 cleans earn nothing.
-        assert_eq!(l.on_pressure(), Some((2, 1)));
-        assert_eq!(l.on_clean_chunk(), None);
-        assert_eq!(l.on_clean_chunk(), None);
-        assert_eq!(l.on_clean_chunk(), None);
+        assert_eq!(l.on_pressure_at(100_000), Some((4, 2)));
+        l.on_clean_chunk_at(101_000);
+        l.on_clean_chunk_at(102_000);
+        l.on_clean_chunk_at(103_000);
+        // Streak was 3; pressure resets it (and re-anchors the window), so
+        // the next 3 cleans inside the new window earn nothing.
+        assert_eq!(l.on_pressure_at(200_000), Some((2, 1)));
+        assert_eq!(l.on_clean_chunk_at(201_000), None);
+        assert_eq!(l.on_clean_chunk_at(202_000), None);
+        assert_eq!(l.on_clean_chunk_at(203_000), None);
         assert_eq!(l.slots(), 1);
+    }
+
+    #[test]
+    fn regrows_after_window_with_two_clean_chunks() {
+        let l = AimdLimiter::new(2);
+        assert_eq!(l.on_pressure_at(100_000), Some((2, 1)));
+        // One clean chunk is not proof enough, however much time passed.
+        assert_eq!(l.on_clean_chunk_at(100_000 + 10 * REGROWTH_WINDOW_MS), None);
+        // Second clean with the window elapsed since pressure: +1 slot,
+        // instead of waiting for a 4-chunk streak.
+        assert_eq!(
+            l.on_clean_chunk_at(100_000 + 10 * REGROWTH_WINDOW_MS + 1_000),
+            Some((1, 2))
+        );
+        assert_eq!(l.slots(), 2);
+    }
+
+    #[test]
+    fn time_based_regrowth_paces_one_slot_per_window() {
+        let l = AimdLimiter::new(4);
+        assert_eq!(l.on_pressure_at(100_000), Some((4, 2)));
+        let t = 100_000 + REGROWTH_WINDOW_MS;
+        assert_eq!(l.on_clean_chunk_at(t), None);
+        assert_eq!(l.on_clean_chunk_at(t), Some((2, 3)));
+        // The growth re-anchored the window and reset the streak: cleans
+        // right after earn nothing until the next window (with >= 2 cleans)
+        // or 4 fresh cleans.
+        assert_eq!(l.on_clean_chunk_at(t + 1_000), None);
+        assert_eq!(l.on_clean_chunk_at(t + 2_000), None);
+        assert_eq!(l.on_clean_chunk_at(t + REGROWTH_WINDOW_MS), Some((3, 4)));
+        assert_eq!(l.slots(), 4);
     }
 
     #[test]
