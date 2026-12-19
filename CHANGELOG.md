@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.15.0 (2026-12-19)
+
+Upgrade note: data-compatible — existing projects load unchanged (the
+`literary_profile` bool keeps parsing and now maps to the new domain
+profile field; nothing is rewritten on disk). Runtime paths, markers, and
+CLI flags are unchanged. One removal to note: the optional `ops/`
+background automation (systemd units + Python model-rotation/health
+scripts) is deleted; installations that enabled those units should
+disable/remove them, the engine never needed them.
+
+### Added
+
+- Universal target-language selection: the TUI language cycle now walks
+  all seven dedicated profiles (German, English, French, Japanese,
+  Chinese, Korean, Thai) in both directions instead of only de/en, and
+  the web dashboard offers the same seven languages as preferred target.
+- Domain profiles: `DomainProfile::{Literary, Generic}` replaces the
+  `literary_profile` boolean (legacy bool configs still read correctly);
+  Generic keeps the literary gates (bible/prepass/style/curator) off, as
+  the old `false` did. Prompt composition is byte-identical per profile.
+- DOCX exports now carry `w:lang` (the book's language) on every text
+  run, so Word spell-checking uses the right dictionary.
+- EPUB/Markdown/DOCX export headings (volume, synopsis, contents) are
+  localized from the target language profile instead of falling back to
+  English for non-Thai languages.
+
+### Changed
+
+- Background automation removed: `ops/` (systemd units, model rotator,
+  health watchdog) and the matching dashboard panels (free-model
+  rotation tab, watchdog/service status) are gone; the lockfile already
+  recovered stale locks on its own. The NeedsReview export gate is now
+  typed state instead of a warning-string match.
+- Pipeline hardening: the structured-presync seed honors its kill switch
+  and shares the prepass attempt budget, scanner chapter windows are
+  capped (surplus defers instead of failing), volume scanner sampling
+  covers mixed volumes, and the window-scan done-cache is bounded.
+  Language-specific scanner/morphology dispatch (entity scan, German
+  stem matching, Thai legacy cleanup) is now driven by language-profile
+  fields instead of hard-coded language comparisons.
+
+### Fixed
+
+- `french` as a stored preferred-language value failed to parse; the
+  legacy long-form language codes are now complete.
+- Scheduler rate-limit gate could lose its bump under mutex contention;
+  the deadline gate now always lands.
+
 ## v0.14.1 (2026-12-16)
 
 Upgrade note: data-compatible — workspace files load unchanged (the new
