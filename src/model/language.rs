@@ -688,6 +688,29 @@ const GENERIC_USER_TEXTS: UserMessageTexts = UserMessageTexts {
 /// previously hardcoded for every source, now scoped to JP sources.
 const JP_SOURCE_RULES: &str = "SOURCE PROFILE — Japanese source text: honorific mapping (san/kun/titles) and politeness registers follow the project mappings and are conveyed through target-language address and voice; ruby/furigana readings render as the base text without residue; giongo/gitaigo become evocative target-language action, imagery, or SFX — no raw kana or meaningless transliteration unless plot-critical; no stray Japanese punctuation or kana/kanji residue in ordinary target prose unless visible Japanese is plot-critical.";
 
+/// Export-artifact label words (U5): the generated front-matter and
+/// navigation wording of an exported book — the volume word in the
+/// display title (`{Title} — {volume} {NN}`), the synopsis heading, and
+/// the contents heading. Dedicated profiles carry their own language's
+/// words; profiles without them (generic fallback) resolve through
+/// [`export_labels_for`] to [`DEFAULT_EXPORT_LABELS`], the former
+/// else-branch English wording, so unknown codes keep their previous
+/// output instead of crashing or leaking another language's labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportLabels {
+    pub volume: &'static str,
+    pub synopsis: &'static str,
+    pub contents: &'static str,
+}
+
+/// Fallback export labels for profiles without dedicated wording: the
+/// English words the exporters used for every non-Thai target before U5.
+pub const DEFAULT_EXPORT_LABELS: ExportLabels = ExportLabels {
+    volume: "Volume",
+    synopsis: "Synopsis",
+    contents: "Contents",
+};
+
 /// All static per-language data for one language (U3 registry entry).
 ///
 /// The pack slots mirror the per-agent rule layers the prompt composer
@@ -723,6 +746,10 @@ pub struct LanguageProfile {
     /// (`## บท {CH}`, `## 第{CH}章`, …). `None` (generic profiles)
     /// falls back to the neutral `## {CH}` form.
     pub chapter_heading: Option<&'static str>,
+    /// Generated export-artifact label words (U5); `None` on generic
+    /// profiles, resolved to [`DEFAULT_EXPORT_LABELS`] by
+    /// [`export_labels_for`].
+    pub export_labels: Option<ExportLabels>,
     pub script: ScriptClass,
     /// Rendering-presence morphology for glossary checks (guard,
     /// pipeline stem guard, risk score): `German` profiles match via
@@ -768,6 +795,11 @@ const THAI_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("ไทย"),
     user_texts: &THAI_USER_TEXTS,
     chapter_heading: Some("## บท {CH}"),
+    export_labels: Some(ExportLabels {
+        volume: "เล่ม",
+        synopsis: "เรื่องย่อ",
+        contents: "สารบัญ",
+    }),
     source_rules: "",
     pack_rules: r#"Thai target: polished, natural Thai light-novel prose for Thai readers.
 
@@ -832,6 +864,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("English"),
     user_texts: &ENGLISH_USER_TEXTS,
     chapter_heading: Some("## Chapter {CH}"),
+    export_labels: Some(DEFAULT_EXPORT_LABELS),
     source_rules: "",
     pack_rules: r#"English target: publication-ready English light-novel prose for native English-language light-novel readers.
 - idiomatic, commercially published English over Japanese word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
@@ -870,6 +903,11 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("Deutsch"),
     user_texts: &GERMAN_USER_TEXTS,
     chapter_heading: Some("## Kapitel {CH}"),
+    export_labels: Some(ExportLabels {
+        volume: "Band",
+        synopsis: "Klappentext",
+        contents: "Inhalt",
+    }),
     source_rules: "",
     pack_rules: r#"German target: publication-ready German light-novel prose for native German readers, in whatever genre and setting this book has.
 - register: natural, fluent literary German suited to this book's genre and setting; no modern slang where it breaks the setting, no anglicisms where a German word exists, no translationese (no word-for-word calques from Japanese, English, or Chinese intermediary readings — no calqued sentence rhythm or connectives)
@@ -910,6 +948,11 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("Français"),
     user_texts: &FRENCH_USER_TEXTS,
     chapter_heading: Some("## Chapitre {CH}"),
+    export_labels: Some(ExportLabels {
+        volume: "Tome",
+        synopsis: "Résumé",
+        contents: "Sommaire",
+    }),
     source_rules: "",
     pack_rules: r#"French target: publication-ready French prose for native French readers.
 - idiomatic, commercially published French over source word order; recast modifier chains, omitted subjects, fragments, and topic markers without changing viewpoint, causality, emphasis, or information order
@@ -947,6 +990,11 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("日本語"),
     user_texts: &GENERIC_USER_TEXTS,
     chapter_heading: Some("## 第{CH}章"),
+    export_labels: Some(ExportLabels {
+        volume: "巻",
+        synopsis: "あらすじ",
+        contents: "目次",
+    }),
     source_rules: JP_SOURCE_RULES,
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -976,6 +1024,11 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("中文"),
     user_texts: &GENERIC_USER_TEXTS,
     chapter_heading: Some("## 第{CH}章"),
+    export_labels: Some(ExportLabels {
+        volume: "卷",
+        synopsis: "简介",
+        contents: "目录",
+    }),
     source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -1005,6 +1058,11 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("한국어"),
     user_texts: &GENERIC_USER_TEXTS,
     chapter_heading: Some("## 제{CH}장"),
+    export_labels: Some(ExportLabels {
+        volume: "권",
+        synopsis: "줄거리",
+        contents: "목차",
+    }),
     source_rules: "",
     pack_rules: GENERIC_PACK_RULES,
     orchestrator_rules: "",
@@ -1064,6 +1122,7 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         label_native: label,
         user_texts: &GENERIC_USER_TEXTS,
         chapter_heading: None,
+        export_labels: None,
         source_rules: "",
         pack_rules: GENERIC_PACK_RULES,
         orchestrator_rules: "",
@@ -1101,6 +1160,16 @@ pub fn profile_label_en(code: &LanguageCode) -> &str {
         Some(profile) => &profile.label_en,
         None => code.as_str(),
     }
+}
+
+/// Export-artifact label words for `code` (U5): the dedicated profile's
+/// `export_labels`, or [`DEFAULT_EXPORT_LABELS`] when the profile carries
+/// none (generic fallback). Never fails: region/script variants resolve
+/// through the primary subtag like every other profile lookup.
+pub fn export_labels_for(code: &LanguageCode) -> ExportLabels {
+    profile_for(code)
+        .export_labels
+        .unwrap_or(DEFAULT_EXPORT_LABELS)
 }
 
 /// Heading line for one sampled source chapter (Kat3): the source
@@ -1400,5 +1469,27 @@ mod tests {
             generic_profile(LanguageCode::new("es").unwrap()).morphology,
             MorphologyKind::Exact
         );
+    }
+    /// U5: export labels come from the target profile; EN/TH keep their
+    /// pre-U5 wording byte-identically, region variants resolve by
+    /// primary subtag, and generic codes fall back to the defaults.
+    #[test]
+    fn registry_export_labels_come_from_profiles_with_generic_fallback() {
+        let en = export_labels_for(&LanguageCode::EN);
+        assert_eq!(en, DEFAULT_EXPORT_LABELS);
+        let th = export_labels_for(&LanguageCode::new("th-TH").unwrap());
+        assert_eq!(th.volume, "เล่ม");
+        assert_eq!(th.synopsis, "เรื่องย่อ");
+        assert_eq!(th.contents, "สารบัญ");
+        let de = export_labels_for(&LanguageCode::new("de-DE").unwrap());
+        assert_eq!(de.volume, "Band");
+        assert_eq!(de.contents, "Inhalt");
+        let fr = export_labels_for(&LanguageCode::new("fr").unwrap());
+        assert_eq!(fr.volume, "Tome");
+        assert_eq!(fr.synopsis, "Résumé");
+        assert_eq!(fr.contents, "Sommaire");
+        let es = export_labels_for(&LanguageCode::new("es").unwrap());
+        assert!(!profile_for(&LanguageCode::new("es").unwrap()).has_dedicated);
+        assert_eq!(es, DEFAULT_EXPORT_LABELS);
     }
 }

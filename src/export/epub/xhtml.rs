@@ -67,11 +67,7 @@ pub(crate) fn front_xhtml(book: &ExportBook) -> String {
 
 pub(crate) fn nav_xhtml(book: &ExportBook) -> String {
     let lang = book.language.as_str();
-    let toc_title = if lang == "th" {
-        "สารบัญ"
-    } else {
-        "Contents"
-    };
+    let toc_title = book.export_labels().contents;
     let mut items = String::new();
     items.push_str(&format!(
         "      <li><a href=\"front.xhtml\">{}</a></li>\n",
@@ -208,9 +204,10 @@ mod tranche_one_tests {
     #[test]
     fn front_xhtml_lists_title_label_and_synopsis() {
         let html = front_xhtml(&book());
-        assert!(html.contains("Roman — Volume 02"), "{html}");
+        assert!(html.contains("Roman — Band 02"), "{html}");
         assert!(html.contains("Band 2"), "{html}");
-        assert!(html.contains("Synopsis"), "{html}");
+        assert!(html.contains("Klappentext"), "{html}");
+        assert!(!html.contains("Volume"), "{html}");
         assert!(html.contains("Erste Zeile."), "{html}");
     }
 
@@ -242,5 +239,35 @@ mod tranche_one_tests {
         assert!(opf.contains("image/jpeg"), "{opf}");
         let dup = content_opf(&book(), Some(&std::path::PathBuf::from("/r/a.png")));
         assert!(!dup.contains("cover-image"), "{dup}");
+    }
+
+    #[test]
+    fn french_book_head_uses_french_profile_labels_and_lang() {
+        let mut fr = book();
+        fr.language = "fr".to_string();
+        let front = front_xhtml(&fr);
+        assert!(front.contains("xml:lang=\"fr\""), "{front}");
+        assert!(front.contains("Roman — Tome 02"), "{front}");
+        assert!(front.contains("Résumé"), "{front}");
+        assert!(!front.contains("German"), "{front}");
+        assert!(!front.contains("Volume"), "{front}");
+        let nav = nav_xhtml(&fr);
+        assert!(nav.contains("xml:lang=\"fr\""), "{nav}");
+        assert!(nav.contains("<title>Sommaire</title>"), "{nav}");
+        let opf = content_opf(&fr, None);
+        assert!(opf.contains("<dc:language>fr</dc:language>"), "{opf}");
+    }
+
+    #[test]
+    fn generic_language_falls_back_to_default_labels_without_crashing() {
+        let mut es = book();
+        es.language = "es".to_string();
+        let front = front_xhtml(&es);
+        assert!(front.contains("xml:lang=\"es\""), "{front}");
+        assert!(front.contains("Roman — Volume 02"), "{front}");
+        assert!(front.contains("Synopsis"), "{front}");
+        let nav = nav_xhtml(&es);
+        assert!(nav.contains("<title>Contents</title>"), "{nav}");
+        assert!(nav.contains("xml:lang=\"es\""), "{nav}");
     }
 }
