@@ -127,23 +127,32 @@ pub fn read_review_reason(ws: &Workspace, chapter: u32, chunk_idx: u32) -> Strin
 
 /// Append a pre-built `block` to `chapter`'s translated file, guarded by
 /// `marker` for idempotency. Returns bytes written (0 when `marker` is already
-/// present, i.e. a replay no-op).
+/// present, i.e. a replay no-op). `existing` is the caller's already-read
+/// file content when it has one (`append_chunk_with_hash` passes its guard
+/// read through, marker absent there); `None` reads the file here — exactly
+/// once either way, the same content serving the marker check and the
+/// append base. A failed read means an empty base, as before.
 async fn append_guarded(
     ws: &Workspace,
     chapter: u32,
     marker: &str,
     block: &str,
+    existing: Option<String>,
 ) -> std::io::Result<usize> {
     let path = ws.translated(chapter);
+    let existing = match existing {
+        Some(content) => Some(content),
+        None => tokio::fs::read_to_string(&path).await.ok(),
+    };
 
     // Idempotency: skip if the chunk's marker already exists, except when the
     // existing block is a prior review-needed commit. In that case a successful
     // retranslation must replace the flagged block so the chapter can become
     // clean/done again instead of staying NeedsReview forever.
-    if let Ok(existing) = tokio::fs::read_to_string(&path).await
+    if let Some(existing) = &existing
         && existing.contains(marker)
     {
-        if let Some(replaced) = replace_review_needed_block(&existing, marker, block) {
+        if let Some(replaced) = replace_review_needed_block(existing, marker, block) {
             // Crash-safe overwrite; this file is the resume substrate.
             atomic_write(&path, &replaced)?;
         }
@@ -158,7 +167,7 @@ async fn append_guarded(
     // handle, so a kill mid-write leaves old-or-new, never a torn tail. Plain
     // concatenation is byte-identical to appending. Single-writer per chapter
     // (serial loop / ordered commit), so the read-modify-write is race-free.
-    let mut out = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    let mut out = existing.unwrap_or_default();
     out.push_str(block);
     atomic_write(&path, &out)?;
     Ok(block.len())
@@ -183,7 +192,7 @@ pub async fn append_chunk(
     block.push_str(translated_text.trim_end_matches('\n'));
     block.push_str("\n\n");
 
-    append_guarded(ws, chapter, &marker, &block).await
+    append_guarded(ws, chapter, &marker, &block, None).await
 }
 
 /// Append chunk `chunk_index` bound to `source_hash` (see
@@ -213,12 +222,13 @@ pub async fn append_chunk_with_hash(
     block.push_str(translated_text.trim_end_matches('\n'));
     block.push_str("\n\n");
 
-    if let Ok(existing) = tokio::fs::read_to_string(ws.translated(chapter)).await
+    let existing = tokio::fs::read_to_string(ws.translated(chapter)).await.ok();
+    if let Some(existing) = &existing
         && existing.contains(&marker)
     {
         // Same source hash already on disk: a replay, keep the first write.
         // (Legacy marker idempotency, now bound to the source identity.)
-        if super::markers::chunk_source_hashes_in(&existing)
+        if super::markers::chunk_source_hashes_in(existing)
             .get(&chunk_index)
             .is_some_and(|stored| stored == source_hash)
         {
@@ -228,14 +238,17 @@ pub async fn append_chunk_with_hash(
             return Ok(0);
         }
         // Crash-safe overwrite; this file is the resume substrate.
-        if let Some(replaced) = replace_marker_block(&existing, &marker, &block) {
+        if let Some(replaced) = replace_marker_block(existing, &marker, &block) {
             atomic_write(&ws.translated(chapter), &replaced)?;
             return Ok(block.len());
         }
         return Ok(0);
     }
 
-    append_guarded(ws, chapter, &marker, &block).await
+    // Marker absent in `existing` (or the file is unreadable/absent, which
+    // `append_guarded` treats as an empty base): hand the single read
+    // through instead of re-reading twice on the miss path.
+    append_guarded(ws, chapter, &marker, &block, existing).await
 }
 
 /// Append the last (unapproved) attempt for a chunk that exhausted its review
@@ -325,7 +338,7 @@ async fn append_chunk_needs_review_inner(
     block.push_str(translated_text.trim_end_matches('\n'));
     block.push_str("\n\n");
 
-    append_guarded(ws, chapter, &marker, &block).await
+    append_guarded(ws, chapter, &marker, &block, None).await
 }
 
 /// Delete the translated output for `chapter`, if any, so a user-requested
