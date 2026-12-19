@@ -5,7 +5,9 @@ use super::span::{
     copied_continuity, extract_dialogue_spans, japanese_char_count,
 };
 
-use crate::model::{Character, GlossaryTerm, TargetLanguage, TermPolicy, profile_for};
+use crate::model::{
+    Character, GlossaryTerm, MorphologyKind, TargetLanguage, TermPolicy, profile_for,
+};
 use crate::ui::text::excerpt;
 use crate::workspace::characters::{text_claims_formal, text_claims_informal};
 use crate::workspace::glossary;
@@ -449,12 +451,12 @@ pub fn preferred_term_findings(
 }
 
 fn rendering_present(target_language: TargetLanguage, translated: &str, expected: &str) -> bool {
-    // German goes through the shared morphology matcher in
-    // `workspace::glossary` (the same one the pipeline stem guard uses),
-    // so an advisory never fires on a correctly inflected, umlauted or
-    // compounded rendering — and fires on token lookalikes only. Other
-    // targets keep the exact-substring test.
-    if target_language == TargetLanguage::German {
+    // Profiles with German morphology go through the shared morphology
+    // matcher in `workspace::glossary` (the same one the pipeline stem
+    // guard uses), so an advisory never fires on a correctly inflected,
+    // umlauted or compounded rendering — and fires on token lookalikes
+    // only. Exact profiles keep the exact-substring test.
+    if profile_for(target_language.code()).morphology == MorphologyKind::German {
         glossary::german_rendering_present(translated, expected)
     } else {
         translated.contains(expected)

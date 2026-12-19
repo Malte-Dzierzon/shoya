@@ -1,7 +1,7 @@
 //! Parallel-chunk guard, span repair and German stem checks (from `pipeline.rs`; unchanged).
 
 use crate::agents::audit;
-use crate::model::{Character, GlossaryTerm, TargetLanguage};
+use crate::model::{Character, GlossaryTerm, MorphologyKind, TargetLanguage, profile_for};
 use crate::workspace::glossary;
 use crate::workspace::translation::contains_review_banner;
 
@@ -82,8 +82,9 @@ pub(super) fn assess(
     options: AssessOptions,
     semantic_findings: &[audit::SemanticFinding],
 ) -> Assessment {
+    let morphology = profile_for(target.code()).morphology;
     let mut blocking = audit::audit_translation_mechanical(target, source, translated, terms);
-    if target == TargetLanguage::German {
+    if morphology == MorphologyKind::German {
         // The stem verdict supersedes the audit's exact-substring complaints
         // for the same terms: an inflected form must not read as a violation,
         // while a genuinely absent stem fails with the term list for repair.
@@ -124,9 +125,9 @@ pub(super) fn assess(
     // Advisory tier: the mechanical-advisory findings and the decided
     // semantic findings are serial-only (the Reviewer adjudicates them);
     // character alias/address forms and Preferred/ContextDependent term
-    // deviations are advisory in both paths. For German the DE stem guard
-    // above is already the hard superset for Preferred terms, so the
-    // advisory copy would only duplicate it.
+    // deviations are advisory in both paths. For German-morphology
+    // profiles the stem guard above is already the hard superset for
+    // Preferred terms, so the advisory copy would only duplicate it.
     let mut advisory = Vec::new();
     if options.semantic {
         advisory.extend(audit::advisory_findings_mechanical(
@@ -136,7 +137,7 @@ pub(super) fn assess(
     advisory = audit::advisory_findings_with_references_mechanical(
         target, source, translated, characters, advisory,
     );
-    if target != TargetLanguage::German {
+    if morphology != MorphologyKind::German {
         advisory.extend(audit::preferred_term_findings(
             target, source, translated, terms,
         ));
