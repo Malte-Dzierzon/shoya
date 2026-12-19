@@ -198,7 +198,7 @@ export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Elem
           </div>
         )}
       </Show>
-      <Show when={caseState.error()}>
+      <Show when={visible().length > 0 ? caseState.error() : undefined}>
         {(msg) => (
           <div class="mt-5">
             <Notice
