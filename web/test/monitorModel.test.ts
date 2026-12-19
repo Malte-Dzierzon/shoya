@@ -7,10 +7,13 @@ import {
   filterLogLines,
   formatCount,
   formatMs,
+  logLineLevel,
   pendingFromProgress,
+  pipelineFlow,
   stageModelLabel,
   toCallRows,
 } from "../src/monitorModel.ts";
+import type { PipelineFlowStep } from "../src/monitorModel.ts";
 import type { ActiveCallView, DebugSnapshot } from "../src/api.ts";
 
 function call(overrides: Partial<ActiveCallView> = {}): ActiveCallView {
@@ -123,6 +126,7 @@ describe("cacheSummary", () => {
       promptTokens: "10,000",
       cachedTokens: "2,500",
       hitRate: "25.0 %",
+      hitRateFraction: 0.25,
     });
   });
 });
@@ -165,5 +169,84 @@ describe("stageModelLabel", () => {
     assert.equal(stageModelLabel("repair", "auto"), "auto (reviewer)");
     assert.equal(stageModelLabel("repair", ""), "auto (reviewer)");
     assert.equal(stageModelLabel("translator", "m1"), "m1");
+  });
+});
+
+describe("logLineLevel", () => {
+  it("classifies error/warn/info from the same substrings as the filter", () => {
+    assert.equal(logLineLevel("error: provider failed"), "error");
+    assert.equal(logLineLevel("chunk FAILED after retries"), "error");
+    assert.equal(logLineLevel("WARN retrying chunk"), "warn");
+    assert.equal(logLineLevel("pipeline: chunk 3/12 committed"), "info");
+  });
+});
+
+describe("pipelineFlow", () => {
+  const stages = [
+    { role: "orchestrator", model: "orch-1" },
+    { role: "translator", model: "tr-1" },
+    { role: "reviewer", model: "rev-1" },
+    { role: "repair", model: "auto" },
+  ];
+  const base = {
+    running: false,
+    stages,
+    current: { chapter: null, chunk_done: 0, chunk_total: 0 },
+    volumeProgress: null,
+    activeAgents: [] as string[],
+  };
+
+  const states = (steps: PipelineFlowStep[]) => steps.map((s) => `${s.key}:${s.state}`);
+
+  it("marks an idle shelf honestly unknown instead of faking progress", () => {
+    assert.deepEqual(states(pipelineFlow(base)), [
+      "presync:unknown",
+      "translation:unknown",
+      "review:unknown",
+      "commit:unknown",
+    ]);
+  });
+
+  it("reflects in-flight agents and a half-committed chapter", () => {
+    const steps = pipelineFlow({
+      ...base,
+      running: true,
+      current: { chapter: 7, chunk_done: 3, chunk_total: 12 },
+      volumeProgress: { done: 2, total: 10, needs_review: 1 },
+      activeAgents: ["reviewer"],
+    });
+    assert.deepEqual(states(steps), [
+      "presync:done",
+      "translation:active",
+      "review:active",
+      "commit:active",
+    ]);
+    assert.match(steps[3].detail, /3\/12 chunks committed/);
+  });
+
+  it("does not invent a review outcome for a just-completed chapter", () => {
+    const steps = pipelineFlow({
+      ...base,
+      running: true,
+      current: { chapter: 7, chunk_done: 12, chunk_total: 12 },
+      volumeProgress: { done: 0, total: 10, needs_review: 0 },
+      activeAgents: [],
+    });
+    assert.deepEqual(states(steps), [
+      "presync:done",
+      "translation:done",
+      "review:unknown",
+      "commit:done",
+    ]);
+  });
+
+  it("marks stations waiting while a run starts without a chapter", () => {
+    const steps = pipelineFlow({ ...base, running: true });
+    assert.deepEqual(states(steps), [
+      "presync:waiting",
+      "translation:waiting",
+      "review:waiting",
+      "commit:waiting",
+    ]);
   });
 });

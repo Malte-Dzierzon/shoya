@@ -7,6 +7,7 @@ import {
   BookIcon,
   Button,
   CellInput,
+  CellTextArea,
   CheckLine,
   ChevronDownIcon,
   ChevronUpIcon,
@@ -37,6 +38,8 @@ import {
   blankGlossaryRow,
   filterCharacters,
   filterGlossary,
+  notesRows,
+  styleRuleRows,
   normalizePolicy,
   parseImportLines,
   styleBudgetStatus,
@@ -74,18 +77,26 @@ function tdClass(): string {
   return "px-2 py-1.5 align-middle";
 }
 
-export function Lexicon(): JSX.Element {
+export function Lexicon(props: { projectId?: string }): JSX.Element {
   const [projects, projectsState] = createStaticQuery(() => api.projects());
   const [selectedId, setSelectedId] = createSignal<string>("");
   const [scope, setScope] = createSignal<string>("root");
   const [section, setSection] = createSignal<Section>("glossary");
   const [mode, setMode] = createSignal<Mode>("grid");
 
+  // Selection follows the global shell context (`projectId` prop).
   createEffect(
     () => projects(),
     (list) => {
       if (!list || list.length === 0) return;
-      if (!selectedId() || !list.some((p) => p.id === selectedId())) setSelectedId(list[0].id);
+      if (props.projectId && list.some((p) => p.id === props.projectId)) {
+        if (selectedId() !== props.projectId) {
+          setSelectedId(props.projectId);
+          setScope("root");
+        }
+      } else if (!selectedId() || !list.some((p) => p.id === selectedId())) {
+        setSelectedId(list[0].id);
+      }
     },
   );
 
@@ -244,7 +255,7 @@ export function Lexicon(): JSX.Element {
         </div>
         <CheckLine label="Protected" checked={prot()} onChange={(e) => setProt(e.currentTarget.checked)} />
         <Field label="Notes">
-          <TextInput value={notes()} onInput={(e) => setNotes(e.currentTarget.value)} />
+          <TextArea rows={4} value={notes()} onInput={(e) => setNotes(e.currentTarget.value)} />
         </Field>
         <Button
           variant="primary"
@@ -302,7 +313,7 @@ export function Lexicon(): JSX.Element {
           </SelectInput>
         </Field>
         <Field label="Notes">
-          <TextInput value={notes()} onInput={(e) => setNotes(e.currentTarget.value)} />
+          <TextArea rows={4} value={notes()} onInput={(e) => setNotes(e.currentTarget.value)} />
         </Field>
         <Button
           variant="primary"
@@ -411,29 +422,9 @@ export function Lexicon(): JSX.Element {
         }
       >
         <div class="mt-5 flex flex-wrap items-end gap-3">
-          <label class="flex flex-col gap-1.5">
-            <span class="text-[12px] font-medium text-(--fg-secondary)">Project</span>
-            <SelectInput
-              class="w-[min(340px,86vw)]"
-              value={selectedId()}
-              onChange={(e) => {
-                setSelectedId(e.currentTarget.value);
-                setScope("root");
-              }}
-              aria-label="Project"
-            >
-              <For each={projects() ?? []}>
-                {(p) => (
-                  <option value={p.id}>
-                    {p.title} ({p.id})
-                  </option>
-                )}
-              </For>
-            </SelectInput>
-          </label>
-          <label class="flex flex-col gap-1.5">
+          <label class="flex w-full max-w-[200px] flex-col gap-1.5">
             <span class="text-[12px] font-medium text-(--fg-secondary)">Scope</span>
-            <SelectInput class="w-[200px]" value={scope()} onChange={(e) => setScope(e.currentTarget.value)} aria-label="Scope">
+            <SelectInput class="w-full max-w-[200px]" value={scope()} onChange={(e) => setScope(e.currentTarget.value)} aria-label="Scope">
               <option value="root">Project root</option>
               <For each={volumes()}>{(v) => <option value={`vol:${v.number}`}>{volumeLabel(v)}</option>}</For>
             </SelectInput>
@@ -566,7 +557,22 @@ export function Lexicon(): JSX.Element {
                     </Show>
 
                     <div class="mt-3 overflow-x-auto rounded-(--radius-md) border border-(--border)">
-                      <table class="w-full border-collapse min-w-[860px]">
+                      <table class="w-full table-fixed border-collapse min-w-[1020px]">
+                        <colgroup>
+                          <col class="w-[15%]" />
+                          <col class="w-[15%]" />
+                          <col class="w-[11%]" />
+                          <col class="w-[10%]" />
+                          <col class="w-[12%]" />
+                          <col class="w-[27%]" />
+                          <Show when={advanced()}>
+                            <col class="w-[10%]" />
+                            <col class="w-[11%]" />
+                            <col class="w-[12%]" />
+                            <col class="w-[9%]" />
+                          </Show>
+                          <col class="w-[44px]" />
+                        </colgroup>
                         <thead>
                           <tr class="bg-(--surface-subtle)">
                             <th class={thClass()}>Source *</th>
@@ -622,8 +628,8 @@ export function Lexicon(): JSX.Element {
                                     <For each={GLOSSARY_POLICIES}>{(p) => <option value={p}>{p}</option>}</For>
                                   </SelectInput>
                                 </td>
-                                <td class={tdClass()}>
-                                  <CellInput value={row.notes} aria-label="Notes" onInput={(e) => updateGlossary(index, { notes: e.currentTarget.value })} />
+                                <td class="px-2 py-2 align-top">
+                                  <CellTextArea rows={notesRows(row.notes)} value={row.notes} aria-label="Notes" onInput={(e) => updateGlossary(index, { notes: e.currentTarget.value })} />
                                 </td>
                                 <Show when={advanced()}>
                                   <td class={tdClass()}>
@@ -693,7 +699,15 @@ export function Lexicon(): JSX.Element {
                     </div>
 
                     <div class="mt-3 overflow-x-auto rounded-(--radius-md) border border-(--border)">
-                      <table class="w-full border-collapse min-w-[820px]">
+                      <table class="w-full table-fixed border-collapse min-w-[920px]">
+                        <colgroup>
+                          <col class="w-[17%]" />
+                          <col class="w-[17%]" />
+                          <col class="w-[19%]" />
+                          <col class="w-[11%]" />
+                          <col class="w-[30%]" />
+                          <col class="w-[44px]" />
+                        </colgroup>
                         <thead>
                           <tr class="bg-(--surface-subtle)">
                             <th class={thClass()}>Character *</th>
@@ -741,8 +755,8 @@ export function Lexicon(): JSX.Element {
                                     </SelectInput>
                                   </Show>
                                 </td>
-                                <td class={tdClass()}>
-                                  <CellInput value={row.notes} aria-label="Notes" onInput={(e) => updateCharacter(index, { notes: e.currentTarget.value })} />
+                                <td class="px-2 py-2 align-top">
+                                  <CellTextArea rows={notesRows(row.notes)} value={row.notes} aria-label="Notes" onInput={(e) => updateCharacter(index, { notes: e.currentTarget.value })} />
                                 </td>
                                 <td class={tdClass()}>
                                   <Button variant="ghost" size="sm" aria-label={`Delete character ${row.character || index}`} onClick={() => deleteCharacter(index)}>
@@ -782,7 +796,7 @@ export function Lexicon(): JSX.Element {
                         {(rule, index) => (
                           <div class="rounded-(--radius-md) border border-(--border) bg-(--surface-subtle) px-3.5 py-3">
                             <TextArea
-                              rows={Math.min(6, Math.max(2, rule.split("\n").length))}
+                              rows={styleRuleRows(rule)}
                               value={rule}
                               aria-label={`Style rule ${index() + 1}`}
                               onInput={(e) =>
@@ -820,7 +834,7 @@ export function Lexicon(): JSX.Element {
                       <h3 class="m-0 text-[13.5px] font-semibold text-(--fg)">Add rule</h3>
                       <div class="mt-2.5 flex flex-col gap-2.5">
                         <TextArea
-                          rows={3}
+                          rows={5}
                           placeholder="- Rule text…"
                           value={styleDraftText()}
                           aria-label="New style rule"

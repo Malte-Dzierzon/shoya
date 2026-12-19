@@ -1,10 +1,20 @@
 export { Badge, StatusBadge } from "./Badge";
 export type { BadgeProps, BadgeSize, BadgeVariant, StatusBadgeProps } from "./Badge";
+export { Disclosure } from "./Collapsible";
+export type { DisclosureProps } from "./Collapsible";
+export { FlowSteps } from "./FlowSteps";
+export type { FlowStep, FlowStepState } from "./FlowSteps";
+export { MaterialIcon } from "./MaterialIcons";
+export type { MaterialIconName, MaterialIconProps } from "./MaterialIcons";
+export { Progress } from "./Progress";
+export type { ProgressProps } from "./Progress";
+export { ProjectAvatar } from "./ProjectAvatar";
+export type { ProjectAvatarProps } from "./ProjectAvatar";
 export { Button, LinkButton, buttonClasses } from "./Button";
 export type { ButtonProps, ButtonSize, ButtonVariant, LinkButtonProps } from "./Button";
 export { Modal, PopoverPanel } from "./Dialog";
 export type { ModalProps, PopoverPanelProps } from "./Dialog";
-export { CellInput, CheckLine, Field, SelectInput, TextArea, TextInput } from "./FormControls";
+export { CellInput, CellTextArea, CheckLine, Field, SelectInput, TextArea, TextInput } from "./FormControls";
 export type { CheckLineProps, FieldProps, SelectInputProps, TextAreaProps, TextInputProps } from "./FormControls";
 export {
   ActivityIcon,

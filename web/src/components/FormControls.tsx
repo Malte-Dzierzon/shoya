@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { Show } from "solid-js";
+import { Show, createEffect, onCleanup } from "solid-js";
 
 const CONTROL_BASE =
   "w-full h-9 px-3 rounded-(--radius-sm) border border-(--border) bg-(--surface) text-(--fg) text-[14px] shadow-(--shadow-sm) transition-[border-color,background-color] duration-120 hover:border-(--border-strong) focus:outline-2 focus:outline-offset-1 focus:outline-(--accent) disabled:opacity-50 disabled:cursor-not-allowed placeholder:text-(--muted)";
@@ -52,8 +52,30 @@ export interface SelectInputProps extends JSX.SelectHTMLAttributes<HTMLSelectEle
 /** Native select with token styling (`.select-input` owns the chevron). */
 export function SelectInput(props: SelectInputProps): JSX.Element {
   const { class: cls, ...rest } = props;
+  let el: HTMLSelectElement | undefined;
+  let observer: MutationObserver | undefined;
+  // A select mounted before its options (async lists) keeps
+  // selectedIndex=-1 when the value was applied too early, and a
+  // rebuilt option list (filter/context change) drops the selection
+  // again — re-sync the controlled value whenever options change.
+  const syncValue = () => {
+    if (!el || props.value === undefined) return;
+    const wanted = String(props.value);
+    if (el.value !== wanted && [...el.options].some((o) => o.value === wanted)) {
+      el.value = wanted;
+    }
+  };
+  createEffect(() => props.value, syncValue);
+  onCleanup(() => observer?.disconnect());
   return (
     <select
+      ref={(node) => {
+        el = node;
+        observer?.disconnect();
+        observer = new MutationObserver(syncValue);
+        observer.observe(node, { childList: true });
+        syncValue();
+      }}
       {...rest}
       class={[CONTROL_BASE, "select-input appearance-none pr-8 cursor-pointer", cls ?? ""].filter(Boolean).join(" ")}
     />
@@ -72,6 +94,27 @@ export function CellInput(props: TextInputProps): JSX.Element {
       aria-invalid={invalid ? ("true" as const) : undefined}
       class={[
         "w-full h-8 px-2 rounded-(--radius-sm) border border-(--border) bg-(--surface) text-(--fg) text-[13px] transition-[border-color] duration-120 hover:border-(--border-strong) focus:outline-2 focus:outline-offset-1 focus:outline-(--accent) disabled:opacity-50 placeholder:text-(--muted)",
+        cls ?? "",
+        invalid ? "border-(--bad-border)" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    />
+  );
+}
+/**
+ * Compact multi-line grid-cell editor for long cell text (Lexicon Notes):
+ * same tokens as CellInput, grows via the `rows` the caller derives from
+ * the content (see `notesRows` in lexiconModel), manually resizable.
+ */
+export function CellTextArea(props: TextAreaProps): JSX.Element {
+  const { invalid, class: cls, ...rest } = props;
+  return (
+    <textarea
+      {...rest}
+      aria-invalid={invalid ? ("true" as const) : undefined}
+      class={[
+        "w-full px-2 py-1.5 rounded-(--radius-sm) border border-(--border) bg-(--surface) text-(--fg) text-[13px] leading-[1.5] resize-y transition-[border-color] duration-120 hover:border-(--border-strong) focus:outline-2 focus:outline-offset-1 focus:outline-(--accent) disabled:opacity-50 placeholder:text-(--muted)",
         cls ?? "",
         invalid ? "border-(--bad-border)" : "",
       ]

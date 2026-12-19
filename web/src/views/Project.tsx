@@ -55,7 +55,7 @@ const FILTERS: { value: string; label: string }[] = [
   { value: "done", label: "Done" },
 ];
 
-export function Project(props: { initialId?: string }): JSX.Element {
+export function Project(props: { projectId?: string }): JSX.Element {
   const [projects, projectsState] = createStaticQuery(() => api.projects());
   const [selectedId, setSelectedId] = createSignal<string>("");
   const [volumeNumber, setVolumeNumber] = createSignal<number>(1);
@@ -66,14 +66,15 @@ export function Project(props: { initialId?: string }): JSX.Element {
   const [notice, setNotice] = createSignal<NoticeState | undefined>(undefined);
   const [bibleBody, setBibleBody] = createSignal<string | undefined>(undefined);
 
-  // Default selection: hash pick, else first project.
+  // Context selection comes from the global shell bar (`projectId` prop);
+  // the view only falls back to the first project while that resolves.
   createEffect(
     () => projects(),
     (list) => {
       if (!list || list.length === 0) return;
       const current = selectedId();
-      if (props.initialId && list.some((p) => p.id === props.initialId) && current !== props.initialId) {
-        setSelectedId(props.initialId);
+      if (props.projectId && list.some((p) => p.id === props.projectId) && current !== props.projectId) {
+        setSelectedId(props.projectId);
       } else if (!current || !list.some((p) => p.id === current)) {
         setSelectedId(list[0].id);
       }
@@ -141,19 +142,19 @@ export function Project(props: { initialId?: string }): JSX.Element {
     const skipped = () => ch.kind !== "prose";
     return (
       <tr class="border-b border-(--border) last:border-b-0 hover:bg-(--surface-subtle)">
-        <td class="num px-3 py-2.5 text-[13px] text-(--muted) whitespace-nowrap">#{String(ch.number).padStart(3, "0")}</td>
-        <td class="px-3 py-2.5 text-[14px] text-(--fg) max-w-[420px]">
+        <td class="num px-3 py-3 text-[13px] text-(--muted) whitespace-nowrap">#{String(ch.number).padStart(3, "0")}</td>
+        <td class="px-3 py-3 text-[14px] text-(--fg) max-w-[560px]">
           <span class="block truncate" title={ch.title}>
             {ch.title || "(untitled)"}
           </span>
         </td>
-        <td class="px-3 py-2.5 whitespace-nowrap">
+        <td class="px-3 py-3 whitespace-nowrap">
           <StatusBadge status={ch.status} />
         </td>
-        <td class="px-3 py-2.5 text-[13px] text-(--fg-secondary) whitespace-nowrap">
+        <td class="px-3 py-3 text-[13px] text-(--fg-secondary) whitespace-nowrap">
           {ch.has_translated ? <span class="text-(--ok) font-medium">Yes</span> : "—"}
         </td>
-        <td class="px-3 py-2.5">
+        <td class="px-3 py-3">
           <div class="flex flex-wrap items-center gap-1.5 justify-end">
             <Button
               variant="ghost"
@@ -221,25 +222,6 @@ export function Project(props: { initialId?: string }): JSX.Element {
           </div>
         }
       >
-        <div class="mt-5 flex flex-wrap items-end gap-3">
-          <label class="flex flex-col gap-1.5">
-            <span class="text-[12px] font-medium text-(--fg-secondary)">Project</span>
-            <SelectInput
-              class="w-[min(360px,86vw)]"
-              value={selectedId()}
-              onChange={(e) => setSelectedId(e.currentTarget.value)}
-              aria-label="Project"
-            >
-              <For each={projects() ?? []}>
-                {(p) => (
-                  <option value={p.id}>
-                    {p.title} ({p.id})
-                  </option>
-                )}
-              </For>
-            </SelectInput>
-          </label>
-        </div>
 
         <Show when={notice()}>
           {(n) => (
@@ -267,24 +249,23 @@ export function Project(props: { initialId?: string }): JSX.Element {
         <Show when={overview()} fallback={<p class="mt-6 text-[14px] text-(--muted)">Loading project…</p>}>
           {(ov) => (
             <>
-              <section class="mt-5 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
+              <section class="mt-5 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
                 <div class="flex flex-wrap items-center gap-2.5">
-                  <h2 class="m-0 min-w-0 truncate text-[20px] font-semibold text-(--fg)">{ov().title}</h2>
+                  <h2 class="m-0 min-w-0 truncate text-[21px] font-semibold text-(--fg)">{ov().title}</h2>
                   <StatusBadge status={projectStatus(ov().run.running, ov().counts)} />
                 </div>
                 <Show when={ov().translated_title}>
                   <p class="m-0 mt-1 text-[14px] text-(--muted)">{ov().translated_title}</p>
                 </Show>
-                <div class="mt-2.5">
+                <div class="mt-3">
                   <MetaPills
                     items={[
-                      ["id", ov().id],
                       ["volumes", `${ov().volume_count} volume${ov().volume_count === 1 ? "" : "s"}`],
                       ["direction", directionLabel(ov())],
                     ]}
                   />
                 </div>
-                <div class="mt-3 max-w-[560px]">
+                <div class="mt-4 max-w-[600px]">
                   <ProgressBar fraction={progressFraction(ov().progress)} label={progressCaption(ov().progress)} />
                 </div>
                 <div class="mt-3.5 flex flex-wrap items-center gap-2">
@@ -343,10 +324,10 @@ export function Project(props: { initialId?: string }): JSX.Element {
 
               <section class="mt-4 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
                 <div class="flex flex-wrap items-end gap-3">
-                  <label class="flex flex-col gap-1.5">
+                  <label class="flex w-full max-w-[240px] flex-col gap-1.5">
                     <span class="text-[12px] font-medium text-(--fg-secondary)">Volume</span>
                     <SelectInput
-                      class="w-[240px]"
+                      class="w-full max-w-[240px]"
                       value={String(volume()?.number ?? "")}
                       onChange={(e) => setVolumeNumber(Number(e.currentTarget.value))}
                       aria-label="Volume"

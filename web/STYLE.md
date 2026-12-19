@@ -1,8 +1,9 @@
 # shoya Web UI — Style & Architecture Guide
 
 How to extend the Solid frontend (`web/`) without breaking the design
-system. This describes the IST state after Scheibe 1 (Streamlit parity);
-the mapping lives in `../docs/webui-parity-checklist.md`.
+system. This describes the state after Scheibe 2 (design pass on the
+Scheibe-1 parity UI: global project context, calmer density, Material
+icons); functional mapping stays in `../docs/webui-parity-checklist.md`.
 
 ## 1. Where things live
 
@@ -19,6 +20,7 @@ web/
     components/          shared UI (see §4) — barrel export in index.ts
     views/               one file per route (see §3)
     *Model.ts            pure view-model logic, unit-tested (see §6)
+    projectContextModel.ts global project-context derivations (§3)
   test/*.test.ts         node --test unit tests for the *Model modules
 ```
 
@@ -44,7 +46,7 @@ Token groups (consumed as arbitrary values, e.g. `bg-(--accent)`,
 | Borders | `--border`, `--border-strong` | hairlines, control borders, dashed empty states |
 | Accent | `--accent`, `--accent-hover`, `--accent-fg`, `--accent-subtle`, `--accent-border` | primary actions, focus rings, active nav/tab, links, highlights |
 | Status triads | `--ok/--warn/--bad` + `-subtle` + `-border` each | success/warning/danger: text, tinted bg, tinted border — always as a triad |
-| Radius | `--radius-xs` 2px, `--radius-sm` 4px, `--radius-md` 5px | crisp/architectural; never pill-round except badges/pills (`rounded-full`) |
+| Radius | `--radius-xs` 3px, `--radius-sm` 5px, `--radius-md` 8px, `--radius-lg` 12px | lightly rounded, never pill-like (Scheibe 2): badges/meta pills/progress tracks use `--radius-sm`; the only true circle is the status dot |
 | Elevation | `--shadow-sm`, `--shadow-pop`, `--backdrop` | cards, popovers/modals, dialog backdrop |
 
 Dark mode: `.dark` class on `<html>` (toggled in `App.tsx`, persisted
@@ -74,10 +76,23 @@ the stored choice wins, default light.
   theme toggle), hash router, and the `<main>` content column
   (`max-w-[1560px]`, `px-5 sm:px-8`, `py-10`).
 - Routes are hash-based (`#/overview`, `#/project?id=…`,
-  `#/monitor?id=…`, `#/lexicon`, `#/qa?project=&vol=&ch=`,
+  `#/monitor?id=…`, `#/lexicon?id=…`, `#/qa?project=&vol=&ch=`,
   `#/settings`). `parseHash` in `App.tsx` is the single parser;
-  query params become view props (`initialId`, QA `initial`).
+  query params become view props (global `projectId`, QA `initial`).
   Unknown hashes fall back to Overview.
+- **Project context (global, Scheibe 2):** `App.tsx` renders ONE
+  `ProjectContextBar` above every project-scoped view (all but
+  Settings): cover (`ProjectAvatar`), explicit `Project: <title>`
+  naming, slug/direction/volumes meta line, and one switcher select.
+  The context id is remembered in `localStorage["shoya-project"]`,
+  re-keyed by any route `?id=`/`?project=` param, and passed down as
+  the controlled `projectId` prop — views no longer own project
+  selects (QA previously had none at all). Switching re-keys the
+  current route via `hashForContext` in `projectContextModel.ts`
+  (`?id=` for Project/Monitor/Lexicon, `?project=` for QA with the
+  chapter deep-link dropped). QA scopes its chapter pool with
+  `qaProjectChapters`. On Overview the bar only sets the context; the
+  card list stays shelf-wide.
 - Nav order mirrors the Streamlit sidebar: Overview, Project,
   Monitor, Lexicon, QA & Reader, Settings. Active link = accent
   underline bar + `--fg` text (`aria-current="page"`).
@@ -85,7 +100,7 @@ the stored choice wins, default light.
   (`GET /api/shelf`), popover to change it (`PUT /api/shelf` →
   full reload so every view rescans), live-run count from the DTO.
 - Views mount/unmount on route change (Solid `<Show>`); state is
-  view-local signals — nothing global except the `api` client.
+  view-local signals plus the one global project context above.
 
 ## 4. Components (`src/components/`)
 
@@ -96,27 +111,49 @@ Never import deep paths from views.
 |---|---|---|
 | `Button`, `LinkButton`, `buttonClasses` | `Button.tsx` | all clickable actions; variants `primary/secondary/ghost/danger`, sizes `sm/md`. Anchors that look like buttons use `LinkButton` |
 | `Badge`, `StatusBadge` | `Badge.tsx` | pills/labels. `StatusBadge` maps status slugs to variant+dot (+labels like `needs_review`→"Needs review", pulse for running-active states) |
-| `TextInput`, `TextArea`, `SelectInput`, `CellInput`, `CheckLine`, `Field` | `FormControls.tsx` | token-styled controls; `Field` = label+hint wrapper; `CellInput` = dense h-8 variant for grids; `SelectInput` has the CSS chevron (`.select-input` in styles.css) |
+| `TextInput`, `TextArea`, `SelectInput`, `CellInput`, `CellTextArea`, `CheckLine`, `Field` | `FormControls.tsx` | token-styled controls; `Field` = label+hint wrapper; `CellInput` = dense h-8 variant for grids; `CellTextArea` = multi-line grid cell (long Notes, rows from content); `SelectInput` has the CSS chevron (`.select-input` in styles.css) |
 | `Tabs`, `SegmentedControl` | `Tabs.tsx` | underline tab bar (arrow-key roving) / compact radio pills (filters, modes) |
 | `Modal` | `Dialog.tsx` | native `<dialog>`: focus trap/Esc/backdrop from the platform; `wide` for editors |
 | `PopoverPanel` | `Dialog.tsx` | `st.popover` equivalent: button trigger + panel, Esc/outside-close, `onOpen` for fresh data |
-| `PageHeader`, `StatTile`, `EmptyState`, `Notice`, `ProgressBar`, `MetaPills` | `Layout.tsx` | view header; KPI tiles (tone via status triads); centered empty states; inline success/warn/error banners; progress tracks; label/value pill rows |
+| `PageHeader`, `StatTile`, `EmptyState`, `Notice`, `ProgressBar`, `MetaPills` | `Layout.tsx` | view header; KPI tiles (tone via status triads); centered empty states; inline success/warn/error banners; progress tracks (delegates to `Progress`); label/value rows |
+| `Progress` | `Progress.tsx` | `@subf/ui/progress` wrapper: lib owns role/aria + indicator width; `fraction=null` = indeterminate; optional triad `tone` |
+| `ProjectAvatar` | `ProjectAvatar.tsx` | `@subf/ui/avatar` wrapper for project covers (image + quiet fallback tile); portrait thumbs via caller size classes |
+| `FlowSteps` | `FlowSteps.tsx` | `@subf/ui/stepper` wrapper, read-only (disabled, navigation off): horizontal station chain with explicit per-step state incl. honest `unknown` |
+| `Disclosure` | `Collapsible.tsx` | `@subf/ui/collapsible` wrapper (reference-app pattern): animated panel via `.shoya-collapsible-panel`, rotating chevron; replaces native `<details>` where a designed expander is wanted |
 | Icons (`PlayIcon`, `PlusIcon`, …) | `Icons.tsx` | inline SVG set, stroke-based, sized via `size` prop. Add new glyphs here, never inline ad-hoc SVGs in views |
+| `MaterialIcon` | `MaterialIcons.tsx` | Google Material Symbols as inline SVG (filled, `currentColor`). **Sparingly, for section headers/status emphasis only** (Monitor flow stations, Settings pipeline groups, QA diagnoses) — never in top bar/nav, never emojis. Everyday controls keep the stroke set above |
 
 @subf/ui provides preset primitives used under the hood of the MVP
 base (themed via tokens); our components above are the public surface.
 Do not use @subf/ui components directly in views — wrap/generalize in
-`src/components/` first.
+`src/components/` first. Library inventory (checked against the
+reference app's usage + the 0.5.1 export map): **used via wrappers** —
+button (Button), dialog (native `<dialog>` + PopoverPanel instead),
+tabs/segmented (own Tabs/SegmentedControl on plain buttons — the
+reference wraps `@subf/ui/tabs`/`segmented-control`; ours predates it
+and works), progress, stepper, avatar, collapsible. **Checked, not
+used:** `meter` (Progress covers the cases; a second bar primitive
+adds nothing), `select`/`combobox` (native `SelectInput` + chevron is
+sufficient and keeps form semantics; combobox search is a feature,
+not a redesign), `tooltip` (native `title` on QA highlights suffices
+today), `scroll-area` (native overflow), `separator` (token borders
+in markup), accordion/tree/calendar/carousel/etc. (no matching
+existing Streamlit/Scheibe-1 function — out of scope for a design
+slice). Badge has no `@subf/ui` counterpart (custom in the reference
+app too).
 
 ## 5. View patterns
 
 Every view follows the same skeleton:
 
 1. `PageHeader` (title, subtitle, right-side actions: Refresh etc.).
-2. Selection row (project/volume selects) when the view is scoped.
+   The global project context bar (§3) sits above it in `App.tsx` —
+   views never render their own project select.
+2. Selection row (volume/scope selects) when the view is scoped.
 3. `Notice` area for action results (ok/bad), and a `Notice tone="bad"`
    with Retry for load errors.
-4. Content cards: `rounded-(--radius-md) border border-(--border) bg-(--surface) shadow-(--shadow-sm) px-5 py-4`.
+4. Content cards: `rounded-(--radius-lg) border border-(--border) bg-(--surface) shadow-(--shadow-sm) px-6 py-5`
+   (smaller nested panels keep `--radius-md`/`px-5 py-4`).
 5. States in order: loading text → error notice → empty state
    (`EmptyState`) → content. Never blank-screen a pending fetch.
 6. Tables: hairline rows, `bg-(--surface-subtle)` header row, mono
@@ -124,25 +161,52 @@ Every view follows the same skeleton:
 
 Per-view specifics:
 
-- **Overview**: card per project (cover 2:3, meta pills, progress,
-  action dock), Import `PopoverPanel`, bio `Modal`, export
-  `PopoverPanel` with download probe, live expander polling 6s while running.
+- **Overview**: one calm card per project (small 2:3 cover, title +
+  status, one quiet meta line, clamped synopsis, progress bar, a
+  3-up `StatTile` strip, and ONE horizontal action dock under a
+  hairline — no right-hand button column), Import `PopoverPanel`,
+  bio `Modal`, export `PopoverPanel` with download probe, live
+  expander polling 6s while running.
 - **Project**: header card (status precedence Running > NeedsReview >
-  Done > Idle), volume select + StatTile strip, chapter table with
-  50/page pagination + search/filter.
-- **Monitor**: status hero (poll 2s only while running), current/
-  pipeline/preview cards, log panel with filter + blob download,
-  diagnostics `<details>`, then the SSE telemetry section.
+  Done > Idle; the shell context bar already names id/direction, so
+  the card's meta row stays short), volume select + StatTile strip,
+  chapter table with 50/page pagination + search/filter.
+- **Monitor**: status hero (poll 2s only while running), then the
+  **pipeline flow card** (`FlowSteps` over `pipelineFlow` in
+  monitorModel: Presync/window-scan → Chunk translation →
+  Review/guard → Commit, derived only from snapshot fields — stage
+  list, current chapter/chunks, volume progress, in-flight call
+  agents; underivable states render honestly as `Unknown`), a
+  Current-state + Live-preview card pair, the log panel (filter +
+  blob download; per-line rows with a dezent colored INFO/WARN/ERROR
+  level from `logLineLevel`), diagnostics as a `Disclosure`, then
+  the SSE telemetry section (active calls as cards with an
+  indeterminate `Progress` — no invented totals — prompt cache as
+  `StatTile`s plus a hit-rate bar).
 - **Settings**: `Tabs` (Agents / Providers & Keys / Pipeline / General).
   Draft signals copied from the DTO on load; saves are explicit
-  buttons; keys show status only (never values).
+  buttons; keys show status only (never values). Pipeline tab groups
+  its fields under three visually led cards, each with ONE Material
+  icon (`layers` Concurrency & chunking, `fact-check` Quality &
+  orchestration, `timer` Timeouts & resilience) plus the unchanged
+  range hints.
 - **Lexicon**: segmented section (Glossary/Characters/Style) × mode
   (Grid/Raw). Grids keep the full row list in state; filters only
   narrow the display. Save sends the full list + `deleted_keys`
-  (server merge). Sticky save bar with synced/stale badge.
-- **QA**: filter segmented + markers toggle, Prev/Picker/Next,
-  numbered Raw/Translated columns with `title`-tooltip highlights,
-  diagnoses card, edit textarea + Save/Approve.
+  (server merge). Sticky save bar with synced/stale badge. Notes
+  cells are real textareas (`CellTextArea`, rows from `notesRows` —
+  content-height 3–8, resizable) and the Notes column is the widest
+  (`table-fixed` + `colgroup`); Style rule textareas show ≥4 rows
+  (`styleRuleRows`), Add-rule 5.
+- **QA**: filter segmented + markers toggle, Prev/Picker/Next over
+  the CONTEXT project's chapters only, numbered Raw/Translated
+  columns with `title`-tooltip highlights (no inner scroll cap —
+  the page scrolls; sticky header clears via `scroll-padding-top`
+  in styles.css), diagnoses card (Material `warning` header icon).
+  **No editing in the reader** (Scheibe 2, owner decision): the edit
+  textarea + Save are gone and the view never calls the translation
+  PUT (the backend endpoint stays, unused by this UI); the only
+  action is Approve & Clear Flag in the chapter header card.
 
 ## 6. Data layer
 
@@ -160,6 +224,9 @@ Per-view specifics:
   `node --test` (see `web/test/`). If a derivation is view-only
   one-off rendering glue, keep it in the view; if it encodes rules
   mirrored from Streamlit/Rust behavior, it belongs in a model + test.
+  (`projectContextModel` for the global context: resolve/hash/pool
+  rules; `monitorModel` additionally owns `pipelineFlow` +
+  `logLineLevel`; `lexiconModel` owns `notesRows`/`styleRuleRows`).
 - SSE: `subscribeMonitor` in `api.ts` (EventSource on `/api/monitor`),
   consumed only by Monitor's telemetry section. Polling is manual
   `setInterval` in effects, gated on `run.running`.

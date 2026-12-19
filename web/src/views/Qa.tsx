@@ -3,13 +3,13 @@ import type { JSX } from "@solidjs/web";
 import { api } from "../api";
 import type { QaChapterView } from "../api";
 import {
-  AlertIcon,
   BookIcon,
   Button,
   CheckLine,
   ChevronLeftIcon,
   ChevronRightIcon,
   EmptyState,
+  MaterialIcon,
   MetaPills,
   Notice,
   PageHeader,
@@ -18,7 +18,6 @@ import {
   SelectInput,
   StatTile,
   StatusBadge,
-  TextArea,
 } from "../components";
 import { createQuery, createStaticQuery } from "../query";
 import {
@@ -29,6 +28,7 @@ import {
   qaStatus,
   segmentLine,
 } from "../qaModel";
+import { qaProjectChapters } from "../projectContextModel";
 
 export interface QaInitial {
   project?: string;
@@ -49,7 +49,7 @@ const FILTER_ITEMS = [
   { value: "all", label: "All chapters" },
 ];
 
-export function Qa(props: { initial?: QaInitial }): JSX.Element {
+export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Element {
   const [list, listState] = createStaticQuery(() => api.qaList());
   const [needsReviewOnly, setNeedsReviewOnly] = createSignal(true);
   const [showMarkers, setShowMarkers] = createSignal(false);
@@ -57,10 +57,12 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
   const [initialApplied, setInitialApplied] = createSignal(false);
   const [notice, setNotice] = createSignal<{ message: string; ok: boolean } | undefined>(undefined);
   const [busy, setBusy] = createSignal(false);
-  const [draft, setDraft] = createSignal("");
 
   const chapters = createMemo(() => list()?.chapters ?? []);
-  const visible = createMemo(() => filterQaChapters(chapters(), needsReviewOnly()));
+  // The global shell context scopes the reader to one project (Scheibe 2);
+  // a deep-link `?project=` wins over the remembered context.
+  const contextProject = () => props.initial?.project ?? props.projectId;
+  const visible = createMemo(() => filterQaChapters(qaProjectChapters(chapters(), contextProject()), needsReviewOnly()));
 
   // Preselection from the Project view (`?project&vol&ch`): pick first,
   // widening the filter when the chapter is not flagged.
@@ -108,12 +110,6 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
     },
   );
 
-  createEffect(
-    () => caseDto()?.translated,
-    (translated) => {
-      if (translated !== undefined) setDraft(translated ?? "");
-    },
-  );
 
   const bullets = createMemo(() => {
     const dto = caseDto();
@@ -145,14 +141,14 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
   };
 
   const numberedLines = (lines: string[], terms: [string, string][], fallback: [string, string][] = []) => (
-    <div class="overflow-auto rounded-(--radius-sm) border border-(--border) bg-(--surface) max-h-[420px]">
+    <div class="overflow-hidden rounded-(--radius-md) border border-(--border)">
       <table class="w-full border-collapse">
         <tbody>
           <For each={lines}>
             {(line, i) => (
               <tr class="border-b border-(--border) last:border-b-0">
-                <td class="num w-10 px-2 py-1 text-right align-top text-[11.5px] text-(--muted) select-none">{i() + 1}</td>
-                <td class="px-2 py-1 text-[13px] leading-[1.65] text-(--fg-secondary) whitespace-pre-wrap break-words">
+                <td class="num w-12 px-3 py-1.5 text-right align-top text-[12px] text-(--muted) select-none">{i() + 1}</td>
+                <td class="px-3.5 py-1.5 text-[14.5px] leading-[1.75] text-(--fg-secondary) whitespace-pre-wrap break-words">
                   <Show when={line} fallback={" "}>
                     <For each={segmentLine(line, terms, fallback)}>
                       {(seg) => (
@@ -256,7 +252,7 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
                 fallback={
                   <div class="mt-5">
                     <EmptyState
-                      icon={<AlertIcon size={28} />}
+                      icon={<MaterialIcon name="warning" size={28} />}
                       title="Nothing flagged"
                       detail="No chapter carries a review flag right now. Switch to “All chapters” to browse everything."
                       inCard={false}
@@ -273,16 +269,18 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
                   <Button variant="secondary" size="sm" disabled={selectedIndex() <= 0} onClick={() => step(-1)}>
                     <ChevronLeftIcon size={14} /> Prev
                   </Button>
-                  <SelectInput
-                    class="w-[min(460px,80vw)] flex-1"
-                    value={selectedKey()}
-                    aria-label="Chapter"
-                    onChange={(e) => setSelectedKey(e.currentTarget.value)}
-                  >
-                    <For each={visible()}>
-                      {(ch) => <option value={chapterKey(ch)}>{chapterLabel(ch)}</option>}
-                    </For>
-                  </SelectInput>
+                  <Show when={visible().some((c) => chapterKey(c) === selectedKey())}>
+                    <SelectInput
+                      class="w-[min(460px,80vw)] flex-1"
+                      value={selectedKey()}
+                      aria-label="Chapter"
+                      onChange={(e) => setSelectedKey(e.currentTarget.value)}
+                    >
+                      <For each={visible()}>
+                        {(ch) => <option value={chapterKey(ch)}>{chapterLabel(ch)}</option>}
+                      </For>
+                    </SelectInput>
+                  </Show>
                   <Button
                     variant="secondary"
                     size="sm"
@@ -299,14 +297,27 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
                 <Show when={caseDto()} fallback={<p class="mt-6 text-[14px] text-(--muted)">Loading chapter…</p>}>
                   {(c) => (
                     <>
-                      <section class="mt-5 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
+                      <section class="mt-5 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
                         <div class="flex flex-wrap items-center gap-2.5">
-                          <h2 class="m-0 min-w-0 truncate text-[18px] font-semibold text-(--fg)">
+                          <h2 class="m-0 min-w-0 truncate text-[20px] font-semibold text-(--fg)">
                             {c().title || "(untitled)"}
                           </h2>
                           <StatusBadge status={qaStatus(selected()!)} />
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            class="ml-auto"
+                            disabled={busy()}
+                            onClick={() => void act(() => api.approve(c().project_id, c().volume, c().chapter))}
+                          >
+                            Approve &amp; Clear Flag
+                          </Button>
                         </div>
-                        <div class="mt-2">
+                        <p class="m-0 mt-1 text-[12.5px] text-(--muted)">
+                          Approving clears the review flags and archives the sidecar. Editing happens in the
+                          project files, not in the reader.
+                        </p>
+                        <div class="mt-3">
                           <MetaPills
                             items={[
                               ["project", c().project_id],
@@ -321,7 +332,7 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
                       <Show when={bullets().length > 0}>
                         <section class="mt-4 rounded-(--radius-md) border border-(--warn-border) bg-(--warn-subtle) px-5 py-4">
                           <h2 class="m-0 inline-flex items-center gap-2 text-[14px] font-semibold text-(--warn)">
-                            <AlertIcon size={15} /> Diagnoses
+                            <MaterialIcon name="warning" size={16} /> Diagnoses
                           </h2>
                           <ul class="m-0 mt-2.5 flex flex-col gap-1.5 pl-5 text-[13.5px] leading-[1.55] text-(--fg-secondary)">
                             <For each={bullets()}>{(b) => <li>{b}</li>}</For>
@@ -329,10 +340,10 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
                         </section>
                       </Show>
 
-                      <div class="mt-4 grid gap-4 xl:grid-cols-2">
-                        <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-4 py-3.5 shadow-(--shadow-sm)">
+                      <div class="mt-5 grid gap-5 xl:grid-cols-2">
+                        <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
                           <h3 class="m-0 text-[13px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Raw</h3>
-                          <div class="mt-2.5">
+                          <div class="mt-3">
                             <Show
                               when={c().raw !== null}
                               fallback={<p class="m-0 text-[13.5px] text-(--muted)">(missing)</p>}
@@ -341,7 +352,7 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
                             </Show>
                           </div>
                         </section>
-                        <section class="rounded-(--radius-md) border border-(--border) bg-(--surface) px-4 py-3.5 shadow-(--shadow-sm)">
+                        <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
                           <h3 class="m-0 text-[13px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Translated</h3>
                           <div class="mt-2.5">
                             <Show
@@ -358,39 +369,6 @@ export function Qa(props: { initial?: QaInitial }): JSX.Element {
                         </section>
                       </div>
 
-                      <section class="mt-4 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                        <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Edit translation</h2>
-                        <p class="m-0 mt-1 text-[12.5px] text-(--muted)">
-                          Saving writes the full text back (with trailing newline); approving additionally clears the
-                          review flags and archives the sidecar.
-                        </p>
-                        <div class="mt-3">
-                          <TextArea
-                            rows={12}
-                            class="num text-[13px] leading-[1.6]"
-                            value={draft()}
-                            aria-label="Translation text"
-                            disabled={c().translated === null}
-                            onInput={(e) => setDraft(e.currentTarget.value)}
-                          />
-                        </div>
-                        <div class="mt-3 flex flex-wrap items-center gap-2">
-                          <Button
-                            variant="primary"
-                            disabled={busy() || c().translated === null}
-                            onClick={() => void act(() => api.saveTranslation(c().project_id, c().volume, c().chapter, draft()))}
-                          >
-                            Save Translation
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            disabled={busy()}
-                            onClick={() => void act(() => api.approve(c().project_id, c().volume, c().chapter))}
-                          >
-                            Approve &amp; Clear Flag
-                          </Button>
-                        </div>
-                      </section>
                     </>
                   )}
                 </Show>

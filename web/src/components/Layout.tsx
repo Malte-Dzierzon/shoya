@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
+import { Progress } from "./Progress";
 import { AlertIcon, CheckIcon } from "./Icons";
 
 export interface PageHeaderProps {
@@ -116,35 +117,17 @@ export function Notice(props: NoticeProps): JSX.Element {
 }
 
 export interface ProgressBarProps {
-  /** 0..1 fraction (clamped). */
-  fraction: number;
+  /** 0..1 fraction (clamped); `null` = indeterminate (no total known). */
+  fraction: number | null;
   label?: string;
   height?: "sm" | "md";
+  tone?: "accent" | "ok" | "warn" | "bad";
+  class?: string;
 }
 
-/** Hairline progress track with accent fill + optional caption. */
+/** Progress track on `@subf/ui/progress` (see Progress.tsx) + caption. */
 export function ProgressBar(props: ProgressBarProps): JSX.Element {
-  const pct = () => Math.min(100, Math.max(0, props.fraction * 100));
-  return (
-    <div>
-      <div
-        role="progressbar"
-        aria-valuenow={Math.round(pct())}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label={props.label ?? "Progress"}
-        class={[
-          "rounded-full bg-(--surface-subtle) overflow-hidden",
-          props.height === "sm" ? "h-1.5" : "h-2",
-        ].join(" ")}
-      >
-        <div class="h-full bg-(--accent) rounded-full transition-[width] duration-200" style={{ width: `${pct()}%` }} />
-      </div>
-      <Show when={props.label && props.height !== "sm"}>
-        <span class="num block mt-1.5 text-[12.5px] text-(--muted)">{props.label}</span>
-      </Show>
-    </div>
-  );
+  return <Progress fraction={props.fraction} label={props.label} height={props.height} tone={props.tone} class={props.class} />;
 }
 
 export interface MetaPillProps {
@@ -157,7 +140,7 @@ export function MetaPills(props: MetaPillProps): JSX.Element {
     <div class="flex flex-wrap gap-1.5">
       <For each={props.items}>
         {([label, value]) => (
-          <span class="inline-flex items-center gap-1.5 rounded-full border border-(--border) bg-(--surface-subtle) px-2.5 py-0.5 text-[12px] text-(--fg-secondary)">
+          <span class="inline-flex items-center gap-1.5 rounded-(--radius-sm) border border-(--border) bg-(--surface-subtle) px-2.5 py-0.5 text-[12px] text-(--fg-secondary)">
             <span class="text-(--muted)">{label}</span>
             <span class="num font-medium text-(--fg)">{value}</span>
           </span>

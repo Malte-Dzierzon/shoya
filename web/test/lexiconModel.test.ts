@@ -7,6 +7,8 @@ import {
   isSepLine,
   normalizeFlag,
   normalizePolicy,
+  notesRows,
+  styleRuleRows,
   parseImportLines,
   splitJpAliases,
   splitMdRow,
@@ -158,5 +160,27 @@ describe("styleTemplatesFor", () => {
     assert.equal(styleTemplatesFor("de")["Anrede (Du/Sie)"], "- Anrede: …");
     assert.equal(styleTemplatesFor("german")["Anrede (Du/Sie)"], "- Anrede: …");
     assert.equal(styleTemplatesFor("xx")["Typography"], "- Direct speech in “…” quotes; keep punctuation consistent.");
+  });
+});
+
+describe("notesRows", () => {
+  it("gives short notes a readable 3-row field", () => {
+    assert.equal(notesRows(""), 3);
+    assert.equal(notesRows("short note"), 3);
+  });
+
+  it("grows with wrapped length and explicit line breaks, capped at 8", () => {
+    assert.equal(notesRows("x".repeat(72)), 3);
+    assert.equal(notesRows("x".repeat(200)), 6);
+    assert.equal(notesRows("a\nb\nc\nd"), 4);
+    assert.equal(notesRows("x".repeat(1000)), 8);
+  });
+});
+
+describe("styleRuleRows", () => {
+  it("shows at least 4 rows and follows the rule's own lines", () => {
+    assert.equal(styleRuleRows("one line"), 4);
+    assert.equal(styleRuleRows("a\nb\nc\nd\ne"), 5);
+    assert.equal(styleRuleRows("a\n".repeat(20)), 8);
   });
 });
