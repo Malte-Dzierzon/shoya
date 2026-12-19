@@ -907,11 +907,11 @@ impl Overlay {
                     Action::None
                 }
                 KeyCode::Left | KeyCode::Char('h') if !st.lock_name => {
-                    st.target_language = st.target_language.cycled();
+                    st.target_language = st.target_language.cycled(false);
                     Action::None
                 }
                 KeyCode::Right | KeyCode::Char('l') if !st.lock_name => {
-                    st.target_language = st.target_language.cycled();
+                    st.target_language = st.target_language.cycled(true);
                     Action::None
                 }
                 KeyCode::Enter => {
@@ -2834,12 +2834,20 @@ mod tests {
             other => panic!("expected ImportFile, got {other:?}"),
         }
 
+        // Right walks the registry cycle forward: English → French (the
+        // old DE/EN-only cycle wrapped English back to German); Left is
+        // its inverse and returns to English.
         let mut ov = wizard_with_language(vec![], TargetLanguage::English);
         ov.handle_key(key(KeyCode::Right));
         let Overlay::Import(st) = &ov else {
             panic!("overlay changed variant")
         };
-        assert_eq!(st.target_language, TargetLanguage::German);
+        assert_eq!(st.target_language, TargetLanguage::French);
+        ov.handle_key(key(KeyCode::Left));
+        let Overlay::Import(st) = &ov else {
+            panic!("overlay changed variant")
+        };
+        assert_eq!(st.target_language, TargetLanguage::English);
     }
 
     #[test]

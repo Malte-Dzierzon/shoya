@@ -285,10 +285,13 @@ fn source_language_detect_label_and_serde() {
 fn german_target_language_label_code_cycle_and_serde() {
     assert_eq!(TargetLanguage::German.label(), "German");
     assert_eq!(TargetLanguage::German.code(), "de");
-    assert_eq!(TargetLanguage::Thai.cycled(), TargetLanguage::English);
-    assert_eq!(TargetLanguage::English.cycled(), TargetLanguage::German);
-    assert_eq!(TargetLanguage::German.cycled(), TargetLanguage::English);
-    // Legacy data still parses even though Thai is no longer selectable.
+    // Registry-derived cycle de→en→fr→ja→zh→ko→th (settings.rs `ALL`):
+    // Thai wraps forward to German instead of the old DE/EN-only jump to
+    // English, and English continues to French rather than back to German.
+    assert_eq!(TargetLanguage::Thai.cycled(true), TargetLanguage::German);
+    assert_eq!(TargetLanguage::English.cycled(true), TargetLanguage::French);
+    assert_eq!(TargetLanguage::German.cycled(true), TargetLanguage::English);
+    // Legacy long forms still parse; Thai is selectable via the cycle again.
     let th: TargetLanguage = serde_json::from_str(r#""thai""#).unwrap();
     assert_eq!(th, TargetLanguage::Thai);
     assert_eq!(TargetLanguage::default(), TargetLanguage::German);
@@ -325,7 +328,10 @@ fn language_auto_and_legacy_serde_round_trip() {
     assert!(serde_json::from_str::<TargetLanguage>(r#""""#).is_err());
     assert_eq!(TargetLanguage::FRENCH.label(), "French");
     assert_eq!(TargetLanguage::FRENCH.code().as_str(), "fr");
-    assert_eq!(TargetLanguage::FRENCH.cycled(), TargetLanguage::English);
+    assert_eq!(
+        TargetLanguage::FRENCH.cycled(true),
+        TargetLanguage::Japanese
+    );
 }
 
 #[test]

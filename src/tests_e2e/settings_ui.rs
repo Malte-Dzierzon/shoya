@@ -430,7 +430,16 @@ fn settings_preferred_language_defaults_to_german_and_cycles() {
         Overlay::Settings(st) => assert_eq!(st.preferred_language, TargetLanguage::English),
         _ => panic!("settings overlay"),
     }
+    // Second Right continues the registry cycle to French (the old
+    // DE/EN-only cycle wrapped back to German); Left walks it backward,
+    // so two Lefts return to the German default that is then saved.
     ov.handle_key(right);
+    match &ov {
+        Overlay::Settings(st) => assert_eq!(st.preferred_language, TargetLanguage::French),
+        _ => panic!("settings overlay"),
+    }
+    ov.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()));
+    ov.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()));
     match &ov {
         Overlay::Settings(st) => assert_eq!(st.preferred_language, TargetLanguage::German),
         _ => panic!("settings overlay"),
