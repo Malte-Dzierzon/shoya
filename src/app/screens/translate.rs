@@ -1265,9 +1265,6 @@ impl TranslateScreen {
                 }
             }
         };
-        let via = crate::llm::failover_state::active_provider()
-            .map(|p| truncate_cols(&format!(" · via {p}"), 32))
-            .unwrap_or_default();
         let head = Line::from(vec![
             Span::styled(
                 truncate_cols(
@@ -1292,7 +1289,6 @@ impl TranslateScreen {
                 Style::default().fg(theme.ink_soft),
             ),
             Span::styled(working, Style::default().fg(theme.status_working)),
-            Span::styled(via, Style::default().fg(theme.ink_faint)),
         ]);
         f.render_widget(
             Paragraph::new(head).style(Style::default().bg(theme.bg_panel)),

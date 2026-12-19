@@ -8,7 +8,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub mod client;
-pub mod failover_state;
 pub mod metering;
 pub mod models;
 pub mod providers;

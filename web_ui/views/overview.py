@@ -29,10 +29,7 @@ from components.fs import (
     split_data_block,
 )
 from components.runner import start_run
-from components.widgets import (
-    live_status_widget,
-    watchdog_line,
-)
+from components.widgets import live_status_widget
 
 _SOURCE_KEYS = ("source_language", "sourceLanguage", "source_lang")
 _COVER_SIZE = (300, 450)  # 2:3 book-cover thumbnail
@@ -226,9 +223,6 @@ def _card(proj: dict) -> None:
             _stat_items = [("Done", str(done)),
                            ("Needs review", str(needs)),
                            ("Pending", str(pending))]
-            wd = watchdog_line(proj)
-            if "—" not in wd:  # hide `watchdog: —` until a heartbeat exists
-                _stat_items.append(("Watchdog", wd.split(": ", 1)[-1]))
             ui.render_meta_pills(_stat_items)
         with dock_c:
             # Run controls first: Start / Resume is the single primary action.

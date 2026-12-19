@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import os
-import time
 from pathlib import Path
 
 import streamlit as st
 
 from components import ui
-from components.config_store import load_pool_raw, pool_entries
 from components.fs import bust_and_rerun, resolve_shelf, shelf_projects
 from views import lexicon, monitor, overview, qa, settings
 
@@ -92,15 +90,6 @@ if _rescan:
 _shelf = resolve_shelf(st.session_state["shelf"])
 
 try:
-    _pool = pool_entries(load_pool_raw())
-    _entries = _pool[0] if isinstance(_pool, tuple) else []
-except Exception:
-    _entries = []
-_now = time.time()
-_healthy = sum(1 for e in _entries
-               if isinstance(e, dict)
-               and float(e.get("cooldown_until", 0) or 0) <= _now)
-try:
     _live = sum(1 for p in shelf_projects(_shelf)
                 if isinstance(p, dict) and (p.get("run") or {}).get("running"))
 except Exception:
@@ -109,4 +98,4 @@ nav = st.navigation([pg_overview, pg_project, pg_monitor, pg_lexicon, pg_qa, pg_
                     position="sidebar")
 nav.run()
 
-ui.render_sidebar_status(_live, _healthy, len(_entries))
+ui.render_sidebar_status(_live)

@@ -16,8 +16,8 @@ use crate::model::{AppConfig, Provider};
 /// overwriting a real `config.json` with fixture credentials and dropping the
 /// API key with it.
 /// The one config-dir recipe, mirrored by `web_ui/components/fs.py`
-/// (`shoya_config_dir`) and `ops/model_rotator.py` (`shoya_dir`) — keep all
-/// three identical: 1. `$SHOYA_CONFIG_DIR` (non-empty, as given;
+/// (`shoya_config_dir`) — keep both identical: 1. `$SHOYA_CONFIG_DIR`
+/// (non-empty, as given;
 /// `$HONYA_CONFIG_DIR` is the deprecated fallback);
 /// 2. `$XDG_CONFIG_HOME/honya` (absolute only, per the XDG spec);
 /// 3. Windows only: `%APPDATA%/honya`; 4. `$HOME/.config/honya`;

@@ -132,7 +132,6 @@ def _role_model(models_cfg: dict, role: str) -> str:
 
 
 def build_options(*, role: str, provider: str, models_cfg: dict,
-                  pool: list | None = None,
                   catalog_ids: list | None = None,
                   custom_sentinel: str = CUSTOM_SENTINEL) -> list:
     """Fallback chain for one role, deduplicated, current value always first.
@@ -141,8 +140,7 @@ def build_options(*, role: str, provider: str, models_cfg: dict,
     2. `provider_models[provider]` (last active id of this provider),
     3. provider default model,
     4. distinct ids of the other roles on the same provider,
-    5. pool entries with a matching provider,
-    6. backend catalog ids for the provider (when fetched).
+    5. backend catalog ids for the provider (when fetched).
     `repair` additionally offers `""` ("Auto") first.
     """
     chain: list = [_role_model(models_cfg, role)]
@@ -155,9 +153,6 @@ def build_options(*, role: str, provider: str, models_cfg: dict,
             continue
         if isinstance(entry, dict) and str(entry.get("provider") or "") == provider:
             chain.append(str(entry.get("model") or "").strip())
-    for pe in pool or []:
-        if isinstance(pe, dict) and str(pe.get("provider") or "") == provider:
-            chain.append(str(pe.get("model") or "").strip())
     chain.extend(catalog_ids or [])
     seen: set = set()
     out: list = []
