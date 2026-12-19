@@ -3,7 +3,7 @@
 use super::{Acc, PipelineCtx};
 use crate::agents::continuity;
 use crate::llm::{ChatRequest, Message};
-use crate::model::{AppEvent, LogLevel, TargetLanguage, profile_for};
+use crate::model::{AppEvent, LogLevel, ScriptClass, TargetLanguage, profile_for};
 use crate::workspace::{Workspace, io::data_block, translation};
 
 /// Complete STYLE.md for the SYSTEM prompt: rules plus the whole style guide
@@ -14,7 +14,7 @@ pub(super) fn style_block_for(ws: &Workspace, target_language: TargetLanguage) -
 
 pub fn target_style_context(ws: &Workspace, target_language: TargetLanguage) -> String {
     let body = data_block::read_body(&ws.style_md());
-    if target_language == TargetLanguage::Thai {
+    if profile_for(target_language.code()).script == ScriptClass::Thai {
         return body;
     }
     let label = target_language.label();
@@ -183,6 +183,23 @@ mod tranche_one_tests {
         assert!(ctx.contains("2. Vermeide wörtliche Übersetzung"), "{ctx}");
         assert!(!ctx.contains("หลีกเลี่ยง"), "{ctx}");
         assert!(!ctx.contains("Target language: English"), "{ctx}");
+    }
+
+    #[test]
+    fn french_target_neutralizes_stale_thai_style_line() {
+        let ws = ws_with_style(
+            "fr",
+            Some("1. Regel\n2. หลีกเลี่ยงการแปลตรงตัว เรียบเรียงให้เป็นภาษาไทยที่เป็นธรรมชาติ\n3. Regel"),
+        );
+        let ctx = target_style_context(&ws, TargetLanguage::French);
+        assert!(ctx.starts_with("Target language: French."), "{ctx}");
+        assert!(
+            ctx.contains(
+                "2. Avoid literal translation and write natural, publication-ready English."
+            ),
+            "{ctx}"
+        );
+        assert!(!ctx.contains("หลีกเลี่ยง"), "{ctx}");
     }
 
     #[test]

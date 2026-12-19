@@ -4670,6 +4670,25 @@ fn english_target_neutralizes_stale_thai_reference_values() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn german_target_neutralizes_stale_thai_reference_values() {
+    let mut locked = term("聖剣", "ดาบศักดิ์สิทธิ์");
+    locked.romaji = Some("Seiken".to_string());
+    locked.policy = Some(crate::model::TermPolicy::HardLocked);
+    locked.forbidden_translations = vec!["ดาบเทพ".to_string()];
+    let terms = target_glossary_terms(vec![locked], TargetLanguage::German);
+    assert_eq!(terms[0].translated_term, "Seiken");
+    assert_eq!(terms[0].policy, Some(crate::model::TermPolicy::Preferred));
+    assert!(terms[0].forbidden_translations.is_empty());
+
+    let mut character = character("amana", "天野", "อามาโนะ");
+    character.romaji = Some("Amano".to_string());
+    character.speech_style = Some("ใช้สรรพนาม ผม".to_string());
+    let characters = target_characters(vec![character], TargetLanguage::German);
+    assert_eq!(characters[0].translated_name, "Amano");
+    assert!(characters[0].speech_style.is_none());
+}
+
 /// A client whose translator always succeeds but whose reviewer always errors
 /// (a transient hard failure), to exercise the resilience path.
 struct ReviewerErrorClient;

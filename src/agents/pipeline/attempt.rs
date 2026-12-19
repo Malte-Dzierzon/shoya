@@ -9,7 +9,7 @@ use crate::agents::translator::{
 use crate::llm::Usage;
 use crate::llm::client::LlmClient;
 use crate::model::{
-    AgentRole, AppEvent, EventTx, GlossaryTerm, LogLevel, ReviewerOut, TargetLanguage,
+    AgentRole, AppEvent, EventTx, GlossaryTerm, LogLevel, ReviewerOut, ScriptClass, TargetLanguage,
     ThoughtProcessField, TokenUsage, profile_for,
 };
 use crate::ui::text::excerpt;
@@ -238,7 +238,7 @@ pub(super) fn target_glossary_terms(
     mut terms: Vec<GlossaryTerm>,
     target_language: TargetLanguage,
 ) -> Vec<GlossaryTerm> {
-    if target_language == TargetLanguage::Thai {
+    if profile_for(target_language.code()).script == ScriptClass::Thai {
         return terms;
     }
     for term in &mut terms {
@@ -257,7 +257,7 @@ pub(super) fn target_characters(
     mut characters: Vec<crate::model::Character>,
     target_language: TargetLanguage,
 ) -> Vec<crate::model::Character> {
-    if target_language == TargetLanguage::Thai {
+    if profile_for(target_language.code()).script == ScriptClass::Thai {
         return characters;
     }
     for character in &mut characters {
