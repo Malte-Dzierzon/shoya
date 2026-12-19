@@ -96,6 +96,12 @@ fn invalidate_stale_memory(ctx: &PipelineCtx, vol: u32) {
 // S4 volume-first scan hook lives in the scanner module
 // (`presync_structured::scanner::maybe_run_volume_scan`, LOC seam);
 // `maybe_run_prepass` invokes it at its top — see there.
+/// P2: failed prepass attempts tolerated per volume before the prepass is
+/// skipped for good (non-empty roster only — see the gate in
+/// [`maybe_run_prepass`]). Two attempts bound the re-pay of a persistently
+/// failing prepass call (~75s each measured) to one retry.
+const PREPASS_MAX_ATTEMPTS: u32 = 2;
+
 /// Run the per-volume pre-extraction pass once, seeding CHARACTERS.md / GLOSSARY.md
 /// and a few style exemplars before chunk 1 so early chapters get the same context
 /// depth as late ones. Idempotent via `VolumeData.prepass_done`; best-effort (a
@@ -116,6 +122,15 @@ pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, ac
     }
     let volume_data = volume::load(&ctx.ws);
     if volume_data.prepass_done {
+        return;
+    }
+    // P2 attempted-marker gate: a persistently failing prepass must not
+    // re-bill every follow-up run. Past the attempt ceiling, skip when
+    // the roster is already non-empty (scan/chapter presync seed it);
+    // an empty roster stays exempt so the new-project seed path keeps
+    // its only chance to fill it. `prepass_done` is not reused here — a
+    // failure must not read as done to that seed path.
+    if volume_data.prepass_attempts >= PREPASS_MAX_ATTEMPTS && !prepass::roster_is_empty(&ctx.ws) {
         return;
     }
     // S2: the volume scan above already seeded the roster; when style
@@ -143,6 +158,9 @@ pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, ac
             return;
         }
     };
+    // P2: count the attempt before the call, so a failure (or crash)
+    // still consumes budget toward the ceiling above.
+    let _ = volume::set_prepass_attempts(&ctx.ws, volume_data.prepass_attempts.saturating_add(1));
     match prepass::run_prepass(
         prepass_client.as_ref(),
         &ctx.models.orchestrator,
