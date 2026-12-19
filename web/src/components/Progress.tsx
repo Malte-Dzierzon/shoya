@@ -31,7 +31,7 @@ export function Progress(props: ProgressProps): JSX.Element {
       <BaseProgress.Root value={pct()} aria-label={props.label ?? "Progress"} class="w-full">
         <BaseProgress.Track
           class={[
-            "overflow-hidden rounded-(--radius-sm) bg-(--surface-subtle)",
+            "overflow-hidden rounded-(--radius-sm) bg-(--surface-hover)",
             props.height === "sm" ? "h-1.5" : "h-2",
           ].join(" ")}
         >
