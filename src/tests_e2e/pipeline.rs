@@ -736,7 +736,7 @@ async fn french_target_pipeline_e2e_commits_french_chapter() {
         &ModelSet::default(),
         1,
         TargetLanguage::French,
-        false,
+        crate::model::DomainProfile::Generic,
     )
     .expect("french scaffold");
     assert!(
@@ -843,7 +843,7 @@ async fn french_target_pipeline_e2e_commits_french_chapter() {
         .find(|p| p.dir == project_root)
         .expect("french project re-scanned");
     assert!(
-        !project.literary_profile,
+        !project.domain.is_literary(),
         "scan carries the generic profile"
     );
     let ch1 = project.volumes[0]
@@ -941,7 +941,7 @@ async fn zh_ko_source_epub_fixtures_detect_scan_and_run_pipeline() {
             &ModelSet::default(),
             1,
             TargetLanguage::German,
-            false,
+            crate::model::DomainProfile::Generic,
         )
         .expect("fixture scaffold");
         let ws = Workspace::new(project_root.clone(), 1);
