@@ -46,7 +46,6 @@ From a checkout, in the directory that holds your {{books / data / projects}}:
 | LLM | {{e.g. OpenAI-compatible: OpenRouter, Tokenrouter}} |
 | Import | {{e.g. EPUB (+ Markdown chapters)}} |
 | Export | {{e.g. Markdown, EPUB3}} |
-| Ops | {{e.g. `ops/` helpers + systemd units}} |
 | Upstream | [{{upstream}}]({{upstream-url}}) |
 
 ---

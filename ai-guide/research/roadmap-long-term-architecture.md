@@ -114,7 +114,6 @@ Die folgenden Pfade sind konkrete Einstiegspunkte aus der bisherigen Repository-
 - `src/model/`
 - `src/config.rs`
 - `benches/`
-- `ops/`
 
 ## 4. Nicht verhandelbare technische Randbedingungen
 
