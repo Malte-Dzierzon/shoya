@@ -36,8 +36,9 @@ Projektdatum ausdrückbar sein, nicht als Code-Pfad.
    Wo der Code heute noch hart verzweigt (Audit §10, Kategorie 4),
    ist das ein abzubauender Ist-Zustand, kein Muster (Abbau: PLAN.md P1).
 2. **Optionale Domain Profiles für Textsorten.**
-   Über der Sprachebene liegt eine Domänenebene: heute einziger Schalter
-   ist `literary_profile: bool` (PROJECT.md, Legacy-Default `true`).
+   Über der Sprachebene liegt eine Domänenebene: Schalter ist das
+   `DomainProfile`-Enum (`literary`/`generic`, PROJECT.md-Feld
+   `domain`; fehlend oder Legacy-Bool `true` = literary).
    Zielbild ist ein profilbasiertes, erweiterbares Domain-Profil-Konzept
    (z. B. literary / generic / weitere Textsorten) mit gleichem
    Pipeline-Verhalten pro Profil — Erweiterung ohne Umbau der

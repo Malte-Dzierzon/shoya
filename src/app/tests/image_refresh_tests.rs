@@ -48,7 +48,7 @@ fn missing_source_file_opens_image_source_picker() {
         translated_title: String::new(),
         target_language: crate::model::TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
-        literary_profile: true,
+        domain: crate::model::DomainProfile::Literary,
         created: None,
         touched: None,
         volumes: vec![Volume {

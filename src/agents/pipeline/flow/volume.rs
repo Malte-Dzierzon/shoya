@@ -41,7 +41,7 @@ fn new_shared_budget_manager() -> SharedBudgetManager {
 pub(in crate::agents::pipeline) async fn ensure_bible_before_volume(ctx: &PipelineCtx) {
     // Generic profile (U13): the volume bible is a literary-profile
     // feature — generic volumes run without bible generation.
-    if !ctx.literary_profile() {
+    if !ctx.domain_profile().is_literary() {
         return;
     }
     let vol = ctx.vol_number();
@@ -117,7 +117,7 @@ pub(in crate::agents::pipeline) async fn maybe_run_prepass(ctx: &PipelineCtx, ac
         super::super::presync_structured::structured_presync_enabled(),
     )
     .await;
-    if !ctx.cfg.prepass_extract || !ctx.literary_profile() || ctx.ctl.is_stopped() {
+    if !ctx.cfg.prepass_extract || !ctx.domain_profile().is_literary() || ctx.ctl.is_stopped() {
         return;
     }
     let volume_data = volume::load(&ctx.ws);

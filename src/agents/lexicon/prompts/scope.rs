@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
+use crate::model::{DomainProfile, LanguageCode, SourceLanguage, TargetLanguage};
 
 use super::entity::effective_source_code;
 use super::language::{prompt_for, prompt_for_source, prompt_for_source_domain};
@@ -145,13 +145,12 @@ pub fn reviewer_system_for_source(target: TargetLanguage, source: SourceLanguage
 pub fn reviewer_system_for_source_domain(
     target: TargetLanguage,
     source: SourceLanguage,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
 ) -> String {
     let code = effective_source_code(source);
-    let base =
-        prompt_for_source_domain(REVIEWER_CORE, target.code(), &code, literary_profile, |p| {
-            p.reviewer
-        });
+    let base = prompt_for_source_domain(REVIEWER_CORE, target.code(), &code, domain_profile, |p| {
+        p.reviewer
+    });
     format!(
         "{base}\n\nVerdict contract: approve means feedback is exactly [\"PASS\"]; a rejection carries at most two short bullets."
     )
@@ -207,10 +206,10 @@ pub fn prepass_system_for_source(target: TargetLanguage, source: SourceLanguage)
 pub fn prepass_system_for_source_domain(
     target: TargetLanguage,
     source: SourceLanguage,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
 ) -> String {
     let code = effective_source_code(source);
-    prompt_for_source_domain(PREPASS_CORE, target.code(), &code, literary_profile, |p| {
+    prompt_for_source_domain(PREPASS_CORE, target.code(), &code, domain_profile, |p| {
         p.prepass
     })
 }
@@ -231,16 +230,12 @@ pub fn coherence_system(target: TargetLanguage) -> Cow<'static, str> {
 pub fn coherence_system_for_source_domain(
     target: TargetLanguage,
     source: SourceLanguage,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
 ) -> String {
     let code = effective_source_code(source);
-    prompt_for_source_domain(
-        COHERENCE_CORE,
-        target.code(),
-        &code,
-        literary_profile,
-        |p| p.coherence,
-    )
+    prompt_for_source_domain(COHERENCE_CORE, target.code(), &code, domain_profile, |p| {
+        p.coherence
+    })
 }
 
 #[cfg(test)]
@@ -483,22 +478,22 @@ mod tests {
         let de = TargetLanguage::German;
         let ja = SourceLanguage::Japanese;
         assert_eq!(
-            reviewer_system_for_source_domain(de, ja, true),
+            reviewer_system_for_source_domain(de, ja, DomainProfile::Literary),
             reviewer_system_for_source(de, ja)
         );
         assert_eq!(
-            prepass_system_for_source_domain(de, ja, true),
+            prepass_system_for_source_domain(de, ja, DomainProfile::Literary),
             prepass_system_for_source(de, ja)
         );
 
-        let reviewer = reviewer_system_for_source_domain(de, ja, false);
+        let reviewer = reviewer_system_for_source_domain(de, ja, DomainProfile::Generic);
         assert!(!reviewer.contains("light-novel"), "{reviewer:.160}");
         assert!(
             reviewer.contains("QA Reviewer for Japanese→German chunks"),
             "{reviewer:.160}"
         );
 
-        let prepass = prepass_system_for_source_domain(de, ja, false);
+        let prepass = prepass_system_for_source_domain(de, ja, DomainProfile::Generic);
         for banned in ["light-novel", "jp_name", "voice notes"] {
             assert!(
                 !prepass.contains(banned),
@@ -506,7 +501,7 @@ mod tests {
             );
         }
 
-        let coherence = coherence_system_for_source_domain(de, ja, false);
+        let coherence = coherence_system_for_source_domain(de, ja, DomainProfile::Generic);
         for banned in ["light-novel", "POV/voice", "\"character\""] {
             assert!(
                 !coherence.contains(banned),

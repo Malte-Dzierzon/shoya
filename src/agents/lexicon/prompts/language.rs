@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
-use crate::model::{LanguageCode, profile_for, profile_label_en};
+use crate::model::{DomainProfile, LanguageCode, profile_for, profile_label_en};
 
 /// The language-specific layer over an agent's English core prompt.
 pub struct LanguagePack<'a> {
@@ -51,8 +51,8 @@ pub const LITERARY_DOMAIN: &str = "light-novel ";
 
 /// The `{DOMAIN}` slot value for a project profile (U13): literary
 /// framing only in literary mode, empty in generic mode.
-pub fn domain_for(literary_profile: bool) -> &'static str {
-    if literary_profile {
+pub fn domain_for(domain_profile: DomainProfile) -> &'static str {
+    if domain_profile.is_literary() {
         LITERARY_DOMAIN
     } else {
         ""
@@ -73,7 +73,14 @@ pub fn compose_with_source(
     source_label: &str,
     domain: &str,
 ) -> String {
-    compose_with_source_domain(core, pack, rules, source_label, domain, true)
+    compose_with_source_domain(
+        core,
+        pack,
+        rules,
+        source_label,
+        domain,
+        DomainProfile::Literary,
+    )
 }
 
 /// Domain-aware variant (U13): `{LIT}…{/LIT}` segments (character
@@ -87,7 +94,7 @@ pub fn compose_with_source_domain(
     rules: &str,
     source_label: &str,
     domain: &str,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
 ) -> String {
     let mut out = String::with_capacity(core.len() + rules.len() + pack.name.len());
     let mut rest = core;
@@ -95,7 +102,7 @@ pub fn compose_with_source_domain(
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
         if let Some(after) = tail.strip_prefix(LIT_OPEN) {
-            if literary_profile {
+            if domain_profile.is_literary() {
                 rest = after;
             } else {
                 match after.find(LIT_CLOSE) {
@@ -106,7 +113,7 @@ pub fn compose_with_source_domain(
         } else if let Some(after) = tail.strip_prefix(LIT_CLOSE) {
             rest = after;
         } else if let Some(after) = tail.strip_prefix(GEN_OPEN) {
-            if literary_profile {
+            if domain_profile.is_literary() {
                 match after.find(GEN_CLOSE) {
                     Some(end) => rest = &after[end + GEN_CLOSE.len()..],
                     None => rest = "",
@@ -202,7 +209,13 @@ pub fn prompt_for_source<F>(
 where
     F: FnOnce(&LanguagePack<'_>) -> &'static str,
 {
-    prompt_for_source_domain(core, target_code, source_code, true, rules)
+    prompt_for_source_domain(
+        core,
+        target_code,
+        source_code,
+        DomainProfile::Literary,
+        rules,
+    )
 }
 
 /// Compose `core` for a source→target pair under a domain profile (U13):
@@ -213,7 +226,7 @@ pub fn prompt_for_source_domain<F>(
     core: &str,
     target_code: &LanguageCode,
     source_code: &LanguageCode,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
     rules: F,
 ) -> String
 where
@@ -227,13 +240,13 @@ where
         &pack,
         rules(&pack),
         source_label,
-        domain_for(literary_profile),
-        literary_profile,
+        domain_for(domain_profile),
+        domain_profile,
     );
     if out.contains(SOURCE_SLOT) {
         out = out.replace(SOURCE_SLOT, source_label);
     }
-    if !literary_profile {
+    if !domain_profile.is_literary() {
         // The dedicated language packs carry the domain adjective in their
         // rules text (`German light-novel prose`, …), outside the cores'
         // `{DOMAIN}` slot. Generic composition strips it everywhere the
@@ -243,7 +256,7 @@ where
     }
     if !source_profile.source_rules.is_empty() {
         out.push_str("\n\n");
-        if literary_profile {
+        if domain_profile.is_literary() {
             out.push_str(source_profile.source_rules);
         } else {
             out.push_str(&strip_literary_domain(source_profile.source_rules));
@@ -316,5 +329,34 @@ mod tests {
         let generic = pack_for(&xx);
         assert_eq!(generic.name, "xx");
         assert!(!generic.translator.contains("English"));
+    }
+
+    /// P2: switching the domain profile must not change literary
+    /// composition — `{LIT}`/`{GEN}` gating and the `{DOMAIN}` slot
+    /// produce byte-identical output to the pre-enum bool path
+    /// (`prompt_for_source` ≡ `prompt_for_source_domain(Literary)`),
+    /// and generic composition drops exactly the literary segments.
+    /// A DE source keeps the fixture free of the appended JP
+    /// source-rules block (identical in both paths; JP→DE literary
+    /// byte-identity is covered by the entity/scope prompt tests).
+    #[test]
+    fn literary_prompt_composition_byte_identical_after_profile_switch() {
+        let core = "A{LIT} lit{/LIT}B{GEN} gen{/GEN}C {DOMAIN}prose {LANG} {SOURCE} {RULES}";
+        let de = LanguageCode::DE;
+        let literary =
+            prompt_for_source_domain(core, &de, &de, DomainProfile::Literary, |_| "RULES");
+        assert_eq!(
+            literary,
+            prompt_for_source(core, &de, &de, |_| "RULES"),
+            "literary domain composition stays byte-identical to the legacy path"
+        );
+        assert_eq!(literary, "A litBC light-novel prose German German RULES");
+        let generic = prompt_for_source_domain(core, &de, &de, DomainProfile::Generic, |_| "RULES");
+        assert_eq!(generic, "AB genC prose German German RULES");
+        // Switching back reproduces the literary string exactly (stateless).
+        assert_eq!(
+            prompt_for_source_domain(core, &de, &de, DomainProfile::Literary, |_| "RULES"),
+            literary
+        );
     }
 }

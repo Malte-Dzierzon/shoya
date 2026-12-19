@@ -652,7 +652,7 @@ pub(super) async fn run_reviewer_attempts(
                 &ctx.models.reviewer,
                 ctx.target_language,
                 ctx.source_language,
-                ctx.literary_profile(),
+                ctx.domain_profile(),
                 style_md,
                 &bible_md,
                 &chunk.text,

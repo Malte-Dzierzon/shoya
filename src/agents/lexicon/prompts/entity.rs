@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use crate::model::{LanguageCode, SourceLanguage, TargetLanguage};
+use crate::model::{DomainProfile, LanguageCode, SourceLanguage, TargetLanguage};
 
 use super::language::{prompt_for, prompt_for_source, prompt_for_source_domain};
 
@@ -122,14 +122,14 @@ pub fn orchestrator_system_for_source(target: TargetLanguage, source: SourceLang
 pub fn orchestrator_system_for_source_domain(
     target: TargetLanguage,
     source: SourceLanguage,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
 ) -> String {
     let code = effective_source_code(source);
     prompt_for_source_domain(
         ORCHESTRATOR_CORE,
         target.code(),
         &code,
-        literary_profile,
+        domain_profile,
         |p| p.orchestrator,
     )
 }
@@ -156,10 +156,10 @@ pub fn curator_system_for_source(target: TargetLanguage, source: SourceLanguage)
 pub fn curator_system_for_source_domain(
     target: TargetLanguage,
     source: SourceLanguage,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
 ) -> String {
     let code = effective_source_code(source);
-    prompt_for_source_domain(CURATOR_CORE, target.code(), &code, literary_profile, |p| {
+    prompt_for_source_domain(CURATOR_CORE, target.code(), &code, domain_profile, |p| {
         p.curator
     })
 }
@@ -215,16 +215,12 @@ pub fn translator_system_for_source(target: TargetLanguage, source: SourceLangua
 pub fn translator_system_for_source_domain(
     target: TargetLanguage,
     source: SourceLanguage,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
 ) -> String {
     let code = effective_source_code(source);
-    prompt_for_source_domain(
-        TRANSLATOR_CORE,
-        target.code(),
-        &code,
-        literary_profile,
-        |p| p.translator,
-    )
+    prompt_for_source_domain(TRANSLATOR_CORE, target.code(), &code, domain_profile, |p| {
+        p.translator
+    })
 }
 
 /// Targeted GuardFallback repair instruction: the repair model receives the
@@ -552,19 +548,19 @@ mod tests {
         let ja = SourceLanguage::Japanese;
         // Literary byte-identity against the legacy entry points.
         assert_eq!(
-            translator_system_for_source_domain(de, ja, true),
+            translator_system_for_source_domain(de, ja, DomainProfile::Literary),
             translator_system_for_source(de, ja)
         );
         assert_eq!(
-            orchestrator_system_for_source_domain(de, ja, true),
+            orchestrator_system_for_source_domain(de, ja, DomainProfile::Literary),
             orchestrator_system_for_source(de, ja)
         );
         assert_eq!(
-            curator_system_for_source_domain(de, ja, true),
+            curator_system_for_source_domain(de, ja, DomainProfile::Literary),
             curator_system_for_source(de, ja)
         );
 
-        let translator = translator_system_for_source_domain(de, ja, false);
+        let translator = translator_system_for_source_domain(de, ja, DomainProfile::Generic);
         for banned in [
             "light-novel",
             "literary translator",
@@ -591,7 +587,7 @@ mod tests {
             "{translator:.160}"
         );
 
-        let orchestrator = orchestrator_system_for_source_domain(de, ja, false);
+        let orchestrator = orchestrator_system_for_source_domain(de, ja, DomainProfile::Generic);
         for banned in [
             "light-novel",
             "CHARACTERS entry",

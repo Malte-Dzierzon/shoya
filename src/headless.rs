@@ -718,7 +718,7 @@ mod tests {
             translated_title: String::new(),
             target_language: Default::default(),
             source_language: Default::default(),
-            literary_profile: true,
+            domain: crate::model::DomainProfile::Literary,
             created: None,
             touched: None,
             volumes: vec![

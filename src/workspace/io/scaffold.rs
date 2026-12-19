@@ -7,7 +7,9 @@ use std::path::Path;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{GlossaryTerm, ModelSet, ProjectStatus, SourceLanguage, TargetLanguage};
+use crate::model::{
+    DomainProfile, GlossaryTerm, ModelSet, ProjectStatus, SourceLanguage, TargetLanguage,
+};
 use crate::workspace::Workspace;
 use crate::workspace::io::data_block;
 use crate::workspace::{characters, glossary, volume};
@@ -15,11 +17,6 @@ use crate::workspace::{characters, glossary, volume};
 /// PROJECT.md machine payload (kept minimal; expanded by the app over time).
 fn legacy_thai_language() -> TargetLanguage {
     TargetLanguage::Thai
-}
-
-/// Projects without `literary_profile` predate U13 and are literary.
-fn default_literary_profile() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,9 +37,14 @@ struct ProjectMeta {
     /// Legacy projects predate detection and were always Japanese imports.
     #[serde(default)]
     source_language: SourceLanguage,
-    /// Domain profile (U13): `true` = literary (default/legacy), `false` = generic text.
-    #[serde(default = "default_literary_profile")]
-    literary_profile: bool,
+    /// Domain profile (P2): serialises as the `domain` string
+    /// (`"literary"`/`"generic"`); the `literary_profile` alias keeps
+    /// the legacy bool form parseable, and a missing field reads as
+    /// literary (the pre-field legacy default). Old binaries ignore
+    /// the unknown `domain` field and default `literary_profile` to
+    /// `true`, so they read new projects as literary without crashing.
+    #[serde(default, alias = "literary_profile")]
+    domain: DomainProfile,
 }
 
 /// Manual `Default` (U13): a missing/unparseable PROJECT.md must read as
@@ -59,7 +61,7 @@ impl Default for ProjectMeta {
             synopsis: String::new(),
             target_language: TargetLanguage::default(),
             source_language: SourceLanguage::default(),
-            literary_profile: true,
+            domain: DomainProfile::Literary,
         }
     }
 }
@@ -156,25 +158,25 @@ pub fn set_source_language(project_dir: &Path, source: SourceLanguage) -> std::i
     data_block::write_with_data(&path, &body, &meta)
 }
 
-/// Domain profile (U13): a missing/legacy PROJECT.md predates the field
-/// and is literary (`true`).
-pub fn read_literary_profile(project_dir: &Path) -> bool {
+/// Domain profile (P2): a missing/legacy PROJECT.md predates the field
+/// and is literary.
+pub fn read_domain_profile(project_dir: &Path) -> DomainProfile {
     let meta: ProjectMeta = data_block::read_data_block(&project_dir.join("PROJECT.md"));
-    meta.literary_profile
+    meta.domain
 }
 
 /// Persist the domain profile into PROJECT.md's data block, preserving
 /// the body and every other field (mirrors [`set_source_language`]).
-pub fn set_literary_profile(project_dir: &Path, literary_profile: bool) -> std::io::Result<()> {
+pub fn set_domain_profile(project_dir: &Path, domain: DomainProfile) -> std::io::Result<()> {
     let path = project_dir.join("PROJECT.md");
     if !path.exists() {
         return Ok(());
     }
     let (body, mut meta) = data_block::read_parts::<ProjectMeta>(&path);
-    if meta.literary_profile == literary_profile {
+    if meta.domain == domain {
         return Ok(());
     }
-    meta.literary_profile = literary_profile;
+    meta.domain = domain;
     data_block::write_with_data(&path, &body, &meta)
 }
 
@@ -256,11 +258,18 @@ pub fn create_project_for_language(
     vol_number: u32,
     target_language: TargetLanguage,
 ) -> std::io::Result<()> {
-    create_project_for_language_domain(root, title, models, vol_number, target_language, true)
+    create_project_for_language_domain(
+        root,
+        title,
+        models,
+        vol_number,
+        target_language,
+        DomainProfile::Literary,
+    )
 }
 
-/// Domain-aware variant (U13): generic projects (`literary_profile =
-/// false`) get no CHARACTERS.md roster file (never created, never
+/// Domain-aware variant (P2): generic projects (`DomainProfile::Generic`)
+/// get no CHARACTERS.md roster file (never created, never
 /// required — readers already load a missing roster as empty); an
 /// existing PROJECT.md keeps its stored profile. GLOSSARY.md (generic
 /// terminology) is written in both modes.
@@ -270,7 +279,7 @@ pub fn create_project_for_language_domain(
     models: &ModelSet,
     vol_number: u32,
     target_language: TargetLanguage,
-    literary_profile: bool,
+    domain: DomainProfile,
 ) -> std::io::Result<()> {
     let ws = Workspace::new(root.to_path_buf(), vol_number);
 
@@ -288,10 +297,10 @@ pub fn create_project_for_language_domain(
     } else {
         target_language
     };
-    let literary = if ws.project_md().exists() {
-        read_literary_profile(root)
+    let domain = if ws.project_md().exists() {
+        read_domain_profile(root)
     } else {
-        literary_profile
+        domain
     };
     if !ws.project_md().exists() {
         let project_meta = ProjectMeta {
@@ -302,7 +311,7 @@ pub fn create_project_for_language_domain(
             synopsis: String::new(),
             target_language: project_language,
             source_language: SourceLanguage::default(),
-            literary_profile: literary,
+            domain,
         };
         data_block::write_with_data(
             &ws.project_md(),
@@ -311,7 +320,7 @@ pub fn create_project_for_language_domain(
         )?;
     }
 
-    if literary && !ws.characters_md().exists() {
+    if domain.is_literary() && !ws.characters_md().exists() {
         data_block::write_with_data(
             &ws.characters_md(),
             &characters::render_table(&[]),
@@ -592,15 +601,16 @@ mod status_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// U13: generic projects get no CHARACTERS.md roster (GLOSSARY stays),
-    /// the flag round-trips, and a legacy PROJECT.md without the field
-    /// reads back as literary (`true`).
+    /// P2: generic projects get no CHARACTERS.md roster (GLOSSARY stays),
+    /// the profile round-trips, and a legacy PROJECT.md without the field
+    /// reads back as literary.
     #[test]
     fn generic_project_skips_roster_and_legacy_defaults_literary() {
         let root = temp_root("genericdoc");
         let _ = std::fs::remove_dir_all(&root);
-        assert!(
-            read_literary_profile(&temp_root("no-such-project")),
+        assert_eq!(
+            read_domain_profile(&temp_root("no-such-project")),
+            DomainProfile::Literary,
             "missing PROJECT.md defaults to literary"
         );
         create_project_for_language_domain(
@@ -609,7 +619,7 @@ mod status_tests {
             &ModelSet::default(),
             1,
             TargetLanguage::German,
-            false,
+            DomainProfile::Generic,
         )
         .unwrap();
         assert!(
@@ -620,22 +630,144 @@ mod status_tests {
             root.join("GLOSSARY.md").exists(),
             "generic terminology file stays"
         );
-        assert!(!read_literary_profile(&root));
-        set_literary_profile(&root, true).unwrap();
-        assert!(read_literary_profile(&root));
+        assert_eq!(read_domain_profile(&root), DomainProfile::Generic);
+        set_domain_profile(&root, DomainProfile::Literary).unwrap();
+        assert_eq!(read_domain_profile(&root), DomainProfile::Literary);
 
         // Legacy: drop the field from the data block — reads as literary.
         let path = root.join("PROJECT.md");
         let (body, mut meta) = data_block::read_parts::<serde_json::Value>(&path);
-        meta.as_object_mut()
-            .expect("meta object")
-            .remove("literary_profile");
+        meta.as_object_mut().expect("meta object").remove("domain");
         data_block::write_with_data(&path, &body, &meta).unwrap();
-        assert!(
-            read_literary_profile(&root),
+        assert_eq!(
+            read_domain_profile(&root),
+            DomainProfile::Literary,
             "missing field defaults to literary"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn default_meta_value() -> serde_json::Value {
+        serde_json::to_value(ProjectMeta::default()).expect("default meta serialises")
+    }
+
+    #[test]
+    fn project_meta_legacy_bool_true_reads_literary() {
+        let mut value = default_meta_value();
+        let obj = value.as_object_mut().expect("meta object");
+        obj.remove("domain");
+        obj.insert("literary_profile".into(), serde_json::Value::Bool(true));
+        assert_eq!(
+            serde_json::from_value::<ProjectMeta>(value)
+                .expect("legacy bool true parses")
+                .domain,
+            DomainProfile::Literary
+        );
+    }
+
+    #[test]
+    fn project_meta_legacy_bool_false_reads_generic() {
+        let mut value = default_meta_value();
+        let obj = value.as_object_mut().expect("meta object");
+        obj.remove("domain");
+        obj.insert("literary_profile".into(), serde_json::Value::Bool(false));
+        assert_eq!(
+            serde_json::from_value::<ProjectMeta>(value)
+                .expect("legacy bool false parses")
+                .domain,
+            DomainProfile::Generic
+        );
+    }
+
+    #[test]
+    fn project_meta_missing_field_reads_literary() {
+        let mut value = default_meta_value();
+        value.as_object_mut().expect("meta object").remove("domain");
+        assert_eq!(
+            serde_json::from_value::<ProjectMeta>(value)
+                .expect("missing domain parses")
+                .domain,
+            DomainProfile::Literary
+        );
+    }
+
+    #[test]
+    fn domain_string_round_trips_literary_and_generic() {
+        for (domain, text) in [
+            (DomainProfile::Literary, "literary"),
+            (DomainProfile::Generic, "generic"),
+        ] {
+            let meta = ProjectMeta {
+                domain,
+                ..Default::default()
+            };
+            let value = serde_json::to_value(&meta).expect("meta serialises");
+            let obj = value.as_object().expect("meta object");
+            assert_eq!(
+                obj.get("domain"),
+                Some(&serde_json::Value::String(text.into())),
+                "serialises as the domain string"
+            );
+            assert!(
+                !obj.contains_key("literary_profile"),
+                "only the string field serialises: {obj:?}"
+            );
+            assert_eq!(
+                serde_json::from_value::<ProjectMeta>(value)
+                    .expect("meta parses back")
+                    .domain,
+                domain
+            );
+        }
+    }
+
+    /// P2: every pipeline gate (volume bible, prepass, coherence/style/
+    /// curator, structured seeding, `current_pov`) keys on
+    /// `domain_profile().is_literary()` — exactly the legacy bool. The
+    /// persisted shapes (legacy bool, domain string, missing) must map
+    /// to the same gate outcomes the bool produced.
+    #[test]
+    fn gates_match_legacy_bool_parametrized() {
+        let root = temp_root("gatesparam");
+        let _ = std::fs::remove_dir_all(&root);
+        create_project(&root, "Doc", &ModelSet::default(), 1).unwrap();
+        let path = root.join("PROJECT.md");
+        let (body, base) = data_block::read_parts::<serde_json::Value>(&path);
+        let cases: Vec<(Option<(&str, serde_json::Value)>, bool)> = vec![
+            (
+                Some(("literary_profile", serde_json::Value::Bool(true))),
+                true,
+            ),
+            (
+                Some(("literary_profile", serde_json::Value::Bool(false))),
+                false,
+            ),
+            (
+                Some(("domain", serde_json::Value::String("literary".into()))),
+                true,
+            ),
+            (
+                Some(("domain", serde_json::Value::String("generic".into()))),
+                false,
+            ),
+            (None, true),
+        ];
+        for (field, expected_literary) in cases {
+            let mut value = base.clone();
+            let obj = value.as_object_mut().expect("meta object");
+            obj.remove("domain");
+            obj.remove("literary_profile");
+            if let Some((key, val)) = &field {
+                obj.insert((*key).into(), val.clone());
+            }
+            data_block::write_with_data(&path, &body, &value).unwrap();
+            assert_eq!(
+                read_domain_profile(&root).is_literary(),
+                expected_literary,
+                "gate input for persisted shape {field:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

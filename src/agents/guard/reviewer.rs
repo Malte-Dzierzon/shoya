@@ -6,7 +6,7 @@ use crate::agents::prompts::{build_reviewer_user_for_source, reviewer_system_for
 use crate::llm::client::{LlmClient, Result};
 use crate::llm::structured::{chat_structured, reviewer_schema};
 use crate::llm::{ChatRequest, Message, Usage};
-use crate::model::{AgentModel, ReviewerOut, SourceLanguage, TargetLanguage};
+use crate::model::{AgentModel, DomainProfile, ReviewerOut, SourceLanguage, TargetLanguage};
 
 /// Review one translated chunk against its source. `reference_ctx` matches the
 /// Translator context so glossary/pronoun/style checks are enforceable.
@@ -16,7 +16,7 @@ pub async fn review_chunk(
     model: &AgentModel,
     target_language: TargetLanguage,
     source_language: SourceLanguage,
-    literary_profile: bool,
+    domain_profile: DomainProfile,
     style_md: &str,
     bible_md: &str,
     source_jp: &str,
@@ -41,7 +41,7 @@ pub async fn review_chunk(
 
     let mut messages = vec![
         Message::system(with_style_bible_block(
-            &reviewer_system_for_source_domain(target_language, source_language, literary_profile),
+            &reviewer_system_for_source_domain(target_language, source_language, domain_profile),
             style_md,
             bible_md,
         )),
@@ -154,7 +154,7 @@ mod tranche_one_tests {
             &model,
             target,
             source,
-            true,
+            DomainProfile::Literary,
             "style",
             "bible",
             "源",
@@ -205,7 +205,7 @@ mod tranche_one_tests {
             &model,
             target,
             source,
-            true,
+            DomainProfile::Literary,
             "style",
             "bible",
             "源",

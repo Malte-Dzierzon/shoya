@@ -242,7 +242,7 @@ fn all_done_checkpoint_is_cleared_without_prompting() {
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
-        literary_profile: true,
+        domain: crate::model::DomainProfile::Literary,
         created: None,
         touched: None,
         volumes: vec![Volume {

@@ -435,7 +435,7 @@ fn pipeline_events_route_to_the_running_volume() {
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
-        literary_profile: true,
+        domain: crate::model::DomainProfile::Literary,
         created: None,
         touched: None,
         volumes: vec![
@@ -568,7 +568,7 @@ fn whole_volume_translate_requeues_legacy_partial_chapter() {
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
-            literary_profile: true,
+            domain: crate::model::DomainProfile::Literary,
             created: None,
             touched: None,
             volumes: vec![Volume {
@@ -637,7 +637,7 @@ async fn generic_e2e_without_literary_schema_fields_commits_without_roster() {
         &ModelSet::default(),
         1,
         TargetLanguage::German,
-        false,
+        crate::model::DomainProfile::Generic,
     )
     .expect("generic scaffold");
     assert!(
@@ -693,7 +693,7 @@ async fn generic_e2e_without_literary_schema_fields_commits_without_roster() {
         .find(|p| p.dir == project_root)
         .expect("generic project re-scanned");
     assert!(
-        !project.literary_profile,
+        !project.domain.is_literary(),
         "scan carries the generic profile"
     );
 

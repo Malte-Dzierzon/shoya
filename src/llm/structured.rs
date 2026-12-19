@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 
 use super::client::{LlmClient, LlmError, Result};
 use super::{ChatRequest, JsonSchemaSpec, ResponseFormat, Usage};
-use crate::model::TargetLanguage;
+use crate::model::{DomainProfile, TargetLanguage};
 
 /// Decode one structured payload: empty-check then `serde_json` parse, mapping
 /// both failures to `LlmError`. Shared by the strict and streaming variants
@@ -394,7 +394,7 @@ pub fn strip_fences(s: &str) -> &str {
 /// use [`translator_schema_for`] so the `pov` description carries the
 /// target language's example instead of the Thai legacy form.
 pub fn translator_schema() -> serde_json::Value {
-    translator_schema_for(true, TargetLanguage::THAI)
+    translator_schema_for(DomainProfile::Literary, TargetLanguage::THAI)
 }
 
 /// Domain- and target-aware variant (U13/Kat3): in generic mode `pov`
@@ -406,13 +406,13 @@ pub fn translator_schema() -> serde_json::Value {
 /// description byte-for-byte, so the literary Thai schema stays
 /// identical to [`translator_schema`].
 pub fn translator_schema_for(
-    literary_profile: bool,
+    domain_profile: DomainProfile,
     target_language: TargetLanguage,
 ) -> serde_json::Value {
     let pov_description = crate::model::profile_for(target_language.code())
         .user_texts
         .pov_schema_description_text();
-    let required: &[&str] = if literary_profile {
+    let required: &[&str] = if domain_profile.is_literary() {
         &[
             "thought_process",
             "translated_text",
@@ -595,7 +595,7 @@ mod tests {
     use crate::llm::{
         ChatRequest, ChatResponse, Choice, FunctionCall, ResponseMessage, StreamDelta, ToolCall,
     };
-    use crate::model::TargetLanguage;
+    use crate::model::{DomainProfile, TargetLanguage};
     use async_trait::async_trait;
 
     struct OneShotClient {
@@ -924,7 +924,7 @@ mod tests {
     #[test]
     fn generic_translator_schema_makes_pov_and_characters_optional() {
         assert_eq!(
-            translator_schema_for(true, TargetLanguage::THAI),
+            translator_schema_for(DomainProfile::Literary, TargetLanguage::THAI),
             translator_schema()
         );
         let required = |schema: &serde_json::Value| {
@@ -935,13 +935,19 @@ mod tests {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect::<Vec<_>>()
         };
-        let literary = required(&translator_schema_for(true, TargetLanguage::THAI));
+        let literary = required(&translator_schema_for(
+            DomainProfile::Literary,
+            TargetLanguage::THAI,
+        ));
         let has = |list: &[String], want: &str| list.iter().any(|x| x == want);
         assert!(
             has(&literary, "pov") && has(&literary, "new_characters"),
             "{literary:?}"
         );
-        let generic = required(&translator_schema_for(false, TargetLanguage::THAI));
+        let generic = required(&translator_schema_for(
+            DomainProfile::Generic,
+            TargetLanguage::THAI,
+        ));
         assert!(
             !has(&generic, "pov") && !has(&generic, "new_characters"),
             "{generic:?}"
@@ -969,7 +975,7 @@ mod tests {
     #[test]
     fn pov_schema_description_follows_target_language() {
         let description = |target: TargetLanguage| {
-            translator_schema_for(true, target)["properties"]["pov"]["description"]
+            translator_schema_for(DomainProfile::Literary, target)["properties"]["pov"]["description"]
                 .as_str()
                 .expect("pov description")
                 .to_string()

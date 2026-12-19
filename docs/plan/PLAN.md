@@ -278,8 +278,12 @@ kein Rename-Wave.
 
 ## 5. P2 — Domain Profiles (Design-Scheibe zuerst) — offen
 
-- **Status U6:** unberührt, weiterhin offen (keine Scheibe in U1–U5/U6
-  hat P2 angefasst).
+- **Status (P2-Minimalcut):** Enum `DomainProfile { Literary,
+  Generic }` statt `literary_profile: bool` gelandet — Persistenz
+  als `domain`-String mit Legacy-Bool-Alias (fehlend = Literary),
+  Generic = Literary-minus-Gates wie bisher (kein Policy-Bündel).
+  TUI/WebUI-Domain-Auswahl (UI-Setter) ist eine Folgescheibe und
+  wurde in dieser Scheibe bewusst nicht gebaut.
 - **Anker:** Audit §10 Cat 3 [SCOUT-RECONSTRUCTED] — einziger
   Domänen-Schalter ist `literary_profile: bool` (PROJECT.md,
   Legacy-Default `true`, `scaffold.rs:20-45,161-177`; gelesen in

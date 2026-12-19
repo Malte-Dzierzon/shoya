@@ -20,7 +20,7 @@ async fn vol_backlog_surfaces_failed_chapters_with_reason() {
         translated_title: String::new(),
         target_language: TargetLanguage::German,
         source_language: crate::model::SourceLanguage::Auto,
-        literary_profile: true,
+        domain: crate::model::DomainProfile::Literary,
         created: None,
         touched: None,
         volumes: vec![Volume {
@@ -98,7 +98,7 @@ async fn qa_overlay_gathers_and_navigates() {
         translated_title: String::new(),
         target_language: TargetLanguage::Thai,
         source_language: crate::model::SourceLanguage::Auto,
-        literary_profile: true,
+        domain: crate::model::DomainProfile::Literary,
         created: None,
         touched: None,
         volumes: vec![Volume {
@@ -219,7 +219,7 @@ fn qa_collect_continuity_and_key_edges() {
             translated_title: String::new(),
             target_language: TargetLanguage::Thai,
             source_language: crate::model::SourceLanguage::Auto,
-            literary_profile: true,
+            domain: crate::model::DomainProfile::Literary,
             created: None,
             touched: None,
             volumes: vec![Volume {

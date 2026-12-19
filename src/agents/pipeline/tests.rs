@@ -3617,7 +3617,7 @@ async fn pipeline_resumes_from_committed_chunk_markers() {
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
                 SourceLanguage::Auto,
-                true,
+                crate::model::DomainProfile::Literary,
             ),
         },
     );
@@ -3722,7 +3722,11 @@ fn hash_verified_with_code(
         .iter()
         .map(|chunk| (chunk.index as u32, chunk.text.as_str()))
         .collect();
-    let prompt_version = super::commit::resume_prompt_version(target, source_for_prompt, true);
+    let prompt_version = super::commit::resume_prompt_version(
+        target,
+        source_for_prompt,
+        crate::model::DomainProfile::Literary,
+    );
     translation::hash_verified_clean_indices(
         on_disk,
         &sources,
@@ -3933,7 +3937,7 @@ async fn known_source_chapter_binds_configured_code_not_detected() {
             prompt_version: &super::commit::resume_prompt_version(
                 TargetLanguage::Thai,
                 SourceLanguage::German,
-                true,
+                crate::model::DomainProfile::Literary,
             ),
         },
     );
@@ -8016,12 +8020,13 @@ async fn scanner_e2_volume_scan_runs_for_generic_profile() {
         &ModelSet::default(),
         1,
         TargetLanguage::German,
-        false,
+        crate::model::DomainProfile::Generic,
     )
     .expect("generic scaffold");
     let ws = Workspace::new(dir.clone(), 1);
     assert!(
-        !crate::workspace::io::scaffold::read_literary_profile(&ws.root),
+        crate::workspace::io::scaffold::read_domain_profile(&ws.root)
+            == crate::model::DomainProfile::Generic,
         "fixture is a generic (non-literary) profile"
     );
     write_raw_fixture(&ws, 1, "アリステアが現れた。アリステアは笑った。");
@@ -8393,7 +8398,7 @@ async fn r1_scannerless_ru_seeds_via_window_ghost_absent() {
         crate::model::OrchestratorMode::ChapterPreSync
     );
     assert!(
-        ctx.literary_profile(),
+        ctx.domain_profile().is_literary(),
         "literary precondition (legacy default)"
     );
     let raw = "Иван вошёл в дом. Мария встретила Ивана с улыбкой. Он дал письмо Ивану. \
@@ -12494,7 +12499,7 @@ mod resume_audit {
         let prompt_version = super::super::commit::resume_prompt_version(
             TargetLanguage::German,
             SourceLanguage::Auto,
-            true,
+            crate::model::DomainProfile::Literary,
         );
         translation::hash_verified_clean_indices(
             on_disk,
