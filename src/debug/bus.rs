@@ -434,7 +434,7 @@ impl Recorder {
         let rec = self.clone();
         std::thread::Builder::new()
             .name("shoya-debug-bus".to_string())
-            .spawn(move || crate::debug::writer::writer_loop(rec, rx))
+            .spawn(move || crate::debug::writer::writer_loop(rec, rx, SNAPSHOT_INTERVAL))
             .ok();
     }
 
@@ -779,5 +779,32 @@ mod tests {
         let old = r#"{"version":1,"pid":1,"generated_ms":0,"run_active":false,"active_calls":[],"dropped_lines":0}"#;
         let parsed: DebugSnapshot = serde_json::from_str(old).expect("old snapshot parses");
         assert!(parsed.cache.is_none());
+    }
+
+    #[test]
+    fn bus_dropped_counter_increments_when_writer_channel_full() {
+        let rec = test_recorder("drop");
+        assert!(
+            rec.enabled(),
+            "the drop path sits behind the writer send, which needs an enabled bus"
+        );
+        // In-memory recorders start no writer; install a cap-2 channel with
+        // no receiver draining it so try_send deterministically fills.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriterMsg>(2);
+        *rec.inner.writer.lock().unwrap() = Some(tx);
+        for i in 0..5u64 {
+            rec.emit(&DebugRecord::Log {
+                ts_ms: i,
+                level: "info".to_string(),
+                msg: format!("drop-{i}"),
+            });
+        }
+        assert_eq!(
+            rec.snapshot().dropped_lines,
+            3,
+            "cap 2 accepts two lines; the other three drop instead of blocking"
+        );
+        assert_eq!(rec.feed_lines().len(), 5, "in-memory feed keeps every line");
+        drop(rx);
     }
 }
