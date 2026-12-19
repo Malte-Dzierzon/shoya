@@ -1,9 +1,10 @@
 # shoya Web UI — Style & Architecture Guide
 
 How to extend the Solid frontend (`web/`) without breaking the design
-system. This describes the state after Scheibe 2 (design pass on the
-Scheibe-1 parity UI: global project context, calmer density, Material
-icons); functional mapping stays in `../docs/webui-parity-checklist.md`.
+system. This describes the state after Scheibe 3 (tweak pass on the
+Scheibe-2 redesign: slim one-line project context, compact Overview
+grid, one-row Monitor stepper + log stream, static Lexicon save bar,
+QA diagnoses/picker states; Scheibe-2 basis below). Functional mapping stays in `../docs/webui-parity-checklist.md`.
 
 ## 1. Where things live
 
@@ -80,10 +81,12 @@ the stored choice wins, default light.
   `#/settings`). `parseHash` in `App.tsx` is the single parser;
   query params become view props (global `projectId`, QA `initial`).
   Unknown hashes fall back to Overview.
-- **Project context (global, Scheibe 2):** `App.tsx` renders ONE
-  `ProjectContextBar` above every project-scoped view (all but
-  Settings): cover (`ProjectAvatar`), explicit `Project: <title>`
-  naming, slug/direction/volumes meta line, and one switcher select.
+- **Project context (global, Scheibe 2; slim one line since Scheibe 3):**
+  `App.tsx` renders ONE `ProjectContextBar` above every
+  project-scoped view (all but Settings): small cover
+  (`ProjectAvatar`), title + quiet meta (`id · Auto→de · 1 volume`)
+  inline on ONE line, and one switcher select at the right whose
+  options carry the title only — the name appears exactly once.
   The context id is remembered in `localStorage["shoya-project"]`,
   re-keyed by any route `?id=`/`?project=` param, and passed down as
   the controlled `projectId` prop — views no longer own project
@@ -115,7 +118,7 @@ Never import deep paths from views.
 | `Tabs`, `SegmentedControl` | `Tabs.tsx` | underline tab bar (arrow-key roving) / compact radio pills (filters, modes) |
 | `Modal` | `Dialog.tsx` | native `<dialog>`: focus trap/Esc/backdrop from the platform; `wide` for editors |
 | `PopoverPanel` | `Dialog.tsx` | `st.popover` equivalent: button trigger + panel, Esc/outside-close, `onOpen` for fresh data |
-| `PageHeader`, `StatTile`, `EmptyState`, `Notice`, `ProgressBar`, `MetaPills` | `Layout.tsx` | view header; KPI tiles (tone via status triads); centered empty states; inline success/warn/error banners; progress tracks (delegates to `Progress`); label/value rows |
+| `PageHeader`, `StatTile`, `EmptyState`, `Notice`, `ProgressBar`, `MetaPills` | `Layout.tsx` | view header; KPI tiles (**neutral by default** — a tone accents only value+dot, never fills the tile; pass a tone only when attention is due, e.g. count > 0, never for a plain zero); centered empty states; inline success/warn/error banners; progress tracks (delegates to `Progress`); label/value rows |
 | `Progress` | `Progress.tsx` | `@subf/ui/progress` wrapper: lib owns role/aria + indicator width; `fraction=null` = indeterminate; optional triad `tone` |
 | `ProjectAvatar` | `ProjectAvatar.tsx` | `@subf/ui/avatar` wrapper for project covers (image + quiet fallback tile); portrait thumbs via caller size classes |
 | `FlowSteps` | `FlowSteps.tsx` | `@subf/ui/stepper` wrapper, read-only (disabled, navigation off): horizontal station chain with explicit per-step state incl. honest `unknown` |
@@ -161,28 +164,41 @@ Every view follows the same skeleton:
 
 Per-view specifics:
 
-- **Overview**: one calm card per project (small 2:3 cover, title +
-  status, one quiet meta line, clamped synopsis, progress bar, a
-  3-up `StatTile` strip, and ONE horizontal action dock under a
-  hairline — no right-hand button column), Import `PopoverPanel`,
-  bio `Modal`, export `PopoverPanel` with download probe, live
-  expander polling 6s while running.
+- **Overview**: compact cards in a grid — one column, **two columns
+  from ~1200px viewport** (`min-[1200px]:grid-cols-2`); small 2:3
+  cover (104px; missing cover = neutral dashed
+  `surface-subtle` tile with icon + "no cover", never a filled
+  placeholder), title + status, one quiet meta line, synopsis
+  clamped to 2 lines, progress bar, a 3-up neutral `StatTile`
+  strip (tone only as value/dot accent when the count is > 0), and
+  ONE horizontal action dock under a hairline — no right-hand
+  button column. Import `PopoverPanel`, bio `Modal`, export
+  `PopoverPanel` with download probe, live expander polling 6s
+  while running.
 - **Project**: header card (status precedence Running > NeedsReview >
   Done > Idle; the shell context bar already names id/direction, so
   the card's meta row stays short), volume select + StatTile strip,
   chapter table with 50/page pagination + search/filter.
 - **Monitor**: status hero (poll 2s only while running), then the
-  **pipeline flow card** (`FlowSteps` over `pipelineFlow` in
-  monitorModel: Presync/window-scan → Chunk translation →
-  Review/guard → Commit, derived only from snapshot fields — stage
-  list, current chapter/chunks, volume progress, in-flight call
-  agents; underivable states render honestly as `Unknown`), a
-  Current-state + Live-preview card pair, the log panel (filter +
-  blob download; per-line rows with a dezent colored INFO/WARN/ERROR
-  level from `logLineLevel`), diagnostics as a `Disclosure`, then
-  the SSE telemetry section (active calls as cards with an
+  **pipeline flow card**: `FlowSteps` is a **single nowrap row**
+  (equal `flex-1 basis-0 min-w-[168px]` stations, visible
+  connectors, horizontal scroll only below that width; the active
+  station is filled/accented). Per-step details from
+  `pipelineFlow` are **distinct per station** (chunk counts live
+  on the translation step only — never repeat the same evidence
+  line twice). The configured-stages line is a small muted
+  footer under a hairline (truncated, full text in `title`).
+  Current-state bars are **labelled** (`Chunks 1/2 · 50%`,
+  `Chapters 1/3 · 33%`) at equal heights. Logs render as **one
+  continuous stream** in a single box: level chip inline left,
+  muted stamp/source (peeled by `parseLogLine`), message wrapped,
+  hairline separators only — never a bordered box per line.
+  Diagnostics as a `Disclosure`, then the SSE telemetry **card**
+  (status chips grouped in one subdued chip row; idle = calm
+  `EmptyState` card "No active calls", live = call cards with an
   indeterminate `Progress` — no invented totals — prompt cache as
-  `StatTile`s plus a hit-rate bar).
+  neutral `StatTile`s plus a hit-rate bar); the card form is the
+  same in idle and live states.
 - **Settings**: `Tabs` (Agents / Providers & Keys / Pipeline / General).
   Draft signals copied from the DTO on load; saves are explicit
   buttons; keys show status only (never values). Pipeline tab groups
@@ -193,16 +209,28 @@ Per-view specifics:
 - **Lexicon**: segmented section (Glossary/Characters/Style) × mode
   (Grid/Raw). Grids keep the full row list in state; filters only
   narrow the display. Save sends the full list + `deleted_keys`
-  (server merge). Sticky save bar with synced/stale badge. Notes
-  cells are real textareas (`CellTextArea`, rows from `notesRows` —
+  (server merge). Save bar is **static directly under the
+  tables** (solid surface, status text + synced/unsaved badge +
+  Save only — no scope/section chips): a sticky bottom bar in
+  document flow always covers the viewport strip behind it, so it
+  must never overlay rows. Grid cells align **top** (`align-top`)
+  so inputs sit flush with the Notes textarea tops. Notes cells
+  are real textareas (`CellTextArea`, rows from `notesRows` —
   content-height 3–8, resizable) and the Notes column is the widest
   (`table-fixed` + `colgroup`); Style rule textareas show ≥4 rows
   (`styleRuleRows`), Add-rule 5.
 - **QA**: filter segmented + markers toggle, Prev/Picker/Next over
-  the CONTEXT project's chapters only, numbered Raw/Translated
-  columns with `title`-tooltip highlights (no inner scroll cap —
-  the page scrolls; sticky header clears via `scroll-padding-top`
-  in styles.css), diagnoses card (Material `warning` header icon).
+  the CONTEXT project's chapters only — the picker row always
+  renders: with no visible chapter it shows the data-congruent
+  empty text (`No flagged chapter` / `No chapters`) with Prev,
+  Next and the select **disabled** (native `disabled` + dimmed),
+  counter `0 / N`; with chapters the select value is the selected
+  chapter's key (never blank). Numbered Raw/Translated columns
+  with `title`-tooltip highlights (no inner scroll cap — the page
+  scrolls; sticky header clears via `scroll-padding-top` in
+  styles.css). Diagnoses: neutral card, warn only as accent
+  (3px left edge + header icon/title), sized to content — no
+  full-surface amber fill. StatTiles neutral (tone = accent only).
   **No editing in the reader** (Scheibe 2, owner decision): the edit
   textarea + Save are gone and the view never calls the translation
   PUT (the backend endpoint stays, unused by this UI); the only

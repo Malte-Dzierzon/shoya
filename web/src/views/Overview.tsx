@@ -253,13 +253,13 @@ function ProjectCard(props: {
   };
 
   return (
-    <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
-      <div class="grid gap-5 md:grid-cols-[132px_1fr] items-start">
+    <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
+      <div class="grid gap-4 grid-cols-[92px_1fr] sm:grid-cols-[104px_1fr] items-start">
         <div class="min-w-0">
           <Show
             when={!coverFailed()}
             fallback={
-              <div class="flex aspect-[2/3] w-[132px] max-w-full flex-col items-center justify-center gap-2 rounded-(--radius-md) border border-dashed border-(--border-strong) bg-(--surface-subtle) text-(--muted)">
+              <div class="flex aspect-[2/3] w-[104px] max-w-full flex-col items-center justify-center gap-1.5 rounded-(--radius-md) border border-dashed border-(--border-strong) bg-(--surface-subtle) text-(--muted)">
                 <BookIcon size={22} />
                 <span class="text-[12px]">no cover</span>
               </div>
@@ -268,7 +268,7 @@ function ProjectCard(props: {
             <img
               src={api.coverUrl(p.id)}
               alt={`Cover of ${p.title}`}
-              class="aspect-[2/3] w-[132px] max-w-full object-cover rounded-(--radius-md) border border-(--border)"
+              class="aspect-[2/3] w-[104px] max-w-full object-cover rounded-(--radius-md) border border-(--border)"
               onError={() => setCoverFailed(true)}
             />
           </Show>
@@ -276,7 +276,7 @@ function ProjectCard(props: {
 
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2.5">
-            <h2 class="m-0 min-w-0 truncate text-[20px] font-semibold text-(--fg)">{p.title}</h2>
+            <h2 class="m-0 min-w-0 truncate text-[18px] font-semibold text-(--fg)">{p.title}</h2>
             <StatusBadge status={p.run.running ? "running" : "idle"} />
             <Button
               variant="ghost"
@@ -301,13 +301,13 @@ function ProjectCard(props: {
             when={p.bio_excerpt}
             fallback={<p class="m-0 mt-3 text-[13.5px] italic text-(--muted)">No synopsis yet — add one via Edit Synopsis.</p>}
           >
-            <p class="m-0 mt-3 line-clamp-3 text-[13.5px] leading-[1.55] text-(--fg-secondary)">{p.bio_excerpt}</p>
+            <p class="m-0 mt-2.5 line-clamp-2 text-[13.5px] leading-[1.55] text-(--fg-secondary)">{p.bio_excerpt}</p>
           </Show>
           <div class="mt-4 max-w-[560px]">
             <ProgressBar fraction={progressFraction(p.progress)} label={progressCaption(p.progress)} />
           </div>
           <div class="mt-4 grid max-w-[560px] grid-cols-3 gap-2.5">
-            <StatTile label="Done" value={String(p.progress.done)} tone="ok" />
+            <StatTile label="Done" value={String(p.progress.done)} tone={p.progress.done > 0 ? "ok" : undefined} />
             <StatTile label="Needs review" value={String(p.counts.needs_review)} tone={p.counts.needs_review > 0 ? "warn" : undefined} />
             <StatTile label="Pending" value={String(pendingCount(p.counts))} />
           </div>
@@ -476,15 +476,17 @@ export function Overview(): JSX.Element {
               />
             }
           >
-            <For each={list()}>
-              {(project) => (
-                <ProjectCard
-                  project={project}
-                  onChanged={() => projectsState.refetch()}
-                  onNotice={setNotice}
-                />
-              )}
-            </For>
+            <div class="grid items-start gap-4 min-[1200px]:grid-cols-2">
+              <For each={list()}>
+                {(project) => (
+                  <ProjectCard
+                    project={project}
+                    onChanged={() => projectsState.refetch()}
+                    onNotice={setNotice}
+                  />
+                )}
+              </For>
+            </div>
           </Show>
         </Show>
 

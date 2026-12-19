@@ -77,6 +77,7 @@ export function SelectInput(props: SelectInputProps): JSX.Element {
         syncValue();
       }}
       {...rest}
+      disabled={props.disabled}
       class={[CONTROL_BASE, "select-input appearance-none pr-8 cursor-pointer", cls ?? ""].filter(Boolean).join(" ")}
     />
   );

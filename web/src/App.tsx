@@ -125,9 +125,10 @@ function ShelfControl(): JSX.Element {
 }
 
 /**
- * Global project context (Scheibe 2): ONE always-visible identity card
- * above every project-scoped view (Overview/Project/Monitor/Lexicon/QA).
- * Cover + explicit "Project: X" naming + a single switcher. Changing it
+ * Global project context (Scheibe 2; slim one-line bar since Scheibe 3):
+ * ONE always-visible identity strip above every project-scoped view
+ * (Overview/Project/Monitor/Lexicon/QA). Small cover + title + quiet
+ * meta on one line, switcher select (title only) at the right. Changing it
  * re-keys the current route's existing `?id=`/`?project=` param (see
  * `hashForContext`) and is remembered in localStorage, so Project,
  * Monitor, Lexicon and QA always agree on the current project. The
@@ -144,31 +145,29 @@ function ProjectContextBar(props: {
   return (
     <section
       aria-label="Project context"
-      class="mb-5 flex flex-wrap items-center gap-4 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-4 py-3 shadow-(--shadow-sm)"
+      class="mb-4 flex flex-nowrap items-center gap-3 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-3.5 py-2 shadow-(--shadow-sm)"
     >
       <ProjectAvatar
         src={current() ? api.coverUrl(current()!.id) : undefined}
         alt={current() ? `Cover of ${current()!.title}` : "No project cover"}
-        fallback={<BookIcon size={18} />}
-        class="h-14 w-[42px]"
+        fallback={<BookIcon size={14} />}
+        class="h-9 w-[27px]"
       />
-      <div class="min-w-0 flex-1">
+      <div class="flex min-w-0 flex-1 items-baseline gap-2.5">
         <Show
           when={current()}
-          fallback={<p class="m-0 text-[14px] text-(--muted)">No project selected</p>}
+          fallback={<p class="m-0 truncate text-[14px] text-(--muted)">No project selected</p>}
         >
           {(p) => (
             <>
-              <p class="m-0 truncate text-[16px] font-semibold text-(--fg)">
-                <span class="font-medium text-(--muted)">Project:</span> {p().title}
-              </p>
-              <p class="num m-0 mt-0.5 truncate text-[12.5px] text-(--muted)">{contextMetaLine(p())}</p>
+              <p class="m-0 min-w-0 truncate text-[15px] font-semibold text-(--fg)">{p().title}</p>
+              <p class="num m-0 hidden min-w-0 truncate text-[12px] text-(--muted) md:inline">{contextMetaLine(p())}</p>
             </>
           )}
         </Show>
       </div>
       <SelectInput
-        class="w-full max-w-[320px] shrink-0"
+        class="w-[200px] shrink-0 sm:w-[240px]"
         value={current()?.id ?? ""}
         aria-label="Project context"
         disabled={list().length === 0}
@@ -180,7 +179,7 @@ function ProjectContextBar(props: {
         <For each={list()}>
           {(p) => (
             <option value={p.id}>
-              {p.title} ({p.id})
+              {p.title}
             </option>
           )}
         </For>

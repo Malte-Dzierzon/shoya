@@ -24,7 +24,7 @@ const STATE_LABELS: Record<FlowStepState, string> = {
 
 const INDICATOR_CLASSES: Record<FlowStepState, string> = {
   done: "border-(--accent-border) bg-(--accent-subtle) text-(--accent)",
-  active: "border-(--accent) bg-(--accent) text-(--accent-fg)",
+  active: "border-(--accent) bg-(--accent) text-(--accent-fg) shadow-(--shadow-sm)",
   waiting: "border-(--border) bg-(--surface-subtle) text-(--muted)",
   unknown: "border-dashed border-(--border-strong) bg-(--surface) text-(--muted)",
 };
@@ -47,7 +47,7 @@ export function FlowSteps(props: { steps: FlowStep[] }): JSX.Element {
       orientation="horizontal"
       class="w-full"
     >
-      <BaseStepper.List class="flex flex-wrap items-start gap-y-4 list-none m-0 p-0">
+      <BaseStepper.List class="flex flex-nowrap items-start gap-y-4 list-none m-0 p-0 overflow-x-auto pb-1">
         <For each={props.steps}>
           {(step, index) => (
             <>
@@ -55,7 +55,7 @@ export function FlowSteps(props: { steps: FlowStep[] }): JSX.Element {
                 value={step.key}
                 completed={step.state === "done"}
                 disabled
-                class="flex min-w-0 flex-1 basis-[190px] items-start gap-2.5"
+                class="flex min-w-[168px] flex-1 basis-0 items-start gap-2.5"
               >
                 <BaseStepper.Indicator
                   class={[
@@ -107,8 +107,8 @@ export function FlowSteps(props: { steps: FlowStep[] }): JSX.Element {
                 <BaseStepper.Separator
                   completed={step.state === "done"}
                   class={[
-                    "mx-3 mt-4 h-px min-w-6 flex-1",
-                    step.state === "done" ? "bg-(--accent-border)" : "bg-(--border)",
+                    "mx-2 mt-4 h-0.5 min-w-5 flex-1 rounded-full",
+                    step.state === "done" ? "bg-(--accent-border)" : "bg-(--border-strong)",
                   ].join(" ")}
                 />
               </Show>

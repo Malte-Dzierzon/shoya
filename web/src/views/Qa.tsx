@@ -198,7 +198,7 @@ export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Elem
           </div>
         )}
       </Show>
-      <Show when={caseState.error()}>
+      <Show when={visible().length > 0 ? caseState.error() : undefined}>
         {(msg) => (
           <div class="mt-5">
             <Notice
@@ -247,6 +247,42 @@ export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Elem
                 />
               </div>
 
+              <div class="mt-4 flex flex-wrap items-center gap-2.5">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={visible().length === 0 || selectedIndex() <= 0}
+                  onClick={() => step(-1)}
+                >
+                  <ChevronLeftIcon size={14} /> Prev
+                </Button>
+                <SelectInput
+                  class="w-[min(460px,80vw)] flex-1"
+                  value={selected() ? chapterKey(selected()!) : ""}
+                  disabled={visible().length === 0}
+                  aria-label="Chapter"
+                  onChange={(e) => setSelectedKey(e.currentTarget.value)}
+                >
+                  <Show when={visible().length === 0}>
+                    <option value="">{needsReviewOnly() ? "No flagged chapter" : "No chapters"}</option>
+                  </Show>
+                  <For each={visible()}>
+                    {(ch) => <option value={chapterKey(ch)}>{chapterLabel(ch)}</option>}
+                  </For>
+                </SelectInput>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={visible().length === 0 || selectedIndex() >= visible().length - 1}
+                  onClick={() => step(1)}
+                >
+                  Next <ChevronRightIcon size={14} />
+                </Button>
+                <span class="num text-[12.5px] text-(--muted)">
+                  {visible().length === 0 ? 0 : selectedIndex() + 1} / {visible().length}
+                </span>
+              </div>
+
               <Show
                 when={visible().length > 0}
                 fallback={
@@ -265,34 +301,6 @@ export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Elem
                   </div>
                 }
               >
-                <div class="mt-4 flex flex-wrap items-center gap-2.5">
-                  <Button variant="secondary" size="sm" disabled={selectedIndex() <= 0} onClick={() => step(-1)}>
-                    <ChevronLeftIcon size={14} /> Prev
-                  </Button>
-                  <Show when={visible().some((c) => chapterKey(c) === selectedKey())}>
-                    <SelectInput
-                      class="w-[min(460px,80vw)] flex-1"
-                      value={selectedKey()}
-                      aria-label="Chapter"
-                      onChange={(e) => setSelectedKey(e.currentTarget.value)}
-                    >
-                      <For each={visible()}>
-                        {(ch) => <option value={chapterKey(ch)}>{chapterLabel(ch)}</option>}
-                      </For>
-                    </SelectInput>
-                  </Show>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={selectedIndex() >= visible().length - 1}
-                    onClick={() => step(1)}
-                  >
-                    Next <ChevronRightIcon size={14} />
-                  </Button>
-                  <span class="num text-[12.5px] text-(--muted)">
-                    {selectedIndex() + 1} / {visible().length}
-                  </span>
-                </div>
 
                 <Show when={caseDto()} fallback={<p class="mt-6 text-[14px] text-(--muted)">Loading chapter…</p>}>
                   {(c) => (
@@ -330,11 +338,11 @@ export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Elem
                       </section>
 
                       <Show when={bullets().length > 0}>
-                        <section class="mt-4 rounded-(--radius-md) border border-(--warn-border) bg-(--warn-subtle) px-5 py-4">
+                        <section class="mt-4 rounded-(--radius-md) border border-(--border) border-l-[3px] border-l-(--warn) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
                           <h2 class="m-0 inline-flex items-center gap-2 text-[14px] font-semibold text-(--warn)">
                             <MaterialIcon name="warning" size={16} /> Diagnoses
                           </h2>
-                          <ul class="m-0 mt-2.5 flex flex-col gap-1.5 pl-5 text-[13.5px] leading-[1.55] text-(--fg-secondary)">
+                          <ul class="m-0 mt-2 flex flex-col gap-1 pl-5 text-[13.5px] leading-[1.55] text-(--fg-secondary)">
                             <For each={bullets()}>{(b) => <li>{b}</li>}</For>
                           </ul>
                         </section>
