@@ -22,6 +22,10 @@ pub struct MockClient {
     /// tests stay isolated without reformatting on every call.
     scheduler_key: std::sync::OnceLock<String>,
     chat_calls: std::sync::atomic::AtomicUsize,
+    /// P3.3: joined message contents of every `chat` call, for tests
+    /// that assert prompt composition reached the wire. Grab a handle
+    /// via [`Self::recorded_requests_handle`] before moving the client.
+    recorded_requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Default for MockClient {
@@ -31,6 +35,7 @@ impl Default for MockClient {
             omit_literary_fields: false,
             scheduler_key: std::sync::OnceLock::new(),
             chat_calls: std::sync::atomic::AtomicUsize::new(0),
+            recorded_requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 }
@@ -42,12 +47,19 @@ impl MockClient {
             scheduler_key: std::sync::OnceLock::new(),
             omit_literary_fields: false,
             chat_calls: std::sync::atomic::AtomicUsize::new(0),
+            recorded_requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
     /// Number of `chat` calls served (cache tests assert a TM hit keeps this flat).
     pub fn chat_calls(&self) -> usize {
         self.chat_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Shared handle to every joined request transcript recorded so
+    /// far (one entry per `chat` call, messages joined with `\n`).
+    pub fn recorded_requests_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        self.recorded_requests.clone()
     }
 
     fn stop_with(content: String) -> ChatResponse {
@@ -95,6 +107,18 @@ impl LlmClient for MockClient {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
         self.chat_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let joined = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.recorded_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(joined);
+        }
         let schema_name = match &req.response_format {
             Some(ResponseFormat::JsonSchema { json_schema }) => Some(json_schema.name.as_str()),
             _ => None,

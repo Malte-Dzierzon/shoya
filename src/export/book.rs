@@ -256,4 +256,98 @@ mod tests {
         assert_eq!(book.display_title(), "Night Shadow — Volume 02");
         assert_eq!(book.synopsis_heading(), "Synopsis");
     }
+
+    /// P3.3: gather one Done chapter written on disk for `target` and
+    /// return the book (temp root removed before return; the book owns
+    /// its strings, only `images_dir` points back at the removed root).
+    async fn gather_one_done_chapter(
+        suffix: &str,
+        title: &str,
+        body: &str,
+        target: TargetLanguage,
+    ) -> ExportBook {
+        let root =
+            std::env::temp_dir().join(format!("shoya_gather_{suffix}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = Workspace::new(root.clone(), 1);
+        std::fs::create_dir_all(ws.vol_dir.join("translated")).unwrap();
+        std::fs::write(ws.translated(1), body).unwrap();
+        let chapters = vec![chapter(1, title, ChapterKind::Prose, ChapterStatus::Done)];
+        let book = gather_for_language(&ws, "Roman", "roman", 1, None, &chapters, target).await;
+        let _ = std::fs::remove_dir_all(&root);
+        book
+    }
+
+    #[tokio::test]
+    async fn german_gather_uses_german_labels_and_language_code() {
+        let book = gather_one_done_chapter(
+            "de_labels",
+            "Kapitel Eins",
+            "# Kapitel Eins\n\nDer Wind über dem Hafen war kalt.\n",
+            TargetLanguage::German,
+        )
+        .await;
+        assert_eq!(book.language, "de");
+        assert_eq!(book.display_title(), "Roman — Band 01");
+        assert_eq!(book.synopsis_heading(), "Klappentext");
+        assert_eq!(book.export_labels().contents, "Inhalt");
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Kapitel Eins");
+        assert!(
+            book.chapters[0]
+                .markdown
+                .contains("Der Wind über dem Hafen war kalt.")
+        );
+        assert!(book.warnings.is_empty(), "{:?}", book.warnings);
+        assert!(book.needs_review_chapters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn french_gather_uses_french_labels_and_language_code() {
+        let book = gather_one_done_chapter(
+            "fr_labels",
+            "Chapitre Un",
+            "# Chapitre Un\n\nLe vent sur le port était froid.\n",
+            TargetLanguage::French,
+        )
+        .await;
+        assert_eq!(book.language, "fr");
+        assert_eq!(book.display_title(), "Roman — Tome 01");
+        assert_eq!(book.synopsis_heading(), "Résumé");
+        assert_eq!(book.export_labels().contents, "Sommaire");
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Chapitre Un");
+        assert!(
+            book.chapters[0]
+                .markdown
+                .contains("Le vent sur le port était froid.")
+        );
+        assert!(book.warnings.is_empty(), "{:?}", book.warnings);
+        assert!(book.needs_review_chapters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn generic_es_gather_keeps_code_and_falls_back_to_default_labels() {
+        let es = TargetLanguage::new(crate::model::LanguageCode::new("es").unwrap());
+        let book = gather_one_done_chapter(
+            "es_labels",
+            "Capítulo Uno",
+            "# Capítulo Uno\n\nEl viento sobre el puerto era frío.\n",
+            es,
+        )
+        .await;
+        assert_eq!(book.language, "es");
+        assert_eq!(book.display_title(), "Roman — Volume 01");
+        assert_eq!(book.synopsis_heading(), "Synopsis");
+        assert_eq!(book.export_labels().contents, "Contents");
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Capítulo Uno");
+        assert!(
+            book.chapters[0]
+                .markdown
+                .contains("El viento sobre el puerto era frío.")
+        );
+        assert!(book.warnings.is_empty(), "{:?}", book.warnings);
+        assert!(book.needs_review_chapters.is_empty());
+    }
 }
