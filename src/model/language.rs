@@ -4,7 +4,7 @@
 //! BCP-47-shaped (`de`, `de-DE`, `zh-Hans-CN`), canonicalised on the way
 //! in (primary subtag lowercase, 4-letter script subtag Titlecase,
 //! 2-letter region subtag uppercase). Legacy long forms (`thai`,
-//! `english`, `german`, `chinese`, `japanese`, `korean`) still parse and
+//! `english`, `german`, `french`, `chinese`, `japanese`, `korean`) still parse and
 //! serialise to their short codes, so old config/project data migrates
 //! transparently.
 //!
@@ -72,6 +72,7 @@ fn legacy_code(input: &str) -> Option<&'static str> {
         "thai" => Some("th"),
         "english" => Some("en"),
         "german" => Some("de"),
+        "french" => Some("fr"),
         "chinese" => Some("zh"),
         "japanese" => Some("ja"),
         "korean" => Some("ko"),
@@ -1196,6 +1197,7 @@ mod tests {
         assert_eq!(LanguageCode::new("thai").unwrap(), LanguageCode::TH);
         assert_eq!(LanguageCode::new("English").unwrap(), LanguageCode::EN);
         assert_eq!(LanguageCode::new("GERMAN").unwrap(), LanguageCode::DE);
+        assert_eq!(LanguageCode::new("french").unwrap(), LanguageCode::FR);
         assert_eq!(LanguageCode::new("chinese").unwrap(), LanguageCode::ZH);
         assert_eq!(LanguageCode::new("japanese").unwrap(), LanguageCode::JA);
         assert_eq!(LanguageCode::new("korean").unwrap(), LanguageCode::KO);
@@ -1230,12 +1232,14 @@ mod tests {
             (r#""thai""#, LanguageCode::TH),
             (r#""english""#, LanguageCode::EN),
             (r#""german""#, LanguageCode::DE),
+            (r#""french""#, LanguageCode::FR),
             (r#""japanese""#, LanguageCode::JA),
             (r#""korean""#, LanguageCode::KO),
             (r#""chinese""#, LanguageCode::ZH),
             (r#""th""#, LanguageCode::TH),
             (r#""en""#, LanguageCode::EN),
             (r#""de""#, LanguageCode::DE),
+            (r#""fr""#, LanguageCode::FR),
             (r#""DE-de""#, LanguageCode::new("de-DE").unwrap()),
         ] {
             let parsed: LanguageCode = serde_json::from_str(json).unwrap();
