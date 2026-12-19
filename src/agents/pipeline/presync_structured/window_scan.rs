@@ -1,6 +1,6 @@
 //! Scanner E1: LLM window extraction for source languages without a
-//! dedicated algorithmic scanner (primary subtag outside
-//! `{ja, zh, ko, th, de, en, fr}` after `resolve_for_text`).
+//! dedicated profile (no algorithmic scanner; see
+//! [`is_scannerless_code`] after `resolve_for_text`).
 //!
 //! The chapter text is cut into windows of at most
 //! [`WINDOW_MAX_CHARS`] chars at sentence boundaries (one sentence of
@@ -31,7 +31,7 @@ use crate::llm::client::LlmClient;
 use crate::llm::structured::chat_structured;
 use crate::llm::translation_memory::hash_fields;
 use crate::llm::{ChatRequest, Message, Usage};
-use crate::model::{AgentModel, AppEvent, LanguageCode, LogLevel, SourceLanguage};
+use crate::model::{AgentModel, AppEvent, LanguageCode, LogLevel, SourceLanguage, profile_for};
 
 /// Maximum chars per extraction window.
 pub(in crate::agents::pipeline) const WINDOW_MAX_CHARS: usize = 6000;
@@ -52,12 +52,13 @@ const WINDOW_EVIDENCE_PER_ENTRY: usize = 3;
 /// done entry. Bump when window prompt/schema semantics change.
 const WINDOW_SCAN_PROMPT_VERSION: u32 = 1;
 
-/// True when `code` has no dedicated algorithmic scanner.
+/// True when `code` has no dedicated algorithmic scanner. Derived
+/// from the language registry (`profile_for(...).has_dedicated`)
+/// instead of a second hardcoded subtag list: dedicated profiles
+/// (ja/zh/ko/th/de/en/fr) carry `has_dedicated: true`, the generic
+/// fallback `false` — the same set the former match enumerated.
 pub(in crate::agents::pipeline) fn is_scannerless_code(code: &LanguageCode) -> bool {
-    !matches!(
-        code.primary_subtag(),
-        "ja" | "zh" | "ko" | "th" | "de" | "en" | "fr"
-    )
+    !profile_for(code).has_dedicated
 }
 
 /// Scannerless check resolved against concrete chapter text (an
@@ -967,6 +968,47 @@ mod tests {
         assert!(prompt.contains("Russian (ru)"), "{prompt}");
         let prompt = window_system_prompt(&LanguageCode::AR, "German");
         assert!(prompt.contains("Arabic (ar)"), "{prompt}");
+    }
+
+    #[test]
+    fn scannerless_set_matches_dedicated_registry() {
+        // Every dedicated subtag (the former hardcoded seven) must
+        // stay non-scannerless via `has_dedicated: true`.
+        for code in [
+            LanguageCode::JA,
+            LanguageCode::ZH,
+            LanguageCode::KO,
+            LanguageCode::TH,
+            LanguageCode::EN,
+            LanguageCode::DE,
+            LanguageCode::FR,
+        ] {
+            assert!(
+                !is_scannerless_code(&code),
+                "{code} has a dedicated profile/scanner"
+            );
+            assert!(crate::model::profile_for(&code).has_dedicated, "{code}");
+        }
+        // Regional variants keep primary-subtag semantics.
+        let de_de = LanguageCode::new("de-DE").unwrap();
+        assert!(!is_scannerless_code(&de_de), "de-DE selects the DE profile");
+        // Codes without a dedicated profile stay scannerless.
+        for code in [
+            LanguageCode::new("ru").unwrap(),
+            LanguageCode::AR,
+            LanguageCode::new("es").unwrap(),
+            LanguageCode::UND,
+        ] {
+            assert!(is_scannerless_code(&code), "{code} must be scannerless");
+            assert!(!crate::model::profile_for(&code).has_dedicated, "{code}");
+        }
+        // ES carries register terms via the generic profile but no
+        // dedicated scanner — the two registry flags stay independent.
+        assert!(
+            crate::model::profile_for(&LanguageCode::new("es").unwrap())
+                .register
+                .is_some()
+        );
     }
 
     #[tokio::test]

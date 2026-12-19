@@ -322,11 +322,7 @@ pub fn create_project_for_language_domain(
     if !ws.glossary_md().exists() {
         // The glossary always starts empty and grows per book through the
         // prepass/Orchestrator loop. CHARACTERS.md always starts empty too.
-        let seed: Vec<GlossaryTerm> = if project_language == TargetLanguage::German {
-            german_starter_terms()
-        } else {
-            Vec::new()
-        };
+        let seed: Vec<GlossaryTerm> = Vec::new();
         let stored: Vec<serde_json::Value> = seed
             .iter()
             .filter_map(|t| serde_json::to_value(t).ok())
@@ -541,13 +537,6 @@ fn write_volume_md(
 
     let body = volume::render_body(&data);
     data_block::write_with_data(&ws.volume_md(), &body, &data)
-}
-
-/// German starter glossary: empty on purpose. Terms are discovered per book
-/// through the prepass/Orchestrator loop, never pre-seeded. `render_table`
-/// still prints the table header, so GLOSSARY.md starts from a clean slate.
-fn german_starter_terms() -> Vec<GlossaryTerm> {
-    Vec::new()
 }
 
 // Empty-payload wrappers matching the characters.rs / glossary.rs block shapes.
