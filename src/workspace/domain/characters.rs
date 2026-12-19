@@ -20,7 +20,7 @@ pub use matching::{persona_register, register_hint, relationship_register};
 pub(crate) use matching::norm_romaji;
 #[cfg(test)]
 pub use render::render_context_blurb;
-pub use render::{render_context_blurb_for_language, render_table};
+pub use render::{render_context_blurb_for_language, render_table, render_table_for_language};
 pub use store::{
     Alignment, CharacterUpsertOutcome, curator_apply_update, curator_apply_update_with_memory, get,
     get_in, invalidate_stale, load, merge, remove, replace, update_entry_fields, upsert,

@@ -749,7 +749,12 @@ async fn french_target_pipeline_e2e_commits_french_chapter() {
         "project metadata carries the French target"
     );
     let style = std::fs::read_to_string(project_root.join("STYLE.md")).unwrap();
-    assert!(style.contains("publication-ready French"), "{style}");
+    // W3: the FR starter is French prose now (was the English template
+    // with "publication-ready French" interpolated into it).
+    assert!(
+        style.contains("français fluide et prêt à publier"),
+        "{style}"
+    );
     assert!(
         !style.contains("Sie/Du"),
         "no German style in FR artifact: {style}"

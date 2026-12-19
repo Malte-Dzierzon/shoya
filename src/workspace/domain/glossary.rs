@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{cell, lexicon_lock, opt_cell as opt};
-use crate::model::{GlossaryTerm, TermPolicy};
+use crate::model::{GlossaryTerm, TargetLanguage, TermPolicy, artifact_labels_for};
 use crate::workspace::Workspace;
 use crate::workspace::io::data_block;
 
@@ -341,7 +341,7 @@ fn save_all(ws: &Workspace, mut terms: Vec<GlossaryTerm>) -> std::io::Result<()>
         let cb = b.category.as_deref().unwrap_or("");
         ca.cmp(cb).then_with(|| a.jp_term.cmp(&b.jp_term))
     });
-    let body = render_table(&terms);
+    let body = render_table_for_language(&terms, ws.target_language());
     let block = GlossaryBlock { terms };
     data_block::write_with_data(&ws.glossary_md(), &body, &block)
 }
@@ -427,19 +427,23 @@ pub fn get(
     out
 }
 
-/// Render the human-readable Markdown body for GLOSSARY.md.
-pub fn render_table(terms: &[GlossaryTerm]) -> String {
+/// Render the human-readable Markdown body for GLOSSARY.md in the
+/// project's target language (W3: profile artifact labels).
+pub fn render_table_for_language(
+    terms: &[GlossaryTerm],
+    target_language: TargetLanguage,
+) -> String {
+    let labels = artifact_labels_for(target_language.code());
     let mut s = String::new();
-    s.push_str("# คลังคำศัพท์ / Glossary\n\n");
+    s.push_str(&format!("# {}\n\n", labels.glossary_title));
 
     if terms.is_empty() {
-        s.push_str("_ยังไม่มีคำศัพท์ที่บันทึกไว้ — เพิ่มได้ผ่านเครื่องมือของ Orchestrator หรือหน้าจอ Lexicon_\n");
+        s.push_str(&format!("_{}_\n", labels.glossary_empty));
         return s;
     }
 
-    s.push_str(
-        "| 日本語 | เป้าหมาย / Target | Romaji | หมวด | นโยบาย | ห้ามแปล | ห้ามใช้ | บทแรก | บริบท/คำอธิบาย |\n",
-    );
+    s.push_str(labels.glossary_header);
+    s.push('\n');
     s.push_str(
         "|--------|-----|--------|------|--------|---------|---------|-------|----------------|\n",
     );
@@ -471,6 +475,12 @@ pub fn render_table(terms: &[GlossaryTerm]) -> String {
         ));
     }
     s
+}
+
+/// Legacy Thai rendering (byte-identical to the pre-W3 `render_table`):
+/// kept for bare workspaces without a PROJECT.md and existing callers.
+pub fn render_table(terms: &[GlossaryTerm]) -> String {
+    render_table_for_language(terms, TargetLanguage::Thai)
 }
 
 /// Cap for glossary rows injected into a chunk prompt (Top-K by surface-form

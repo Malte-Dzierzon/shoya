@@ -1,5 +1,6 @@
 //! Domain and event types shared across shoya.
 
+mod artifact_labels;
 mod config;
 mod events;
 mod language;
@@ -12,6 +13,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use self::artifact_labels::*;
 pub use self::config::*;
 pub use self::events::*;
 pub use self::language::*;

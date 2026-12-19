@@ -21,6 +21,12 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+use super::artifact_labels::{
+    ArtifactLabels, CHINESE_ARTIFACT_LABELS, DEFAULT_ARTIFACT_LABELS, ENGLISH_ARTIFACT_LABELS,
+    FRENCH_ARTIFACT_LABELS, GERMAN_ARTIFACT_LABELS, JAPANESE_ARTIFACT_LABELS,
+    KOREAN_ARTIFACT_LABELS, THAI_ARTIFACT_LABELS,
+};
+
 /// Maximum canonical code length in bytes. Real BCP-47 tags are far
 /// shorter (`zh-Hans-CN` is 10); the cap is what keeps the type `Copy`.
 const MAX_CODE_LEN: usize = 32;
@@ -853,6 +859,10 @@ pub struct LanguageProfile {
     /// profiles, resolved to [`DEFAULT_EXPORT_LABELS`] by
     /// [`export_labels_for`].
     pub export_labels: Option<ExportLabels>,
+    /// Generated project-artifact label words (W3); `None` on generic
+    /// profiles, resolved to [`DEFAULT_ARTIFACT_LABELS`] by
+    /// [`artifact_labels_for`].
+    pub artifact_labels: Option<ArtifactLabels>,
     pub script: ScriptClass,
     /// Rendering-presence morphology for glossary checks (guard,
     /// pipeline stem guard, risk score): `German` profiles match via
@@ -901,6 +911,7 @@ const THAI_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("ไทย"),
     user_texts: &THAI_USER_TEXTS,
     chapter_heading: Some("## บท {CH}"),
+    artifact_labels: Some(THAI_ARTIFACT_LABELS),
     export_labels: Some(ExportLabels {
         volume: "เล่ม",
         synopsis: "เรื่องย่อ",
@@ -971,6 +982,7 @@ const ENGLISH_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("English"),
     user_texts: &ENGLISH_USER_TEXTS,
     chapter_heading: Some("## Chapter {CH}"),
+    artifact_labels: Some(ENGLISH_ARTIFACT_LABELS),
     export_labels: Some(DEFAULT_EXPORT_LABELS),
     source_rules: "",
     pack_rules: r#"English target: publication-ready English light-novel prose for native English-language light-novel readers.
@@ -1011,6 +1023,7 @@ const GERMAN_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("Deutsch"),
     user_texts: &GERMAN_USER_TEXTS,
     chapter_heading: Some("## Kapitel {CH}"),
+    artifact_labels: Some(GERMAN_ARTIFACT_LABELS),
     export_labels: Some(ExportLabels {
         volume: "Band",
         synopsis: "Klappentext",
@@ -1057,6 +1070,7 @@ const FRENCH_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("Français"),
     user_texts: &FRENCH_USER_TEXTS,
     chapter_heading: Some("## Chapitre {CH}"),
+    artifact_labels: Some(FRENCH_ARTIFACT_LABELS),
     export_labels: Some(ExportLabels {
         volume: "Tome",
         synopsis: "Résumé",
@@ -1100,6 +1114,7 @@ const JAPANESE_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("日本語"),
     user_texts: &GENERIC_USER_TEXTS,
     chapter_heading: Some("## 第{CH}章"),
+    artifact_labels: Some(JAPANESE_ARTIFACT_LABELS),
     export_labels: Some(ExportLabels {
         volume: "巻",
         synopsis: "あらすじ",
@@ -1135,6 +1150,7 @@ const CHINESE_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("中文"),
     user_texts: &GENERIC_USER_TEXTS,
     chapter_heading: Some("## 第{CH}章"),
+    artifact_labels: Some(CHINESE_ARTIFACT_LABELS),
     export_labels: Some(ExportLabels {
         volume: "卷",
         synopsis: "简介",
@@ -1170,6 +1186,7 @@ const KOREAN_PROFILE: LanguageProfile = LanguageProfile {
     label_native: Cow::Borrowed("한국어"),
     user_texts: &GENERIC_USER_TEXTS,
     chapter_heading: Some("## 제{CH}장"),
+    artifact_labels: Some(KOREAN_ARTIFACT_LABELS),
     export_labels: Some(ExportLabels {
         volume: "권",
         synopsis: "줄거리",
@@ -1236,6 +1253,7 @@ pub fn generic_profile(code: LanguageCode) -> LanguageProfile {
         user_texts: &GENERIC_USER_TEXTS,
         chapter_heading: None,
         export_labels: None,
+        artifact_labels: None,
         source_rules: "",
         pack_rules: GENERIC_PACK_RULES,
         orchestrator_rules: "",
@@ -1286,6 +1304,18 @@ pub fn export_labels_for(code: &LanguageCode) -> ExportLabels {
     profile_for(code)
         .export_labels
         .unwrap_or(DEFAULT_EXPORT_LABELS)
+}
+
+/// Project-artifact label words for `code` (W3): the dedicated profile's
+/// `artifact_labels`, or [`DEFAULT_ARTIFACT_LABELS`] (English) when the
+/// profile carries none (generic fallback, e.g. `es` — the former English
+/// template reproduces for generic codes, commented here per the W3
+/// fallback decision). Never fails: region/script variants resolve
+/// through the primary subtag like every other profile lookup.
+pub fn artifact_labels_for(code: &LanguageCode) -> ArtifactLabels {
+    profile_for(code)
+        .artifact_labels
+        .unwrap_or(DEFAULT_ARTIFACT_LABELS)
 }
 
 /// Heading line for one sampled source chapter (Kat3): the source
