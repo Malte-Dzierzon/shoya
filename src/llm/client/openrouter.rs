@@ -123,7 +123,11 @@ pub struct OpenRouterClient {
     pub(super) http: reqwest::Client,
     /// Stream transport without a total timeout: chapter-scale output takes
     /// minutes, so streams are governed by the per-chunk idle watchdog
-    /// (`stream_idle`) instead of the wall-clock `timeout`.
+    /// (`stream_idle`) instead of the wall-clock `timeout`. The connect and
+    /// header phases are still bounded: `connect_timeout` on the builder
+    /// and a `min(first_token, timeout)` wrap around send + classification
+    /// in `send_stream_once` (a server that accepts but never answers used
+    /// to park the attempt before `IdleGate` existed).
     http_stream: reqwest::Client,
     pub(super) cfg: ClientConfig,
 }
@@ -131,7 +135,9 @@ pub struct OpenRouterClient {
 impl OpenRouterClient {
     pub fn new(cfg: ClientConfig) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(cfg.timeout).build()?;
-        let http_stream = reqwest::Client::builder().build()?;
+        let http_stream = reqwest::Client::builder()
+            .connect_timeout(cfg.first_token.min(cfg.timeout))
+            .build()?;
         Ok(Self {
             http,
             http_stream,
@@ -369,10 +375,37 @@ impl OpenRouterClient {
         ctx.log_request(&self.cfg);
         let sent_at = std::time::Instant::now();
 
-        let resp = self
-            .send_preflight(&self.http_stream, req, true, &ctx)
-            .await?;
-        let resp = self.classify_error_status(resp, &ctx).await?;
+        // Header phase bound: connect is capped on the builder, and
+        // send + error classification (including reading an error body)
+        // run under `min(first_token, timeout)` — an endpoint that accepts
+        // but never sends headers previously parked here forever, before
+        // the body `IdleGate` could exist. A lapse is the existing
+        // retryable `StreamStall` shape (status 0 = no headers seen).
+        let header_budget = self.cfg.first_token.min(self.cfg.timeout);
+        let resp = match tokio::time::timeout(header_budget, async {
+            let resp = self
+                .send_preflight(&self.http_stream, req, true, &ctx)
+                .await?;
+            self.classify_error_status(resp, &ctx).await
+        })
+        .await
+        {
+            Ok(resp) => resp?,
+            Err(_) => {
+                crate::debug::wire::append(&format!(
+                    "✕ {} {} stream header phase timed out after {}s (status 0)",
+                    ctx.provider,
+                    ctx.url,
+                    header_budget.as_secs()
+                ));
+                return Err(LlmError::StreamStall {
+                    status: 0,
+                    headers: String::new(),
+                    total_bytes: 0,
+                    idle_secs: header_budget.as_secs(),
+                });
+            }
+        };
         let status = resp.status();
 
         let headers = resp.headers().clone();

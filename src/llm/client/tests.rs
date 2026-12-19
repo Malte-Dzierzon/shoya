@@ -815,6 +815,69 @@ async fn silent_stream_stalls_on_idle_not_total_deadline() {
     );
 }
 
+/// Header-phase stall: the endpoint accepts the POST but never sends
+/// response headers. The body `IdleGate` cannot exist yet, so the send +
+/// classification must trip at `min(first_token, timeout)` as a retryable
+/// `StreamStall` (status 0) instead of parking the attempt forever.
+#[tokio::test]
+async fn silent_stream_headers_trip_header_budget() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if !admit_chat_post(&mut sock).await {
+                continue;
+            }
+            tokio::spawn(async move {
+                // Accept and hold: never write a status line or headers.
+                // (`drop(sock)` keeps the socket captured — an unreferenced
+                // `async move` capture would close it at spawn time.)
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                drop(sock);
+            });
+        }
+    });
+    let cfg = AppConfig {
+        retry_attempts: 1,
+        ..AppConfig::default()
+    };
+    let mut cc = ClientConfig::for_endpoint(&cfg, format!("http://{addr}"), "k".into());
+    cc.timeout = std::time::Duration::from_secs(10);
+    cc.first_token = std::time::Duration::from_millis(300);
+    cc.stream_idle = std::time::Duration::from_secs(2);
+    let client = OpenRouterClient::new(cc).unwrap();
+    let req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    let mut sink = |_d: crate::llm::StreamDelta| {};
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.chat_stream(&req, &mut sink),
+    )
+    .await
+    .expect("header budget must bound a header-silent endpoint, not hang")
+    .expect_err("header-silent stream must stall");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            err,
+            LlmError::StreamStall {
+                status: 0,
+                total_bytes: 0,
+                ..
+            }
+        ),
+        "expected header-phase StreamStall (status 0), got: {err}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150)
+            && elapsed < std::time::Duration::from_secs(5),
+        "bounded by the ≈300ms header budget, got {elapsed:?}"
+    );
+}
+
 /// Keep-alive trickle: a role chunk, then only SSE comments and empty
 /// content deltas every 200 ms — every gap far below the idle window,
 /// but no content ever arrives. The content-gated idle watchdog must

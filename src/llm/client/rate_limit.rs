@@ -177,6 +177,23 @@ impl ProviderScheduler {
             active_token: lane == Lane::Translation,
         }
     }
+
+    /// [`Self::acquire`] bounded by `timeout`: `None` when the slot was not
+    /// granted within the budget (background lane parked behind running
+    /// translation, or the `Retry-After` gate still shut — the gate can be
+    /// re-extended by concurrent 429 notes, so the cap wraps the whole
+    /// acquire, not one wait step). Cancellation is safe: dropping the
+    /// inner acquire releases the translation-waiter count via its RAII
+    /// guard, so a timed-out acquire never leaks lane state. Translation
+    /// callers keep the unbounded [`Self::acquire`] — their guard is the
+    /// working bound itself, not a background wait.
+    pub async fn acquire_timeout(
+        self: &Arc<Self>,
+        lane: Lane,
+        timeout: Duration,
+    ) -> Option<ProviderGuard> {
+        tokio::time::timeout(timeout, self.acquire(lane)).await.ok()
+    }
 }
 
 /// RAII counter for one parked translation acquire: dropping releases the
@@ -266,10 +283,16 @@ pub async fn translation_guard(client: &dyn crate::llm::client::LlmClient) -> Pr
 }
 
 /// Acquire a background-lane slot for `client`'s endpoint (yields to
-/// in-flight translation).
-pub async fn background_guard(client: &dyn crate::llm::client::LlmClient) -> ProviderGuard {
+/// in-flight translation), bounded by `timeout` (`cfg.timeout()` at the
+/// call sites): `None` when translation held the lane past the budget —
+/// the caller then takes its existing log-and-skip path instead of
+/// parking behind a whole chapter of chunk work.
+pub async fn background_guard_timeout(
+    client: &dyn crate::llm::client::LlmClient,
+    timeout: Duration,
+) -> Option<ProviderGuard> {
     scheduler_for(&client.scheduler_key())
-        .acquire(Lane::Background)
+        .acquire_timeout(Lane::Background, timeout)
         .await
 }
 
@@ -325,6 +348,43 @@ mod tests {
             .await
             .expect("background acquire timed out")
             .expect("background acquire failed");
+    }
+
+    #[tokio::test]
+    async fn background_acquire_times_out_while_translation_active() {
+        let sched = Arc::new(ProviderScheduler::new(Some(4)));
+        let _tguard = sched.acquire(Lane::Translation).await;
+        // Translation held permanently: the capped background acquire
+        // gives up at its budget instead of polling forever (a whole
+        // chapter drain behind the lane).
+        let started = Instant::now();
+        let none = sched
+            .acquire_timeout(Lane::Background, Duration::from_millis(120))
+            .await;
+        assert!(none.is_none(), "background acquire must give up at its cap");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(2),
+            "cap did not trip at ~120ms: {elapsed:?}"
+        );
+        // The Retry-After gate is inside the same cap: a shut gate (here
+        // re-extendable by concurrent 429 notes) cannot park the caller
+        // past the budget either.
+        let gated = Arc::new(ProviderScheduler::new(None));
+        gated.note_rate_limited(60);
+        let none = gated
+            .acquire_timeout(Lane::Background, Duration::from_millis(120))
+            .await;
+        assert!(
+            none.is_none(),
+            "gated background acquire must give up at its cap"
+        );
+        // Normal case unchanged: a free lane grants immediately.
+        drop(_tguard);
+        let guard = sched
+            .acquire_timeout(Lane::Background, Duration::from_secs(2))
+            .await;
+        assert!(guard.is_some(), "free background lane must grant at once");
     }
 
     #[test]

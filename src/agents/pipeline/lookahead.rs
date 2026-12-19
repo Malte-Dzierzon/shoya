@@ -11,7 +11,10 @@ use crate::model::{
     TranslatorOut,
 };
 
-use super::attempt::{replay_buffered_translator_events, run_translator_attempt};
+use super::attempt::{
+    ping_tick_budget, ping_tick_budget_exhausted, replay_buffered_translator_events,
+    run_translator_attempt,
+};
 use super::watchdog::{LoopReason, Watchdog};
 use super::{Acc, PipelineCtx, emit_usage, note_served_tier};
 
@@ -388,10 +391,24 @@ pub(super) async fn resolve_prepared_lookahead(
         return None;
     }
 
+    // Ping budget (`cfg.timeout()` at 120 ms ticks): without a cap this
+    // resolve loop pings the watchdog forever behind a wedged lookahead
+    // task. Exhaustion discards the speculation through the existing
+    // discard path (abort + accounting + `None` result).
+    let max_ticks = ping_tick_budget(ctx.cfg.timeout(), Duration::from_millis(120));
+    let mut ticks = 0u32;
     let joined = loop {
         tokio::select! {
             result = await_owned_lookahead(&draft.owner) => break result?,
             _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                ticks += 1;
+                if ping_tick_budget_exhausted(ticks, max_ticks) {
+                    let reason = format!(
+                        "lookahead exceeded its resolve ping budget ({max_ticks} ticks)"
+                    );
+                    discard_prepared_lookahead(ctx, draft, acc, state, &reason).await;
+                    return None;
+                }
                 wd.ping();
                 if ctx.ctl.is_paused() || ctx.ctl.is_stopped() {
                     draft.owner.abort();

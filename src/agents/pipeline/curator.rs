@@ -93,12 +93,29 @@ pub(super) fn spawn_curator(
 /// Join a spawned curator and file its delta additively. Usage folds into
 /// the run total only. Every failure shape (join error, LLM error, apply
 /// IO error) logs and leaves the roster as-is — never fails the chapter.
+/// The join itself is bounded by `cfg.timeout()`: a curator turn that
+/// never settles is aborted at the cap and resolves to the same
+/// log-and-skip instead of blocking the chapter finish (and volume end).
 pub(super) async fn join_and_apply_curator(
     ctx: &PipelineCtx,
     acc: &mut Acc,
-    handle: CuratorHandle,
+    mut handle: CuratorHandle,
 ) {
-    let (delta, usage) = match handle.await {
+    let joined = match tokio::time::timeout(ctx.cfg.timeout(), &mut handle).await {
+        Ok(joined) => joined,
+        Err(_) => {
+            handle.abort();
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "lore curator timed out after {}s; roster unchanged",
+                    ctx.cfg.timeout().as_secs()
+                ),
+            });
+            return;
+        }
+    };
+    let (delta, usage) = match joined {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             ctx.tx.send(AppEvent::Log {

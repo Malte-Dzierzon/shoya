@@ -15,7 +15,7 @@ mod sse;
 pub(crate) mod wire_flags;
 
 pub use self::rate_limit::{
-    Lane, background_guard, pressure_delay_ms_capped, scheduler_for, translation_guard,
+    Lane, background_guard_timeout, pressure_delay_ms_capped, scheduler_for, translation_guard,
 };
 
 #[allow(unused_imports)]

@@ -18,9 +18,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::presync::PresyncOutcome;
+use super::presync::{PresyncOutcome, fold_presync_outcome};
 use super::style_refine::style_block_for;
-use super::{PipelineCtx, bible_for};
+use super::{Acc, PipelineCtx, bible_for};
 use crate::agents::context::prepass;
 use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
 use crate::llm::structured::chat_structured;
@@ -46,6 +46,59 @@ pub(super) fn structured_presync_enabled() -> bool {
         std::env::var("SHOYA_STRUCTURED_PRESYNC").as_deref(),
         Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no")
     )
+}
+
+/// Join a spawned background pre-sync and fold its spend into the run
+/// total (never a chapter meter). The join is bounded by `cfg.timeout()`:
+/// a warm-up that never settles is aborted at the cap and resolves to
+/// `covered = false`, so the chapter's foreground pre-sync covers it —
+/// the same degrade as a lost join, never a head-blocked chapter start.
+/// Returns true when the warmed chapter settled covered, so the caller
+/// can skip the foreground repeat for it. (Moved from `presync.rs` with
+/// the bound-closure joins; the serial and parallel volume drivers share
+/// this one helper.)
+pub(super) async fn join_presync_outcome(
+    ctx: &PipelineCtx,
+    acc: &mut Acc,
+    mut handle: tokio::task::JoinHandle<PresyncOutcome>,
+    chapter: u32,
+) -> bool {
+    match tokio::time::timeout(ctx.cfg.timeout(), &mut handle).await {
+        Ok(Ok(outcome)) => {
+            if outcome.chapter != chapter {
+                ctx.tx.send(AppEvent::Log {
+                    level: LogLevel::Warn,
+                    msg: format!(
+                        "chapter {chapter}: background pre-sync warmed chapter {}, folding its spend here",
+                        outcome.chapter
+                    ),
+                });
+            }
+            let covered = outcome.covered && outcome.chapter == chapter;
+            fold_presync_outcome(ctx, acc, outcome);
+            covered
+        }
+        Ok(Err(e)) => {
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "chapter {chapter}: background pre-sync lost ({e}); foreground pre-sync covers it"
+                ),
+            });
+            false
+        }
+        Err(_) => {
+            handle.abort();
+            ctx.tx.send(AppEvent::Log {
+                level: LogLevel::Warn,
+                msg: format!(
+                    "chapter {chapter}: background pre-sync timed out after {}s; foreground pre-sync covers it",
+                    ctx.cfg.timeout().as_secs()
+                ),
+            });
+            false
+        }
+    }
 }
 
 /// How one extracted character addresses others (German register seed).
@@ -324,11 +377,25 @@ pub(super) async fn run_structured_presync(
     };
 
     // Background lane: the pre-sync never head-blocks chunk translation.
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    // Bounded by the same window as the call below: a lane held by a
+    // whole chapter of translation (or a re-extended Retry-After gate)
+    // resolves to the same idle outcome as a lapsed call window.
+    let window = ctx.cfg.timeout();
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(orch_client.as_ref(), window).await
+    else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: structured pre-sync idle after {}s (background lane busy); per-chunk turns catch up",
+                window.as_secs()
+            ),
+        });
+        return StructuredOutcome::Idle;
+    };
     // Endpoint-adapted idle guard, not a failure: the window follows the
     // configured request timeout, so slow/free endpoints are not cut at a
     // hard 45 s. A lapse is an idle outcome and per-chunk turns catch up.
-    let window = ctx.cfg.timeout();
     let capped = tokio::time::timeout(
         window,
         crate::debug::calls::with_scope(

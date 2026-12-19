@@ -401,8 +401,24 @@ pub(in crate::agents::pipeline) async fn run_union_scan_for_chapter(
         &style_block_for(&ctx.ws, ctx.target_language),
         &bible_for(ctx),
     );
-    // Background lane, like the structured pre-sync: never head-blocks.
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    // Background lane, like the structured pre-sync: never head-blocks,
+    // bounded by `cfg.timeout()` with the same failed/skip outcome as a
+    // missing client when the lane stays busy past the budget.
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(orch_client.as_ref(), ctx.cfg.timeout()).await
+    else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: union-scan skipped after {}s (background lane busy)",
+                ctx.cfg.timeout().as_secs()
+            ),
+        });
+        return ScannerOutcome {
+            failed: true,
+            ..ScannerOutcome::default()
+        };
+    };
     let outcome = union_scan_capped(
         orch_client.as_ref(),
         &ctx.models.orchestrator,

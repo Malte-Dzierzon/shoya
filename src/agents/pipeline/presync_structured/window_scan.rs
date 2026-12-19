@@ -661,8 +661,24 @@ pub(in crate::agents::pipeline) async fn run_window_scan_for_chapter(
     };
     let code = ctx.source_language.resolve_for_text(raw);
     let system = window_system_prompt(&code, ctx.target_language.label());
-    // Background lane, like the structured pre-sync: never head-blocks.
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    // Background lane, like the structured pre-sync: never head-blocks,
+    // bounded by `cfg.timeout()` with the same failed/skip outcome as a
+    // missing client when the lane stays busy past the budget.
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(orch_client.as_ref(), ctx.cfg.timeout()).await
+    else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "chapter {chapter}: window-scan skipped after {}s (background lane busy)",
+                ctx.cfg.timeout().as_secs()
+            ),
+        });
+        return ScannerOutcome {
+            failed: true,
+            ..ScannerOutcome::default()
+        };
+    };
     let outcome = extract_and_apply(
         orch_client.as_ref(),
         &ctx.models.orchestrator,
@@ -710,7 +726,21 @@ pub(in crate::agents::pipeline) async fn run_window_scan_volume(
     let code = ctx.source_language.resolve_for_text(&chapters[0].1);
     let system = window_system_prompt(&code, ctx.target_language.label());
     let refs: Vec<(u32, &str)> = chapters.iter().map(|(ch, t)| (*ch, t.as_str())).collect();
-    let _lane_guard = crate::llm::client::background_guard(orch_client.as_ref()).await;
+    let Some(_lane_guard) =
+        crate::llm::client::background_guard_timeout(orch_client.as_ref(), ctx.cfg.timeout()).await
+    else {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Warn,
+            msg: format!(
+                "volume {vol}: window-scan skipped after {}s (background lane busy)",
+                ctx.cfg.timeout().as_secs()
+            ),
+        });
+        return ScannerOutcome {
+            failed: true,
+            ..ScannerOutcome::default()
+        };
+    };
     let outcome = extract_and_apply(
         orch_client.as_ref(),
         &ctx.models.orchestrator,

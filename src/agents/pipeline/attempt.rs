@@ -62,6 +62,23 @@ pub(super) fn metadata_ping_exhausted(ticks: u32) -> bool {
     ticks >= MAX_METADATA_PING_TICKS
 }
 
+/// Watchdog-ping tick budget for a wait of length `budget` that pings
+/// every `tick` (the coherence sweep at 500 ms, lookahead resolve at
+/// 120 ms): derived from `cfg.timeout()` so a wedged wait stops pinging
+/// — and therefore stops holding the loop watchdog calm — once its own
+/// timeout window has elapsed, exactly like [`metadata_ping_exhausted`]
+/// bounds the metadata turn. Always at least one tick.
+pub(super) fn ping_tick_budget(budget: std::time::Duration, tick: std::time::Duration) -> u32 {
+    let ticks = budget.as_millis().div_ceil(tick.as_millis().max(1));
+    u32::try_from(ticks).unwrap_or(u32::MAX).max(1)
+}
+
+/// Whether a ping loop has waited through its whole tick budget
+/// (`ticks` counts the sleeps already elapsed).
+pub(super) fn ping_tick_budget_exhausted(ticks: u32, max_ticks: u32) -> bool {
+    ticks >= max_ticks
+}
+
 /// The reference bundle, scoped by the deterministic string test: terms and
 /// characters the chunk (or its predecessor, for pronoun carry) actually
 /// names. Policy ordering decides what survives the caps.
