@@ -103,20 +103,14 @@ pub fn write_with_options(
     options: EpubOptions,
 ) -> io::Result<EpubTelemetry> {
     // NeedsReview prose must not enter the EPUB silently: gather strips the
-    // review banner via export_prose, so without this gate flagged text ships
-    // as if finished. Refuse loudly, naming the chapters and the way out.
-    let needs_review: Vec<&str> = book
-        .warnings
-        .iter()
-        .map(String::as_str)
-        .filter(|w| w.contains("NeedsReview"))
-        .collect();
-    if !needs_review.is_empty() {
+    // review banner via export_prose, so without this typed gate flagged text
+    // ships as if finished. Refuse loudly, naming the chapters and the way out.
+    if !book.needs_review_chapters.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "EPUB export refused: NeedsReview chapter(s) must not enter the EPUB silently ({}); run consistency scan / repair first",
-                needs_review.join("; ")
+                book.needs_review_chapters.join("; ")
             ),
         ));
     }

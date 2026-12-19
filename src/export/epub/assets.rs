@@ -73,6 +73,7 @@ mod tests {
             images_dir,
             images: Vec::new(),
             warnings: Vec::new(),
+            needs_review_chapters: Vec::new(),
         }
     }
 

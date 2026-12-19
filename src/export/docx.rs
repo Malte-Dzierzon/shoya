@@ -439,6 +439,7 @@ mod tests {
             images_dir: images.clone(),
             images: vec!["p.png".to_string()],
             warnings: vec![],
+            needs_review_chapters: Vec::new(),
         };
         let out = dir.join("out.docx");
         write(&book, &out).unwrap();

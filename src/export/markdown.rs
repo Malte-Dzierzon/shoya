@@ -80,6 +80,7 @@ mod tests {
             images_dir: PathBuf::from("/nonexistent"),
             images: vec!["a.png".to_string()],
             warnings: vec![],
+            needs_review_chapters: Vec::new(),
         }
     }
 

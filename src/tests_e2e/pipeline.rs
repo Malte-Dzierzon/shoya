@@ -197,20 +197,21 @@ async fn end_to_end_import_and_mock_translate() {
     assert!(approx(project.usage_total().cost_usd, ch1.cost_usd));
 
     {
-        use crate::export::{EpubOptions, ExportFormat, export_volume, gather};
+        use crate::export::{EpubOptions, ExportFormat, export_volume, gather_for_language};
         let ws = Workspace::new(project_root.clone(), 1);
         let vol = &project.volumes[0];
         // W4-3: the mock pipeline leaves the chapter NeedsReview, so EPUB
         // export must refuse loudly (gate pinned in epub unit tests); a
         // human clearing the flag via consistency scan / repair is simulated
         // below to keep exercising the happy-path export + reimport.
-        let flagged = gather(
+        let flagged = gather_for_language(
             &ws,
             &project.title,
             &project.id,
             1,
             vol.label.clone(),
             &vol.chapters,
+            crate::model::TargetLanguage::Thai,
         )
         .await;
         let (tx_g, _rxg) = tokio::sync::mpsc::unbounded_channel();
@@ -233,13 +234,14 @@ async fn end_to_end_import_and_mock_translate() {
                 c.status = crate::model::ChapterStatus::Done;
             }
         }
-        let exbook = gather(
+        let exbook = gather_for_language(
             &ws,
             &project.title,
             &project.id,
             1,
             vol.label.clone(),
             &cleared,
+            crate::model::TargetLanguage::Thai,
         )
         .await;
         let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
