@@ -1,6 +1,7 @@
 //! patch/inline — split from patch.rs.
 
 use crate::cleanse::sanitize::contains_ascii_ci;
+use crate::model::{LanguageCode, MorphologyKind, profile_for};
 /// Strip `[REVIEW NEEDED]` / `[ÜBERPRÜFUNG ERFORDERLICH]` markers inline.
 pub fn strip_review_markers(s: &str) -> String {
     s.replace("[REVIEW NEEDED]", "")
@@ -29,10 +30,13 @@ pub fn escape_xml(s: &str) -> String {
     escape_xml_inner(s, true)
 }
 
-/// True for German book targets (`de`, `de-DE`, …); typography and title
-/// localization below apply only then, never to other languages.
+/// True for German book targets: `lang` parses to a code whose profile has
+/// German morphology (`de`, `de-DE`, …); typography and title localization
+/// below apply only then, never to other languages. Unparseable codes are
+/// not German targets.
 pub fn is_german_target(lang: &str) -> bool {
-    lang.trim().to_ascii_lowercase().starts_with("de")
+    LanguageCode::new(lang)
+        .is_ok_and(|code| profile_for(&code).morphology == MorphologyKind::German)
 }
 
 /// German book typography for plain text (never markup): ASCII `"` runs
@@ -237,9 +241,11 @@ fn is_container_tag(tag: &str) -> bool {
 }
 
 pub fn is_media_inner(inner: &str) -> bool {
-    ["<img", "<figure", "<hr", "<svg", "<image", "<audio", "<video"]
-        .iter()
-        .any(|needle| contains_ascii_ci(inner, needle))
+    [
+        "<img", "<figure", "<hr", "<svg", "<image", "<audio", "<video",
+    ]
+    .iter()
+    .any(|needle| contains_ascii_ci(inner, needle))
 }
 
 /// Index of the `>` ending the tag that starts at `from`, skipping quoted
@@ -466,11 +472,13 @@ mod tranche_one_tests {
     }
 
     #[test]
-    fn german_target_detection_by_prefix() {
+    fn german_target_detection_via_morphology_kind() {
         assert!(is_german_target("de"));
         assert!(is_german_target("de-DE"));
         assert!(!is_german_target("en"));
         assert!(!is_german_target("th"));
+        assert!(!is_german_target("fr"));
+        assert!(!is_german_target("!!"));
     }
 
     #[test]
