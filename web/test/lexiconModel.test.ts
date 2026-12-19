@@ -164,14 +164,14 @@ describe("styleTemplatesFor", () => {
 });
 
 describe("notesRows", () => {
-  it("gives short notes a readable 3-row field", () => {
-    assert.equal(notesRows(""), 3);
-    assert.equal(notesRows("short note"), 3);
+  it("keeps empty/short notes one row tall (dense grid)", () => {
+    assert.equal(notesRows(""), 1);
+    assert.equal(notesRows("short note"), 1);
   });
 
   it("grows with wrapped length and explicit line breaks, capped at 8", () => {
     assert.equal(notesRows("x".repeat(72)), 3);
-    assert.equal(notesRows("x".repeat(200)), 6);
+    assert.equal(notesRows("x".repeat(200)), 8);
     assert.equal(notesRows("a\nb\nc\nd"), 4);
     assert.equal(notesRows("x".repeat(1000)), 8);
   });

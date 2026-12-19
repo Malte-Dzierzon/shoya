@@ -49,9 +49,14 @@ export interface SelectInputProps extends JSX.SelectHTMLAttributes<HTMLSelectEle
   class?: string;
 }
 
-/** Native select with token styling (`.select-input` owns the chevron). */
+/** Native select with token styling (`.select-input` owns the chevron).
+ *  A caller width utility (`w-[170px]`, `w-40`, …) replaces the default
+ *  `w-full` — both classes on one element resolved by stylesheet order,
+ *  which made width-constrained selects (e.g. the Lexicon category
+ *  filter) stretch full-width and wrap their whole filter row. */
 export function SelectInput(props: SelectInputProps): JSX.Element {
   const { class: cls, ...rest } = props;
+  const base = /(^|\s)(w-\[|w-\d|min-w-\[)/.test(cls ?? "") ? CONTROL_BASE.replace("w-full ", "") : CONTROL_BASE;
   let el: HTMLSelectElement | undefined;
   let observer: MutationObserver | undefined;
   // A select mounted before its options (async lists) keeps
@@ -78,7 +83,7 @@ export function SelectInput(props: SelectInputProps): JSX.Element {
       }}
       {...rest}
       disabled={props.disabled}
-      class={[CONTROL_BASE, "select-input appearance-none pr-8 cursor-pointer", cls ?? ""].filter(Boolean).join(" ")}
+      class={[base, "select-input appearance-none pr-8 cursor-pointer", cls ?? ""].filter(Boolean).join(" ")}
     />
   );
 }

@@ -333,15 +333,18 @@ export function styleTemplatesFor(targetLanguage: string | undefined): Record<st
 }
 
 /**
- * Textarea rows for a Notes cell: estimated wrapped lines at the grid's
- * Notes column width, clamped to a readable 3–8 rows so long notes stay
- * fully visible without a drag (Scheibe 2). Manual resize stays allowed.
+ * Textarea rows for a Notes cell: estimated wrapped lines, clamped to
+ * 1–8 rows so empty/short notes stay one row tall (dense grid, Scheibe
+ * 4) and long notes remain fully visible without a drag. Manual resize
+ * stays allowed. `charsPerLine` is the measured Notes-cell capacity
+ * (~189px at 13px ≈ 24 chars) — 36 underestimated wraps and clipped
+ * second lines once the minimum dropped to 1.
  */
-export function notesRows(text: string, charsPerLine = 36): number {
+export function notesRows(text: string, charsPerLine = 24): number {
   const wrapped = (text ?? "")
     .split("\n")
     .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
-  return Math.min(8, Math.max(3, wrapped));
+  return Math.min(8, Math.max(1, wrapped));
 }
 
 /** Textarea rows for a Style rule: its own line count, at least 4 visible. */

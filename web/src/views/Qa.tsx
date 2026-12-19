@@ -350,7 +350,7 @@ export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Elem
 
                       <div class="mt-5 grid gap-5 xl:grid-cols-2">
                         <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                          <h3 class="m-0 text-[13px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Raw</h3>
+                          <h3 class="qa-reader-title m-0 text-[13px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Raw</h3>
                           <div class="mt-3">
                             <Show
                               when={c().raw !== null}
@@ -361,7 +361,7 @@ export function Qa(props: { initial?: QaInitial; projectId?: string }): JSX.Elem
                           </div>
                         </section>
                         <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
-                          <h3 class="m-0 text-[13px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Translated</h3>
+                          <h3 class="qa-reader-title m-0 text-[13px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Translated</h3>
                           <div class="mt-2.5">
                             <Show
                               when={c().translated !== null}

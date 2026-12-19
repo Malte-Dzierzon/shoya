@@ -222,11 +222,16 @@ export function filterQaChapters(chapters: QaChapterView[], needsReviewOnly: boo
   return needsReviewOnly ? chapters.filter((ch) => ch.has_flags) : chapters;
 }
 
-/** Picker label: `id · Vol NN · ch NNN — Title…` (title truncated). */
+/** Picker label: `Vol NN · ch NNN — Title…` (title truncated); the
+ *  project id stays only as the no-title fallback — the picker is
+ *  scoped to the context project (shown in the context bar), so a
+ *  leading slug used to push the title past the select's truncation. */
 export function chapterLabel(chapter: QaChapterView): string {
   const vol = String(chapter.volume).padStart(2, "0");
   const num = String(chapter.chapter).padStart(3, "0");
   const title = chapter.title || "";
   const shown = title.length > 40 ? `${title.slice(0, 40)}…` : title;
-  return `${chapter.project_id} · Vol ${vol} · ch ${num}${shown ? ` — ${shown}` : ""}`;
+  return shown
+    ? `Vol ${vol} · ch ${num} — ${shown}`
+    : `${chapter.project_id} · Vol ${vol} · ch ${num}`;
 }

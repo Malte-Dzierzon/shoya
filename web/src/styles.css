@@ -225,6 +225,42 @@ html {
   scroll-padding-top: 84px;
 }
 
+/* Lexicon grids (Scheibe 4): column labels dock under the 68px sticky
+   shell header while the page scrolls (a 462-row glossary otherwise
+   loses its headings after the first screen). The wrap is a
+   horizontal scroll container on narrow screens only — at ≥1200px
+   the table's min-width always fits the card, so `visible` lets the
+   sticky cells dock against the page instead of an inner scrollport.
+   Overflow lives here (not in a Uno utility on the element) so the
+   media rule cannot lose the cascade to utility ordering. */
+.lexicon-grid-wrap {
+  overflow-x: auto;
+}
+.lexicon-grid thead th {
+  position: sticky;
+  top: 68px;
+  z-index: 5;
+  background: var(--surface-subtle);
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+@media (min-width: 1200px) {
+  .lexicon-grid-wrap {
+    overflow-x: visible;
+  }
+}
+
+/* QA reader column titles dock the same way over the long raw/
+   translated columns (Scheibe 4); the surface bg covers lines that
+   scroll underneath. */
+.qa-reader-title {
+  position: sticky;
+  top: 68px;
+  z-index: 5;
+  background: var(--surface);
+  padding-top: 2px;
+  padding-bottom: 6px;
+}
+
 /* @subf/ui collapsible panel: lib measures --collapsible-panel-height on
    open; once the open animation settles, return to auto height so async
    content is never clipped (pattern adopted from the reference app). */

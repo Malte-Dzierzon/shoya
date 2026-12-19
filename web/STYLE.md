@@ -1,10 +1,13 @@
 # shoya Web UI — Style & Architecture Guide
 
 How to extend the Solid frontend (`web/`) without breaking the design
-system. This describes the state after Scheibe 3 (tweak pass on the
-Scheibe-2 redesign: slim one-line project context, compact Overview
-grid, one-row Monitor stepper + log stream, static Lexicon save bar,
-QA diagnoses/picker states; Scheibe-2 basis below). Functional mapping stays in `../docs/webui-parity-checklist.md`.
+system. This describes the state after Scheibe 4 (visibility polish on
+the Scheibe-3 state: dense Lexicon notes rows (1–8), sticky Lexicon
+column headers + QA reader titles docking under the shell header,
+SelectInput caller-width wins over the default `w-full`, title-first
+QA picker labels, Progress track on `--surface-hover`; Scheibe-3 and
+Scheibe-2 basis below). Functional mapping stays in
+`../docs/webui-parity-checklist.md`.
 
 ## 1. Where things live
 
@@ -114,12 +117,12 @@ Never import deep paths from views.
 |---|---|---|
 | `Button`, `LinkButton`, `buttonClasses` | `Button.tsx` | all clickable actions; variants `primary/secondary/ghost/danger`, sizes `sm/md`. Anchors that look like buttons use `LinkButton` |
 | `Badge`, `StatusBadge` | `Badge.tsx` | pills/labels. `StatusBadge` maps status slugs to variant+dot (+labels like `needs_review`→"Needs review", pulse for running-active states) |
-| `TextInput`, `TextArea`, `SelectInput`, `CellInput`, `CellTextArea`, `CheckLine`, `Field` | `FormControls.tsx` | token-styled controls; `Field` = label+hint wrapper; `CellInput` = dense h-8 variant for grids; `CellTextArea` = multi-line grid cell (long Notes, rows from content); `SelectInput` has the CSS chevron (`.select-input` in styles.css) |
+| `TextInput`, `TextArea`, `SelectInput`, `CellInput`, `CellTextArea`, `CheckLine`, `Field` | `FormControls.tsx` | token-styled controls; `Field` = label+hint wrapper; `CellInput` = dense h-8 variant for grids; `CellTextArea` = multi-line grid cell (long Notes, rows from content); `SelectInput` has the CSS chevron (`.select-input` in styles.css) and a caller width utility (`w-[170px]` etc.) replaces its default `w-full` (both classes resolved by stylesheet order — Scheibe 4) |
 | `Tabs`, `SegmentedControl` | `Tabs.tsx` | underline tab bar (arrow-key roving) / compact radio pills (filters, modes) |
 | `Modal` | `Dialog.tsx` | native `<dialog>`: focus trap/Esc/backdrop from the platform; `wide` for editors |
 | `PopoverPanel` | `Dialog.tsx` | `st.popover` equivalent: button trigger + panel, Esc/outside-close, `onOpen` for fresh data |
 | `PageHeader`, `StatTile`, `EmptyState`, `Notice`, `ProgressBar`, `MetaPills` | `Layout.tsx` | view header; KPI tiles (**neutral by default** — a tone accents only value+dot, never fills the tile; pass a tone only when attention is due, e.g. count > 0, never for a plain zero); centered empty states; inline success/warn/error banners; progress tracks (delegates to `Progress`); label/value rows |
-| `Progress` | `Progress.tsx` | `@subf/ui/progress` wrapper: lib owns role/aria + indicator width; `fraction=null` = indeterminate; optional triad `tone` |
+| `Progress` | `Progress.tsx` | `@subf/ui/progress` wrapper: lib owns role/aria + indicator width; `fraction=null` = indeterminate; optional triad `tone`; track sits on `--surface-hover` so the unfilled remainder stays visible on `--surface` cards (Scheibe 4) |
 | `ProjectAvatar` | `ProjectAvatar.tsx` | `@subf/ui/avatar` wrapper for project covers (image + quiet fallback tile); portrait thumbs via caller size classes |
 | `FlowSteps` | `FlowSteps.tsx` | `@subf/ui/stepper` wrapper, read-only (disabled, navigation off): horizontal station chain with explicit per-step state incl. honest `unknown` |
 | `Disclosure` | `Collapsible.tsx` | `@subf/ui/collapsible` wrapper (reference-app pattern): animated panel via `.shoya-collapsible-panel`, rotating chevron; replaces native `<details>` where a designed expander is wanted |
@@ -216,19 +219,29 @@ Per-view specifics:
   must never overlay rows. Grid cells align **top** (`align-top`)
   so inputs sit flush with the Notes textarea tops. Notes cells
   are real textareas (`CellTextArea`, rows from `notesRows` —
-  content-height 3–8, resizable) and the Notes column is the widest
-  (`table-fixed` + `colgroup`); Style rule textareas show ≥4 rows
-  (`styleRuleRows`), Add-rule 5.
+  content-height **1–8** (Scheibe 4: empty/short notes stay one row
+  tall so the grid stays dense), resizable) and the Notes column
+  is the widest (`table-fixed` + `colgroup`); Style rule textareas
+  show ≥4 rows (`styleRuleRows`), Add-rule 5. Column headers are
+  **sticky** under the 68px shell header (`.lexicon-grid` +
+  `.lexicon-grid-wrap` in styles.css; the wrap only stops being a
+  horizontal scroll container at ≥1200px where the table always
+  fits) so labels survive a long grid scroll (Scheibe 4).
 - **QA**: filter segmented + markers toggle, Prev/Picker/Next over
   the CONTEXT project's chapters only — the picker row always
   renders: with no visible chapter it shows the data-congruent
   empty text (`No flagged chapter` / `No chapters`) with Prev,
   Next and the select **disabled** (native `disabled` + dimmed),
   counter `0 / N`; with chapters the select value is the selected
-  chapter's key (never blank). Numbered Raw/Translated columns
-  with `title`-tooltip highlights (no inner scroll cap — the page
-  scrolls; sticky header clears via `scroll-padding-top` in
-  styles.css). Diagnoses: neutral card, warn only as accent
+  chapter's key (never blank) and its label is title-first
+  (`Vol NN · ch NNN — Title…`, project id only as the no-title
+  fallback — `chapterLabel` in qaModel; the picker is scoped to
+  the context project, so a leading slug hid the title). Numbered
+  Raw/Translated columns with `title`-tooltip highlights (no inner
+  scroll cap — the page scrolls; sticky header clears via
+  `scroll-padding-top`, and the RAW/TRANSLATED titles themselves
+  dock under the shell header via `.qa-reader-title` in styles.css,
+  Scheibe 4). Diagnoses: neutral card, warn only as accent
   (3px left edge + header icon/title), sized to content — no
   full-surface amber fill. StatTiles neutral (tone = accent only).
   **No editing in the reader** (Scheibe 2, owner decision): the edit
