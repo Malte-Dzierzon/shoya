@@ -1218,7 +1218,43 @@ impl App {
                     );
                 }
             }
-            _ => {}
+            // Refine tab was removed (Welle 2a): producers may still emit
+            // these events, but there is no UI left to show them in —
+            // drop them explicitly instead of via the wildcard arm.
+            AppEvent::RefineDelta { .. }
+            | AppEvent::RefineReasoning { .. }
+            | AppEvent::RefineUsage { .. }
+            | AppEvent::RefineContextCompacted { .. }
+            | AppEvent::RefineMessageDone
+            | AppEvent::RefineToolInvoked { .. }
+            | AppEvent::RefineToolReturned { .. }
+            | AppEvent::RefineSubagentStarted { .. }
+            | AppEvent::RefineSubagentActivity { .. }
+            | AppEvent::RefineSubagentTurn { .. }
+            | AppEvent::RefineSubagentFinished { .. }
+            | AppEvent::RefineEditApplied { .. }
+            | AppEvent::RefineChapterEdited { .. }
+            | AppEvent::RefineError { .. }
+            | AppEvent::RefineThreadUpdated { .. }
+            | AppEvent::RefinePlanUpdated { .. }
+            | AppEvent::RefineSubagentPlanUpdated { .. }
+            | AppEvent::RefineApprovalRequest { .. }
+            | AppEvent::RefineDecisionRequest { .. }
+            | AppEvent::RefineRequest(_) => {}
+            // Screen-level events: the Translate screen consumes these
+            // (see the forward above); App-level state ignores them.
+            // `VolumeRecapUpdated` has no TUI surface at all yet —
+            // showing recaps would be a feature, not a fix.
+            AppEvent::ChunkStarted { .. }
+            | AppEvent::ChunkStateChanged { .. }
+            | AppEvent::TranslatorRequested { .. }
+            | AppEvent::ReviewerRequested { .. }
+            | AppEvent::ChunkRetry { .. }
+            | AppEvent::ToolInvoked { .. }
+            | AppEvent::StreamDelta { .. }
+            | AppEvent::ThoughtProcessDelta { .. }
+            | AppEvent::UsageUpdate { .. }
+            | AppEvent::VolumeRecapUpdated { .. } => {}
         }
     }
 

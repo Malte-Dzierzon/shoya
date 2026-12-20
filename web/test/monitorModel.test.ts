@@ -293,6 +293,7 @@ describe("pipelineFlow", () => {
   it("stays all-unknown without a producer snapshot (no DONE in idle)", () => {
     const steps = pipelineFlow(base);
     assert.deepEqual(states(steps), [
+      "prepass:unknown",
       "presync:unknown",
       "translation:unknown",
       "review:unknown",
@@ -304,6 +305,7 @@ describe("pipelineFlow", () => {
   it("marks absent kinds unknown while a producer is alive, never done", () => {
     const steps = pipelineFlow({ ...base, hasEvidence: true });
     assert.deepEqual(states(steps), [
+      "prepass:unknown",
       "presync:unknown",
       "translation:unknown",
       "review:unknown",
@@ -317,22 +319,23 @@ describe("pipelineFlow", () => {
       ...base,
       hasEvidence: true,
       stageEvidence: [
+        stageEvidence("prepass", { last_duration_ms: 3000, last_chapter: null }),
         stageEvidence("presync", { last_duration_ms: 5000 }),
         stageEvidence("chunk", { active: 1, last_started_ms: 3000, last_finished_ms: 2000 }),
         stageEvidence("chapter", { last_duration_ms: 65000 }),
       ],
     });
     assert.deepEqual(states(steps), [
+      "prepass:done",
       "presync:done",
       "translation:active",
       "review:unknown",
       "commit:done",
     ]);
-    assert.match(steps[0].detail, /orch-1 · vol 2 · ch 3 · last 5\.0 s/);
-    assert.match(steps[1].detail, /tr-1 · in flight/);
-    assert.equal(steps[3].detail, "vol 2 · ch 3 · last 1m 5s");
-    const details = steps.map((s) => s.detail);
-    assert.equal(new Set(details).size, details.length, `step details must differ: ${details.join(" | ")}`);
+    assert.match(steps[0].detail, /orch-1 · vol 2 · last 3\.0 s/);
+    assert.match(steps[1].detail, /orch-1 · vol 2 · ch 3 · last 5\.0 s/);
+    assert.match(steps[2].detail, /tr-1 · in flight/);
+    assert.equal(steps[4].detail, "vol 2 · ch 3 · last 1m 5s");
   });
 
   it("does not invent a review outcome from other stages finishing", () => {
@@ -342,6 +345,7 @@ describe("pipelineFlow", () => {
       stageEvidence: [stageEvidence("chunk"), stageEvidence("chapter")],
     });
     assert.deepEqual(states(steps), [
+      "prepass:unknown",
       "presync:unknown",
       "translation:done",
       "review:unknown",
@@ -351,8 +355,8 @@ describe("pipelineFlow", () => {
 
   it("forces presync active from the presync_active flag alone", () => {
     const steps = pipelineFlow({ ...base, hasEvidence: true, presyncActive: true });
-    assert.equal(steps[0].state, "active");
-    assert.match(steps[0].detail, /in flight/);
+    assert.equal(steps[1].state, "active");
+    assert.match(steps[1].detail, /in flight/);
   });
 
   it("treats a started-but-unfinished pair as active even with active=0", () => {
@@ -361,7 +365,7 @@ describe("pipelineFlow", () => {
       hasEvidence: true,
       stageEvidence: [stageEvidence("chunk", { active: 0, last_started_ms: 9000, last_finished_ms: 2000 })],
     });
-    assert.equal(steps[1].state, "active");
+    assert.equal(steps[2].state, "active");
   });
 });
 

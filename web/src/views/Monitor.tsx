@@ -11,7 +11,6 @@ import {
   EmptyState,
   FlowSteps,
   MaterialIcon,
-  MetaPills,
   Notice,
   PageHeader,
   PlayIcon,
@@ -76,7 +75,8 @@ const LOG_LEVEL_CHIP_CLASSES: Record<string, string> = {
   info: "border-(--border) bg-(--surface) text-(--muted)",
 };
 
-const FLOW_ICONS: Record<string, "sync" | "translate" | "fact-check" | "check-circle"> = {
+const FLOW_ICONS: Record<string, "sync" | "translate" | "fact-check" | "check-circle" | "layers"> = {
+  prepass: "layers",
   presync: "sync",
   translation: "translate",
   review: "fact-check",
@@ -370,10 +370,16 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
               <div class="mt-4 grid gap-4 lg:grid-cols-2">
                 {/* Current state */}
                 <section class="rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
-                  <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Current state</h2>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Current state</h2>
+                    <Badge variant="neutral">On disk</Badge>
+                  </div>
+                  <p class="m-0 mt-1 text-[12.5px] text-(--muted)">
+                    Latest translated chapter in this volume — file state, not the live run.
+                  </p>
                   <Show
                     when={dto().current.chapter !== null}
-                    fallback={<p class="m-0 mt-2 text-[13.5px] text-(--muted)">No active chapter in this volume yet.</p>}
+                    fallback={<p class="m-0 mt-2 text-[13.5px] text-(--muted)">No translated chapter in this volume yet.</p>}
                   >
                     <p class="m-0 mt-2.5 text-[17px] font-semibold text-(--fg)">
                       Chapter {dto().current.chapter}
@@ -508,15 +514,6 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                 class="mt-4 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)"
               >
                 <div class="flex flex-col gap-3">
-                  <MetaPills
-                    items={[
-                      ["state", running() ? "running" : "idle"],
-                      ["pid", String(dto().run.pid ?? "—")],
-                      ["via", dto().run.via ?? "—"],
-                      ...(dto().run.mode ? [["mode", dto().run.mode] as [string, string]] : []),
-                      ...(runStarted() ? [["started", runStarted() ?? ""] as [string, string]] : []),
-                    ]}
-                  />
                   <div class="grid gap-1.5 text-[13px]">
                     {(
                       [
