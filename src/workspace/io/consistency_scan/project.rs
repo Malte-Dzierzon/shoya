@@ -329,6 +329,16 @@ fn run_cli_inner(args: &[String]) -> anyhow::Result<i32> {
         report.findings.len(),
         report.repairable()
     );
+    crate::debug::bus::global().record_log(
+        "info",
+        &format!(
+            "consistency-scan · {} chapter(s), {} finding(s) ({} repairable){}",
+            report.chapters_scanned,
+            report.findings.len(),
+            report.repairable(),
+            if apply { " · apply" } else { " · dry-run" }
+        ),
+    );
     println!("  json: {}", json_path.display());
     println!("  md:   {}", md_path.display());
 

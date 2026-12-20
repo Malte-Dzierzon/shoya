@@ -236,6 +236,7 @@ pub fn spawn_curate_join_handle(
     model: AgentModel,
     system: String,
     user_msg: String,
+    chapter: u32,
 ) -> tokio::task::JoinHandle<CuratorSpawnResult> {
     tokio::spawn(async move {
         let req = ChatRequest {
@@ -246,7 +247,7 @@ pub fn spawn_curate_join_handle(
             ..ChatRequest::default()
         };
         crate::debug::calls::with_scope(
-            Some(crate::debug::bus::DebugScope::new("curator")),
+            Some(crate::debug::bus::DebugScope::new("curator").with_chapter(chapter)),
             chat_structured::<CuratorDelta>(&*client, req, "curator_result", curator_schema(), 1),
         )
         .await

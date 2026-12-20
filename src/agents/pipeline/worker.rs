@@ -614,6 +614,13 @@ async fn process_chunk_with_lookahead_inner(
         );
         span.add_guard_ms(g0.elapsed().as_millis() as u64);
         span.add_finding_counts(assessment.finding_counts);
+        crate::debug::bus::global().record_guard(
+            chapter,
+            chunk.index,
+            attempt,
+            &assessment.blocking,
+            &assessment.advisory,
+        );
         let audit_findings = assessment.blocking;
         let advisory = assessment.advisory;
         ctx.tx.send(AppEvent::ChunkStateChanged {

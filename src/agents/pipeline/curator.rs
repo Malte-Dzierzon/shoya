@@ -87,7 +87,9 @@ pub(super) fn spawn_curator(
             active.len() + terms.len()
         ),
     });
-    Some(spawn_curate_join_handle(client, model, system, user))
+    Some(spawn_curate_join_handle(
+        client, model, system, user, chapter,
+    ))
 }
 
 /// Join a spawned curator and file its delta additively. Usage folds into

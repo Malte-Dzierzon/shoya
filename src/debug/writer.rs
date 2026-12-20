@@ -20,6 +20,12 @@ pub(crate) fn writer_loop(
         let _ = std::fs::create_dir_all(parent);
     }
     let mut session: Option<SessionLog> = None;
+    // Snapshot cadence is clock-driven, not traffic-driven: the previous
+    // loop only rewrote the snapshot when the channel went quiet for a
+    // full interval, so a busy run (the exact moment the monitor matters)
+    // could starve every reader indefinitely.
+    let mut last_snapshot = std::time::Instant::now();
+    write_snapshot(paths.1.clone(), &rec);
     loop {
         match rx.recv_timeout(snapshot_interval) {
             Ok(WriterMsg::FeedLine(line)) => {
@@ -36,10 +42,12 @@ pub(crate) fn writer_loop(
                     s.close();
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                write_snapshot(paths.1.clone(), &rec)
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if last_snapshot.elapsed() >= snapshot_interval {
+            write_snapshot(paths.1.clone(), &rec);
+            last_snapshot = std::time::Instant::now();
         }
     }
 }
@@ -186,5 +194,30 @@ mod tests {
             !session_text.contains("after-session-marker"),
             "{session_text}"
         );
+    }
+
+    #[test]
+    fn writer_loop_snapshots_under_continuous_traffic() {
+        let (rec, dir) = test_recorder("busy");
+        let snapshot_path = dir.join(SNAPSHOT_FILE);
+        let (tx, handle) = spawn_writer(rec);
+        // Flood the channel with gaps far below the 10ms test interval:
+        // the old timeout-only cadence never fires here, the clock-driven
+        // one must rewrite the snapshot while traffic is still flowing.
+        let t0 = crate::debug::bus::snapshot_now_ms();
+        for _ in 0..40 {
+            tx.send(WriterMsg::FeedLine(log_line("busy-marker")))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Sender deliberately still open: a snapshot generated well after
+        // t0 proves a mid-flood rewrite (the startup write is ≈t0).
+        wait_until("snapshot under traffic", || {
+            serde_json::from_str::<DebugSnapshot>(&read(&snapshot_path))
+                .map(|s| s.generated_ms >= t0 + 30)
+                .unwrap_or(false)
+        });
+        drop(tx);
+        handle.join().unwrap();
     }
 }

@@ -44,6 +44,12 @@ pub fn empty_snapshot() -> DebugSnapshot {
         active_calls: Vec::new(),
         dropped_lines: 0,
         cache: None,
+        call_stats: Vec::new(),
+        presync_active: false,
+        stages: Vec::new(),
+        recent_finished: Vec::new(),
+        recent_logs: Vec::new(),
+        active_tools: Vec::new(),
     }
 }
 

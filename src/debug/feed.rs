@@ -23,6 +23,8 @@ pub(crate) enum RowKind {
     LlmFinish,
     ToolStart,
     ToolFinish,
+    PhaseStart,
+    PhaseFinish,
     Log,
 }
 
@@ -112,6 +114,7 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
             provider,
             model,
             agent,
+            vol,
             chapter,
             chunk,
             attempt,
@@ -125,10 +128,16 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
                 call_ctx(chapter, chunk, attempt)
             ),
             call_id: Some(id.clone()),
-            detail: vec![
-                ("call".to_string(), id),
-                ("stream".to_string(), stream.to_string()),
-            ],
+            detail: {
+                let mut d = vec![
+                    ("call".to_string(), id),
+                    ("stream".to_string(), stream.to_string()),
+                ];
+                if let Some(v) = vol {
+                    d.push(("vol".to_string(), v.to_string()));
+                }
+                d
+            },
         },
         DebugRecord::LlmFinished {
             id,
@@ -136,12 +145,14 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
             provider,
             model,
             agent,
+            vol,
             chapter,
             chunk,
             attempt,
             ok,
             duration_ms,
             ttft_ms,
+            think_ms,
             prompt_tokens,
             cached_tokens,
             completion_tokens,
@@ -174,6 +185,12 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
                 ("tok/s".to_string(), format!("{tokens_per_sec:.1}")),
                 ("cost".to_string(), format!("${cost_usd:.6}")),
             ];
+            if let Some(v) = vol {
+                detail.push(("vol".to_string(), v.to_string()));
+            }
+            if let Some(t) = think_ms {
+                detail.push(("think".to_string(), format!("{t} ms")));
+            }
             if let Some(e) = &error {
                 detail.push(("error".to_string(), e.clone()));
             }
@@ -261,6 +278,7 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
         DebugRecord::TmSuggestions {
             ts_ms,
             agent,
+            vol,
             chapter,
             chunk,
             attempt,
@@ -275,13 +293,170 @@ pub(crate) fn row_from_record(rec: DebugRecord) -> MonitorRow {
                 call_ctx(chapter, chunk, attempt)
             ),
             call_id: None,
+            detail: {
+                let mut d = vec![
+                    ("agent".to_string(), agent),
+                    ("candidates".to_string(), candidates.to_string()),
+                    ("best_permille".to_string(), best_permille.to_string()),
+                ];
+                if let Some(v) = vol {
+                    d.push(("vol".to_string(), v.to_string()));
+                }
+                d
+            },
+        },
+        DebugRecord::TmHit {
+            ts_ms,
+            agent,
+            vol,
+            chapter,
+            chunk,
+            attempt,
+        } => MonitorRow {
+            ts_ms,
+            kind: RowKind::Log,
+            level: "info".to_string(),
+            text: format!("TM-Treffer {agent} · {}", call_ctx(chapter, chunk, attempt)),
+            call_id: None,
+            detail: {
+                let mut d = vec![("agent".to_string(), agent)];
+                if let Some(v) = vol {
+                    d.push(("vol".to_string(), v.to_string()));
+                }
+                d
+            },
+        },
+        DebugRecord::PhaseStarted {
+            id,
+            ts_ms,
+            kind,
+            vol,
+            chapter,
+            chunk,
+        } => MonitorRow {
+            ts_ms,
+            kind: RowKind::PhaseStart,
+            level: "info".to_string(),
+            text: format!("phase {kind} start · {}", call_ctx(chapter, chunk, None)),
+            call_id: Some(id.clone()),
+            detail: phase_detail(id, kind, vol, chapter, chunk),
+        },
+        DebugRecord::PhaseFinished {
+            id,
+            ts_ms,
+            kind,
+            vol,
+            chapter,
+            chunk,
+            ok,
+            duration_ms,
+            detail: result,
+        } => MonitorRow {
+            ts_ms,
+            kind: RowKind::PhaseFinish,
+            level: if ok { "info" } else { "error" }.to_string(),
+            text: format!(
+                "phase {kind} {} · {} · {duration_ms} ms{}",
+                if ok { "✓" } else { "✕" },
+                call_ctx(chapter, chunk, None),
+                if result.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {result}")
+                }
+            ),
+            call_id: Some(id.clone()),
+            detail: {
+                let mut d = phase_detail(id, kind, vol, chapter, chunk);
+                d.push(("result".to_string(), result));
+                d.push(("duration".to_string(), format!("{duration_ms} ms")));
+                d
+            },
+        },
+        DebugRecord::Guard {
+            ts_ms,
+            vol,
+            chapter,
+            chunk,
+            attempt,
+            classes,
+        } => {
+            let blocking: u32 = classes.iter().map(|c| c.blocking).sum();
+            let advisory: u32 = classes.iter().map(|c| c.advisory).sum();
+            let top = classes
+                .iter()
+                .max_by_key(|c| c.blocking + c.advisory)
+                .map(|c| c.class.clone())
+                .unwrap_or_else(|| "clean".to_string());
+            MonitorRow {
+                ts_ms,
+                kind: RowKind::Log,
+                level: if blocking > 0 { "warn" } else { "info" }.to_string(),
+                text: format!(
+                    "Guard {} · {} blocking · {} advisory · top {top}",
+                    call_ctx(chapter, chunk, attempt),
+                    blocking,
+                    advisory
+                ),
+                call_id: None,
+                detail: {
+                    let mut d = vec![
+                        ("blocking".to_string(), blocking.to_string()),
+                        ("advisory".to_string(), advisory.to_string()),
+                    ];
+                    if let Some(v) = vol {
+                        d.push(("vol".to_string(), v.to_string()));
+                    }
+                    for c in &classes {
+                        d.push((
+                            format!("class {}", c.class),
+                            format!("{}b/{}a", c.blocking, c.advisory),
+                        ));
+                    }
+                    d
+                },
+            }
+        }
+        DebugRecord::PresyncCoverage {
+            ts_ms,
+            vol,
+            chapter,
+            covered,
+            outcome,
+        } => MonitorRow {
+            ts_ms,
+            kind: RowKind::Log,
+            level: if covered { "info" } else { "warn" }.to_string(),
+            text: format!(
+                "Presync-Coverage ch{chapter} · vol {} · {outcome}",
+                vol.map_or_else(|| "-".to_string(), |v| v.to_string())
+            ),
+            call_id: None,
             detail: vec![
-                ("agent".to_string(), agent),
-                ("candidates".to_string(), candidates.to_string()),
-                ("best_permille".to_string(), best_permille.to_string()),
+                ("covered".to_string(), covered.to_string()),
+                ("outcome".to_string(), outcome),
             ],
         },
     }
+}
+
+/// Shared detail rows for phase records (kind + run context).
+fn phase_detail(
+    id: String,
+    kind: String,
+    vol: Option<u32>,
+    chapter: Option<u32>,
+    chunk: Option<usize>,
+) -> Vec<(String, String)> {
+    let mut d = vec![
+        ("call".to_string(), id),
+        ("phase".to_string(), kind),
+        ("ctx".to_string(), call_ctx(chapter, chunk, None)),
+    ];
+    if let Some(v) = vol {
+        d.push(("vol".to_string(), v.to_string()));
+    }
+    d
 }
 
 #[cfg(test)]
@@ -313,6 +488,7 @@ mod tests {
             provider: "openrouter".to_string(),
             model: "m".to_string(),
             agent: "translator".to_string(),
+            vol: Some(2),
             chapter: Some(2),
             chunk: None,
             attempt: None,

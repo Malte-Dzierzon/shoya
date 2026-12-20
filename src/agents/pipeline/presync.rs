@@ -806,6 +806,12 @@ async fn run_chapter_presync_inner(
                 candidates.is_empty()
             ),
         });
+        crate::debug::bus::global().record_presync_coverage(
+            Some(ctx.vol_number()),
+            chapter,
+            true,
+            "covered",
+        );
         if scanner_outcome.spent() {
             return PresyncOutcome {
                 chapter,
@@ -851,6 +857,12 @@ async fn run_chapter_presync_inner(
             candidates.len()
         ),
     });
+    crate::debug::bus::global().record_presync_coverage(
+        Some(ctx.vol_number()),
+        chapter,
+        false,
+        g7_outcome,
+    );
     if scanner_outcome.spent() {
         return PresyncOutcome {
             chapter,

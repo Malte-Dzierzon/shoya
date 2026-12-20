@@ -85,6 +85,7 @@ pub(crate) fn render_session_line(rec: &DebugRecord) -> Option<String> {
             attempt,
             ok,
             duration_ms,
+            think_ms,
             prompt_tokens,
             completion_tokens,
             tokens_per_sec,
@@ -99,8 +100,11 @@ pub(crate) fn render_session_line(rec: &DebugRecord) -> Option<String> {
                 if *ok { "✓" } else { "✕" },
             );
             if *ok {
+                let think = think_ms
+                    .map(|t| format!(" · think {}", fmt_dur(t)))
+                    .unwrap_or_default();
                 Some(format!(
-                    "{head} · {prompt_tokens} in / {completion_tokens} out · {tokens_per_sec:.1} t/s · {} · ${cost_usd:.6}",
+                    "{head} · {prompt_tokens} in / {completion_tokens} out · {tokens_per_sec:.1} t/s · {}{think} · ${cost_usd:.6}",
                     fmt_dur(*duration_ms),
                 ))
             } else {
@@ -157,6 +161,7 @@ pub(crate) fn render_session_line(rec: &DebugRecord) -> Option<String> {
         DebugRecord::TmSuggestions {
             ts_ms,
             agent,
+            vol: _,
             chapter,
             chunk,
             attempt,
@@ -168,6 +173,90 @@ pub(crate) fn render_session_line(rec: &DebugRecord) -> Option<String> {
             chapter.map_or_else(|| "-".to_string(), |v| v.to_string()),
             chunk.map_or_else(|| "-".to_string(), |v| v.to_string()),
             attempt.map_or_else(|| "-".to_string(), |v| v.to_string()),
+        )),
+        DebugRecord::TmHit {
+            ts_ms,
+            agent,
+            chapter,
+            chunk,
+            attempt,
+            ..
+        } => Some(format!(
+            "[{}] TM-Hit {agent}{}",
+            stamp(*ts_ms),
+            ctx_prefix(*chapter, *chunk, *attempt),
+        )),
+        DebugRecord::PhaseStarted {
+            ts_ms,
+            kind,
+            chapter,
+            chunk,
+            ..
+        } => Some(format!(
+            "[{}] PHASE {kind} start{}",
+            stamp(*ts_ms),
+            ctx_prefix(*chapter, *chunk, None),
+        )),
+        DebugRecord::PhaseFinished {
+            ts_ms,
+            kind,
+            chapter,
+            chunk,
+            ok,
+            duration_ms,
+            detail,
+            ..
+        } => {
+            let head = format!(
+                "[{}] PHASE {kind} {}{} · {}",
+                stamp(*ts_ms),
+                if *ok { "✓" } else { "✕" },
+                ctx_prefix(*chapter, *chunk, None),
+                fmt_dur(*duration_ms),
+            );
+            Some(if detail.is_empty() {
+                head
+            } else {
+                format!("{head} · {detail}")
+            })
+        }
+        DebugRecord::Guard {
+            ts_ms,
+            chapter,
+            chunk,
+            attempt,
+            classes,
+            ..
+        } => {
+            let blocking: u32 = classes.iter().map(|c| c.blocking).sum();
+            let advisory: u32 = classes.iter().map(|c| c.advisory).sum();
+            let summary = classes
+                .iter()
+                .map(|c| format!("{} {}b/{}a", c.class, c.blocking, c.advisory))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!(
+                "[{}] Guard{} · {blocking} blocking · {advisory} advisory{}",
+                stamp(*ts_ms),
+                ctx_prefix(*chapter, *chunk, *attempt),
+                if summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {summary}")
+                },
+            ))
+        }
+        DebugRecord::PresyncCoverage {
+            ts_ms,
+            vol,
+            chapter,
+            covered,
+            outcome,
+        } => Some(format!(
+            "[{}] Presync-Coverage · ch{chapter} vol {} · {} ({outcome})",
+            stamp(*ts_ms),
+            vol.map_or_else(|| "-".to_string(), |v| v.to_string()),
+            if *covered { "covered" } else { "uncovered" },
         )),
     }
 }
@@ -312,6 +401,7 @@ mod tests {
             provider: "openrouter".to_string(),
             model: "m".to_string(),
             agent: "translator".to_string(),
+            vol: Some(2),
             chapter: Some(21),
             chunk: Some(1),
             attempt: Some(0),
@@ -330,12 +420,14 @@ mod tests {
             provider: "openrouter".to_string(),
             model: "m".to_string(),
             agent: "translator".to_string(),
+            vol: Some(2),
             chapter: Some(21),
             chunk: Some(1),
             attempt: Some(0),
             ok: true,
             duration_ms: 27_900,
             ttft_ms: Some(4500),
+            think_ms: Some(12_000),
             prompt_tokens: 2008,
             cached_tokens: 0,
             completion_tokens: 412,
@@ -346,6 +438,7 @@ mod tests {
         };
         let line = render_session_line(&fin).unwrap();
         for want in ["✓", "2008 in / 412 out", "11.1 t/s", "27.9s", "$0.000123"] {
+            assert!(line.contains("think 12.0s"), "{line}");
             assert!(line.contains(want), "{line}");
         }
         let tool = DebugRecord::ToolFinished {
@@ -361,6 +454,31 @@ mod tests {
         for want in ["✕", "ch 3", "4ms", "rejected"] {
             assert!(line.contains(want), "{line}");
         }
+        let phase = DebugRecord::PhaseFinished {
+            id: "phase-1".to_string(),
+            ts_ms: 1_735_000_027_000,
+            kind: "chapter".to_string(),
+            vol: Some(2),
+            chapter: Some(21),
+            chunk: None,
+            ok: false,
+            duration_ms: 65_000,
+            detail: "looping 1/3: stall".to_string(),
+        };
+        let line = render_session_line(&phase).unwrap();
+        for want in ["PHASE chapter ✕", "ch21", "1m05s", "looping 1/3"] {
+            assert!(line.contains(want), "{line}");
+        }
+        let hit = DebugRecord::TmHit {
+            ts_ms: 1_735_000_027_000,
+            agent: "translator".to_string(),
+            vol: Some(2),
+            chapter: Some(21),
+            chunk: Some(0),
+            attempt: Some(1),
+        };
+        let line = render_session_line(&hit).unwrap();
+        assert!(line.contains("TM-Hit translator"), "{line}");
     }
 
     #[test]
