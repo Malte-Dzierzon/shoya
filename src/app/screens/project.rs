@@ -744,8 +744,8 @@ impl ProjectScreen {
 
         // Built before the list borrows `ui`.
         // Scaled reserve: chapter number + status + segs + timestamp gap
-        // (~38 cols) on narrow so 80-col terminals still show title tails.
-        let reserve = if inner.width < 100 { 38 } else { 46 };
+        // (~42 cols) on narrow so 80-col terminals still show title tails.
+        let reserve = if inner.width < 100 { 42 } else { 46 };
         let name_w = inner.width.saturating_sub(reserve).max(12) as usize;
         let lines: Vec<Line<'static>> = rows
             .iter()

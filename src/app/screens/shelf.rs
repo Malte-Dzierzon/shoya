@@ -317,9 +317,9 @@ impl ShelfScreen {
 
         // Built before the list borrows `ui`: the row closure only needs
         // strings and colours, not the render context.
-        // Scaled reserve: fixed chrome (~36 cols) on narrow so 80-col
-        // terminals still show names; wider screens keep the old 48.
-        let reserve = if list_area.width < 100 { 36 } else { 48 };
+        // Scaled reserve: vol + tally + touched (~40 cols) on narrow so
+        // 80-col terminals still show names; wider screens keep the old 48.
+        let reserve = if list_area.width < 100 { 44 } else { 48 };
         let name_w = list_area.width.saturating_sub(reserve).max(12) as usize;
         let rule_color = ui.theme.rule;
         let accent = ui.theme.accent;

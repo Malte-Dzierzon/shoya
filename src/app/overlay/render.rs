@@ -191,10 +191,31 @@ impl Overlay {
         let moon = PHASES[(frame / 4) as usize % PHASES.len()];
 
         let mut row = 0u16;
+        let body_w = f.body.width as usize;
         let mut put = |ui: &mut crate::ui::kit::Ui, line: Line<'static>| {
             let r = row_at(f.body, row);
             if r.height > 0 {
-                ui.line(r, line, Style::default().bg(bg));
+                // Span-aware end-truncation: a long line (tagline, agent
+                // pipeline) must end in `…`, not run into the border.
+                let mut used = 0usize;
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for span in line.spans {
+                    let w = crate::ui::text::col_width(&span.content);
+                    if used + w <= body_w {
+                        used += w;
+                        spans.push(span);
+                    } else {
+                        let room = body_w.saturating_sub(used);
+                        if room > 0 {
+                            spans.push(Span::styled(
+                                crate::ui::text::truncate_cols(&span.content, room),
+                                span.style,
+                            ));
+                        }
+                        break;
+                    }
+                }
+                ui.line(r, Line::from(spans), Style::default().bg(bg));
             }
             row += 1;
         };
@@ -308,6 +329,23 @@ impl Overlay {
             Some(&format!("{} entries", log.len())),
             0,
         );
+
+        if log.is_empty() {
+            ui.line(
+                crate::ui::kit::ctx::row_at(frame.body, 0),
+                Line::from(Span::styled(
+                    crate::ui::text::truncate_cols(
+                        "No activity yet — entries appear here as the app runs.",
+                        frame.body.width as usize,
+                    ),
+                    Style::default()
+                        .fg(ui.theme.ink_faint)
+                        .bg(ui.theme.bg_elevated),
+                )),
+                Style::default().bg(ui.theme.bg_elevated),
+            );
+            return;
+        }
 
         // `off` counts backwards from the newest entry, which is where the log
         // sits when opened.

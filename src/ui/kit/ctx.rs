@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 
 use super::focus::{Focus, Hover};
 use super::style::State;
@@ -145,6 +145,16 @@ impl<'a, 'f> Ui<'a, 'f> {
             .collect();
         self.frame
             .render_widget(Paragraph::new(lines).style(style), area);
+    }
+
+    /// Reset every cell in `area` to a blank: symbols and style alike.
+    /// `fill` only restyles, so anything drawn earlier would show through
+    /// wherever the caller leaves gaps.
+    pub fn clear(&mut self, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        self.frame.render_widget(Clear, area);
     }
 
     /// Draw one line of spans at `area`, clipped to it.

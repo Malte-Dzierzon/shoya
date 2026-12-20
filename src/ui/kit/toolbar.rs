@@ -202,12 +202,14 @@ impl<'a> RowActions<'a> {
         // Paint the whole claimed span first: the gaps between buttons are not
         // drawn by the buttons themselves, and a row already has text under
         // them, which would otherwise show through in the gap columns.
+        // `fill` only restyles cells, so `clear` first: the spans' symbols.
         let span = Rect {
             x: row.x + row.width - want,
             y: row.y,
             width: want,
             height: 1,
         };
+        ui.clear(span);
         ui.fill(span, Style::default().bg(ui.surface()));
 
         let mut x = span.x;
