@@ -42,7 +42,6 @@ import {
   filterCharacters,
   filterGlossary,
   entryNotesRows,
-  notesRows,
   styleRuleRows,
   normalizePolicy,
   parseImportLines,
@@ -72,13 +71,6 @@ const MODE_ITEMS = [
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-function thClass(): string {
-  return "px-2 py-2 text-left text-[11px] font-semibold uppercase tracking-[0.07em] text-(--fg-secondary) whitespace-nowrap";
-}
-function tdClass(): string {
-  return "px-2 py-2 align-top";
 }
 
 export function Lexicon(props: { projectId?: string }): JSX.Element {
@@ -663,49 +655,31 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                       </span>
                     </div>
 
-                    <div class="lexicon-grid-wrap mt-3 rounded-(--radius-md) border border-(--border)">
-                      <table class="lexicon-grid w-full table-fixed border-collapse min-w-[920px]">
-                        <colgroup>
-                          <col class="w-[17%]" />
-                          <col class="w-[17%]" />
-                          <col class="w-[19%]" />
-                          <col class="w-[11%]" />
-                          <col class="w-[30%]" />
-                          <col class="w-[44px]" />
-                        </colgroup>
-                        <thead>
-                          <tr class="bg-(--surface-subtle)">
-                            <th class={thClass()}>Character *</th>
-                            <th class={thClass()}>Target name</th>
-                            <th class={thClass()}>Aliases</th>
-                            <th class={thClass()}>Register</th>
-                            <th class={thClass()}>Notes</th>
-                            <th class={thClass()} aria-label="Row actions" />
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <For
-                            each={characterVisible()}
-                            fallback={
-                              <tr>
-                                <td colspan={6} class="px-3 py-8 text-center text-[13.5px] text-(--muted)">
-                                  No characters match — add one above or clear the search.
-                                </td>
-                              </tr>
-                            }
-                          >
-                            {({ row, index }) => (
-                              <tr class="border-b border-(--border) last:border-b-0 hover:bg-(--surface-subtle)">
-                                <td class={tdClass()}>
-                                  <CellInput value={row.character} invalid={!row.character.trim()} aria-label="Character" onInput={(e) => updateCharacter(index, { character: e.currentTarget.value })} />
-                                </td>
-                                <td class={tdClass()}>
-                                  <CellInput value={row.target} aria-label="Target name" onInput={(e) => updateCharacter(index, { target: e.currentTarget.value })} />
-                                </td>
-                                <td class={tdClass()}>
-                                  <CellInput value={row.aliases} aria-label="Aliases" onInput={(e) => updateCharacter(index, { aliases: e.currentTarget.value })} />
-                                </td>
-                                <td class={tdClass()}>
+                    <div class="mt-3 overflow-hidden rounded-(--radius-md) border border-(--border)">
+                      <For
+                        each={characterVisible()}
+                        fallback={
+                          <p class="m-0 px-4 py-8 text-center text-[13.5px] text-(--muted)">
+                            No characters match — add one above or clear the search.
+                          </p>
+                        }
+                      >
+                        {({ row, index }) => (
+                          <EntryBlock deleteLabel={`Delete character ${row.character || index}`} onDelete={() => deleteCharacter(index)}>
+                            <EntryPairHead
+                              source={
+                                <EntryHeadInput value={row.character} invalid={!row.character.trim()} aria-label="Character" placeholder="Character *" onInput={(e) => updateCharacter(index, { character: e.currentTarget.value })} />
+                              }
+                              target={
+                                <EntryHeadInput value={row.target} aria-label="Target name" placeholder="Target name" onInput={(e) => updateCharacter(index, { target: e.currentTarget.value })} />
+                              }
+                            />
+                            <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+                              <EntryMetaField label="Aliases" class="min-w-0 flex-1 basis-[260px] max-w-[460px]">
+                                <CellInput value={row.aliases} aria-label="Aliases" onInput={(e) => updateCharacter(index, { aliases: e.currentTarget.value })} />
+                              </EntryMetaField>
+                              <EntryMetaField label="Register">
+                                <div class="w-[150px]">
                                   <Show
                                     when={!row.register || REGISTERS.includes(row.register)}
                                     fallback={
@@ -719,20 +693,13 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                                       </For>
                                     </SelectInput>
                                   </Show>
-                                </td>
-                                <td class={tdClass()}>
-                                  <CellTextArea rows={notesRows(row.notes)} value={row.notes} aria-label="Notes" onInput={(e) => updateCharacter(index, { notes: e.currentTarget.value })} />
-                                </td>
-                                <td class={tdClass()}>
-                                  <Button variant="ghost" size="sm" aria-label={`Delete character ${row.character || index}`} onClick={() => deleteCharacter(index)}>
-                                    <TrashIcon size={14} />
-                                  </Button>
-                                </td>
-                              </tr>
-                            )}
-                          </For>
-                        </tbody>
-                      </table>
+                                </div>
+                              </EntryMetaField>
+                            </div>
+                            <CellTextArea rows={entryNotesRows(row.notes)} value={row.notes} aria-label="Notes" placeholder="Notes" onInput={(e) => updateCharacter(index, { notes: e.currentTarget.value })} />
+                          </EntryBlock>
+                        )}
+                      </For>
                     </div>
                   </section>
                 </Show>
