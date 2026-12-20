@@ -7458,6 +7458,100 @@ impl crate::llm::client::LlmClient for EchoScannerMock {
     }
 }
 
+/// Item-91 scope mock: `window_scan` answers are content-based — the
+/// fixture name of the chapter named in the window user prompt
+/// (`Chapter {n} window:`) — so parallel window calls cannot swap
+/// payloads, and every window call's chapter is recorded for exact
+/// scope assertions. Classification echoes true, `scanner_delta`
+/// echoes prompted surfaces (the `EchoScannerMock` patterns).
+struct ScopeWindowMock {
+    names: std::collections::BTreeMap<u32, String>,
+    window_chapters: std::sync::Mutex<Vec<u32>>,
+    scanner_calls: AtomicU32,
+    classification_calls: AtomicU32,
+}
+
+impl ScopeWindowMock {
+    fn window_chapters_sorted(&self) -> Vec<u32> {
+        let mut seen = self.window_chapters.lock().unwrap().clone();
+        seen.sort_unstable();
+        seen
+    }
+
+    fn window_calls(&self) -> usize {
+        self.window_chapters.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for ScopeWindowMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        let content = match schema {
+            Some("window_scan") => {
+                let user = req
+                    .messages
+                    .iter()
+                    .filter_map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let chapter: u32 = user
+                    .split("Chapter ")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|digits| digits.parse().ok())
+                    .unwrap_or(0);
+                self.window_chapters.lock().unwrap().push(chapter);
+                match self.names.get(&chapter) {
+                    Some(name) => e1_window_payload(&[(name.as_str(), name.as_str())]),
+                    None => r#"{"entries":[]}"#.to_string(),
+                }
+            }
+            Some("union_classification") => {
+                self.classification_calls.fetch_add(1, Ordering::SeqCst);
+                echo_classification_answers(req)
+            }
+            Some("scanner_delta") => {
+                self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+                let body = req
+                    .messages
+                    .iter()
+                    .filter_map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let surfaces: Vec<&str> = body
+                    .split("surface=\"")
+                    .skip(1)
+                    .map(|tail| tail.split('"').next().unwrap_or(""))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let entries: Vec<_> = surfaces
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "name": s, "translated_name": s, "kind": "character", "confidence": 0.9
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "new_characters": entries, "new_terms": []
+                })
+                .to_string()
+            }
+            _ => r#"{"new_characters":[],"new_terms":[]}"#.to_string(),
+        };
+        Ok(NoToolOrchestrator::response(&content))
+    }
+}
+
 /// Scanner-D failing mock: every `scanner_delta` call errors.
 struct FailScannerMock {
     scanner_calls: AtomicU32,
@@ -7971,6 +8065,53 @@ async fn scanner_s4_fingerprint_skips_unchanged_rerun_and_rescans_on_edit() {
     assert!(
         !fp2.is_empty() && fp2 != fp1,
         "marker updated to edited raws"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Item 91/1: with the queue seeded to a single late chapter, the
+/// volume scan plans windows only for that chapter — zero window
+/// calls from chapter 1 (or any non-queue chapter), and only the
+/// queued chapter's surface is seeded.
+#[tokio::test]
+async fn scanner_i91_volume_scan_scopes_to_queued_late_chapter() {
+    let (dir, ws) = temp_ws("scanner_i91_scope_late");
+    let mut names = std::collections::BTreeMap::new();
+    for (chapter, name) in [(1u32, "アリステア"), (40, "カサンドラ"), (50, "ゼフィリス")]
+    {
+        names.insert(chapter, name.to_string());
+        write_raw_fixture(
+            &ws,
+            chapter,
+            &format!("{name}が現れた。{name}は静かに笑った。"),
+        );
+    }
+    let client = std::sync::Arc::new(ScopeWindowMock {
+        names,
+        window_chapters: std::sync::Mutex::new(Vec::new()),
+        scanner_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.queue.seed(vec![(1, 50)]);
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        vec![50],
+        "windows only from the queued chapter: {outcome:?}"
+    );
+    let roster = characters::load(&ws);
+    assert!(
+        roster.iter().any(|c| c.jp_name == "ゼフィリス"),
+        "queued chapter surface seeded: {roster:?}"
+    );
+    assert!(
+        !roster
+            .iter()
+            .any(|c| c.jp_name == "アリステア" || c.jp_name == "カサンドラ"),
+        "non-queue chapter surfaces never entered the scan: {roster:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

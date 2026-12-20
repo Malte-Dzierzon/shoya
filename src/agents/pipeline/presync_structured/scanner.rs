@@ -77,7 +77,7 @@ pub(in crate::agents::pipeline) const SCANNER_CHAPTER_MAX_CALLS: usize = 20;
 pub(in crate::agents::pipeline) const SCANNER_CHAPTER_MAX_WINDOWS: usize = 20;
 /// Format version bound into [`volume_scan_fingerprint`] (`DIGEST_VERSION`
 /// pattern): bumping it invalidates every stored scan fingerprint once.
-const VOLUME_SCAN_VERSION: u32 = 1;
+const VOLUME_SCAN_VERSION: u32 = 2;
 /// Evidence snippets forwarded per candidate (the scanner keeps ≤3).
 const SCANNER_EVIDENCE_PER_CANDIDATE: usize = 2;
 
@@ -575,17 +575,20 @@ fn volume_raw_chapters(ws: &Workspace) -> Vec<u32> {
     chapters
 }
 
-/// S4 fingerprint over every raw chapter ((number, content hash) pairs,
-/// ascending — the `digests_fingerprint` Bible pattern applied to the
-/// texts already read for this scan.
+/// Item-91 S4 fingerprint over the scan-scope chapters ((number,
+/// content hash) pairs, ascending — the `digests_fingerprint` Bible
+/// pattern applied to the texts read for this scan). V2: the hash
+/// covers the queue-scoped chapter set, not the whole volume, so a
+/// stored v1 marker (whole-volume scope) never compares equal and
+/// invalidates itself once.
 fn volume_scan_fingerprint(texts: &[(u32, String)]) -> String {
     let mut owned: Vec<String> = vec![
-        "shoya-volume-scan-v1".to_string(),
+        "shoya-volume-scan-v2".to_string(),
         VOLUME_SCAN_VERSION.to_string(),
     ];
     for (chapter, text) in texts {
         owned.push(chapter.to_string());
-        owned.push(hash_fields(&["shoya-volume-scan-chapter-v1", text]));
+        owned.push(hash_fields(&["shoya-volume-scan-chapter-v2", text]));
     }
     let fields: Vec<&str> = owned.iter().map(String::as_str).collect();
     hash_fields(&fields)
@@ -607,16 +610,18 @@ fn mark_volume_scan_done(
     }
 }
 
-/// S4 volume-first scan: algorithmically scan every `raw/ch_*.md` of the
-/// volume (CPU-only, no sampling loss), aggregate by surface with
-/// `first_seen_chapter`, dedup against roster/glossary, then LLM-enrich
-/// the volume-unique unknown candidates under the volume-wide batch
-/// ceiling ([`SCANNER_VOLUME_MAX_BATCHES`]). Survivors past the ceiling
-/// stay deferred (counted here + in the summary log) and re-enter via
-/// their own chapter's presync re-scan. Best-effort: any failure logs
-/// and resolves to the partial outcome — the caller folds spend and
-/// chapter 1 proceeds with the existing roster. `enabled` is the
-/// caller's kill-switch result (off = zero calls, zero scan).
+/// Item-91 S4 volume-first scan over the queue-scoped chapters (see
+/// `super::scan_scope`): algorithmically scan the scope's
+/// `raw/ch_*.md` texts (CPU-only, no sampling loss), aggregate by
+/// surface with `first_seen_chapter`, dedup against roster/glossary,
+/// then LLM-enrich the scope-unique unknown candidates under the
+/// volume-wide batch ceiling ([`SCANNER_VOLUME_MAX_BATCHES`]).
+/// Survivors past the ceiling stay deferred (counted here + in the
+/// summary log) and re-enter via their own chapter's presync re-scan.
+/// Best-effort: any failure logs and resolves to the partial outcome
+/// — the caller folds spend and the first queued chapter proceeds
+/// with the existing roster. `enabled` is the caller's kill-switch
+/// result (off = zero calls, zero scan).
 pub(in crate::agents::pipeline) async fn run_volume_scan(
     ctx: &PipelineCtx,
     enabled: bool,
@@ -638,9 +643,16 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             };
         }
     };
+    // Item 91: only the queued chapters enter the scan (a complete
+    // queue = every raw chapter, unchanged behaviour; an empty queue
+    // falls back to the full volume — see `super::scan_scope`).
+    let scope_chapters = super::scan_scope::scope_chapters(
+        &super::scan_scope::queue_chapters_for_volume(ctx),
+        &volume_raw_chapters(&ctx.ws),
+    );
     let mut texts: Vec<(u32, String)> = Vec::new();
     let mut incomplete = false;
-    for chapter in volume_raw_chapters(&ctx.ws) {
+    for chapter in scope_chapters {
         match std::fs::read_to_string(ctx.ws.raw(chapter)) {
             Ok(text) => texts.push((chapter, text)),
             Err(e) => {
