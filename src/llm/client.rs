@@ -448,6 +448,7 @@ impl ClientConfig {
 
 mod client_set;
 mod openrouter;
+mod reasoning_reject;
 
 pub use client_set::{ClientSet, DeadlineClient};
 pub use openrouter::OpenRouterClient;
