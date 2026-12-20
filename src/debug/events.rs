@@ -377,10 +377,21 @@ impl Recorder {
                     );
                     None
                 }
-                "translating" => Some((
-                    "info",
-                    format!("chunk {} translating · ch {chapter}", chunk + 1),
-                )),
+                "translating" => {
+                    // Pool path sends Translating without Queued/
+                    // ChunkStarted (bench-verified): open the phase here
+                    // too — record_phase_start dedupes when Queued won.
+                    self.record_phase_start(
+                        "chunk",
+                        self.current_vol(),
+                        Some(*chapter),
+                        Some(*chunk),
+                    );
+                    Some((
+                        "info",
+                        format!("chunk {} translating · ch {chapter}", chunk + 1),
+                    ))
+                }
                 "rejected" => Some((
                     "warn",
                     format!("chunk {} rejected · ch {chapter}", chunk + 1),
@@ -831,6 +842,34 @@ mod tests {
         assert!(looping.contains("\"ok\":false"), "{looping}");
         assert!(looping.contains("looping 1/3"), "{looping}");
         assert!(looping.contains("\"vol\":2"), "{looping}");
+    }
+
+    #[test]
+    fn chunk_translating_state_opens_phase_without_queued() {
+        let recorder = test_recorder("chunk-translating");
+        recorder.record_app_event(&AppEvent::ChapterStarted { chapter: 3 });
+        recorder.record_app_event(&AppEvent::ChunkStateChanged {
+            chapter: 3,
+            chunk: 0,
+            state: crate::model::ChunkState::Translating,
+        });
+        recorder.record_app_event(&AppEvent::ChunkCommitted {
+            chapter: 3,
+            chunk: 0,
+            bytes_written: 42,
+        });
+        let lines = recorder.feed_lines();
+        let starts: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("\"phase_started\"") && l.contains("\"kind\":\"chunk\""))
+            .collect();
+        assert_eq!(starts.len(), 1, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"phase_finished\"") && l.contains("\"chunk\"")),
+            "{lines:?}"
+        );
     }
 
     #[test]
