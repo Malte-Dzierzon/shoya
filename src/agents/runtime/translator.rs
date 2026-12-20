@@ -1140,6 +1140,7 @@ mod tests {
                 .as_nanos()
         ));
         let tm = TranslationMemory::open(dir.join("translation-memory.json"));
+        tm.set_fuzzy_enabled(true);
         let client = CapturingClient {
             calls: std::sync::atomic::AtomicUsize::new(0),
             requests: std::sync::Mutex::new(Vec::new()),

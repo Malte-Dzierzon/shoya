@@ -194,4 +194,9 @@ pub struct TranslationMemory {
     pub(super) saved_tokens_est: AtomicU64,
     pub(super) fuzzy_queries: AtomicU64,
     pub(super) fuzzy_candidates: AtomicU64,
+    /// Fuzzy suggestions opt-in switch, read from the environment at
+    /// `open` (default off — see `fuzzy::env_fuzzy_enabled`).
+    pub(super) fuzzy_enabled: AtomicBool,
+    /// Candidates actually trigram-scored by `suggest()` (budget proof).
+    pub(super) fuzzy_scanned: AtomicU64,
 }

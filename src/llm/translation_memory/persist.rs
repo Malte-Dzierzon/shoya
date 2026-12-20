@@ -106,6 +106,8 @@ impl TranslationMemory {
             saved_tokens_est: AtomicU64::new(0),
             fuzzy_queries: AtomicU64::new(0),
             fuzzy_candidates: AtomicU64::new(0),
+            fuzzy_enabled: AtomicBool::new(super::fuzzy::env_fuzzy_enabled()),
+            fuzzy_scanned: AtomicU64::new(0),
         }
     }
     /// Append the pending deltas to the journal (one JSON line each,
