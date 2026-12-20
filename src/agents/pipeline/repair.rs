@@ -591,6 +591,13 @@ fn push_trimmed_range(text: &str, ranges: &mut Vec<(usize, usize)>, s: usize, e:
 /// an inflected form satisfies its stem. A miss fails with the term list
 /// so the repair turn knows exactly what to fix.
 ///
+/// The source side is gated by the same token test the snapshot filter
+/// uses (`glossary::term_in_chunk`): a term whose source form occurs only
+/// as a substring inside other words never demands a stem. Defense in
+/// depth for callers that pass unfiltered term lists; an empty `source`
+/// keeps the historical source-free contract (direct stem tests pass `""`
+/// with terms already scoped by the caller).
+///
 /// ContextDependent terms with a machine-checkable branch triggered by
 /// `source` are judged on the branch rendering instead of the default;
 /// untriggered/prose rules fall back to the default stem.
@@ -599,6 +606,8 @@ pub fn missing_glossary_stems_for_source(
     translated: &str,
     terms: &[GlossaryTerm],
 ) -> Vec<String> {
+    let check_source = !source.trim().is_empty();
+    let source_lower = check_source.then(|| source.to_lowercase());
     let mut missing = Vec::new();
     for term in terms {
         if matches!(
@@ -618,6 +627,11 @@ pub fn missing_glossary_stems_for_source(
         } else {
             expected
         };
+        if let Some(source_lower) = &source_lower
+            && !glossary::term_in_chunk(source_lower, jp)
+        {
+            continue;
+        }
         if matches!(
             glossary::effective_policy(term),
             crate::model::TermPolicy::ContextDependent

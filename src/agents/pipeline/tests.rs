@@ -4378,9 +4378,37 @@ fn term_in_chunk_covers_case_and_inflections() {
         "nighthawk"
     ));
     assert!(!term_in_chunk(&"he drew his knife".to_lowercase(), "sword"));
-    // Short needles stay plain substrings (as before): "ox" fires on "oxen".
-    assert!(term_in_chunk(&"oxen graze".to_lowercase(), "ox"));
+    // Token rule (W8): a term occurring only inside a foreign word is no hit.
+    assert!(!term_in_chunk(&"he partly agreed".to_lowercase(), "art"));
+    assert!(!term_in_chunk(&"nearly there".to_lowercase(), "near"));
+    assert!(!term_in_chunk(
+        &"the swordfish swam".to_lowercase(),
+        "sword"
+    ));
+    assert!(term_in_chunk(&"the art of war".to_lowercase(), "art"));
+    // Irregular plurals are not token variants (no s/es/ed/ing): substring
+    // acceptance of "ox" in "oxen" was the old false-positive contract.
+    assert!(!term_in_chunk(&"oxen graze".to_lowercase(), "ox"));
+    assert!(term_in_chunk(&"oxen graze".to_lowercase(), "oxen"));
     assert!(term_in_chunk(&"スバルは立った".to_lowercase(), "スバル"));
+    // Multi-word terms match as token sequences; last-token flexion counts.
+    assert!(term_in_chunk(
+        &"the night shift ended".to_lowercase(),
+        "night shift"
+    ));
+    assert!(term_in_chunk(
+        &"the night shifts ended".to_lowercase(),
+        "night shift"
+    ));
+    assert!(!term_in_chunk(
+        &"the nightshift ended".to_lowercase(),
+        "night shift"
+    ));
+    // Hyphen and space are both separators, on needle and haystack alike.
+    assert!(term_in_chunk(
+        &"a well known fact".to_lowercase(),
+        "well-known"
+    ));
 }
 
 /// A chunk that uses only a character's alias (bare given name) must still pull
@@ -6587,6 +6615,40 @@ fn compound_stems_accept_german_compounds_but_not_false_friends() {
     assert!(
         !missing_glossary_stems("die Lagune war still", &[situation]).is_empty(),
         "Lagune is not Lage: e-drop needs Fugen-s"
+    );
+}
+
+#[test]
+fn missing_stems_skip_substring_only_source_terms() {
+    // W8: the stem guard re-checks the source with the token gate. A term
+    // occurring only inside a foreign word demands no stem; the same term
+    // as a whole (or inflected) token with an absent rendering still misses.
+    // The empty-source contract (caller-scoped terms) is unchanged.
+    let art = term("art", "Kunst");
+    let absent = "Er stimmte teils zu.";
+    let terms = std::slice::from_ref(&art);
+    assert!(
+        missing_glossary_stems_for_source("He partly agreed.", absent, terms).is_empty(),
+        "substring-only source term must not demand a stem"
+    );
+    assert_eq!(
+        missing_glossary_stems_for_source("The art of war.", absent, terms).len(),
+        1,
+        "token source term with absent rendering must miss"
+    );
+    assert_eq!(
+        missing_glossary_stems_for_source("The arts of war.", absent, terms).len(),
+        1,
+        "inflected token source term must still miss"
+    );
+    assert!(
+        missing_glossary_stems_for_source("The art of war.", "Die Kunst zählt.", terms).is_empty(),
+        "present rendering satisfies the stem"
+    );
+    assert_eq!(
+        missing_glossary_stems_for_source("", absent, &[art]).len(),
+        1,
+        "empty source keeps the source-free contract"
     );
 }
 
