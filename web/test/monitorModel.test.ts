@@ -5,17 +5,26 @@ import {
   callContext,
   chunkPercent,
   filterLogLines,
+  filterStructuredLogRows,
+  finishedContext,
+  formatCost,
   formatCount,
   formatMs,
   parseLogLine,
   logLineLevel,
-  pendingFromProgress,
   pipelineFlow,
+  producerLogLevel,
+  pendingFromProgress,
+  startedAtLabel,
   stageModelLabel,
   toCallRows,
+  toCallStatRows,
+  toFinishedRows,
+  toStructuredLogRows,
+  toToolRows,
 } from "../src/monitorModel.ts";
 import type { PipelineFlowStep } from "../src/monitorModel.ts";
-import type { ActiveCallView, DebugSnapshot } from "../src/api.ts";
+import type { ActiveCallView, CallStatsView, DebugSnapshot, RecentFinishedView, StageStatusView } from "../src/api.ts";
 
 function call(overrides: Partial<ActiveCallView> = {}): ActiveCallView {
   return {
@@ -44,6 +53,63 @@ function snapshot(overrides: Partial<DebugSnapshot> = {}): DebugSnapshot {
     active_calls: [call()],
     dropped_lines: 0,
     cache: null,
+    ...overrides,
+  };
+}
+
+function stageEvidence(kind: string, overrides: Partial<StageStatusView> = {}): StageStatusView {
+  return {
+    kind,
+    active: 0,
+    last_started_ms: 1000,
+    last_finished_ms: 2000,
+    last_duration_ms: 1000,
+    last_chapter: 3,
+    last_vol: 2,
+    ...overrides,
+  };
+}
+
+function finished(overrides: Partial<RecentFinishedView> = {}): RecentFinishedView {
+  return {
+    id: "fin-1",
+    ts_ms: 1_700_000_100_000,
+    provider: "opencode-go",
+    model: "some-model",
+    agent: "translator",
+    vol: 2,
+    chapter: 3,
+    chunk: 1,
+    attempt: 1,
+    ok: true,
+    duration_ms: 12_300,
+    ttft_ms: 450,
+    think_ms: null,
+    prompt_tokens: 4000,
+    cached_tokens: 1000,
+    completion_tokens: 2000,
+    total_tokens: 6000,
+    tokens_per_sec: 162.6,
+    cost_usd: 0.001234,
+    error: null,
+    ...overrides,
+  };
+}
+
+function callStats(overrides: Partial<CallStatsView> = {}): CallStatsView {
+  return {
+    agent: "translator",
+    model: "some-model",
+    calls: 10,
+    failures: 0,
+    prompt_tokens: 40000,
+    completion_tokens: 20000,
+    total_tokens: 60000,
+    duration_ms: 123000,
+    avg_duration_ms: 12300,
+    avg_ttft_ms: 450,
+    tokens_per_sec: 162.6,
+    cost_usd: 0.01234,
     ...overrides,
   };
 }
@@ -216,68 +282,182 @@ describe("pipelineFlow", () => {
     { role: "repair", model: "auto" },
   ];
   const base = {
-    running: false,
     stages,
-    current: { chapter: null, chunk_done: 0, chunk_total: 0 },
-    volumeProgress: null,
-    activeAgents: [] as string[],
+    stageEvidence: [] as StageStatusView[],
+    hasEvidence: false,
+    presyncActive: false,
   };
 
   const states = (steps: PipelineFlowStep[]) => steps.map((s) => `${s.key}:${s.state}`);
 
-  it("marks an idle shelf honestly unknown instead of faking progress", () => {
-    assert.deepEqual(states(pipelineFlow(base)), [
+  it("stays all-unknown without a producer snapshot (no DONE in idle)", () => {
+    const steps = pipelineFlow(base);
+    assert.deepEqual(states(steps), [
       "presync:unknown",
       "translation:unknown",
       "review:unknown",
       "commit:unknown",
     ]);
+    for (const step of steps) assert.match(step.detail, /no producer snapshot/);
   });
 
-  it("reflects in-flight agents and a half-committed chapter", () => {
+  it("marks absent kinds unknown while a producer is alive, never done", () => {
+    const steps = pipelineFlow({ ...base, hasEvidence: true });
+    assert.deepEqual(states(steps), [
+      "presync:unknown",
+      "translation:unknown",
+      "review:unknown",
+      "commit:unknown",
+    ]);
+    for (const step of steps) assert.match(step.detail, /not run this session/);
+  });
+
+  it("derives states and details from finished/active stage pairs", () => {
     const steps = pipelineFlow({
       ...base,
-      running: true,
-      current: { chapter: 7, chunk_done: 3, chunk_total: 12 },
-      volumeProgress: { done: 2, total: 10, needs_review: 1 },
-      activeAgents: ["reviewer"],
+      hasEvidence: true,
+      stageEvidence: [
+        stageEvidence("presync", { last_duration_ms: 5000 }),
+        stageEvidence("chunk", { active: 1, last_started_ms: 3000, last_finished_ms: 2000 }),
+        stageEvidence("chapter", { last_duration_ms: 65000 }),
+      ],
     });
     assert.deepEqual(states(steps), [
       "presync:done",
       "translation:active",
-      "review:active",
-      "commit:active",
+      "review:unknown",
+      "commit:done",
     ]);
-    assert.match(steps[3].detail, /3\/12 chunks committed/);
+    assert.match(steps[0].detail, /orch-1 · vol 2 · ch 3 · last 5\.0 s/);
+    assert.match(steps[1].detail, /tr-1 · in flight/);
+    assert.equal(steps[3].detail, "vol 2 · ch 3 · last 1m 5s");
     const details = steps.map((s) => s.detail);
     assert.equal(new Set(details).size, details.length, `step details must differ: ${details.join(" | ")}`);
-    assert.match(details[0], /presync done/);
-    assert.match(details[1], /ch 7 · 3\/12 chunks/);
   });
 
-  it("does not invent a review outcome for a just-completed chapter", () => {
+  it("does not invent a review outcome from other stages finishing", () => {
     const steps = pipelineFlow({
       ...base,
-      running: true,
-      current: { chapter: 7, chunk_done: 12, chunk_total: 12 },
-      volumeProgress: { done: 0, total: 10, needs_review: 0 },
-      activeAgents: [],
+      hasEvidence: true,
+      stageEvidence: [stageEvidence("chunk"), stageEvidence("chapter")],
     });
     assert.deepEqual(states(steps), [
-      "presync:done",
+      "presync:unknown",
       "translation:done",
       "review:unknown",
       "commit:done",
     ]);
   });
 
-  it("marks stations waiting while a run starts without a chapter", () => {
-    const steps = pipelineFlow({ ...base, running: true });
-    assert.deepEqual(states(steps), [
-      "presync:waiting",
-      "translation:waiting",
-      "review:waiting",
-      "commit:waiting",
+  it("forces presync active from the presync_active flag alone", () => {
+    const steps = pipelineFlow({ ...base, hasEvidence: true, presyncActive: true });
+    assert.equal(steps[0].state, "active");
+    assert.match(steps[0].detail, /in flight/);
+  });
+
+  it("treats a started-but-unfinished pair as active even with active=0", () => {
+    const steps = pipelineFlow({
+      ...base,
+      hasEvidence: true,
+      stageEvidence: [stageEvidence("chunk", { active: 0, last_started_ms: 9000, last_finished_ms: 2000 })],
+    });
+    assert.equal(steps[1].state, "active");
+  });
+});
+
+describe("formatCost / startedAtLabel", () => {
+  it("scales decimals to the magnitude", () => {
+    assert.equal(formatCost(0), "$0.000000");
+    assert.equal(formatCost(0.001234), "$0.001234");
+    assert.equal(formatCost(0.01234), "$0.0123");
+    assert.equal(formatCost(1.5), "$1.50");
+  });
+
+  it("formats an RFC3339 start to HH:MM:SS and rejects junk", () => {
+    assert.match(startedAtLabel("2026-12-19T19:13:53.999Z") ?? "", /^\d{2}:\d{2}:\d{2}$/);
+    assert.equal(startedAtLabel(undefined), undefined);
+    assert.equal(startedAtLabel("not-a-date"), undefined);
+  });
+});
+
+describe("toFinishedRows", () => {
+  it("shows the ring newest-first with exact numbers and ok/error split", () => {
+    const rows = toFinishedRows(
+      snapshot({
+        recent_finished: [
+          finished({ id: "ok-1" }),
+          finished({ id: "bad-1", ok: false, ttft_ms: null, error: "provider timeout" }),
+        ],
+      }),
+    );
+    assert.deepEqual(rows.map((r) => r.id), ["bad-1", "ok-1"]);
+    assert.equal(rows[0].ok, false);
+    assert.equal(rows[0].error, "provider timeout");
+    assert.equal(rows[0].ttft, "-");
+    assert.equal(rows[1].ok, true);
+    assert.equal(rows[1].duration, "12.3 s");
+    assert.equal(rows[1].ttft, "450 ms");
+    assert.equal(rows[1].tokS, "162.6");
+    assert.equal(rows[1].tokens, "6,000");
+    assert.equal(rows[1].cost, "$0.001234");
+    assert.equal(rows[1].context, "v2 ch3 c2 a1");
+  });
+
+  it("is empty before the first finished call", () => {
+    assert.deepEqual(toFinishedRows(snapshot()), []);
+    assert.equal(finishedContext(finished({ vol: undefined, chapter: null, chunk: null, attempt: null })), "-");
+  });
+});
+
+describe("toCallStatRows / toToolRows", () => {
+  it("sorts aggregates busiest-first and flags failures", () => {
+    const rows = toCallStatRows(
+      snapshot({
+        call_stats: [
+          callStats({ agent: "reviewer", model: "rev-1", calls: 4, failures: 1, avg_ttft_ms: null }),
+          callStats(),
+        ],
+      }),
+    );
+    assert.equal(rows[0].agent, "translator");
+    assert.equal(rows[0].calls, "10");
+    assert.equal(rows[0].hasFailures, false);
+    assert.equal(rows[0].avgDuration, "12.3 s");
+    assert.equal(rows[0].avgTtft, "450 ms");
+    assert.equal(rows[0].tokS, "162.6");
+    assert.equal(rows[0].cost, "$0.0123");
+    assert.equal(rows[1].hasFailures, true);
+    assert.equal(rows[1].avgTtft, "-");
+  });
+
+  it("formats active tool elapsed times", () => {
+    const rows = toToolRows(snapshot({ active_tools: [{ name: "tm_lookup", context: "ch3", elapsed_ms: 250 }] }));
+    assert.deepEqual(rows, [{ name: "tm_lookup", context: "ch3", elapsed: "250 ms" }]);
+    assert.deepEqual(toToolRows(snapshot()), []);
+  });
+});
+
+describe("structured log rows", () => {
+  const rows = () =>
+    toStructuredLogRows([
+      { ts_ms: 1_700_000_000_000, level: "info", msg: "the word error in prose stays info" },
+      { ts_ms: 1_700_000_001_000, level: "warn", msg: "chunk 3 retrying" },
+      { ts_ms: 1_700_000_002_000, level: "error", msg: "provider failed" },
     ]);
+
+  it("takes the level from the producer, not substring heuristics", () => {
+    assert.equal(producerLogLevel("WARN"), "warn");
+    assert.equal(producerLogLevel("error"), "error");
+    const parsed = rows();
+    assert.deepEqual(parsed.map((r) => r.level), ["info", "warn", "error"]);
+    assert.match(parsed[0].stamp ?? "", /^\d{2}:\d{2}:\d{2}$/);
+    assert.equal(parsed[0].source, null);
+    assert.equal(parsed[0].text, "the word error in prose stays info");
+  });
+
+  it("filters problems by producer level and pipeline by text", () => {
+    assert.deepEqual(filterStructuredLogRows(rows(), "problems").map((r) => r.level), ["warn", "error"]);
+    assert.deepEqual(filterStructuredLogRows(rows(), "pipeline").map((r) => r.text), ["chunk 3 retrying"]);
+    assert.equal(filterStructuredLogRows(rows(), "all").length, 3);
   });
 });

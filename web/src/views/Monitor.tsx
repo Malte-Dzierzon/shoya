@@ -30,12 +30,18 @@ import {
   cacheSummary,
   chunkPercent,
   filterLogLines,
+  filterStructuredLogRows,
   formatCount,
   parseLogLine,
   pendingFromProgress,
   pipelineFlow,
   stageModelLabel,
+  startedAtLabel,
   toCallRows,
+  toCallStatRows,
+  toFinishedRows,
+  toStructuredLogRows,
+  toToolRows,
 } from "../monitorModel";
 import type { LogFilter } from "../monitorModel";
 import { volumeLabel } from "../projectModel";
@@ -100,6 +106,18 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
     const snap = snapshot();
     return snap ? cacheSummary(snap) : null;
   });
+  const finishedRows = createMemo(() => {
+    const snap = snapshot();
+    return snap ? toFinishedRows(snap) : [];
+  });
+  const callStatRows = createMemo(() => {
+    const snap = snapshot();
+    return snap ? toCallStatRows(snap) : [];
+  });
+  const toolRows = createMemo(() => {
+    const snap = snapshot();
+    return snap ? toToolRows(snap) : [];
+  });
   const connMeta = () => CONN_META[conn()];
 
   // ------------------------------------------------------- project monitor ---
@@ -153,15 +171,18 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
   );
   const runFinished = createMemo(() => wasRunning() && monitor() !== undefined && !monitor()?.run.running);
 
-  const checkpointVol = createMemo(() => {
-    const vol = monitor()?.checkpoint?.["vol"];
-    return typeof vol === "number" ? vol : undefined;
-  });
+  const checkpointVol = createMemo(() => monitor()?.checkpoint?.vol);
+  const runStarted = createMemo(() => startedAtLabel(monitor()?.run.started_at));
   const workerMismatch = createMemo(
     () => checkpointVol() !== undefined && effectiveVolume() !== undefined && checkpointVol() !== effectiveVolume(),
   );
 
-  const filteredLogs = createMemo(() => filterLogLines(monitor()?.logs ?? [], logFilter()));
+  const logRows = createMemo(() => {
+    const snap = snapshot();
+    const structured = snap && snap.generated_ms > 0 ? snap.recent_logs ?? [] : [];
+    if (structured.length > 0) return filterStructuredLogRows(toStructuredLogRows(structured), logFilter());
+    return filterLogLines(monitor()?.logs ?? [], logFilter()).map(parseLogLine);
+  });
   const checkpointJson = createMemo(() => {
     const cp = monitor()?.checkpoint;
     return cp ? JSON.stringify(cp, null, 2) : undefined;
@@ -278,7 +299,7 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                   <StatusBadge status={running() ? "running" : "idle"} />
                   <span class="text-[15px] font-medium text-(--fg)">
                     {running()
-                      ? `pid ${dto().run.pid ?? "—"} · via ${dto().run.via ?? "—"}`
+                      ? `pid ${dto().run.pid ?? "—"} · via ${dto().run.via ?? "—"}${dto().run.mode ? ` · ${dto().run.mode}` : ""}${runStarted() ? ` · started ${runStarted()}` : ""}`
                       : "no live run"}
                   </span>
                   <span class="num ml-auto text-[12.5px] text-(--muted)">
@@ -308,8 +329,8 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                 </div>
               </section>
 
-              {/* Pipeline flow: stations derived from the snapshot only;
-                  underivable states render as Unknown (see pipelineFlow). */}
+              {/* Pipeline flow: stations from producer stage evidence
+                  (stages[] + presync_active); no snapshot = all unknown. */}
               <section class="mt-4 rounded-(--radius-lg) border border-(--border) bg-(--surface) px-6 py-5 shadow-(--shadow-sm)">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Pipeline</h2>
@@ -320,11 +341,10 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                 <div class="mt-4">
                   <FlowSteps
                     steps={pipelineFlow({
-                      running: running(),
                       stages: dto().pipeline.stages,
-                      current: dto().current,
-                      volumeProgress: dto().volume_progress,
-                      activeAgents: rows().map((row) => row.phase),
+                      stageEvidence: snapshot()?.stages ?? [],
+                      hasEvidence: (snapshot()?.generated_ms ?? 0) > 0,
+                      presyncActive: snapshot()?.presync_active ?? false,
                     }).map((step) => ({
                       ...step,
                       icon: <MaterialIcon name={FLOW_ICONS[step.key]} size={17} />,
@@ -425,7 +445,7 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                 <div class="flex flex-wrap items-center justify-between gap-3">
                   <h2 class="m-0 inline-flex items-center gap-2 text-[15px] font-semibold text-(--fg)">
                     Logs
-                    <Badge variant="neutral" class="num">{filteredLogs().length} lines</Badge>
+                    <Badge variant="neutral" class="num">{logRows().length} lines</Badge>
                   </h2>
                   <div class="flex flex-wrap items-center gap-2">
                     <Button variant="ghost" size="sm" onClick={downloadLogs}>
@@ -451,13 +471,12 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                   />
                 </div>
                 <Show
-                  when={filteredLogs().length > 0}
+                  when={logRows().length > 0}
                   fallback={<p class="m-0 mt-3 text-[13.5px] text-(--muted)">No log lines for this filter.</p>}
                 >
                   <div class="mt-3 max-h-[340px] overflow-auto rounded-(--radius-md) border border-(--border) bg-(--surface-subtle)">
-                    <For each={filteredLogs()}>
-                      {(line) => {
-                        const parts = parseLogLine(line);
+                    <For each={logRows()}>
+                      {(parts) => {
                         return (
                           <div class="flex items-baseline gap-2.5 border-b border-(--border) px-3 py-1 last:border-b-0">
                             <span
@@ -494,6 +513,8 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                       ["state", running() ? "running" : "idle"],
                       ["pid", String(dto().run.pid ?? "—")],
                       ["via", dto().run.via ?? "—"],
+                      ...(dto().run.mode ? [["mode", dto().run.mode] as [string, string]] : []),
+                      ...(runStarted() ? [["started", runStarted() ?? ""] as [string, string]] : []),
                     ]}
                   />
                   <div class="grid gap-1.5 text-[13px]">
@@ -510,6 +531,12 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                       </div>
                     ))}
                   </div>
+                  <Show when={dto().checkpoint?.whole_project}>
+                    <p class="m-0 text-[13px] text-(--muted)">
+                      Whole-project run — the checkpoint below is the in-flight segment (vol {dto().checkpoint?.vol} ·{" "}
+                      {dto().checkpoint?.chapters.length} chapters); on resume the queue is recomputed across volumes.
+                    </p>
+                  </Show>
                   <Show when={checkpointJson()} fallback={<p class="m-0 text-[13px] text-(--muted)">No session checkpoint.</p>}>
                     <div>
                       <p class="m-0 mb-1.5 text-[12px] font-medium text-(--fg-secondary)">Session checkpoint</p>
@@ -539,9 +566,13 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
             <Show when={snapshot()}>
               {(snap) => (
                 <>
-                  <Badge variant={snap().run_active ? "accent" : "neutral"}>
-                    {snap().run_active ? "run active" : "idle"}
-                  </Badge>
+                  {snap().presync_active ? (
+                    <Badge variant="warn">presync active</Badge>
+                  ) : (
+                    <Badge variant={snap().run_active ? "accent" : "neutral"}>
+                      {snap().run_active ? "run active" : "idle"}
+                    </Badge>
+                  )}
                   <span class="num text-[12.5px] text-(--muted)">
                     pid {snap().pid > 0 ? snap().pid : "-"} · dropped {formatCount(snap().dropped_lines)} · updated{" "}
                     {updatedLabel(snap())}
@@ -610,6 +641,119 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
             </div>
           </Show>
         </section>
+
+        <Show when={toolRows().length > 0}>
+          <section class="mt-6">
+            <h3 class="m-0 text-[15px] font-semibold text-(--fg)">Active tools</h3>
+            <div class="mt-3 flex flex-wrap gap-2">
+              <For each={toolRows()}>
+                {(tool) => (
+                  <span class="inline-flex items-center gap-2 rounded-(--radius-md) border border-(--border) bg-(--surface-subtle) px-3 py-1.5">
+                    <Badge variant="accent">{tool.name}</Badge>
+                    <span class="num text-[12px] text-(--muted)">
+                      {tool.context} · {tool.elapsed}
+                    </span>
+                  </span>
+                )}
+              </For>
+            </div>
+          </section>
+        </Show>
+
+        <section class="mt-8">
+          <h3 class="m-0 inline-flex items-center gap-2 text-[15px] font-semibold text-(--fg)">
+            Recent calls
+            <Badge variant="neutral" class="num">{finishedRows().length}</Badge>
+          </h3>
+          <Show
+            when={finishedRows().length > 0}
+            fallback={<p class="m-0 mt-3 text-[13.5px] text-(--muted)">No finished calls yet this session.</p>}
+          >
+            <div class="mt-3 max-h-[340px] overflow-auto rounded-(--radius-md) border border-(--border)">
+              <table class="w-full border-collapse">
+                <thead>
+                  <tr class="bg-(--surface-subtle) text-left">
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Status</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Agent / model</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Context</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Duration</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">TTFT</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Tok/s</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Tokens</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={finishedRows()}>
+                    {(row) => (
+                      <tr class="border-b border-(--border) last:border-b-0" title={row.error ?? undefined}>
+                        <td class="px-3 py-2 whitespace-nowrap">
+                          <Badge variant={row.ok ? "ok" : "bad"}>{row.ok ? "ok" : "error"}</Badge>
+                        </td>
+                        <td class="px-3 py-2">
+                          <span class="block truncate text-[13px] text-(--fg)" title={`${row.model} · ${row.provider}`}>
+                            {row.phase} · {row.model}
+                          </span>
+                          <Show when={!row.ok && row.error}>
+                            <span class="block truncate text-[11px] text-(--bad)">{row.error}</span>
+                          </Show>
+                        </td>
+                        <td class="num px-3 py-2 text-[12.5px] whitespace-nowrap text-(--muted)">{row.context}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.duration}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.ttft}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.tokS}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.tokens}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.cost}</td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          </Show>
+        </section>
+
+        <Show when={callStatRows().length > 0}>
+          <section class="mt-8">
+            <h3 class="m-0 inline-flex items-center gap-2 text-[15px] font-semibold text-(--fg)">
+              Call stats
+              <Badge variant="neutral" class="num">{callStatRows().length}</Badge>
+            </h3>
+            <p class="m-0 mt-1 text-[13px] text-(--muted)">Session aggregates per agent + model — exact finished-call numbers.</p>
+            <div class="mt-3 overflow-x-auto rounded-(--radius-md) border border-(--border)">
+              <table class="w-full border-collapse">
+                <thead>
+                  <tr class="bg-(--surface-subtle) text-left">
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Agent</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Model</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Calls</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Failures</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Ø duration</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Ø TTFT</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Tok/s</th>
+                    <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Cost</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={callStatRows()}>
+                    {(row) => (
+                      <tr class="border-b border-(--border) last:border-b-0">
+                        <td class="px-3 py-2 text-[13px] font-medium whitespace-nowrap text-(--fg)">{row.agent}</td>
+                        <td class="px-3 py-2 text-[13px] whitespace-nowrap text-(--fg-secondary)" title={row.model}>{row.model}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.calls}</td>
+                        <td class={`num px-3 py-2 text-right text-[13px] ${row.hasFailures ? "font-medium text-(--bad)" : "text-(--muted)"}`}>{row.failures}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.avgDuration}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.avgTtft}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.tokS}</td>
+                        <td class="num px-3 py-2 text-right text-[13px] text-(--fg-secondary)">{row.cost}</td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </Show>
 
         <Show when={cache()}>
           {(summary) => (

@@ -194,11 +194,27 @@ export interface PipelineStageView {
   model: string;
 }
 
+/** Mirror of `SessionCheckpoint` (`src/workspace/io/session.rs`). */
+export interface SessionCheckpointView {
+  version: number;
+  project_dir: string;
+  project_id: string;
+  project_title: string;
+  vol: number;
+  chapters: number[];
+  started_at: string;
+  run_id: string;
+  honya_version: string;
+  whole_project: boolean;
+  pid: number;
+  heartbeat_at: string;
+}
+
 export interface MonitorDto {
   run: RunView;
   volume: number | null;
   pipeline: { stages: PipelineStageView[]; workers: number | null };
-  checkpoint: Record<string, unknown> | null;
+  checkpoint: SessionCheckpointView | null;
   current: {
     chapter: number | null;
     title: string | null;

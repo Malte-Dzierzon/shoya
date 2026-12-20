@@ -188,22 +188,37 @@ Per-view specifics:
   **pipeline flow card**: `FlowSteps` is a **single nowrap row**
   (equal `flex-1 basis-0 min-w-[168px]` stations, visible
   connectors, horizontal scroll only below that width; the active
-  station is filled/accented). Per-step details from
-  `pipelineFlow` are **distinct per station** (chunk counts live
-  on the translation step only — never repeat the same evidence
-  line twice). The configured-stages line is a small muted
-  footer under a hairline (truncated, full text in `title`).
-  Current-state bars are **labelled** (`Chunks 1/2 · 50%`,
-  `Chapters 1/3 · 33%`) at equal heights. Logs render as **one
-  continuous stream** in a single box: level chip inline left,
-  muted stamp/source (peeled by `parseLogLine`), message wrapped,
-  hairline separators only — never a bordered box per line.
-  Diagnostics as a `Disclosure`, then the SSE telemetry **card**
-  (status chips grouped in one subdued chip row; idle = calm
-  `EmptyState` card "No active calls", live = call cards with an
-  indeterminate `Progress` — no invented totals — prompt cache as
-  neutral `StatTile`s plus a hit-rate bar); the card form is the
-  same in idle and live states.
+  station is filled/accented). Station states come from producer
+  stage evidence only (`stages[]` PhaseStarted/Finished pairs in
+  the SSE snapshot + the snapshot's own `presync_active` flag;
+  `pipelineFlow` in `monitorModel.ts`): presync←`presync`,
+  translation←`chunk`, review←`review`, commit←`chapter` (the
+  chapter phase closes on completion — there is no commit kind).
+  Absent kinds and "no producer snapshot yet" render neutral
+  `unknown` — an idle shelf never shows DONE; done/active details
+  carry `last_duration_ms`/`last_chapter`/`last_vol` when recorded.
+  Per-step details are **distinct per station**. The
+  configured-stages line is a small muted footer under a hairline
+  (truncated, full text in `title`). Current-state bars are
+  **labelled** (`Chunks 1/2 · 50%`, `Chapters 1/3 · 33%`) at equal
+  heights. Logs render as **one continuous stream** in a single
+  box: level chip inline left, muted stamp/source, message
+  wrapped, hairline separators only — never a bordered box per
+  line. With a live producer the stream is the snapshot's
+  structured `recent_logs` (producer level drives chip + problems
+  filter; stamp from `ts_ms`); the monitor-DTO text tail
+  (debug.log + `[runner]` lines from `project_monitor.rs`) is the
+  no-producer fallback lane and keeps the substring level guess.
+  Diagnostics as a `Disclosure` (typed checkpoint view; a
+  `whole_project` checkpoint is labelled as the in-flight segment
+  it is), then the SSE telemetry **card** (status chips grouped in
+  one subdued chip row — `presync active` is its own badge when
+  the flag is set, idle reads the real flags; live = call cards
+  with an indeterminate `Progress` — no invented totals — plus
+  active-tool chips, a recent-finished-calls table with exact
+  ok/error/duration/TTFT/tok-s/cost, per-agent+model call-stats
+  aggregates, prompt cache as neutral `StatTile`s plus a hit-rate
+  bar); the card form is the same in idle and live states.
 - **Settings**: `Tabs` (Agents / Providers & Keys / Pipeline / General).
   Draft signals copied from the DTO on load; saves are explicit
   buttons; keys show status only (never values). Pipeline tab groups

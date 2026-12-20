@@ -1,6 +1,6 @@
 // Pure snapshot -> view-model mapping for the Monitor view. Kept free of
 // Solid/DOM so it runs under `node --test` (see test/monitorModel.test.ts).
-import type { ActiveCallView, DebugSnapshot } from "./api.ts";
+import type { ActiveCallView, CallStatsView, DebugSnapshot, RecentFinishedView, RecentLogView, StageStatusView } from "./api.ts";
 
 export interface CallRow {
   id: string;
@@ -80,6 +80,111 @@ export function cacheSummary(snapshot: DebugSnapshot): CacheSummary | null {
   };
 }
 
+/** USD cost with enough decimals for per-call prices (`$0.001234`). */
+export function formatCost(costUsd: number): string {
+  if (costUsd >= 1) return `$${costUsd.toFixed(2)}`;
+  if (costUsd >= 0.01) return `$${costUsd.toFixed(4)}`;
+  return `$${costUsd.toFixed(6)}`;
+}
+
+/** `HH:MM:SS` for an RFC3339 `started_at`, undefined when unparsable. */
+export function startedAtLabel(startedAt: string | undefined): string | undefined {
+  if (!startedAt) return undefined;
+  const time = new Date(startedAt).getTime();
+  if (Number.isNaN(time)) return undefined;
+  return new Date(time).toLocaleTimeString("en-GB", { hour12: false });
+}
+
+export interface FinishedRow {
+  id: string;
+  ok: boolean;
+  phase: string;
+  model: string;
+  provider: string;
+  context: string;
+  duration: string;
+  ttft: string;
+  tokS: string;
+  tokens: string;
+  cost: string;
+  error: string | null;
+}
+
+/** `v2 ch3 c2 a1` label for a finished call; `-` when nothing is known. */
+export function finishedContext(call: RecentFinishedView): string {
+  const parts: string[] = [];
+  if (call.vol != null) parts.push(`v${call.vol}`);
+  if (call.chapter !== null) parts.push(`ch${call.chapter}`);
+  if (call.chunk !== null) parts.push(`c${call.chunk + 1}`);
+  if (call.attempt !== null) parts.push(`a${call.attempt}`);
+  return parts.length > 0 ? parts.join(" ") : "-";
+}
+
+/** Snapshot `recent_finished` ring (oldest first) as newest-first rows. */
+export function toFinishedRows(snapshot: DebugSnapshot): FinishedRow[] {
+  const ring = snapshot.recent_finished ?? [];
+  return ring
+    .slice()
+    .reverse()
+    .map((call) => ({
+      id: call.id,
+      ok: call.ok,
+      phase: call.agent || "-",
+      model: call.model || "-",
+      provider: call.provider || "-",
+      context: finishedContext(call),
+      duration: formatMs(call.duration_ms),
+      ttft: call.ttft_ms === null ? "-" : formatMs(call.ttft_ms),
+      tokS: call.tokens_per_sec.toFixed(1),
+      tokens: formatCount(call.total_tokens),
+      cost: formatCost(call.cost_usd),
+      error: call.error,
+    }));
+}
+
+export interface CallStatRow {
+  agent: string;
+  model: string;
+  calls: string;
+  failures: string;
+  hasFailures: boolean;
+  avgDuration: string;
+  avgTtft: string;
+  tokS: string;
+  cost: string;
+}
+
+/** Per-(agent, model) session aggregates, busiest first. */
+export function toCallStatRows(snapshot: DebugSnapshot): CallStatRow[] {
+  const stats: CallStatsView[] = (snapshot.call_stats ?? []).slice();
+  stats.sort((a, b) => b.calls - a.calls || a.agent.localeCompare(b.agent) || a.model.localeCompare(b.model));
+  return stats.map((s) => ({
+    agent: s.agent || "-",
+    model: s.model || "-",
+    calls: formatCount(s.calls),
+    failures: formatCount(s.failures),
+    hasFailures: s.failures > 0,
+    avgDuration: formatMs(s.avg_duration_ms),
+    avgTtft: s.avg_ttft_ms === null ? "-" : formatMs(s.avg_ttft_ms),
+    tokS: s.tokens_per_sec.toFixed(1),
+    cost: formatCost(s.cost_usd),
+  }));
+}
+
+export interface ToolRow {
+  name: string;
+  context: string;
+  elapsed: string;
+}
+
+export function toToolRows(snapshot: DebugSnapshot): ToolRow[] {
+  return (snapshot.active_tools ?? []).map((tool) => ({
+    name: tool.name || "-",
+    context: tool.context || "-",
+    elapsed: formatMs(tool.elapsed_ms),
+  }));
+}
+
 // ------------------------------------------------------- parity (Streamlit) ---
 
 export type LogFilter = "all" | "pipeline" | "problems";
@@ -130,118 +235,85 @@ export interface PipelineFlowStep {
 }
 
 export interface PipelineFlowInput {
-  running: boolean;
+  /** Configured stage models from the monitor DTO (labels only). */
   stages: { role: string; model: string }[];
-  current: { chapter: number | null; chunk_done: number; chunk_total: number };
-  volumeProgress: { done: number; total: number; needs_review: number } | null;
-  /** Agent names with a call in flight right now (debug-bus snapshot). */
-  activeAgents: readonly string[];
+  /** Producer stage evidence from the SSE snapshot (`stages[]`); absent
+   * kinds never ran in the producer process. */
+  stageEvidence: readonly StageStatusView[];
+  /** True when a producer snapshot exists (`generated_ms > 0`); without
+   * one there is no stage evidence at all and every station is unknown. */
+  hasEvidence: boolean;
+  /** Snapshot `presync_active` flag (own signal, not folded into
+   * `run_active`); forces the presync station active while set. */
+  presyncActive: boolean;
 }
 
+interface StationSpec {
+  key: PipelineFlowStep["key"];
+  label: string;
+  /** Stage-evidence kind backing this station. */
+  kind: string;
+  /** Configured-model role for the detail line; null = evidence only. */
+  modelRole: string | null;
+}
+
+const STATIONS: StationSpec[] = [
+  { key: "presync", label: "Presync / window scan", kind: "presync", modelRole: "orchestrator" },
+  { key: "translation", label: "Chunk translation", kind: "chunk", modelRole: "translator" },
+  { key: "review", label: "Review / guard", kind: "review", modelRole: "reviewer" },
+  // No commit phase exists in the producer; the chapter phase closes on
+  // completion, so its finish pair is the commit evidence.
+  { key: "commit", label: "Commit", kind: "chapter", modelRole: null },
+];
+
 /**
- * The four pipeline stations as a visual flow, derived ONLY from fields
- * the snapshot already carries (stage list, current chapter/chunks,
- * volume progress, in-flight call agents). A state with no evidence in
- * those fields is `unknown` — e.g. review outcome for the current
- * chapter is not in the snapshot, and an idle shelf with no run has no
- * derivable station states at all.
+ * The four pipeline stations from producer stage evidence only
+ * (`stages[]` PhaseStarted/Finished pairs + the `presync_active` flag).
+ * File/volume state from the monitor DTO never promotes a station:
+ * absent kinds are `unknown` (never ran this session), and without a
+ * producer snapshot every station stays unknown — an idle shelf shows
+ * no DONE. Done/active details carry `last_duration_ms`/`last_chapter`
+ * when the producer recorded them.
  */
 export function pipelineFlow(input: PipelineFlowInput): PipelineFlowStep[] {
-  const agents = input.activeAgents.map((a) => a.toLowerCase());
-  const agentActive = (...names: string[]): boolean =>
-    names.some((name) => agents.some((agent) => agent.includes(name)));
   const modelOf = (role: string): string => {
     const stage = input.stages.find((s) => s.role === role);
     return stage ? stageModelLabel(role, stage.model) : "—";
   };
-  const { running, current, volumeProgress } = input;
-  const chunkStarted = current.chapter !== null;
-  const chunkComplete = current.chunk_total > 0 && current.chunk_done >= current.chunk_total;
-  const volumeDone = volumeProgress?.done ?? 0;
-  const needsReview = volumeProgress?.needs_review ?? 0;
-  const chunkLabel = chunkStarted
-    ? `ch ${current.chapter} · ${current.chunk_done}/${current.chunk_total} chunks`
-    : "no active chapter";
+  const byKind = new Map(input.stageEvidence.map((e) => [e.kind, e]));
 
-  const presync: PipelineFlowStep = {
-    key: "presync",
-    label: "Presync / window scan",
-    detail: agentActive("orchestrator")
-      ? `${modelOf("orchestrator")} · in flight`
-      : chunkStarted || volumeDone > 0
-        ? `${modelOf("orchestrator")} · presync done`
-        : modelOf("orchestrator"),
-    state: agentActive("orchestrator")
-      ? "active"
-      : chunkStarted || volumeDone > 0
-        ? "done"
-        : running
-          ? "waiting"
-          : "unknown",
+  const step = (spec: StationSpec): PipelineFlowStep => {
+    const head = spec.modelRole ? `${modelOf(spec.modelRole)} · ` : "";
+    if (!input.hasEvidence) {
+      return { key: spec.key, label: spec.label, state: "unknown", detail: `${head}no producer snapshot` };
+    }
+    const ev = byKind.get(spec.kind);
+    const flagActive = spec.key === "presync" && input.presyncActive;
+    if (!ev && !flagActive) {
+      return { key: spec.key, label: spec.label, state: "unknown", detail: `${head}not run this session` };
+    }
+    const started = ev?.last_started_ms ?? null;
+    const finished = ev?.last_finished_ms ?? null;
+    const open = (ev?.active ?? 0) > 0 || (started !== null && (finished === null || started > finished));
+    if (flagActive || open) {
+      return { key: spec.key, label: spec.label, state: "active", detail: `${head}in flight` };
+    }
+    if (finished !== null) {
+      const parts: string[] = [];
+      if (ev?.last_vol != null) parts.push(`vol ${ev.last_vol}`);
+      if (ev?.last_chapter != null) parts.push(`ch ${ev.last_chapter}`);
+      if (ev?.last_duration_ms != null) parts.push(`last ${formatMs(ev.last_duration_ms)}`);
+      return { key: spec.key, label: spec.label, state: "done", detail: parts.length > 0 ? `${head}${parts.join(" · ")}` : `${head}done` };
+    }
+    return { key: spec.key, label: spec.label, state: "unknown", detail: `${head}not run this session` };
   };
 
-  const translation: PipelineFlowStep = {
-    key: "translation",
-    label: "Chunk translation",
-    detail: agentActive("translator")
-      ? `${modelOf("translator")} · in flight`
-      : `${modelOf("translator")} · ${chunkLabel}`,
-    state: agentActive("translator")
-      ? "active"
-      : chunkComplete
-        ? "done"
-        : running && chunkStarted
-          ? "active"
-          : running
-            ? "waiting"
-            : volumeDone > 0
-              ? "done"
-              : "unknown",
-  };
-
-  const review: PipelineFlowStep = {
-    key: "review",
-    label: "Review / guard",
-    detail: agentActive("reviewer", "repair")
-      ? `${modelOf("reviewer")} · in flight`
-      : volumeDone > 0
-        ? `${modelOf("reviewer")} · ${volumeDone} done · ${needsReview} needs review`
-        : `${modelOf("reviewer")} · outcome not in snapshot`,
-    state: agentActive("reviewer", "repair")
-      ? "active"
-      : volumeDone > 0
-        ? "done"
-        : running && !chunkComplete
-          ? "waiting"
-          : "unknown",
-  };
-
-  const commit: PipelineFlowStep = {
-    key: "commit",
-    label: "Commit",
-    detail:
-      current.chunk_done > 0
-        ? `${current.chunk_done}/${current.chunk_total} chunks committed`
-        : volumeDone > 0
-          ? `${volumeDone} chapters committed`
-          : "no committed chunks in snapshot",
-    state: chunkComplete
-      ? "done"
-      : current.chunk_done > 0 && running
-        ? "active"
-        : current.chunk_done > 0 || volumeDone > 0
-          ? "done"
-          : running
-            ? "waiting"
-            : "unknown",
-  };
-
-  return [presync, translation, review, commit];
+  return STATIONS.map(step);
 }
 
 export type LogLineLevel = "error" | "warn" | "info";
 
-/** Display level for a log line (same substrings as the problems filter). */
+/** Display level for a raw DTO log line (fallback lane only — no producer snapshot). */
 export function logLineLevel(line: string): LogLineLevel {
   const upper = line.toUpperCase();
   if (upper.includes("ERROR") || upper.includes("FAILED")) return "error";
@@ -281,4 +353,37 @@ export function parseLogLine(line: string): LogLineParts {
     rest = rest.slice(sourceMatch[0].length);
   }
   return { level, stamp, source, text: rest };
+}
+
+/** Producer level (`info`/`warn`/`error`) mapped to the chip level. */
+export function producerLogLevel(level: string): LogLineLevel {
+  const lower = level.toLowerCase();
+  if (lower.includes("error") || lower.includes("fail")) return "error";
+  if (lower.includes("warn")) return "warn";
+  return "info";
+}
+
+/**
+ * Snapshot `recent_logs` ring as display rows: level from the producer
+ * (never a substring guess on the text), stamp from `ts_ms`.
+ */
+export function toStructuredLogRows(logs: readonly RecentLogView[]): LogLineParts[] {
+  return logs.map((entry) => ({
+    level: producerLogLevel(entry.level),
+    stamp: new Date(entry.ts_ms).toLocaleTimeString("en-GB", { hour12: false }),
+    source: null,
+    text: entry.msg,
+  }));
+}
+
+/** Log filter over structured rows: problems = producer level, pipeline = text. */
+export function filterStructuredLogRows(rows: LogLineParts[], mode: LogFilter): LogLineParts[] {
+  if (mode === "all") return rows;
+  if (mode === "pipeline") {
+    return rows.filter((row) => {
+      const lower = row.text.toLowerCase();
+      return lower.includes("pipeline") || lower.includes("chunk");
+    });
+  }
+  return rows.filter((row) => row.level !== "info");
 }
