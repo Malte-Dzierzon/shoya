@@ -116,7 +116,7 @@ pub fn curator_schema() -> serde_json::Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["id", "jp_name", "translated_name"],
+                    "required": ["id", "jp_name", "translated_name", "romaji", "gender", "honorific", "speech_style", "notes", "aliases", "relationships"],
                     "properties": {
                         "id": { "type": "string" },
                         "jp_name": { "type": "string" },
@@ -126,7 +126,19 @@ pub fn curator_schema() -> serde_json::Value {
                         "honorific": { "type": "string" },
                         "speech_style": { "type": "string" },
                         "notes": { "type": "string" },
-                        "aliases": { "type": "array", "items": { "type": "string" } }
+                        "aliases": { "type": "array", "items": { "type": "string" } },
+                        "relationships": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["target_id", "relation"],
+                                "properties": {
+                                    "target_id": { "type": "string" },
+                                    "relation": { "type": "string" }
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -135,13 +147,25 @@ pub fn curator_schema() -> serde_json::Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["target_id"],
+                    "required": ["target_id", "add_aliases", "add_abilities", "add_ranks", "add_factions", "add_relationships", "register_change", "notes_append"],
                     "properties": {
                         "target_id": { "type": "string" },
                         "add_aliases": { "type": "array", "items": { "type": "string" } },
                         "add_abilities": { "type": "array", "items": { "type": "string" } },
                         "add_ranks": { "type": "array", "items": { "type": "string" } },
                         "add_factions": { "type": "array", "items": { "type": "string" } },
+                        "add_relationships": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["target_id", "relation"],
+                                "properties": {
+                                    "target_id": { "type": "string" },
+                                    "relation": { "type": "string" }
+                                }
+                            }
+                        },
                         "register_change": { "type": "string" },
                         "notes_append": { "type": "string" }
                     }
@@ -152,7 +176,7 @@ pub fn curator_schema() -> serde_json::Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["jp_term", "translated_term"],
+                    "required": ["jp_term", "translated_term", "category", "gloss"],
                     "properties": {
                         "jp_term": { "type": "string" },
                         "translated_term": { "type": "string" },
@@ -442,6 +466,55 @@ mod tests {
             assert!(text.contains(key), "schema carries {key}");
         }
         assert!(text.contains("false"), "strict object shape");
+    }
+
+    /// Strict-mode providers reject any object schema whose `required`
+    /// omits a declared property (measured: 125 wire HTTP 400s on
+    /// `curator_result`, each paying a minimal-payload retry round-trip).
+    /// Walk the whole schema: every `properties` object must list every
+    /// key in `required`.
+    #[test]
+    fn curator_schema_required_covers_every_property() {
+        fn walk(node: &serde_json::Value) {
+            match node {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::Object(props)) = map.get("properties") {
+                        let required: Vec<&str> = map
+                            .get("required")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                            .unwrap_or_default();
+                        for key in props.keys() {
+                            assert!(
+                                required.contains(&key.as_str()),
+                                "property {key} declared but not required (strict providers 400)"
+                            );
+                        }
+                    }
+                    for v in map.values() {
+                        walk(v);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for v in items {
+                        walk(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(&curator_schema());
+        // The relationship fields the fallback used to carry must stay
+        // emittable under the strict schema.
+        let text = serde_json::to_string(&curator_schema()).expect("schema serializes");
+        assert!(
+            text.contains("add_relationships"),
+            "schema carries add_relationships"
+        );
+        assert!(
+            text.contains("\"relationships\""),
+            "schema carries relationships"
+        );
     }
 
     #[test]

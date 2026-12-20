@@ -570,7 +570,7 @@ pub fn coherence_schema() -> serde_json::Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["severity", "note"],
+                    "required": ["severity", "note", "resolve_kind", "resolve_jp", "resolve_canonical_translation"],
                     "properties": {
                         "severity": { "type": "string", "enum": ["info", "warning", "conflict"] },
                         "note": { "type": "string" },
@@ -597,6 +597,44 @@ mod tests {
     };
     use crate::model::{DomainProfile, TargetLanguage};
     use async_trait::async_trait;
+
+    /// Strict-mode providers reject any object schema whose `required`
+    /// omits a declared property (measured: 60 wire HTTP 400s on
+    /// `coherence_result`, each paying a minimal-payload retry
+    /// round-trip). Walk the schema: every `properties` object must
+    /// list every key in `required`.
+    #[test]
+    fn coherence_schema_required_covers_every_property() {
+        fn walk(node: &serde_json::Value) {
+            match node {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::Object(props)) = map.get("properties") {
+                        let required: Vec<&str> = map
+                            .get("required")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                            .unwrap_or_default();
+                        for key in props.keys() {
+                            assert!(
+                                required.contains(&key.as_str()),
+                                "property {key} declared but not required (strict providers 400)"
+                            );
+                        }
+                    }
+                    for v in map.values() {
+                        walk(v);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for v in items {
+                        walk(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(&coherence_schema());
+    }
 
     struct OneShotClient {
         message: ResponseMessage,
