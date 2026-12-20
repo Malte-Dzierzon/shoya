@@ -10,7 +10,7 @@ use super::{
     ClientConfig, GONE_410_HINT, IdleGate, LlmClient, LlmError, OPENCODE_SESSION_HEADER, RateRoute,
     Result, SseProgress, StreamDelta, StreamResponse, delta_sink, handle_sse_line,
     normalize_opencode_go_model, parse_429, parse_error_envelope, parse_retry_after_headers,
-    tracking,
+    reasoning_reject, tracking,
 };
 use crate::llm::{ChatRequest, ChatResponse, Role};
 use crate::model::ServiceTier;
@@ -205,6 +205,15 @@ impl OpenRouterClient {
                 Ok((s, _, bytes)) => api_message(s.as_u16(), &bytes),
                 Err(fault) => fault.describe(),
             };
+            // Learn the rejection at this same detection moment (the 400
+            // status, exactly as today for the minimal retry): the error
+            // text is not parsed for the verdict, so a gateway that only
+            // names `unsupported_parameter` without the field still teaches
+            // the route. Only a request that actually carried `reasoning`
+            // can teach it — a 400 without the field says nothing about it.
+            if req.reasoning.is_some() {
+                reasoning_reject::note_reasoning_rejected(&self.cfg.base_url, &req.model);
+            }
             crate::debug::wire::append(&format!(
                 "↩ {} {} HTTP 400 ({message}), retrying once with a minimal payload",
                 ctx.provider, ctx.url
@@ -540,6 +549,17 @@ impl OpenRouterClient {
         } else {
             wire_payload(req, tier, stream)?
         };
+        // Route already known to reject `reasoning`: omit the field up
+        // front instead of paying a discarded 400 roundtrip per call. Only
+        // `reasoning` goes — the rest of the full payload (tier, tools,
+        // temperature) stays, unlike the minimal retry's scorched earth.
+        if !minimal
+            && req.reasoning.is_some()
+            && reasoning_reject::reasoning_rejected(&self.cfg.base_url, &req.model)
+            && let serde_json::Value::Object(map) = &mut payload
+        {
+            map.remove("reasoning");
+        }
         // Zen Go exact-matches bare ids; drop an `opencode-go/` picker
         // prefix before it can draw the "isn't included" 400 (also on the
         // minimal retry, which re-derives the payload from `req`).

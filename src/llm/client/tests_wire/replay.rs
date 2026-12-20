@@ -206,6 +206,207 @@ async fn any_400_retries_once_with_minimal_payload() {
     );
 }
 
+/// Bounded mock chat with the same anti-hang guard as the inline copies in
+/// this file (a connect-level fault must fail loudly, not hang).
+async fn mock_chat(client: &OpenRouterClient, req: &ChatRequest) -> Result<ChatResponse> {
+    tokio::time::timeout(std::time::Duration::from_secs(120), client.chat(req))
+        .await
+        .unwrap_or_else(|_| panic!("mock chat hung — suspect the infra-hold loop"))
+}
+
+/// The gateway shape behind W22: opencode-go answering `reasoning.effort`
+/// with HTTP 400 `unsupported_parameter`.
+const REASONING_REJECT_BODY: &str = r#"{"error":{"message":"Unsupported parameter: reasoning.effort","code":"unsupported_parameter","param":"reasoning.effort"}}"#;
+
+/// (a) First call on a route: `reasoning` on the wire draws the 400, the
+/// unchanged minimal retry succeeds — and the route is learned.
+/// (b) Second call: no 400 roundtrip; `reasoning` is omitted up front while
+/// the rest of the full payload (temperature) survives, streamed call alike.
+#[tokio::test]
+async fn reasoning_rejection_is_learned_per_route() {
+    let ok = mock_ok_completion();
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .to_string();
+    let (url, bodies) = mock_wire_server(
+        move |i| match i {
+            0 => (400, "application/json", REASONING_REJECT_BODY.to_string()),
+            3 => (200, "text/event-stream", sse.clone()),
+            _ => (200, "application/json", ok.clone()),
+        },
+        4,
+    )
+    .await;
+    let client = mock_wire_client(url.clone());
+    let mut req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    req.temperature = Some(0.3);
+    req.reasoning = Some(serde_json::json!({"effort": "low"}));
+    req.max_tokens = Some(4096);
+    let resp = mock_chat(&client, &req)
+        .await
+        .expect("minimal retry succeeds");
+    assert_eq!(resp.choices.len(), 1);
+    assert!(
+        super::super::reasoning_reject::reasoning_rejected(&url, "m"),
+        "the 400 must teach the route"
+    );
+    mock_chat(&client, &req)
+        .await
+        .expect("second call succeeds without a rejection");
+    let mut texts = String::new();
+    let mut sink = |d: crate::llm::StreamDelta| {
+        if let crate::llm::StreamDelta::Content(t) = d {
+            texts.push_str(t);
+        }
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        client.chat_stream(&req, &mut sink),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("mock chat_stream hung"))
+    .expect("streamed call succeeds without a rejection");
+    assert_eq!(texts, "ok");
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        4,
+        "400 + minimal retry + clean call + stream, no second 400"
+    );
+    assert!(
+        bodies[0].contains("\"reasoning\""),
+        "first payload carries reasoning: {}",
+        bodies[0]
+    );
+    let retry: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    let retry_obj = retry.as_object().expect("retry payload is an object");
+    assert!(
+        !retry_obj.contains_key("reasoning"),
+        "minimal retry: {retry}"
+    );
+    assert!(
+        !retry_obj.contains_key("temperature"),
+        "minimal retry: {retry}"
+    );
+    for body in [&bodies[2], &bodies[3]] {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        let obj = v.as_object().expect("payload is an object");
+        assert!(
+            !obj.contains_key("reasoning"),
+            "learned route omits reasoning up front: {body}"
+        );
+        assert!(
+            obj.contains_key("temperature"),
+            "only reasoning is stripped, the full payload survives: {body}"
+        );
+        let temp = obj["temperature"]
+            .as_f64()
+            .expect("temperature is a number");
+        assert!(
+            (temp - 0.3).abs() < 1e-6,
+            "temperature value survives: {body}"
+        );
+    }
+}
+
+/// (c) Learning is per route: another model on the same endpoint and the
+/// same model on another endpoint still send `reasoning`.
+#[tokio::test]
+async fn reasoning_rejection_does_not_leak_to_other_routes() {
+    let ok = mock_ok_completion();
+    let (url1, bodies1) = mock_wire_server(
+        move |i| {
+            if i == 0 {
+                (400, "application/json", REASONING_REJECT_BODY.to_string())
+            } else {
+                (200, "application/json", ok.clone())
+            }
+        },
+        3,
+    )
+    .await;
+    let client1 = mock_wire_client(url1.clone());
+    let mut req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    req.reasoning = Some(serde_json::json!({"effort": "low"}));
+    mock_chat(&client1, &req).await.expect("learn the route");
+    let mut other_model = ChatRequest::new("other-model", vec![crate::llm::Message::user("hi")]);
+    other_model.reasoning = Some(serde_json::json!({"effort": "low"}));
+    mock_chat(&client1, &other_model)
+        .await
+        .expect("other model unaffected");
+    let ok2 = mock_ok_completion();
+    let (url2, bodies2) =
+        mock_wire_server(move |_| (200, "application/json", ok2.clone()), 1).await;
+    let client2 = mock_wire_client(url2);
+    mock_chat(&client2, &req)
+        .await
+        .expect("other endpoint unaffected");
+    let bodies1 = bodies1.lock().unwrap();
+    assert_eq!(bodies1.len(), 3, "learn (2 hits) + other-model call");
+    assert!(
+        bodies1[2].contains("\"reasoning\""),
+        "other model still sends reasoning: {}",
+        bodies1[2]
+    );
+    let bodies2 = bodies2.lock().unwrap();
+    assert!(
+        bodies2[0].contains("\"reasoning\""),
+        "other endpoint still sends reasoning: {}",
+        bodies2[0]
+    );
+}
+
+/// (d) Effort off (`reasoning: None`): a 400 teaches nothing — no state
+/// entry, and a later reasoning request on the same route still sends the
+/// field.
+#[tokio::test]
+async fn reasoning_free_400_teaches_no_route() {
+    let ok = mock_ok_completion();
+    let (url, bodies) = mock_wire_server(
+        move |i| {
+            if i == 0 {
+                (
+                    400,
+                    "application/json",
+                    r#"{"error":{"message":"temperature unsupported"}}"#.to_string(),
+                )
+            } else {
+                (200, "application/json", ok.clone())
+            }
+        },
+        3,
+    )
+    .await;
+    let client = mock_wire_client(url.clone());
+    let mut req = ChatRequest::new("m", vec![crate::llm::Message::user("hi")]);
+    req.temperature = Some(0.3);
+    mock_chat(&client, &req)
+        .await
+        .expect("minimal retry succeeds");
+    assert!(
+        !super::super::reasoning_reject::reasoning_rejected(&url, "m"),
+        "a reasoning-free 400 must not teach the route"
+    );
+    req.reasoning = Some(serde_json::json!({"effort": "low"}));
+    mock_chat(&client, &req)
+        .await
+        .expect("reasoning call succeeds");
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3, "rejection + retry + reasoning call");
+    assert!(
+        !bodies[0].contains("\"reasoning\""),
+        "effort off sends no reasoning field: {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[2].contains("\"reasoning\""),
+        "no state entry: reasoning is still sent: {}",
+        bodies[2]
+    );
+}
+
 /// A 400 that persists on the minimal retry surfaces with the endpoint's
 /// extracted message (not raw truncated JSON) after exactly two calls.
 #[tokio::test]
