@@ -30,7 +30,7 @@ const SIZE_CLASSES: Record<ButtonSize, string> = {
 };
 
 const BASE_CLASSES =
-  "inline-flex items-center justify-center border rounded-(--radius-sm) font-medium whitespace-nowrap select-none cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent) data-[disabled]:opacity-45 data-[disabled]:cursor-not-allowed disabled:opacity-45 disabled:cursor-not-allowed disabled:text-(--muted)";
+  "inline-flex items-center justify-center border rounded-(--radius-sm) font-medium whitespace-nowrap select-none cursor-pointer transition-[background-color,border-color,color,box-shadow] duration-120 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent) data-[disabled]:opacity-45 data-[disabled]:cursor-not-allowed disabled:opacity-45 disabled:cursor-not-allowed";
 
 export function buttonClasses(variant: ButtonVariant = "secondary", size: ButtonSize = "md", extra?: string): string {
   return [BASE_CLASSES, VARIANT_CLASSES[variant], SIZE_CLASSES[size], extra].filter(Boolean).join(" ");

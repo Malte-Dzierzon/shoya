@@ -15,6 +15,7 @@ export function TextInput(props: TextInputProps): JSX.Element {
   return (
     <input
       {...rest}
+      value={props.value}
       aria-invalid={invalid ? ("true" as const) : undefined}
       class={[CONTROL_BASE, cls ?? "", invalid ? "border-(--bad-border)" : ""].filter(Boolean).join(" ")}
     />
@@ -32,6 +33,7 @@ export function TextArea(props: TextAreaProps): JSX.Element {
   return (
     <textarea
       {...rest}
+      value={props.value}
       aria-invalid={invalid ? ("true" as const) : undefined}
       class={[
         CONTROL_BASE,
@@ -97,6 +99,7 @@ export function CellInput(props: TextInputProps): JSX.Element {
   return (
     <input
       {...rest}
+      value={props.value}
       aria-invalid={invalid ? ("true" as const) : undefined}
       class={[
         "w-full h-8 px-2 rounded-(--radius-sm) border border-(--border) bg-(--surface) text-(--fg) text-[13px] transition-[border-color] duration-120 hover:border-(--border-strong) focus:outline-2 focus:outline-offset-1 focus:outline-(--accent) disabled:opacity-50 placeholder:text-(--muted)",
@@ -118,6 +121,7 @@ export function CellTextArea(props: TextAreaProps): JSX.Element {
   return (
     <textarea
       {...rest}
+      value={props.value}
       aria-invalid={invalid ? ("true" as const) : undefined}
       class={[
         "w-full px-2 py-1.5 rounded-(--radius-sm) border border-(--border) bg-(--surface) text-(--fg) text-[13px] leading-[1.5] resize-y transition-[border-color] duration-120 hover:border-(--border-strong) focus:outline-2 focus:outline-offset-1 focus:outline-(--accent) disabled:opacity-50 placeholder:text-(--muted)",

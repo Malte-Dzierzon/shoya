@@ -134,7 +134,7 @@ export function Project(props: { projectId?: string }): JSX.Element {
     setBibleBody(undefined);
     api
       .bible(selectedId(), vol.number)
-      .then((res) => setBibleBody(res.body.slice(0, 2000)))
+      .then((res) => setBibleBody(res.body.length > 2000 ? `${res.body.slice(0, 2000)}\n… (truncated)` : res.body))
       .catch((err: unknown) => setBibleBody(`(could not load bible: ${errorText(err)})`));
   };
 
@@ -346,8 +346,8 @@ export function Project(props: { projectId?: string }): JSX.Element {
                     onOpen={loadBible}
                   >
                     <Show
-                      when={bibleBody() !== undefined}
-                      fallback={<p class="m-0 text-[13px] text-(--muted)">Loading bible…</p>}
+                      when={bibleBody() !== undefined && bibleBody()!.trim() !== ""}
+                      fallback={<p class="m-0 text-[13px] text-(--muted)">{bibleBody() === undefined ? "Loading bible…" : "No volume bible for this volume yet."}</p>}
                     >
                       <pre class="num m-0 max-h-[52dvh] overflow-auto whitespace-pre-wrap break-words text-[12px] leading-[1.55] text-(--fg-secondary)">
                         {bibleBody()}

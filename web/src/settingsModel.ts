@@ -184,3 +184,8 @@ export function catalogCountLabel(count: number | null): string {
 export function catalogAgeLabel(ageSecs: number): string {
   return ageSecs >= 0 ? `${ageSecs}s old` : "no timestamp";
 }
+
+/** Strip ANSI/VT escapes (doctor output carries terminal probe bytes). */
+export function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g, "");
+}
