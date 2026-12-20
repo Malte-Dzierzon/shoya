@@ -8116,6 +8116,99 @@ async fn scanner_i91_volume_scan_scopes_to_queued_late_chapter() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Item 91/2: a volume scan deferred at the 50-window budget persists
+/// per-window progress (S3 done-cache in VOLUME.md) without setting
+/// the fingerprint; the restart processes only the still-open delta
+/// windows (chapters 51..=60) with zero new calls for done chapters,
+/// and the deferred-free delta run then sets the fingerprint.
+#[tokio::test]
+async fn scanner_i91_resume_after_deferred_scans_only_open_delta() {
+    let (dir, ws) = temp_ws("scanner_i91_resume_delta");
+    let kana: Vec<char> = "アイウエオカキクケコサシスセソタチツテト".chars().collect();
+    let mut names = std::collections::BTreeMap::new();
+    for chapter in 1..=60u32 {
+        let i = (chapter - 1) as usize;
+        let name: String = [kana[i % 20], kana[(i / 20) % 20], kana[(i / 400) % 20]]
+            .iter()
+            .collect();
+        names.insert(chapter, name.clone());
+        write_raw_fixture(&ws, chapter, &format!("{name}が来た。{name}は笑った。"));
+    }
+    let client = std::sync::Arc::new(ScopeWindowMock {
+        names,
+        window_chapters: std::sync::Mutex::new(Vec::new()),
+        scanner_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.queue
+        .seed((1..=60u32).map(|chapter| (1, chapter)).collect());
+    let mut acc = Acc::default();
+
+    let first =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        first.windows_deferred, 10,
+        "60 one-window chapters defer past the 50-window budget: {first:?}"
+    );
+    assert_eq!(
+        client.window_chapters_sorted(),
+        (1..=50).collect::<Vec<u32>>(),
+        "first run windows exactly chapters 1..=50"
+    );
+    let done = volume::load(&ws);
+    assert!(
+        done.volume_scan_fingerprint.is_empty(),
+        "partial (deferred) progress alone never sets the fingerprint"
+    );
+    for chapter in 1..=50u32 {
+        assert!(
+            done.window_scan_done
+                .get(&chapter.to_string())
+                .is_some_and(|hashes| !hashes.is_empty()),
+            "chapter {chapter} window progress persisted"
+        );
+    }
+    for chapter in 51..=60u32 {
+        assert!(
+            !done.window_scan_done.contains_key(&chapter.to_string()),
+            "deferred chapter {chapter} has no done progress"
+        );
+    }
+
+    // Restart: only the open delta (51..=60) is processed — done
+    // chapters cost zero new window/classification/enrichment calls.
+    client.window_chapters.lock().unwrap().clear();
+    let scanner_before = client.scanner_calls.load(Ordering::SeqCst);
+    let second =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        (51..=60).collect::<Vec<u32>>(),
+        "resume windows only the deferred delta: {second:?}"
+    );
+    assert_eq!(second.windows_deferred, 0, "delta fits the budget");
+    let scanner_delta_calls = client.scanner_calls.load(Ordering::SeqCst) - scanner_before;
+    let roster = characters::load(&ws);
+    assert!(
+        roster.len() >= 60,
+        "all 60 chapter surfaces seeded across both runs: {}",
+        roster.len()
+    );
+    assert!(
+        !volume::load(&ws).volume_scan_fingerprint.is_empty(),
+        "deferred-free delta completion marks the scope fingerprint (enrichment calls this run: {scanner_delta_calls})"
+    );
+
+    // Third run: fingerprint gate resolves with zero calls.
+    let calls_before = client.window_calls();
+    let third =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(third.calls, 0, "unchanged scope: zero calls: {third:?}");
+    assert_eq!(client.window_calls(), calls_before, "no new window calls");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn scanner_d_volume_scan_kill_switch_off_makes_zero_calls() {
     let (dir, ws) = temp_ws("scanner_d_killswitch");

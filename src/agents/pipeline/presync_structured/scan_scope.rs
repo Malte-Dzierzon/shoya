@@ -57,6 +57,29 @@ pub(super) fn scope_chapters(queue: &[u32], all_raw: &[u32]) -> Vec<u32> {
     scope
 }
 
+/// Scope chapters whose every window is already in the persisted S3
+/// done set (`done`), checked with the per-chapter window system the
+/// chapter-presync path salts with — the same hashes that path (and
+/// an earlier volume scan over a homogeneous scope) persisted. A
+/// system/model/text change reopens the chapter (safe miss), never
+/// a false covered.
+pub(super) fn covered_chapters(
+    ctx: &PipelineCtx,
+    texts: &[(u32, String)],
+    done: &HashSet<String>,
+) -> HashSet<u32> {
+    texts
+        .iter()
+        .filter(|(_, text)| {
+            let code = ctx.source_language.resolve_for_text(text);
+            let system =
+                super::window_scan::window_system_prompt(&code, ctx.target_language.label());
+            super::window_scan::chapter_fully_cached(text, &ctx.models.orchestrator, &system, done)
+        })
+        .map(|(chapter, _)| *chapter)
+        .collect()
+}
+
 /// Contiguous covered prefix ("horizon"): the largest chapter `H`
 /// such that every existing chapter up to `H` is covered. `None` when
 /// the first existing chapter is not covered (or there are none).

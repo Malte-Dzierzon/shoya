@@ -647,6 +647,22 @@ pub(super) fn window_done_hashes(
     out
 }
 
+/// Item 91 coverage: true when every window of `text` under the
+/// current model/system salt has its hash in the persisted done set.
+/// An empty text (no windows) is trivially covered. This only ever
+/// answers "already extracted" — extraction successes are the only
+/// hashes ever persisted (failed/deferred windows re-enter).
+pub(super) fn chapter_fully_cached(
+    text: &str,
+    model: &AgentModel,
+    system: &str,
+    done: &HashSet<String>,
+) -> bool {
+    window_texts(text, WINDOW_MAX_CHARS)
+        .iter()
+        .all(|window| done.contains(&window_hash(window, model, system)))
+}
+
 /// S3 persist: merge the outcome's phase-3 successes into VOLUME.md
 /// (best-effort — a failed write only loses the cache, never the run).
 pub(super) fn persist_window_done(ws: &crate::workspace::Workspace, outcome: &ScannerOutcome) {

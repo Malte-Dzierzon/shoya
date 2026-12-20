@@ -598,7 +598,12 @@ fn volume_scan_fingerprint(texts: &[(u32, String)]) -> String {
 /// fingerprint done. Failed or partially deferred runs (batch, window
 /// or classification surplus re-enters via chapter presync by design)
 /// and runs with an unreadable chapter never mark — the next run
-/// re-scans instead of trusting a partial result.
+/// re-scans instead of trusting a partial result. Item 91: the
+/// fingerprint covers the whole queue scope; a delta run (covered
+/// chapters partitioned out before the scan) marks it when the delta
+/// run itself is deferred-free, the covered remainder already having
+/// persisted window progress. A fully covered scope returns before
+/// any run and never marks here.
 fn mark_volume_scan_done(
     ws: &Workspace,
     fingerprint: &str,
@@ -676,6 +681,38 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             level: LogLevel::Info,
             msg: format!(
                 "volume {vol}: volume-scan skipped: raw chapters unchanged since last scan"
+            ),
+        });
+        return ScannerOutcome::default();
+    }
+    // Item 91 progress partition: the S3 done-cache already persists
+    // every completed window (per chapter, atomic VOLUME.md write via
+    // `persist_window_done`/`flush_chapter`), so resume progress is
+    // derived from it — chapters whose windows are all done never
+    // re-enter this scan (no window, classification or enrichment
+    // spend for them), and only the uncovered delta runs. Deferred
+    // windows are by construction not in the cache, so they re-enter
+    // here; the fingerprint gate above keeps its semantics (only a
+    // deferred-free run marks), and a fully covered scope returns
+    // before any mark — partial progress alone never sets it.
+    let done_hashes = super::window_scan::window_done_hashes(
+        &ctx.ws,
+        &texts
+            .iter()
+            .map(|(chapter, _)| *chapter)
+            .collect::<Vec<_>>(),
+    );
+    let covered = super::scan_scope::covered_chapters(ctx, &texts, &done_hashes);
+    let texts: Vec<(u32, String)> = texts
+        .into_iter()
+        .filter(|(chapter, _)| !covered.contains(chapter))
+        .collect();
+    if texts.is_empty() && !covered.is_empty() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "volume {vol}: volume-scan skipped: queued chapters covered by persisted window progress ({} chapter(s)); deferred surplus re-enters via chapter presync",
+                covered.len()
             ),
         });
         return ScannerOutcome::default();
