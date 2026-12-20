@@ -174,7 +174,7 @@ fn chapter_titles_end_truncate_at_narrow_widths() {
         let row = s
             .lines
             .iter()
-            .find(|l| l.contains("Chapter 214:"))
+            .find(|l| l.contains("Chapter 214"))
             .unwrap_or_else(|| panic!("chapter 214 row missing at {w}:\n{}", s.lines.join("\n")));
         assert!(
             !row.trim_start().starts_with('…'),
