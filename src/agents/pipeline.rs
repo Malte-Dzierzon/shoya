@@ -644,6 +644,7 @@ mod curator;
 mod flow;
 mod lookahead;
 mod pool;
+mod pool_support;
 mod prescreen;
 mod presync;
 mod presync_structured;
