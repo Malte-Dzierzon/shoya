@@ -12,6 +12,10 @@ import {
   ChevronDownIcon,
   ChevronUpIcon,
   EmptyState,
+  EntryBlock,
+  EntryHeadInput,
+  EntryMetaField,
+  EntryPairHead,
   Field,
   Notice,
   PageHeader,
@@ -37,6 +41,7 @@ import {
   blankGlossaryRow,
   filterCharacters,
   filterGlossary,
+  entryNotesRows,
   notesRows,
   styleRuleRows,
   normalizePolicy,
@@ -47,7 +52,7 @@ import {
 import { volumeLabel } from "../projectModel";
 
 type Section = "glossary" | "characters" | "style";
-type Mode = "grid" | "raw";
+type Mode = "list" | "raw";
 
 const FILES: Record<Section, string> = {
   glossary: "GLOSSARY.md",
@@ -61,7 +66,7 @@ const SECTION_ITEMS = [
   { value: "style", label: "Style" },
 ];
 const MODE_ITEMS = [
-  { value: "grid", label: "Grid" },
+  { value: "list", label: "List" },
   { value: "raw", label: "Raw Markdown" },
 ];
 
@@ -81,7 +86,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
   const [selectedId, setSelectedId] = createSignal<string>("");
   const [scope, setScope] = createSignal<string>("root");
   const [section, setSection] = createSignal<Section>("glossary");
-  const [mode, setMode] = createSignal<Mode>("grid");
+  const [mode, setMode] = createSignal<Mode>("list");
 
   // Selection follows the global shell context (`projectId` prop).
   createEffect(
@@ -506,7 +511,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                   </section>
                 </Show>
 
-                <Show when={mode() === "grid" && section() === "glossary"}>
+                <Show when={mode() === "list" && section() === "glossary"}>
                   <section class="mt-5 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
                     <div class="flex flex-wrap items-center gap-3">
                       <div class="relative flex-1 min-w-[180px] max-w-[320px]">
@@ -551,123 +556,84 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                     </div>
                     <Show when={gQuery() || gScope() !== "all" || gCategory() !== "all"}>
                       <p class="m-0 mt-2 text-[12.5px] text-(--muted)">
-                        Filtered view — hidden rows are kept locally and written back unchanged on save.
+                        Filtered view — hidden entries are kept locally and written back unchanged on save.
                       </p>
                     </Show>
 
-                    <div class="lexicon-grid-wrap mt-3 rounded-(--radius-md) border border-(--border)">
-                      <table class="lexicon-grid w-full table-fixed border-collapse min-w-[1020px]">
-                        <colgroup>
-                          <col class="w-[15%]" />
-                          <col class="w-[15%]" />
-                          <col class="w-[11%]" />
-                          <col class="w-[10%]" />
-                          <col class="w-[12%]" />
-                          <col class="w-[27%]" />
-                          <Show when={advanced()}>
-                            <col class="w-[10%]" />
-                            <col class="w-[11%]" />
-                            <col class="w-[12%]" />
-                            <col class="w-[9%]" />
-                          </Show>
-                          <col class="w-[44px]" />
-                        </colgroup>
-                        <thead>
-                          <tr class="bg-(--surface-subtle)">
-                            <th class={thClass()}>Source *</th>
-                            <th class={thClass()}>Target *</th>
-                            <th class={thClass()}>Category</th>
-                            <th class={thClass()}>Protected</th>
-                            <th class={thClass()}>Policy</th>
-                            <th class={thClass()}>Notes</th>
-                            <Show when={advanced()}>
-                              <th class={thClass()}>Romaji</th>
-                              <th class={thClass()}>DoNotTranslate</th>
-                              <th class={thClass()}>Forbidden</th>
-                              <th class={thClass()}>FirstCh</th>
-                            </Show>
-                            <th class={thClass()} aria-label="Row actions" />
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <For
-                            each={glossaryVisible()}
-                            fallback={
-                              <tr>
-                                <td colspan={advanced() ? 11 : 7} class="px-3 py-8 text-center text-[13.5px] text-(--muted)">
-                                  No terms match — add one above or clear the filters.
-                                </td>
-                              </tr>
-                            }
-                          >
-                            {({ row, index }) => (
-                              <tr class="border-b border-(--border) last:border-b-0 hover:bg-(--surface-subtle)">
-                                <td class={tdClass()}>
-                                  <CellInput value={row.source} invalid={!row.source.trim()} aria-label="Source" onInput={(e) => updateGlossary(index, { source: e.currentTarget.value })} />
-                                </td>
-                                <td class={tdClass()}>
-                                  <CellInput value={row.target} aria-label="Target" onInput={(e) => updateGlossary(index, { target: e.currentTarget.value })} />
-                                </td>
-                                <td class={tdClass()}>
-                                  <SelectInput value={row.category} aria-label="Category" class="h-8 text-[13px]" onChange={(e) => updateGlossary(index, { category: e.currentTarget.value })}>
-                                    <For each={[...new Set([row.category, ...CATEGORY_OPTIONS].filter(Boolean))]}>
-                                      {(c) => <option value={c}>{c}</option>}
-                                    </For>
-                                  </SelectInput>
-                                </td>
-                                <td class={tdClass()}>
-                                  <CheckLine
-                                    label="Protected"
-                                    checked={row.protected}
-                                    onChange={(e) => updateGlossary(index, { protected: e.currentTarget.checked })}
-                                  />
-                                </td>
-                                <td class={tdClass()}>
-                                  <SelectInput value={normalizePolicy(row.policy)} aria-label="Policy" class="h-8 text-[13px]" onChange={(e) => updateGlossary(index, { policy: e.currentTarget.value })}>
-                                    <For each={GLOSSARY_POLICIES}>{(p) => <option value={p}>{p}</option>}</For>
-                                  </SelectInput>
-                                </td>
-                                <td class={tdClass()}>
-                                  <CellTextArea rows={notesRows(row.notes)} value={row.notes} aria-label="Notes" onInput={(e) => updateGlossary(index, { notes: e.currentTarget.value })} />
-                                </td>
-                                <Show when={advanced()}>
-                                  <td class={tdClass()}>
+                    <div class="mt-3 overflow-hidden rounded-(--radius-md) border border-(--border)">
+                      <For
+                        each={glossaryVisible()}
+                        fallback={
+                          <p class="m-0 px-4 py-8 text-center text-[13.5px] text-(--muted)">
+                            No terms match — add one above or clear the filters.
+                          </p>
+                        }
+                      >
+                        {({ row, index }) => (
+                          <EntryBlock deleteLabel={`Delete term ${row.source || index}`} onDelete={() => deleteGlossary(index)}>
+                            <EntryPairHead
+                              source={
+                                <EntryHeadInput value={row.source} invalid={!row.source.trim()} aria-label="Source" placeholder="Source *" onInput={(e) => updateGlossary(index, { source: e.currentTarget.value })} />
+                              }
+                              target={
+                                <EntryHeadInput value={row.target} aria-label="Target" placeholder="Target *" onInput={(e) => updateGlossary(index, { target: e.currentTarget.value })} />
+                              }
+                            />
+                            <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+                              <EntryMetaField label="Category">
+                                <SelectInput value={row.category} aria-label="Category" class="h-8 w-[150px] text-[13px]" onChange={(e) => updateGlossary(index, { category: e.currentTarget.value })}>
+                                  <For each={[...new Set([row.category, ...CATEGORY_OPTIONS].filter(Boolean))]}>
+                                    {(c) => <option value={c}>{c}</option>}
+                                  </For>
+                                </SelectInput>
+                              </EntryMetaField>
+                              <EntryMetaField label="Policy">
+                                <SelectInput value={normalizePolicy(row.policy)} aria-label="Policy" class="h-8 w-[170px] text-[13px]" onChange={(e) => updateGlossary(index, { policy: e.currentTarget.value })}>
+                                  <For each={GLOSSARY_POLICIES}>{(p) => <option value={p}>{p}</option>}</For>
+                                </SelectInput>
+                              </EntryMetaField>
+                              <CheckLine
+                                label="Protected"
+                                checked={row.protected}
+                                onChange={(e) => updateGlossary(index, { protected: e.currentTarget.checked })}
+                              />
+                              <Show when={advanced()}>
+                                <EntryMetaField label="Romaji">
+                                  <div class="w-[180px]">
                                     <CellInput value={row.romaji} aria-label="Romaji" onInput={(e) => updateGlossary(index, { romaji: e.currentTarget.value })} />
-                                  </td>
-                                  <td class={tdClass()}>
-                                    <CheckLine
-                                      label="DoNotTranslate"
-                                      checked={row.do_not_translate}
-                                      onChange={(e) => updateGlossary(index, { do_not_translate: e.currentTarget.checked })}
-                                    />
-                                  </td>
-                                  <td class={tdClass()}>
+                                  </div>
+                                </EntryMetaField>
+                                <CheckLine
+                                  label="DoNotTranslate"
+                                  checked={row.do_not_translate}
+                                  onChange={(e) => updateGlossary(index, { do_not_translate: e.currentTarget.checked })}
+                                />
+                                <EntryMetaField label="Forbidden">
+                                  <div class="w-[180px]">
                                     <CellInput value={row.forbidden} aria-label="Forbidden" onInput={(e) => updateGlossary(index, { forbidden: e.currentTarget.value })} />
-                                  </td>
-                                  <td class={tdClass()}>
+                                  </div>
+                                </EntryMetaField>
+                                <EntryMetaField label="FirstCh">
+                                  <div class="w-[110px]">
                                     <CellInput value={row.first_ch} aria-label="First chapter" onInput={(e) => updateGlossary(index, { first_ch: e.currentTarget.value })} />
-                                  </td>
-                                </Show>
-                                <td class={tdClass()}>
-                                  <Button variant="ghost" size="sm" aria-label={`Delete term ${row.source || index}`} onClick={() => deleteGlossary(index)}>
-                                    <TrashIcon size={14} />
-                                  </Button>
-                                </td>
-                              </tr>
-                            )}
-                          </For>
-                        </tbody>
-                      </table>
+                                  </div>
+                                </EntryMetaField>
+                              </Show>
+                            </div>
+                            <CellTextArea rows={entryNotesRows(row.notes)} value={row.notes} aria-label="Notes" placeholder="Notes" onInput={(e) => updateGlossary(index, { notes: e.currentTarget.value })} />
+                          </EntryBlock>
+                        )}
+                      </For>
                     </div>
                     <div class="mt-2.5">
                       <Button variant="ghost" size="sm" onClick={() => setAdvanced(!advanced())}>
-                        {advanced() ? <ChevronUpIcon size={14} /> : <ChevronDownIcon size={14} />} Advanced columns
+                        {advanced() ? <ChevronUpIcon size={14} /> : <ChevronDownIcon size={14} />} Advanced fields
                       </Button>
                     </div>
                   </section>
                 </Show>
 
-                <Show when={mode() === "grid" && section() === "characters"}>
+                <Show when={mode() === "list" && section() === "characters"}>
                   <section class="mt-5 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
                     <div class="flex flex-wrap items-center gap-3">
                       <div class="relative flex-1 min-w-[180px] max-w-[320px]">
@@ -771,7 +737,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
                   </section>
                 </Show>
 
-                <Show when={mode() === "grid" && section() === "style"}>
+                <Show when={mode() === "list" && section() === "style"}>
                   <section class="mt-5 rounded-(--radius-md) border border-(--border) bg-(--surface) px-5 py-4 shadow-(--shadow-sm)">
                     <div class="flex flex-wrap items-center justify-between gap-3">
                       <h2 class="m-0 text-[15px] font-semibold text-(--fg)">Style rules</h2>
@@ -903,7 +869,7 @@ export function Lexicon(props: { projectId?: string }): JSX.Element {
             <Badge variant={dirty() ? "warn" : "ok"}>{dirty() ? "Unsaved" : "Metadata synced"}</Badge>
             <span class="ml-auto">
               <Button variant="primary" disabled={busy()} onClick={() => void save()}>
-                {section() === "style" && mode() === "grid" ? "Save style" : "Save"}
+                {section() === "style" && mode() === "list" ? "Save style" : "Save"}
               </Button>
             </span>
           </div>

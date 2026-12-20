@@ -7,6 +7,7 @@ import {
   isSepLine,
   normalizeFlag,
   normalizePolicy,
+  entryNotesRows,
   notesRows,
   styleRuleRows,
   parseImportLines,
@@ -174,6 +175,20 @@ describe("notesRows", () => {
     assert.equal(notesRows("x".repeat(200)), 8);
     assert.equal(notesRows("a\nb\nc\nd"), 4);
     assert.equal(notesRows("x".repeat(1000)), 8);
+  });
+});
+
+describe("entryNotesRows", () => {
+  it("keeps empty/short notes one row tall and assumes ~72 chars per line", () => {
+    assert.equal(entryNotesRows(""), 1);
+    assert.equal(entryNotesRows("short note"), 1);
+    assert.equal(entryNotesRows("x".repeat(72)), 1);
+    assert.equal(entryNotesRows("x".repeat(73)), 2);
+  });
+
+  it("grows with explicit lines and caps at 6", () => {
+    assert.equal(entryNotesRows("a\nb\nc"), 3);
+    assert.equal(entryNotesRows("x".repeat(1000)), 6);
   });
 });
 
