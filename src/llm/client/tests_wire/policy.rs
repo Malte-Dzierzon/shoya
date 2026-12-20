@@ -629,3 +629,137 @@ fn infra_hold_budget_is_bounded_not_infinite() {
     );
     assert!(!keep_holding(u32::MAX), "saturating input still bounded");
 }
+
+/// W11: the long/short quota split derives from the shared hold ceiling —
+/// a hint the capped hold loop cannot honour (> `HOLD_MAX_SECS`) is a quota
+/// window, anything at or under the ceiling keeps today's hold loop. The
+/// parsed reset wins over the header value (same precedence as
+/// `route_for`); an upstream-shared-pool 429 never becomes a quota wait
+/// (failover instead), and non-429 faults carry no window at all.
+#[test]
+fn quota_wait_secs_splits_at_the_hold_ceiling() {
+    let plain = |retry_after: u64| LlmError::rate_limited(retry_after, "quota");
+    assert_eq!(
+        plain(HOLD_MAX_SECS).quota_wait_secs(),
+        None,
+        "ceiling still holds"
+    );
+    assert_eq!(
+        plain(HOLD_MAX_SECS + 1).quota_wait_secs(),
+        Some(HOLD_MAX_SECS + 1),
+        "one second past the ceiling is a quota window"
+    );
+    // W1 evidence shape: retry-after ≈ 3.7 h.
+    assert_eq!(plain(13_378).quota_wait_secs(), Some(13_378));
+    assert_eq!(
+        LlmError::rate_limited_with_source(1, "quota", LimitSource::FreeTierPerMinute, Some(7_200))
+            .quota_wait_secs(),
+        Some(7_200),
+        "parsed reset wins over the header default"
+    );
+    assert_eq!(
+        LlmError::rate_limited_with_source(7_200, "quota", LimitSource::Unknown, Some(30))
+            .quota_wait_secs(),
+        None,
+        "a short parsed reset keeps the hold loop even with a long header"
+    );
+    assert_eq!(
+        LlmError::rate_limited_with_source(
+            13_378,
+            "pool dry",
+            LimitSource::UpstreamSharedPool,
+            Some(13_378),
+        )
+        .quota_wait_secs(),
+        None,
+        "upstream pool fails over, never parks"
+    );
+    assert_eq!(
+        LlmError::Api {
+            status: 503,
+            message: "down".into()
+        }
+        .quota_wait_secs(),
+        None
+    );
+}
+
+/// W11: a long quota 429 surfaces after exactly one send — no capped-hold
+/// polling inside the caller's permit. The pool worker parks permit-free
+/// for the stated window instead (see `quota_park_plan`).
+#[tokio::test]
+async fn long_quota_429_surfaces_without_polling_inside_the_permit() {
+    use std::sync::atomic::AtomicU32;
+
+    let policy = RetryPolicy::default();
+    let fault = || {
+        LlmError::rate_limited_with_source(
+            13_378,
+            "plan quota exhausted",
+            LimitSource::FreeTierPerMinute,
+            Some(13_378),
+        )
+    };
+    assert_eq!(fault().quota_wait_secs(), Some(13_378));
+
+    let sent = AtomicU32::new(0);
+    let started = std::time::Instant::now();
+    let out: Result<()> = policy
+        .drive(|| {
+            Box::pin(async {
+                sent.fetch_add(1, Ordering::Relaxed);
+                Err(fault())
+            })
+        })
+        .await;
+    let err = out.expect_err("long quota surfaces to the parking caller");
+    assert!(err.is_rate_limited());
+    assert_eq!(
+        sent.load(Ordering::Relaxed),
+        1,
+        "exactly one send: no 60s poll loop inside the permit"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "surfacing is immediate, not a hold step: {:?}",
+        started.elapsed()
+    );
+}
+
+/// W11 converse: a short 429 keeps today's behaviour — the bounded infra
+/// hold waits, then the replay goes out and can succeed. (One real 5 s
+/// hold-floor sleep is the price of driving the loop for real.)
+#[tokio::test]
+async fn short_429_still_holds_then_replays() {
+    use std::sync::atomic::AtomicU32;
+
+    let policy = RetryPolicy::default();
+    let sent = AtomicU32::new(0);
+    let out = policy
+        .drive(|| {
+            let n = sent.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                if n == 0 {
+                    Err(LlmError::rate_limited(1, "slow down"))
+                } else {
+                    Ok("done")
+                }
+            })
+        })
+        .await;
+    assert_eq!(out.expect("short 429 holds then replays"), "done");
+    assert_eq!(
+        sent.load(Ordering::Relaxed),
+        2,
+        "hold replayed exactly once"
+    );
+}
+
+/// W11: the park budget is bounded like the hold budget — one full
+/// provider window per chunk, then the existing abort path takes over.
+#[test]
+fn quota_park_budget_is_bounded() {
+    use super::super::retry::MAX_QUOTA_PARKS;
+    assert_eq!(MAX_QUOTA_PARKS, 1, "one stated window per chunk");
+    assert_eq!(MAX_QUOTA_PARKS, crate::llm::client::MAX_QUOTA_PARKS);
+}

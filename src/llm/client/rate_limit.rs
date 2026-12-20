@@ -48,6 +48,8 @@ pub enum Lane {
 pub struct ProviderScheduler {
     sem: Arc<Semaphore>,
     not_until: std::sync::Mutex<Instant>,
+    quota_until: std::sync::Mutex<Instant>,
+    quota_secs: AtomicU64,
     last_retry_after: AtomicU64,
     translation_waiters: AtomicUsize,
     translation_active: AtomicUsize,
@@ -61,6 +63,8 @@ impl ProviderScheduler {
         Self {
             sem: Arc::new(Semaphore::new(permits)),
             not_until: std::sync::Mutex::new(Instant::now()),
+            quota_until: std::sync::Mutex::new(Instant::now()),
+            quota_secs: AtomicU64::new(0),
             last_retry_after: AtomicU64::new(0),
             translation_waiters: AtomicUsize::new(0),
             translation_active: AtomicUsize::new(0),
@@ -86,8 +90,10 @@ impl ProviderScheduler {
     }
 
     /// Record a `RateLimited{retry_after}`: raise the shared gate (capped) so
-    /// concurrent workers back off together instead of storming. Returns the
-    /// capped seconds actually applied (respects max-backoff).
+    /// concurrent workers back off together instead of storming. A hint past
+    /// the hold ceiling additionally records the full quota window (see
+    /// [`Self::note_quota_window`]) — the gate step stays capped, the window
+    /// does not. Returns the capped seconds actually applied.
     pub fn note_rate_limited(&self, retry_after: u64) -> u64 {
         let capped = retry_after.min(SCHEDULER_HOLD_MAX_SECS);
         self.last_retry_after.fetch_max(capped, Ordering::Relaxed);
@@ -99,11 +105,17 @@ impl ProviderScheduler {
         if next > *guard {
             *guard = next;
         }
+        if retry_after > SCHEDULER_HOLD_MAX_SECS {
+            self.note_quota_window(retry_after);
+        }
         capped
     }
 
     /// Source-aware 429 intake: classify first, then either ride the gate or
-    /// stay out of its way.
+    /// stay out of its way. A `Hold` route whose effective hint passes the
+    /// hold ceiling additionally records the full uncapped quota window, so
+    /// permit-free quota parks can wait it out (the gate step itself stays
+    /// capped at [`SCHEDULER_HOLD_MAX_SECS`]).
     ///
     /// - FreeTier/`Unknown` → `Hold`: the gate is raised by `min(reset, 60s)`
     ///   (see [`capped_wait`](super::rate_source::capped_wait)) so concurrent
@@ -121,8 +133,43 @@ impl ProviderScheduler {
         let route = super::rate_source::route_for(source, reset_after_secs, retry_after);
         if let super::rate_source::RateRoute::Hold { wait_secs } = route {
             self.note_rate_limited(wait_secs);
+            // Effective hint before the cap, same precedence as `route_for`.
+            let effective = reset_after_secs.unwrap_or(retry_after);
+            if effective > SCHEDULER_HOLD_MAX_SECS {
+                self.note_quota_window(effective);
+            }
         }
         route
+    }
+
+    /// Record a long quota window uncapped: the shared deadline only ever
+    /// moves out, and `quota_secs` follows the note that set it. Short
+    /// hints never call this — they ride the capped gate alone.
+    fn note_quota_window(&self, secs: u64) {
+        let mut guard = self.quota_until.lock().unwrap_or_else(|e| e.into_inner());
+        let next = Instant::now() + Duration::from_secs(secs);
+        if next > *guard {
+            *guard = next;
+            self.quota_secs.store(secs, Ordering::Relaxed);
+        }
+    }
+
+    /// Remaining provider-stated quota window, uncapped; `0` once it has
+    /// passed (the stored hint clears with the deadline, like
+    /// [`Self::retry_after_secs`]). Pool workers park permit-free for this
+    /// long instead of polling inside a permit.
+    pub fn quota_remaining(&self) -> Duration {
+        let deadline = *self.quota_until.lock().unwrap_or_else(|e| e.into_inner());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.quota_secs.store(0, Ordering::Relaxed);
+        }
+        remaining
+    }
+
+    /// [`Self::quota_remaining`] in whole seconds.
+    pub fn quota_wait_secs(&self) -> u64 {
+        self.quota_remaining().as_secs()
     }
 
     /// Wait until the `Retry-After` gate passes. Lane-agnostic: used inside
@@ -565,5 +612,85 @@ mod tests {
             deadline > now + Duration::from_secs(3) && deadline <= now + Duration::from_secs(5),
             "gate bump must survive contention: deadline {deadline:?} vs now {now:?}"
         );
+    }
+
+    /// W11: a hint past the hold ceiling records the full uncapped quota
+    /// window while the shared gate step stays capped — the window is what
+    /// permit-free parks wait out, the gate is what short holds ride.
+    #[test]
+    fn long_window_recorded_uncapped_while_gate_stays_capped() {
+        use super::super::rate_source::{LimitSource, RateRoute};
+        let sched = ProviderScheduler::new(None);
+        // Direct note (google path): 3600s hint, gate capped at 60.
+        assert_eq!(sched.note_rate_limited(3600), SCHEDULER_HOLD_MAX_SECS);
+        assert_eq!(sched.retry_after_secs(), SCHEDULER_HOLD_MAX_SECS);
+        let remaining = sched.quota_remaining();
+        assert!(
+            remaining > Duration::from_secs(3590) && remaining <= Duration::from_secs(3600),
+            "full window recorded uncapped: {remaining:?}"
+        );
+        assert!(
+            (3590..=3600).contains(&sched.quota_wait_secs()),
+            "whole-seconds view of the same uncapped window"
+        );
+        // Source-aware note (openrouter path): parsed reset wins, same cap.
+        let sched = ProviderScheduler::new(None);
+        let route =
+            sched.note_rate_limited_with_source(LimitSource::FreeTierPerMinute, Some(7200), 1);
+        assert_eq!(route, RateRoute::Hold { wait_secs: 60 });
+        assert!(
+            sched.quota_remaining() > Duration::from_secs(7190),
+            "reset window recorded uncapped"
+        );
+    }
+
+    /// W11: short hints and failover 429s never open a quota window — only
+    /// `Hold` routes past the ceiling do.
+    #[test]
+    fn short_and_failover_record_no_quota_window() {
+        use super::super::rate_source::{LimitSource, RateRoute};
+        let sched = ProviderScheduler::new(None);
+        sched.note_rate_limited(SCHEDULER_HOLD_MAX_SECS);
+        assert_eq!(
+            sched.quota_remaining(),
+            Duration::ZERO,
+            "at-ceiling hint stays a hold"
+        );
+        let route =
+            sched.note_rate_limited_with_source(LimitSource::UpstreamSharedPool, Some(7200), 7200);
+        assert_eq!(route, RateRoute::Failover);
+        assert_eq!(
+            sched.quota_remaining(),
+            Duration::ZERO,
+            "failover must not gate the very attempt escaping it"
+        );
+        let route = sched.note_rate_limited_with_source(LimitSource::Unknown, Some(30), 1);
+        assert_eq!(route, RateRoute::Hold { wait_secs: 30 });
+        assert_eq!(sched.quota_remaining(), Duration::ZERO);
+    }
+
+    /// W11: an expired window reads as zero and clears the stored hint —
+    /// the deadline is moved into the past directly (same-module test), so
+    /// no real window is slept through.
+    #[test]
+    fn quota_window_expires_and_clears() {
+        let sched = ProviderScheduler::new(None);
+        sched.note_quota_window(3600);
+        assert!(sched.quota_remaining() > Duration::from_secs(3590));
+        {
+            let mut guard = sched.quota_until.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(sched.quota_remaining(), Duration::ZERO);
+        assert_eq!(sched.quota_wait_secs(), 0);
+        assert_eq!(
+            sched.quota_secs.load(Ordering::Relaxed),
+            0,
+            "stale hint cleared"
+        );
+        // A later note after expiry is recorded fresh, not maxed against
+        // the dead deadline.
+        sched.note_quota_window(120);
+        assert!(sched.quota_remaining() > Duration::from_secs(110));
     }
 }

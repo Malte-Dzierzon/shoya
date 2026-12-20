@@ -39,8 +39,9 @@ pub use self::sse::StreamDelta;
 pub use self::retry::network_hold_backoff;
 #[cfg(test)]
 pub use self::retry::{FLEX_EXTRA_ATTEMPTS, retry_jitter};
-/// The one 60 s hold ceiling every gate shares (see `retry::HOLD_MAX_SECS`).
-pub use self::retry::{HOLD_MAX_SECS, NETWORK_HOLD_MAX};
+/// The one 60 s hold ceiling every gate shares (see `retry::HOLD_MAX_SECS`),
+/// plus the per-chunk quota-park bound for windows past that ceiling.
+pub use self::retry::{HOLD_MAX_SECS, MAX_QUOTA_PARKS, NETWORK_HOLD_MAX};
 pub(super) use self::sse::{
     IdleGate, SseProgress, StreamResponse, delta_sink, handle_sse_line, parse_error_envelope,
     parse_retry_after, parse_retry_after_headers, tracking,
@@ -263,6 +264,34 @@ impl LlmError {
             } => *reset_after_secs,
             _ => None,
         }
+    }
+
+    /// Long quota window behind this fault, in seconds, when the provider
+    /// stated a reset longer than one bounded hold step can honour
+    /// ([`retry::HOLD_MAX_SECS`]): the effective hint is the parsed reset
+    /// (`reset_after_secs`), falling back to the `Retry-After` header value
+    /// — the same precedence `route_for` applies. Past the hold ceiling a
+    /// 60 s poll inside the caller's permit repeats the 429 for the whole
+    /// window, so the transport surfaces the fault at once and the caller
+    /// parks without holding a permit (see `RetryPolicy::drive_inner`).
+    /// `None` for short hints (the bounded hold loop stays the remedy),
+    /// for upstream-shared-pool 429s (failover, never wait), and for every
+    /// non-429 fault.
+    pub fn quota_wait_secs(&self) -> Option<u64> {
+        let LlmError::RateLimited {
+            retry_after,
+            reset_after_secs,
+            limit_source,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if matches!(limit_source, Some(LimitSource::UpstreamSharedPool)) {
+            return None;
+        }
+        let effective = reset_after_secs.unwrap_or(*retry_after);
+        (effective > retry::HOLD_MAX_SECS).then_some(effective)
     }
 
     /// True for an upstream-shared-pool 429: the caller must fail over to

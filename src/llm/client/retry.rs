@@ -47,6 +47,18 @@ pub const NETWORK_HOLD_MAX: Duration = Duration::from_secs(HOLD_MAX_SECS);
 /// run forever. 12 holds ≈ up to ~8 min worst-case wait per call.
 pub const MAX_INFRA_HOLDS: u32 = 12;
 
+/// Bounded quota parks per pool chunk: when a 429 states a reset past the
+/// hold ceiling ([`LlmError::quota_wait_secs`]), the transport surfaces it
+/// at once and the pool worker releases its admission/lane permits, waits
+/// out the provider-stated window permit-free, then re-acquires and retries
+/// the same attempt. One park per chunk: a second full window issued
+/// immediately after the first was waited out means the provider did not
+/// honour its stated reset, so the fault surfaces through the existing
+/// abort path instead of chaining unbounded multi-hour parks (the same
+/// hang-forever bound as [`MAX_INFRA_HOLDS`], at window scale). A stop
+/// request always interrupts a park promptly.
+pub const MAX_QUOTA_PARKS: u32 = 1;
+
 /// Whether another infrastructure hold is still within budget (`true`) or the
 /// fault must surface to the caller (`false`). Split out so the M10 bound is
 /// unit-testable without sleeping through real backoffs.
@@ -207,6 +219,16 @@ impl RetryPolicy {
                 // the caller fail over to the next lane / fallback model. Waiting
                 // here would stall the run without moving the upstream quota.
                 Err(e) if e.is_failover_route() => return Err(e),
+                // Long quota window (reset past the hold ceiling): surface
+                // at once instead of polling every capped hold step inside
+                // the caller's permit for the whole window. Waiting is
+                // still the remedy — but permit-free, at the caller, which
+                // parks and replays after the stated reset. Short hints
+                // keep the bounded hold loop below unchanged.
+                Err(e) if e.quota_wait_secs().is_some() => {
+                    note_quota_surface(sent, &e);
+                    return Err(e);
+                }
                 Err(e) if e.is_infra_hold() && may_replay() => {
                     // A bounded drive counts holds against the total budget:
                     // once the last send is spent the fault surfaces instead
@@ -259,6 +281,25 @@ fn note_transport_retry(sent: u32, hold_failures: u32, err: &LlmError) {
     crate::debug::bus::global().record_log(
         "warn",
         &format!("transport retry · {agent} send#{sent} hold#{hold_failures}: {preview}"),
+    );
+}
+
+/// Bus-visible counterpart of [`note_transport_retry`] for a long quota
+/// window: the transport did not retry — it surfaced the 429 so the caller
+/// can park permit-free. Same counts/scope-only discipline.
+fn note_quota_surface(sent: u32, err: &LlmError) {
+    let agent = crate::debug::calls::CallMeta::current().scope.agent;
+    let agent = if agent.is_empty() {
+        "unknown".to_string()
+    } else {
+        agent
+    };
+    let preview: String = err.to_string().chars().take(160).collect();
+    crate::debug::bus::global().record_log(
+        "warn",
+        &format!(
+            "transport quota-wait · {agent} send#{sent}: {preview} — window past the {HOLD_MAX_SECS}s hold ceiling, surfaced without polling"
+        ),
     );
 }
 

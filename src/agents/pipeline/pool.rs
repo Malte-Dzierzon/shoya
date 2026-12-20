@@ -9,6 +9,11 @@ use super::attempt::{
     target_glossary_terms, translator_input,
 };
 use super::lookahead::{TranslatorAttemptRun, TranslatorEventSink};
+use super::pool_support::{ActiveAttemptGuard, acquire_after_stagger};
+/// Pressure classification lives in `pool_support` (extracted for the
+/// module-size limit); re-exported so commit/worker/tests keep their
+/// `super::pool::` paths.
+pub(super) use super::pool_support::{PressureKind, note_translator_error, pressure_of};
 use super::presync::{MAX_CHARACTERS_IN_CTX, MAX_GLOSSARY_IN_CTX};
 use super::repair::{
     dialogue_span_plan, guard_parallel_translation, guard_parallel_translation_with_speaker,
@@ -20,7 +25,6 @@ use super::watchdog::Watchdog;
 use crate::agents::audit::{FindingKind, strip_copied_continuity_for_language};
 use crate::agents::chunk::Chunk;
 use crate::agents::continuity;
-use crate::agents::translator::TranslatorStreamError;
 use crate::llm::Usage;
 use crate::model::{
     AgentModel, AppEvent, ChapterStatus, Character, ChunkState, LogLevel, TargetLanguage,
@@ -75,65 +79,6 @@ pub(super) struct ParallelSnapshot {
     pub(super) telemetry: Option<TelemetryHandle>,
 }
 
-/// Classify one translator failure for M1: always counts 429/5xx, and records
-/// a retry cause only when the pipeline retries on it (`is_retry`).
-pub(super) fn note_translator_error(
-    span: &mut ChunkSpan,
-    e: &TranslatorStreamError,
-    is_retry: bool,
-) {
-    if e.is_rate_limited() {
-        span.add_429();
-        if is_retry {
-            span.add_retry_cause("rate_limited");
-        }
-    } else if matches!(e.api_status(), Some(s) if (500..600).contains(&s)) {
-        span.add_5xx();
-        if is_retry {
-            span.add_retry_cause("api_5xx");
-        }
-    } else if e.is_length_truncation() {
-        if is_retry {
-            span.add_retry_cause("length_truncation");
-        }
-    } else if e.is_content_policy_block() {
-        if is_retry {
-            span.add_retry_cause("content_policy");
-        }
-    } else if e.is_infra_hold() {
-        if is_retry {
-            span.add_retry_cause("infra_hold");
-        }
-    } else if is_retry {
-        span.add_retry_cause("translator_error");
-    }
-}
-
-/// AIMD pressure signal, set at the error source (never re-parsed from the
-/// human-readable abort text).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PressureKind {
-    RateLimited429,
-    Stall,
-}
-
-impl PressureKind {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            PressureKind::RateLimited429 => "429",
-            PressureKind::Stall => "stall",
-        }
-    }
-}
-
-fn pressure_of(e: &TranslatorStreamError) -> PressureKind {
-    if e.is_rate_limited() {
-        PressureKind::RateLimited429
-    } else {
-        PressureKind::Stall
-    }
-}
-
 /// One worker's verdict for exactly one chunk.
 pub(super) struct ParallelChunkResult {
     pub(super) chunk: std::sync::Arc<Chunk>,
@@ -159,27 +104,6 @@ impl ParallelChunkResult {
             && self.aborted.is_none()
             && self.guard_errors.is_empty()
             && self.out.is_some()
-    }
-}
-
-/// RAII count of translator attempts currently inside
-/// `run_translator_attempt` (streaming or waiting on the transport). The
-/// dispatcher stall guard defers while any attempt is active: the stream
-/// feed pings the per-attempt watchdog, whose active-call stall arm is
-/// authoritative for a quiet stream — the dispatcher only trips when no
-/// attempt is active and nothing completed for the whole guard window.
-pub(super) struct ActiveAttemptGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-impl ActiveAttemptGuard {
-    pub(super) fn new(counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(counter.clone())
-    }
-}
-
-impl Drop for ActiveAttemptGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -261,7 +185,7 @@ pub(super) async fn translate_chunk_parallel_worker(
 /// guard. GuardFallback repairs once with the error list; GuardOnly and a
 /// still-failing repair land as review-needed (uncertain verdicts never touch
 /// the chapter text beyond the needs-review banner).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unused_assignments)]
 async fn translate_chunk_parallel_worker_inner(
     ctx: PipelineCtx,
     chapter: u32,
@@ -290,13 +214,18 @@ async fn translate_chunk_parallel_worker_inner(
     // The cfg(test) guard zeroes the stagger for tests (no real sleeps in
     // unit tests); the helper itself is guard-free and tested directly.
     let stagger_ms = if cfg!(test) { 0 } else { stagger_ms };
-    let _permit = match acquire_after_stagger(semaphore, stagger_ms).await {
-        Ok(permit) => permit,
-        Err(_) => {
-            result.aborted = Some("worker semaphore closed".to_string());
-            return result;
-        }
-    };
+    // `Option` so a long-quota park can release both permits explicitly and
+    // re-acquire after the window (see the quota park in the error arm).
+    let mut _permit = Some(
+        // (RAII-held; reassigned only by the quota park — hence the allow.)
+        match acquire_after_stagger(semaphore.clone(), stagger_ms).await {
+            Ok(permit) => permit,
+            Err(_) => {
+                result.aborted = Some("worker semaphore closed".to_string());
+                return result;
+            }
+        },
+    );
     span.set_queue_wait(enqueue_at.elapsed().as_millis() as u64);
     ctx.tx.send(AppEvent::ChunkStateChanged {
         chapter,
@@ -334,6 +263,8 @@ async fn translate_chunk_parallel_worker_inner(
     let max = ctx.cfg.max_attempts.max(1);
     let mut feedback: Option<String> = None;
     let mut attempt_no: u32 = 0;
+    // Long-quota parks used by this chunk (bounded by `MAX_QUOTA_PARKS`).
+    let mut quota_parks: u32 = 0;
     let client = match ctx.client_for(&model) {
         Ok(client) => client,
         Err(e) => {
@@ -343,7 +274,7 @@ async fn translate_chunk_parallel_worker_inner(
     };
     // M6: translation lane — holds a central per-provider slot for the whole
     // chunk (attempts + guard repair) so background work yields to translation.
-    let _lane_guard = crate::llm::client::translation_guard(client.as_ref()).await;
+    let mut _lane_guard = Some(crate::llm::client::translation_guard(client.as_ref()).await);
     let wd = Watchdog::new(&ctx.cfg);
     let sink =
         TranslatorEventSink::Buffered(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
@@ -707,6 +638,60 @@ async fn translate_chunk_parallel_worker_inner(
                     // until the endpoint answers), so speculation stands down
                     // instead of burning budget.
                     let has_partial = !e.partial_translated_text().trim().is_empty();
+                    // Long quota window: the transport surfaced the 429
+                    // after one send instead of polling inside this
+                    // worker's permits. Park honestly (see `pool_support`):
+                    // release both permits, wait the stated window out
+                    // permit-free, re-acquire, replay the same attempt —
+                    // a park is not an attempt-budget burn.
+                    if let Some(wait) = super::pool_support::park_wait_for(
+                        &e,
+                        client.as_ref(),
+                        quota_parks,
+                        has_partial,
+                    ) {
+                        quota_parks += 1;
+                        note_translator_error(span, &e, true);
+                        span.add_retry_cause("quota_wait");
+                        result.pressure = Some(pressure_of(&e));
+                        _permit = None;
+                        _lane_guard = None;
+                        if !super::pool_support::wait_permit_free(
+                            &ctx,
+                            &wd,
+                            &active_attempts,
+                            chapter,
+                            chunk.index,
+                            wait,
+                            quota_parks,
+                        )
+                        .await
+                        {
+                            result.aborted = Some(format!(
+                                "translator ch{chapter} chunk{}: run stopped during quota wait",
+                                chunk.index
+                            ));
+                            return result;
+                        }
+                        match super::pool_support::reacquire_after_park(
+                            &semaphore,
+                            stagger_ms,
+                            client.as_ref(),
+                        )
+                        .await
+                        {
+                            Some((p, l)) => {
+                                _permit = Some(p);
+                                _lane_guard = Some(l);
+                            }
+                            None => {
+                                result.aborted = Some("worker semaphore closed".to_string());
+                                return result;
+                            }
+                        }
+                        attempt_no = attempt_no.saturating_sub(1);
+                        continue;
+                    }
                     match state_after_translator_fail(&classify_translator_fail(
                         &e,
                         has_partial,
@@ -808,73 +793,3 @@ pub(super) fn should_skip_orchestrator_turn(
 // streak resets on pressure, so regrowth waits out the backoff.
 // AIMD pressure arrives typed on `ParallelChunkResult.pressure`, set at the
 // error source via `pressure_of`.
-
-/// Wait for the admission permit while the dispatch stagger elapses
-/// concurrently: the worker proceeds at max(stagger, queue wait)
-/// instead of paying both serially. With a free permit the stagger
-/// still fully elapses before the caller continues (behavior unchanged);
-/// under contention the queue wait overlaps the stagger instead of
-/// adding to it. `join!` keeps the acquire queued the whole time, so
-/// no fair-queue place is lost.
-async fn acquire_after_stagger(
-    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
-    stagger_ms: u64,
-) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
-    let (_staggered, permit) = tokio::join!(
-        tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)),
-        semaphore.acquire_owned()
-    );
-    permit
-}
-
-#[cfg(test)]
-mod stagger_tests {
-    use super::acquire_after_stagger;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn free_permit_still_elapses_the_stagger() {
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let start = std::time::Instant::now();
-        let _permit = acquire_after_stagger(sem, 60).await.expect("permit");
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(50),
-            "stagger must elapse even with a free permit: {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn contended_permit_overlaps_the_stagger() {
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-        let releaser = sem.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            releaser.add_permits(1);
-        });
-        let start = std::time::Instant::now();
-        let _permit = acquire_after_stagger(sem, 150).await.expect("permit");
-        let elapsed = start.elapsed();
-        // max(150, 150) ≈ 150 ms; the old serial stagger-then-acquire
-        // would take >= 300 ms.
-        assert!(
-            elapsed >= Duration::from_millis(130),
-            "permit arrives only at ~150 ms: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(260),
-            "stagger and queue wait must overlap, not sum: {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn zero_stagger_acquires_without_delay() {
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        let start = std::time::Instant::now();
-        let _permit = acquire_after_stagger(sem, 0).await.expect("permit");
-        assert!(
-            start.elapsed() < Duration::from_millis(100),
-            "zero stagger must not delay a free permit"
-        );
-    }
-}
