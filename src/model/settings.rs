@@ -5,6 +5,28 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use super::language::{LanguageCode, profile_label_en};
 use super::models::cycle_in;
 
+/// Once-per-process gate for the Auto-unresolved warning in
+/// [`SourceLanguage::resolve_for_text`]: the first unresolved text of a
+/// run warns on the debug bus, every later one is silently swallowed —
+/// the hot per-chunk path otherwise re-emits the identical configuration
+/// warning hundreds of times per chapter. A fresh process re-arms.
+static AUTO_UNRESOLVED_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Claim the unresolved-Auto warning slot on `gate`: `true` for the
+/// first caller only, `false` for every later one.
+fn claim_auto_unresolved_warning(gate: &std::sync::atomic::AtomicBool) -> bool {
+    !gate.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test-only re-arm of the once-per-process unresolved-Auto warning
+/// gate, so visibility pins can observe the first warning even when a
+/// parallel test already claimed the slot in this process.
+#[cfg(test)]
+pub(crate) fn reset_auto_unresolved_warning_for_tests() {
+    AUTO_UNRESOLVED_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How much of the review step the deterministic Rust guard takes over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -413,20 +435,23 @@ impl SourceLanguage {
     /// and takes its concrete result when detection decides. When
     /// nothing in the text decides (kanji-only Han, signal-free Latin,
     /// empty), the generic undetermined code ([`LanguageCode::UND`])
-    /// is returned and a warning is recorded on the debug bus — never
-    /// a silent Japanese (or Chinese/English) assumption.
+    /// is returned and a warning is recorded on the debug bus — once
+    /// per process, later unresolved texts stay silent — never a
+    /// silent Japanese (or Chinese/English) assumption.
     pub fn resolve_for_text(&self, text: &str) -> LanguageCode {
         match self {
             Self::Known(code) => *code,
             Self::Auto => match Self::detect(text).known_code() {
                 Some(code) => *code,
                 None => {
-                    crate::debug::bus::global().record_log(
-                        "warn",
-                        "Auto source language unresolved for this text \
-                         (detect: no decisive script/word signal); binding as \
-                         generic undetermined code `und` instead of assuming a language",
-                    );
+                    if claim_auto_unresolved_warning(&AUTO_UNRESOLVED_WARNED) {
+                        crate::debug::bus::global().record_log(
+                            "warn",
+                            "Auto source language unresolved for this text \
+                             (detect: no decisive script/word signal); binding as \
+                             generic undetermined code `und` instead of assuming a language",
+                        );
+                    }
                     LanguageCode::UND
                 }
             },
@@ -786,7 +811,11 @@ mod tranche_one_tests {
             LanguageCode::TH
         );
         // Auto with undecidable text: generic undetermined code plus a
-        // visible warning record on the debug bus.
+        // visible warning record on the debug bus. The warning fires
+        // once per process, so re-arm the gate first (a parallel test
+        // may have claimed it); the feed assertions stay tail-based
+        // because the ring is shared across tests.
+        reset_auto_unresolved_warning_for_tests();
         let marker = "generic undetermined code `und`";
         assert_eq!(
             SourceLanguage::Auto.resolve_for_text("12345 … —"),
@@ -800,6 +829,25 @@ mod tranche_one_tests {
             feed.iter().rev().take(64).any(|line| line.contains(marker)),
             "unresolved Auto must warn visibly"
         );
+        // Exactly once per process: 1000 further unresolved calls add
+        // no new warning record (the shared ring may evict under
+        // parallel churn, so the count may only stay or drop).
+        let before = feed.iter().filter(|line| line.contains(marker)).count();
+        for _ in 0..1000 {
+            assert_eq!(
+                SourceLanguage::Auto.resolve_for_text("12345 … —"),
+                LanguageCode::UND
+            );
+        }
+        let after = crate::debug::bus::global()
+            .feed_lines()
+            .iter()
+            .filter(|line| line.contains(marker))
+            .count();
+        assert!(
+            after <= before,
+            "unresolved Auto must warn once per process, not per call ({before} -> {after})"
+        );
         // Textless resolution never silently becomes Japanese.
         assert_eq!(
             SourceLanguage::Auto.code_or_undetermined(),
@@ -809,6 +857,30 @@ mod tranche_one_tests {
             SourceLanguage::Japanese.code_or_undetermined(),
             LanguageCode::JA
         );
+    }
+
+    #[test]
+    fn auto_unresolved_warn_gate_claims_exactly_once_under_threads() {
+        // The once-mechanism itself, isolated from the shared bus: a
+        // fresh gate claimed by 1000 calls across parallel workers
+        // (the hot path resolves per chunk) yields exactly one winner.
+        let gate = std::sync::atomic::AtomicBool::new(false);
+        let claims = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..125)
+                            .filter(|_| claim_auto_unresolved_warning(&gate))
+                            .count()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(claims, 1, "exactly one of 1000 claims may warn");
     }
 
     #[test]
