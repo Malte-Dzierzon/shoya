@@ -11,6 +11,7 @@ import {
   providerOptions,
   resolveModelPick,
   storedLanguage,
+  stripAnsi,
   validatePipeline,
   withCurrent,
 } from "../src/settingsModel.ts";
@@ -39,6 +40,14 @@ describe("normalizeProvider / providerOptions", () => {
     assert.equal(providerOptions("custom-cloud")[0], "custom-cloud");
     assert.equal(withCurrent(["a", "b"], "a").join(","), "a,b");
     assert.equal(withCurrent(["a", "b"], "z").join(","), "z,a,b");
+  });
+});
+
+describe("stripAnsi", () => {
+  it("removes CSI escapes from doctor output", () => {
+    const esc = String.fromCharCode(27);
+    assert.equal(stripAnsi(`${esc}[?u${esc}[cshoya 0.15.0`), "shoya 0.15.0");
+    assert.equal(stripAnsi("plain text"), "plain text");
   });
 });
 

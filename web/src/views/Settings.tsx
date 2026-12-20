@@ -35,6 +35,7 @@ import {
   providerOptions,
   resolveModelPick,
   storedLanguage,
+  stripAnsi,
   validatePipeline,
   withCurrent,
 } from "../settingsModel";
@@ -688,7 +689,7 @@ export function Settings(): JSX.Element {
                   <Show when={doctor()}>
                     {(res) => (
                       <pre class="num m-0 mt-3 max-h-[320px] overflow-auto rounded-(--radius-sm) border border-(--border) bg-(--surface-subtle) px-3.5 py-3 text-[12px] leading-[1.6] whitespace-pre-wrap break-words text-(--fg-secondary)">
-                        {res().output}
+                        {stripAnsi(res().output)}
                       </pre>
                     )}
                   </Show>

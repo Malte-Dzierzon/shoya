@@ -356,7 +356,7 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                   />
                 </div>
                 <p
-                  class="m-0 mt-4 truncate border-t border-(--border) pt-3 text-[11.5px] text-(--muted)"
+                  class="m-0 mt-4 border-t border-(--border) pt-3 text-[11.5px] text-(--muted)"
                   title={dto().pipeline.stages.map((s) => `${s.role} (${stageModelLabel(s.role, s.model)})`).join(" → ")}
                 >
                   Configured stages:{" "}
