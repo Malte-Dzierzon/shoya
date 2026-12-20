@@ -1,5 +1,74 @@
 # Changelog
 
+## v0.16.0 (2026-12-20)
+
+Upgrade note: data-compatible — existing projects, configs, and
+translation-memory files load unchanged; nothing is rewritten on disk
+except new additive cache/telemetry files. Runtime paths
+(`~/.config/honya/`), markers (`honya:data`), and CLI flags are
+unchanged. Two default changes to know about: `parallel_workers` now
+defaults to 6 (configs that set it explicitly keep their value), and
+translation-memory fuzzy suggestions are now opt-in only
+(`SHOYA_TM_FUZZY=1` / `--tm-fuzzy`).
+
+### Added
+
+- New Solid web UI (`shoya web`): a local Axum server with a Solid
+  frontend embedded in the binary, at full parity with the dashboard —
+  overview/import, project view, live monitor (pipeline stepper,
+  presync badge, telemetry, structured logs), settings, lexicon
+  (glossary/characters/style rules), QA review, and reader. Writes go
+  through the same run-lock guard as the TUI.
+- Presync classification cache: union-classification verdicts are
+  cached per candidate across restarts (keyed by prompt/schema hash,
+  bible/style salt, provider/model, and chapter hash) and revalidated
+  against the current chapter text; enrichment still runs fresh, and a
+  corrupt cache file is a transparent miss.
+- Debug bus expansion: phase/guard/coverage/TM-hit records and a
+  snapshot with per-chapter stages, recent finishes, and call stats
+  (additive, wire v1) — the basis for the monitor's honest state and
+  for offline pipeline measurement.
+- Window scan applies incrementally per chapter and persists
+  progressively, and presync/window-scan now show as the active run
+  phase instead of looking idle.
+
+### Changed
+
+- Presync union classification overlaps with `buffered(3)` like window
+  extraction (results still consumed strictly in batch order, and
+  `max_calls` is capped up front to the fetched batches — no
+  speculative spend).
+- `parallel_workers` default 3 → 6 (measured A/B on chapters 3–5:
+  wall time −17 %, shorter queue waits, fewer needs-review chapters,
+  no added 429s).
+- Translation-memory fuzzy matching is default-off: corpus scores sat
+  at 0–7 % against a 50 % gate while costing 100–200 ms per chapter.
+  Opt in via `SHOYA_TM_FUZZY=1` / `--tm-fuzzy`; the scan is capped at
+  256 candidates per query. Exact-match replay is unchanged.
+- Long 429 quota windows now park chunks permit-free instead of
+  polling inside the worker permit (short holds still throttle in the
+  hold loop; real 429s still fail fast at the call site).
+- German stem/term guard checks now match on token boundaries instead
+  of substrings: short terms no longer fire inside unrelated words
+  (stem findings −70 % on the reference corpus, no exact token hit
+  lost). TUI and web polish throughout: monitor log source labelled
+  (structured vs. fallback tail), honest current-state/prepass
+  display, translator output budget raised against length truncations.
+
+### Fixed
+
+- Web: the synopsis dialog rendered empty — saving from it would have
+  deleted the synopsis text. The dialog now shows and preserves the
+  value; plus doctor ANSI-noise, unreadable disabled labels, and
+  layout/overflow nits in lexicon, QA, and reader views.
+- LLM: a route that rejects the `reasoning` parameter (HTTP 400
+  `unsupported_parameter`) is now remembered per provider+model route,
+  so later calls stop paying the rejected round-trip; the
+  OpenRouter path is unchanged.
+- TUI: row-action glyph leaks, empty log state, about-text truncation,
+  and narrow-terminal reserves; the auto-unresolved warning now fires
+  once per process instead of once per occurrence.
+
 ## v0.15.0 (2026-12-19)
 
 Upgrade note: data-compatible — existing projects load unchanged (the
