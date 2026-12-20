@@ -51,7 +51,7 @@ flowchart TD
 
 ### Architekturprinzipien
 
-- **UI und Engine entkoppeln:** Streamlit bleibt eine Bedienoberfläche. Übersetzung, Modellverwaltung und Hintergrundverarbeitung dürfen nicht von einer laufenden UI-Session abhängen.
+- **UI und Engine entkoppeln:** Die Solid-Web-UI (`web/`, `shoya web`) bleibt eine Bedienoberfläche. Übersetzung, Modellverwaltung und Hintergrundverarbeitung dürfen nicht von einer laufenden UI-Session abhängen.
 - **Begrenzte Parallelität:** Keine unbeschränkten Tasks oder unkontrollierte Modellaufrufe.
 - **Deterministische Zustandsübergänge:** Chunk-Reihenfolge, Commit, Resume und Persistenz müssen nachvollziehbar und reproduzierbar bleiben.
 - **Qualität vor Durchsatz:** Optimierungen dürfen die Übersetzungsqualität nicht stillschweigend verschlechtern.

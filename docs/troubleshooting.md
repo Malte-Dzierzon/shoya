@@ -113,15 +113,13 @@ Import fails for two different reasons, and they need different fixes.
 
 ## Dashboard won't start
 
-`sha web` needs more than the TUI: Python 3 with `venv` (the installer
-warns when it is missing — the TUI is unaffected), plus `curl` or `wget`
-for the first provisioning. The first run downloads `web_ui/` for the
-installed tag (pinned in `<prefix>/.shoya-tag`) into
-`~/.local/share/shoya/<tag>/` and reuses it offline afterwards, so a
-failing first run is usually the network, not the dashboard. Behind a
-mirror or in tests, `SHOYA_WEB_UI_SOURCE` (directory or URL base)
-overrides the download source. `sha web --port N` moves the dashboard
-when the default port is taken.
+`sha web` execs the `shoya` binary's `web` subcommand (Solid/Axum UI,
+frontend embedded in the binary — no Python, no network provisioning).
+From a checkout it builds the release binary first when sources changed;
+installed without a checkout it runs the sibling `shoya` binary. Check
+`shoya web --help` for flags; `sha web --port N` moves the dashboard
+when the default port (4317) is taken, `--shelf DIR` picks the shelf
+root and `--dist DIR` overrides the frontend build directory.
 
 ## Config recovery
 

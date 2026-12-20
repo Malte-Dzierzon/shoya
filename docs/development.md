@@ -1,7 +1,7 @@
 # Development
 
 Build, test, and contribution rules for `shoya`. Rust core (TUI + pipeline);
-the Streamlit dashboard (`web_ui/`) is Python.
+the Solid web dashboard (`web/`, server in `src/web/`) ships in the binary.
 
 ## Contents
 
@@ -84,8 +84,8 @@ a `CRATES_IO_TOKEN` repo secret. The publish step is idempotent.
 - `benches/` (`m9_baselines.rs` + `baselines/m9.json`) — bench baselines;
   `tests/` (`m9_paths.rs`, `m9_fuzz_markers.rs`, `corpus/`) — milestone
   pins and parser fuzz.
-- `web_ui/` — Streamlit dashboard (Overview, Project, Monitor, Lexicon,
-  QA & Reader, Settings).
+- `web/` + `src/web/` — Solid dashboard + Axum server (Overview, Project,
+  Monitor, Lexicon, QA & Reader, Settings), started via `shoya web`.
 
 ## Agent guardrails
 
@@ -109,7 +109,7 @@ code first.
 - **Refine internals** (`src/agents/refine/`, `src/agents/pipeline/style_refine.rs`) — beyond the screen and the `refine` model slot in [Usage](usage.md#read-and-refine), pass structure and coherence-sweep triggers are unverified.
 - **Lexicon curator** (`src/agents/lexicon/lore_curator.rs`, `src/agents/pipeline/curator.rs`) — post-chapter lore consolidation exists in code; its scheduling and delta rules are not documented here.
 - **System One / Jev** (`src/llm/decisions.rs`, `src/model/` `SystemOne*`) — the Settings → Pipeline toggles are real ([Usage](usage.md#tui-screens)), but transports, confidence handling, and per-judgement semantics are not documented here.
-- **Dashboard details** (`web_ui/views/`) — the overview in [Usage](usage.md#dashboard-and-ops) is verified; per-view behavior is not.
+- **Dashboard details** (`src/web/`, `web/src/views/`) — the overview in [Usage](usage.md#dashboard-and-ops) is verified; per-view behavior is not.
 - **Format matrix** (`src/ingest/document_import.rs`) — the supported extension list in [Usage](usage.md#import-an-epub) is verified; per-format conversion fidelity is not.
 - **`sha` monitor** (`sha` `debug` command, `src/debug_bus.rs`) — the live-monitor surface is not documented here.
 - **Headless locking** (`src/lockfile.rs`, `src/headless.rs`) — the one-run-per-project rule in [Usage](usage.md#headless-runs) and [Troubleshooting](troubleshooting.md#run-locks) is verified; queue-selection internals are not.

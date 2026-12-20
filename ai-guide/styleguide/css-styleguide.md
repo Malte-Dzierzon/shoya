@@ -1,5 +1,9 @@
 # shoya CSS styleguide (`web_ui/` Streamlit)
 
+> **Superseded (Item 86, 2026-12-20):** `web_ui/` wurde entfernt; das
+> Solid-Frontend in `web/` folgt [`web/STYLE.md`](../../web/STYLE.md).
+> Dieses Dokument bleibt als historische Design-Referenz.
+
 Authoritative CSS and design-system reference for the shoya Streamlit
 dashboard. Single source of truth remains [`AGENT.md`](../../AGENT.md) —
 on conflict, `AGENT.md` §2 wins. A future implementation pass must turn

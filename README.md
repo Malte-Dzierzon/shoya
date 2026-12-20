@@ -39,8 +39,8 @@ sha debug        # live monitor in 2nd terminal
 
 | Layer | Software |
 |---|---|
-| Language | Rust 2024 core (Streamlit dashboard in Python) |
-| Interface | Ratatui TUI (+ Streamlit dashboard in `web_ui/`) |
+| Language | Rust 2024 core + Solid web UI in `web/` (Axum server in `src/web/`) |
+| Interface | Ratatui TUI (+ Solid dashboard via `shoya web` / `sha web`) |
 | LLM | OpenAI-compatible: OpenRouter, Tokenrouter, OpenCode Go, Google, Cloudflare |
 | Import | EPUB spine-ordered, plus PDF, Word, HTML, Text, CSV, JSON, XML via converter |
 | Export | Markdown, EPUB3, DOCX (optional bilingual) |

@@ -24,7 +24,7 @@ pub(super) fn cycle_in<E: PartialEq + Copy>(all: &[E], value: E, forward: bool) 
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
     /// Canonical wire name `open-router`. Aliases: `openrouter` (legacy
-    /// value written by older Streamlit/Rotator paths) and `codex` (provider
+    /// value written by older rotator paths) and `codex` (provider
     /// removed in de61d23; configs naming it migrate to OpenRouter instead
     /// of failing the whole config parse).
     #[default]

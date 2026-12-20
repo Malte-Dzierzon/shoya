@@ -15,8 +15,7 @@ use crate::model::{AppConfig, Provider};
 /// sign-in events write the config outright (`app/mod.rs`) — were
 /// overwriting a real `config.json` with fixture credentials and dropping the
 /// API key with it.
-/// The one config-dir recipe, mirrored by `web_ui/components/fs.py`
-/// (`shoya_config_dir`) — keep both identical: 1. `$SHOYA_CONFIG_DIR`
+/// The one config-dir recipe: 1. `$SHOYA_CONFIG_DIR`
 /// (non-empty, as given;
 /// `$HONYA_CONFIG_DIR` is the deprecated fallback);
 /// 2. `$XDG_CONFIG_HOME/honya` (absolute only, per the XDG spec);
