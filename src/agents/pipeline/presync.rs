@@ -22,13 +22,20 @@ pub(super) const MAX_CHARACTERS_IN_CTX: usize = 40;
 const MAX_PROTECTED_TERMS_FOR_ORCH: usize = 40;
 pub const ORCHESTRATOR_MAX_TOOL_ROUNDS: usize = 32;
 
-/// Per-chunk metadata budget: round 1 batches upsert_glossary/upsert_character
-/// calls, round 2 optionally advances the volume recap via
-/// update_volume_recap, then hard break.
-const CHAPTER_METADATA_MAX_TOOL_ROUNDS: usize = 2;
+/// Per-chunk metadata budget, counted in tool-loop rounds — and a round is
+/// one `chat` call, including the final tool-call-free response that makes
+/// `run_tool_loop` return `Ok`. The documented flow needs two *tool* rounds
+/// (round 1 batches upsert_glossary/upsert_character calls, round 2
+/// optionally advances the volume recap via update_volume_recap) plus that
+/// closing stop round, i.e. 3. The old value 2 counted only the tool
+/// batches and forgot the stop round, so the documented recap flow could
+/// never finish `Ok` — it always fell out of the loop as "exceeded 2
+/// rounds" and was logged as a skipped sync even though its writes had
+/// already landed (observed twice on needs-review chunks, ch11).
+const CHAPTER_METADATA_MAX_TOOL_ROUNDS: usize = 3;
 
-/// Tool rounds the per-chunk metadata turn may spend: round 1 batches the
-/// upserts, round 2 optionally advances the recap, then hard break.
+/// Tool rounds the per-chunk metadata turn may spend: two tool batches
+/// (upserts, then optional recap) plus the closing tool-call-free round.
 pub fn metadata_tool_rounds() -> usize {
     CHAPTER_METADATA_MAX_TOOL_ROUNDS.min(ORCHESTRATOR_MAX_TOOL_ROUNDS)
 }
@@ -972,9 +979,10 @@ pub(super) async fn run_orchestrator_metadata_turn(
             ctx.cfg.timeout().as_secs()
         )
     };
-    // Cap: 2 rounds per chapter — round 1 batches upsert_glossary /
+    // Cap: 3 rounds per chapter — round 1 batches upsert_glossary /
     // upsert_character calls, round 2 optionally advances the recap via
-    // update_volume_recap, then the tool loop hard-breaks.
+    // update_volume_recap, round 3 is the tool-call-free stop the loop
+    // needs to return Ok.
     let outcome = crate::debug::calls::with_scope(
         Some(crate::debug::bus::DebugScope::new("orchestrator").with_chapter(chapter)),
         run_tool_loop(orch_client.as_ref(), req, &executor, metadata_tool_rounds()),
