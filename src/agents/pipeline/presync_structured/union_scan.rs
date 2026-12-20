@@ -28,6 +28,7 @@ use serde::Deserialize;
 
 use super::super::style_refine::style_block_for;
 use super::super::{PipelineCtx, bible_for};
+use super::class_cache::{CachedVerdict, ClassCache};
 use super::scanner::{
     SCANNER_BATCH_SIZE, SCANNER_CHAPTER_MAX_CALLS, SCANNER_MAX_BATCHES, ScannerOutcome,
     enrich_candidates_capped, known_surfaces, log_batch_reports, surface_known,
@@ -40,6 +41,7 @@ use crate::agents::context::entity_scan::ScannedCandidate;
 use crate::agents::prompts::{orchestrator_system_for_source_domain, with_style_bible_block};
 use crate::llm::client::LlmClient;
 use crate::llm::structured::chat_structured;
+use crate::llm::translation_memory::hash_fields;
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::{AgentModel, AppEvent, LogLevel};
 use crate::workspace::Workspace;
@@ -83,6 +85,9 @@ pub(super) struct ClassificationReport {
     /// A classification call failed; the run resolves failed (the
     /// screening for the remaining candidates did not happen).
     pub failed: bool,
+    /// Candidates resolved from the restart verdict cache (W4):
+    /// no call spent, verdict replayed under its key.
+    pub cache_hits: usize,
 }
 
 /// Neutral classification system prompt (no suggestive framing).
@@ -196,6 +201,73 @@ async fn classify_batch(
     }
 }
 
+/// One original classification batch (≤[`SCANNER_BATCH_SIZE`]
+/// candidates, order preserved) split by the W4 verdict cache into
+/// replayed hits and LLM misses.
+struct ClassBatchPlan {
+    orig: Vec<ScannedCandidate>,
+    /// (surface, cached verdict) per hit, in batch order.
+    hits: Vec<(String, CachedVerdict)>,
+    misses: Vec<ScannedCandidate>,
+    /// Cache keys parallel to `misses` (stored on consumption).
+    miss_keys: Vec<String>,
+}
+
+/// Resolve one original batch into `report.accepted` /
+/// `report.dropped_surfaces`: the payload answers (misses, when the
+/// batch phoned home) merged with the cached verdicts (hits), then
+/// the unchanged acceptance test — `entity=true` plus a non-empty
+/// span passing the NFC-verbatim check against the candidate's
+/// chapter text (current text, so a hit against edited context
+/// re-validates instead of trusting the stored span blindly).
+#[allow(clippy::too_many_arguments)]
+fn resolve_classified_batch(
+    report: &mut ClassificationReport,
+    plan: &ClassBatchPlan,
+    payload: Option<&ClassificationPayload>,
+    nfc_texts: &HashMap<u32, String>,
+    fallback: u32,
+    default_chapter: u32,
+) {
+    let mut by_key: HashMap<String, ClassificationAnswer> = HashMap::new();
+    if let Some(payload) = payload {
+        for a in &payload.answers {
+            by_key
+                .entry(dedup_key(&a.candidate))
+                .or_insert_with(|| a.clone());
+        }
+    }
+    for (surface, verdict) in &plan.hits {
+        by_key
+            .entry(dedup_key(surface))
+            .or_insert_with(|| ClassificationAnswer {
+                candidate: surface.clone(),
+                entity: verdict.entity,
+                span: verdict.span.clone(),
+            });
+    }
+    report.cache_hits += plan.hits.len();
+    for cand in &plan.orig {
+        let ch = cand.first_chapter.unwrap_or(default_chapter);
+        let hay = nfc_texts
+            .get(&ch)
+            .or_else(|| nfc_texts.get(&fallback))
+            .map(String::as_str)
+            .unwrap_or("");
+        let accepted = matches!(
+            by_key.get(&dedup_key(&cand.surface)),
+            Some(a) if a.entity
+                && !a.span.trim().is_empty()
+                && hay.contains(&nfc(a.span.trim()))
+        );
+        if accepted {
+            report.accepted.push(cand.clone());
+        } else {
+            report.dropped_surfaces.push(cand.surface.clone());
+        }
+    }
+}
+
 /// Classification core over the unconfirmed candidates (client
 /// injected): batches of ≤[`SCANNER_BATCH_SIZE`], at most
 /// `max_batches` calls; the surplus counts deferred. The presync total
@@ -205,6 +277,14 @@ async fn classify_batch(
 /// candidate's chapter text.
 /// Batch calls overlap (bounded `buffered`, consumed in batch order
 /// below); prompts and per-batch timeouts are unchanged.
+/// W4: candidates with a cached verdict (see `class_cache`) resolve
+/// without a call and consume no call budget; only misses are phoned
+/// home, in ≤40-candidate sub-batches of their original batch.
+/// Verdicts of consumed miss batches are stored on consumption —
+/// failed or never-fetched candidates store nothing and re-enter on
+/// the next run. `context_salt` is the enrichment system text (embeds
+/// style+bible+orchestrator system at both call sites): a conservative
+/// context version folded into every key.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn classify_candidates(
     client: &dyn LlmClient,
@@ -215,6 +295,8 @@ pub(super) async fn classify_candidates(
     timeout: Duration,
     max_batches: usize,
     max_calls: Option<usize>,
+    cache: &mut ClassCache,
+    context_salt: &str,
 ) -> ClassificationReport {
     let mut report = ClassificationReport::default();
     if candidates.is_empty() {
@@ -228,73 +310,157 @@ pub(super) async fn classify_candidates(
     let n_batches = candidates.len().div_ceil(SCANNER_BATCH_SIZE);
     let taken = n_batches.min(max_batches);
     report.deferred = candidates.len().saturating_sub(taken * SCANNER_BATCH_SIZE);
-    // P2 budget pre-applied to the fetched count (one call per batch):
-    // the stage never speculatively spends past `max_calls`, so the
-    // serial loop's break-at-budget counts stay exact.
-    let fetched = taken.min(max_calls.unwrap_or(usize::MAX));
-    // Owned batch clones (the `refine::subagent` buffered pattern):
-    // borrowed slices in the stream items break the map closure's
-    // FnOnce generality; the clone cost is noise next to a call.
-    let fetched_candidates = candidates.len().min(fetched * SCANNER_BATCH_SIZE);
-    let owned: Vec<Vec<ScannedCandidate>> = candidates[..fetched_candidates]
-        .chunks(SCANNER_BATCH_SIZE)
-        .map(|b| b.to_vec())
+    // Cache keys (W4): whole-chapter hashes by chapter number,
+    // resolved per candidate exactly as `candidate_context` resolves
+    // its text (the `first_chapter` chapter, else the first chapter).
+    let schema_hash = hash_fields(&[&classification_schema().to_string()]);
+    let chapter_hashes: HashMap<u32, String> = chapters
+        .iter()
+        .map(|(ch, t)| (*ch, hash_fields(&["shoya-union-classify-chapter-v1", t])))
         .collect();
-    // Classification calls overlap at up to [`CLASSIFY_PARALLELISM`];
-    // each prompt is a pure function of its batch slice, so overlap
-    // cannot change a request. `buffered` yields in batch order and
-    // the acceptance loop below consumes exactly the serial sequence.
-    // A failed batch still aborts the stage: consumption stops there
-    // and already-started later batches drop uncounted/unapplied —
-    // accepted/dropped/deferred match the serial loop; only the
-    // speculative in-flight spend past the failure differs.
-    let mut pending = stream::iter(owned)
-        .map(|batch| async move {
+    let empty_hash = hash_fields(&["shoya-union-classify-chapter-v1", ""]);
+    let key_for = |cand: &ScannedCandidate| -> String {
+        let resolved = chapters
+            .iter()
+            .find(|(ch, _)| Some(*ch) == cand.first_chapter)
+            .or_else(|| chapters.first());
+        let chapter_hash = resolved
+            .and_then(|(ch, _)| chapter_hashes.get(ch))
+            .unwrap_or(&empty_hash);
+        super::class_cache::verdict_key(
+            model,
+            classification_system_prompt(),
+            &schema_hash,
+            context_salt,
+            chapter_hash,
+            &cand.surface,
+            &candidate_context(chapters, cand),
+            &cand.evidence,
+        )
+    };
+    // Split the eligible prefix (the first `taken` original batches,
+    // exactly the candidates a fresh run could fetch) into hits and
+    // misses per original batch, preserving batch + candidate order.
+    let eligible = candidates.len().min(taken * SCANNER_BATCH_SIZE);
+    let mut plans: Vec<ClassBatchPlan> = Vec::new();
+    for chunk in candidates[..eligible].chunks(SCANNER_BATCH_SIZE) {
+        let mut plan = ClassBatchPlan {
+            orig: chunk.to_vec(),
+            hits: Vec::new(),
+            misses: Vec::new(),
+            miss_keys: Vec::new(),
+        };
+        for cand in chunk {
+            let key = key_for(cand);
+            match cache.get(&key) {
+                Some(verdict) => plan.hits.push((cand.surface.clone(), verdict.clone())),
+                None => {
+                    plan.misses.push(cand.clone());
+                    plan.miss_keys.push(key);
+                }
+            }
+        }
+        plans.push(plan);
+    }
+    // Miss batches phone home under the same call budget a fresh run
+    // pre-applies (`max_calls`); hits-only batches consume none.
+    let call_budget = max_calls.unwrap_or(usize::MAX);
+    let mut miss_fetch: Vec<(usize, Vec<String>, Vec<ScannedCandidate>)> = plans
+        .iter()
+        .enumerate()
+        .filter(|(_, plan)| !plan.misses.is_empty())
+        .map(|(idx, plan)| (idx, plan.miss_keys.clone(), plan.misses.clone()))
+        .collect();
+    let truncated_by_budget = miss_fetch.len() > call_budget;
+    miss_fetch.truncate(call_budget);
+    // Owned miss-batch clones (the `refine::subagent` buffered
+    // pattern): classification calls overlap at up to
+    // [`CLASSIFY_PARALLELISM`]; each prompt is a pure function of its
+    // batch slice, so overlap cannot change a request. `buffered`
+    // yields in batch order and the resolution loop below consumes
+    // exactly the serial sequence. A failed batch still aborts the
+    // stage: consumption stops there and already-started later
+    // batches drop uncounted/unapplied/unstored.
+    let mut pending = stream::iter(miss_fetch)
+        .map(|(idx, keys, batch)| async move {
             let result =
                 classify_batch(client, model, default_chapter, chapters, &batch, timeout).await;
-            (batch, result)
+            (idx, keys, batch, result)
         })
         .buffered(CLASSIFY_PARALLELISM);
     let mut processed = 0usize;
-    while let Some((batch, result)) = pending.next().await {
+    let mut next_orig = 0usize;
+    let mut failed = false;
+    while let Some((idx, miss_keys, miss_batch, result)) = pending.next().await {
         match result {
             Ok((payload, usage)) => {
                 report.calls += 1;
                 report.usage.add(&usage);
-                processed += batch.len();
-                let mut by_key: HashMap<String, &ClassificationAnswer> = HashMap::new();
-                for a in &payload.answers {
-                    by_key.entry(dedup_key(&a.candidate)).or_insert(a);
-                }
-                for cand in batch.iter() {
-                    let ch = cand.first_chapter.unwrap_or(default_chapter);
-                    let hay = nfc_texts
-                        .get(&ch)
-                        .or_else(|| nfc_texts.get(&fallback))
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    let accepted = matches!(
-                        by_key.get(&dedup_key(&cand.surface)),
-                        Some(a) if a.entity
-                            && !a.span.trim().is_empty()
-                            && hay.contains(&nfc(a.span.trim()))
-                    );
-                    if accepted {
-                        report.accepted.push(cand.clone());
+                // Resolve every original batch up to and including
+                // this miss batch (hits-only batches between miss
+                // batches resolve from the cache alone, in order).
+                while next_orig <= idx {
+                    let plan = &plans[next_orig];
+                    let batch_payload = if next_orig == idx {
+                        Some(&payload)
                     } else {
-                        report.dropped_surfaces.push(cand.surface.clone());
-                    }
+                        None
+                    };
+                    resolve_classified_batch(
+                        &mut report,
+                        plan,
+                        batch_payload,
+                        &nfc_texts,
+                        fallback,
+                        default_chapter,
+                    );
+                    processed += plan.orig.len();
+                    next_orig += 1;
+                }
+                // Store-on-consume: only verdicts this consumption
+                // actually adjudicated enter the cache.
+                for (cand, key) in miss_batch.iter().zip(&miss_keys) {
+                    let verdict = payload
+                        .answers
+                        .iter()
+                        .find(|a| dedup_key(&a.candidate) == dedup_key(&cand.surface))
+                        .map(|a| CachedVerdict {
+                            entity: a.entity,
+                            span: a.span.clone(),
+                        })
+                        .unwrap_or(CachedVerdict {
+                            entity: false,
+                            span: String::new(),
+                        });
+                    cache.put(key.clone(), verdict);
                 }
             }
             Err(()) => {
                 report.failed = true;
+                failed = true;
                 report.deferred += candidates.len() - processed;
                 break;
             }
         }
     }
-    if !report.failed && fetched < taken {
-        // The pre-applied budget cut the stage short: the rest counts
+    if !failed && !truncated_by_budget {
+        // Trailing hits-only batches (no miss batch follows them).
+        while next_orig < plans.len() {
+            let plan = &plans[next_orig];
+            resolve_classified_batch(
+                &mut report,
+                plan,
+                None,
+                &nfc_texts,
+                fallback,
+                default_chapter,
+            );
+            processed += plan.orig.len();
+            next_orig += 1;
+        }
+    }
+    if !report.failed && truncated_by_budget {
+        // The call budget cut the stage short: the rest counts
         // deferred exactly as the serial loop's break-at-budget did.
         report.deferred += candidates.len() - processed;
     }
@@ -363,7 +529,8 @@ pub(super) async fn union_scan_capped(
             ..ClassificationReport::default()
         }
     } else {
-        classify_candidates(
+        let mut class_cache = ClassCache::load(ws);
+        let report = classify_candidates(
             client,
             model,
             default_chapter,
@@ -372,8 +539,12 @@ pub(super) async fn union_scan_capped(
             timeout,
             max_class_batches,
             max_calls.map(|budget| budget - outcome.calls),
+            &mut class_cache,
+            enrich_system,
         )
-        .await
+        .await;
+        class_cache.store(ws);
+        report
     };
     outcome.classification_calls = report.calls;
     outcome.calls += report.calls;
@@ -381,6 +552,7 @@ pub(super) async fn union_scan_capped(
     outcome.classification_accepted = report.accepted.len();
     outcome.dropped_classification = report.dropped_surfaces.len();
     outcome.classification_deferred = report.deferred;
+    outcome.classification_cached = report.cache_hits;
     outcome.deferred += report.deferred;
     for surface in &report.dropped_surfaces {
         outcome
@@ -514,7 +686,7 @@ pub(in crate::agents::pipeline) async fn run_union_scan_for_chapter(
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "chapter {chapter}: union-scan: windows={} confirmed={} classification_calls={} classification_accepted={} dropped_classification={} classification_deferred={} applied={} deduped={} refused={} deferred={} calls={}",
+                "chapter {chapter}: union-scan: windows={} confirmed={} classification_calls={} classification_accepted={} dropped_classification={} classification_deferred={} applied={} deduped={} refused={} deferred={} calls={} classification_cached={}",
             outcome.windows,
             outcome.union_confirmed,
             outcome.classification_calls,
@@ -525,7 +697,8 @@ pub(in crate::agents::pipeline) async fn run_union_scan_for_chapter(
             outcome.deduped,
             outcome.refused,
             outcome.deferred,
-            outcome.calls
+            outcome.calls,
+            outcome.classification_cached,
         ),
     });
     outcome
@@ -936,6 +1109,8 @@ mod tests {
             Duration::from_secs(5),
             3,
             Some(1),
+            &mut ClassCache::new_empty(),
+            "test-context-salt",
         )
         .await;
         assert_eq!(report.calls, 1, "one classification call under budget 1");
@@ -1051,6 +1226,8 @@ mod tests {
             Duration::from_secs(5),
             3,
             None,
+            &mut ClassCache::new_empty(),
+            "test-context-salt",
         )
         .await;
         let elapsed = started.elapsed();
@@ -1099,6 +1276,8 @@ mod tests {
             Duration::from_secs(5),
             3,
             None,
+            &mut ClassCache::new_empty(),
+            "test-context-salt",
         )
         .await;
         assert!(report.failed, "{report:?}");
@@ -1114,5 +1293,267 @@ mod tests {
         );
         assert!(report.dropped_surfaces.is_empty(), "{report:?}");
         assert_eq!(report.deferred, 80, "{report:?}");
+    }
+
+    /// W4: a warm verdict cache replays the exact accepted/dropped
+    /// structure of the fresh run with zero calls; changed source,
+    /// changed context salt (bible/style stand-in), or changed model
+    /// each miss.
+    #[tokio::test]
+    async fn classify_cache_hit_replays_and_key_changes_miss() {
+        let (text, candidates) = probe_candidates(3);
+        let echo = || UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: String::new(),
+            scanner_response: "{}".to_string(),
+        };
+        let mut cache = ClassCache::new_empty();
+        let first_client = echo();
+        let first = classify_candidates(
+            &first_client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "bible-v1",
+        )
+        .await;
+        assert_eq!(first.calls, 1, "{first:?}");
+        assert_eq!(first.cache_hits, 0, "{first:?}");
+        assert_eq!(first.accepted.len(), 3, "{first:?}");
+
+        let second_client = echo();
+        let second = classify_candidates(
+            &second_client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "bible-v1",
+        )
+        .await;
+        assert_eq!(second.calls, 0, "warm cache spends no call: {second:?}");
+        assert_eq!(second.cache_hits, 3, "{second:?}");
+        assert_eq!(second_client.classification_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            second.accepted, first.accepted,
+            "loaded structure identical to the fresh run"
+        );
+        assert_eq!(second.dropped_surfaces, first.dropped_surfaces);
+
+        // Changed source text (one sentence edited) misses wholesale
+        // (whole-chapter hash); the original keys stay intact.
+        let changed_text = text.replace("Name1 は静かに笑った", "Name1 は激しく叫んだ");
+        assert_ne!(changed_text, text);
+        let miss_client = echo();
+        let miss = classify_candidates(
+            &miss_client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &changed_text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "bible-v1",
+        )
+        .await;
+        assert_eq!(miss.calls, 1, "changed source re-classifies: {miss:?}");
+        assert_eq!(miss.cache_hits, 0, "{miss:?}");
+        let again_client = echo();
+        let again = classify_candidates(
+            &again_client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "bible-v1",
+        )
+        .await;
+        assert_eq!(
+            again.calls, 0,
+            "original keys intact after the miss: {again:?}"
+        );
+        assert_eq!(again.cache_hits, 3, "{again:?}");
+
+        // Changed context salt (bible/style stand-in) misses; a
+        // changed model misses too.
+        let salt_client = echo();
+        let salt_miss = classify_candidates(
+            &salt_client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "bible-v2",
+        )
+        .await;
+        assert_eq!(
+            salt_miss.calls, 1,
+            "changed context salt re-classifies: {salt_miss:?}"
+        );
+        assert_eq!(salt_miss.cache_hits, 0, "{salt_miss:?}");
+        let model_client = echo();
+        let model_miss = classify_candidates(
+            &model_client,
+            &AgentModel::openrouter("other-mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "bible-v1",
+        )
+        .await;
+        assert_eq!(
+            model_miss.calls, 1,
+            "changed model re-classifies: {model_miss:?}"
+        );
+        assert_eq!(model_miss.cache_hits, 0, "{model_miss:?}");
+    }
+
+    /// W4: dropped verdicts replay too — a junk surface stays dropped
+    /// across restarts without a new call, structure-identical.
+    #[tokio::test]
+    async fn classify_cache_replays_dropped_verdicts_identically() {
+        let (text, candidates) = probe_candidates(3);
+        let body = serde_json::json!({
+            "answers": [
+                {"candidate": "Name0", "entity": false, "span": ""},
+                {"candidate": "Name1", "entity": true, "span": "Name1"},
+                {"candidate": "Name2", "entity": true, "span": "Name2"}
+            ]
+        })
+        .to_string();
+        let mock = || UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: body.clone(),
+            scanner_response: "{}".to_string(),
+        };
+        let mut cache = ClassCache::new_empty();
+        let first_client = mock();
+        let first = classify_candidates(
+            &first_client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "salt",
+        )
+        .await;
+        assert_eq!(first.calls, 1, "{first:?}");
+        assert_eq!(first.dropped_surfaces, ["Name0".to_string()], "{first:?}");
+        assert_eq!(first.accepted.len(), 2, "{first:?}");
+        let second_client = mock();
+        let second = classify_candidates(
+            &second_client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+            &mut cache,
+            "salt",
+        )
+        .await;
+        assert_eq!(
+            second.calls, 0,
+            "dropped verdict replays call-free: {second:?}"
+        );
+        assert_eq!(second.cache_hits, 3, "{second:?}");
+        assert_eq!(second_client.classification_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(second.accepted, first.accepted);
+        assert_eq!(second.dropped_surfaces, first.dropped_surfaces);
+    }
+
+    /// W4/P1-7 end-to-end over the union core: a second run over the
+    /// same workspace (restart) replays the classification verdicts
+    /// from `class-cache.json` (0 classification calls, junk still
+    /// dropped, roster unchanged); a corrupt cache file is a
+    /// transparent miss that re-classifies without panicking.
+    #[tokio::test]
+    async fn union_classification_cache_survives_restart_and_corruption_is_miss() {
+        let (dir, ws) = temp_ws("class_cache_restart");
+        let text = "Der Bericht lag auf dem Tisch. Die Tür war offen. \
+                    Zimmer blieb leer. Hoffmann sagte laut hallo.";
+        let client = UnionMock {
+            window_calls: AtomicU32::new(0),
+            classification_calls: AtomicU32::new(0),
+            scanner_calls: AtomicU32::new(0),
+            window_responses: vec![r#"{"entries":[]}"#.to_string()],
+            classification_response: serde_json::json!({
+                "answers": [
+                    {"candidate": "Bericht", "entity": false, "span": ""},
+                    {"candidate": "Tür", "entity": false, "span": ""},
+                    {"candidate": "Zimmer", "entity": false, "span": ""},
+                    {"candidate": "Hoffmann", "entity": true, "span": "Hoffmann"}
+                ]
+            })
+            .to_string(),
+            scanner_response: scanner_char("Hoffmann"),
+        };
+        let first = run_union(&client, &ws, text, SourceLanguage::German, None).await;
+        assert_eq!(first.classification_calls, 1, "{first:?}");
+        assert_eq!(client.classification_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(roster_names(&ws), ["Hoffmann"], "{first:?}");
+
+        let second = run_union(&client, &ws, text, SourceLanguage::German, None).await;
+        assert_eq!(
+            second.classification_calls, 0,
+            "restart replays verdicts: {second:?}"
+        );
+        assert!(
+            second.classification_cached >= 3,
+            "junk verdicts replayed: {second:?}"
+        );
+        assert!(second.dropped_classification >= 3, "{second:?}");
+        assert_eq!(
+            client.classification_calls.load(Ordering::SeqCst),
+            1,
+            "no new classification call after restart"
+        );
+        assert_eq!(roster_names(&ws), ["Hoffmann"]);
+
+        std::fs::write(ws.class_cache(), "not json {{{").unwrap();
+        let third = run_union(&client, &ws, text, SourceLanguage::German, None).await;
+        assert_eq!(
+            third.classification_calls, 1,
+            "corrupt cache re-classifies: {third:?}"
+        );
+        assert_eq!(client.classification_calls.load(Ordering::SeqCst), 2);
+        assert!(third.dropped_classification >= 3, "{third:?}");
+        assert_eq!(roster_names(&ws), ["Hoffmann"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

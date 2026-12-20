@@ -156,6 +156,9 @@ pub(in crate::agents::pipeline) struct ScannerOutcome {
     /// Candidates past the classification batch budget (E3); also
     /// folded into `deferred`.
     pub classification_deferred: usize,
+    /// Classification verdicts replayed from the restart cache (W4):
+    /// resolved candidates that spent no classification call.
+    pub classification_cached: usize,
     /// Salted hashes of windows that completed successfully this run
     /// (S3; plan-time hashes of failed/deferred windows are not kept).
     pub window_hashes: Vec<String>,
@@ -778,7 +781,7 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
     ctx.tx.send(AppEvent::Log {
         level: LogLevel::Info,
         msg: format!(
-            "volume {vol}: volume-scan: candidates={} deduped={} sent={} applied={} below_confidence={} refused={} rebached={} discarded={} deferred={} calls={} windows={} windows_deferred={} confirmed={} classification_calls={} dropped_classification={} classification_deferred={}",
+            "volume {vol}: volume-scan: candidates={} deduped={} sent={} applied={} below_confidence={} refused={} rebached={} discarded={} deferred={} calls={} windows={} windows_deferred={} confirmed={} classification_calls={} dropped_classification={} classification_deferred={} classification_cached={}",
             candidates.len(),
             outcome.deduped,
             outcome.sent,
@@ -794,7 +797,8 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             outcome.union_confirmed,
             outcome.classification_calls,
             outcome.dropped_classification,
-            outcome.classification_deferred
+            outcome.classification_deferred,
+            outcome.classification_cached,
         ),
     });
     mark_volume_scan_done(&ctx.ws, &fingerprint, incomplete, &outcome);
