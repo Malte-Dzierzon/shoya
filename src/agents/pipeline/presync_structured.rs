@@ -27,6 +27,10 @@ use crate::workspace::{Workspace, characters, glossary};
 /// per-candidate `entity`/`span` verdicts for the union
 /// classification stage (enrichment itself is never cached).
 pub(super) mod class_cache;
+/// Volume-scan scope/coverage submodule (Item 91): queue-scoped scan
+/// chapter selection and the derived coverage horizon over the S3
+/// window done-cache.
+pub(super) mod scan_scope;
 /// Scanner-B enrichment submodule (keeps this file under the LOC cap):
 /// dedup/batching/reconciliation for `entity_scan` candidates.
 pub(super) mod scanner;

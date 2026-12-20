@@ -77,7 +77,7 @@ pub(in crate::agents::pipeline) const SCANNER_CHAPTER_MAX_CALLS: usize = 20;
 pub(in crate::agents::pipeline) const SCANNER_CHAPTER_MAX_WINDOWS: usize = 20;
 /// Format version bound into [`volume_scan_fingerprint`] (`DIGEST_VERSION`
 /// pattern): bumping it invalidates every stored scan fingerprint once.
-const VOLUME_SCAN_VERSION: u32 = 1;
+const VOLUME_SCAN_VERSION: u32 = 2;
 /// Evidence snippets forwarded per candidate (the scanner keeps ≤3).
 const SCANNER_EVIDENCE_PER_CANDIDATE: usize = 2;
 
@@ -575,17 +575,20 @@ fn volume_raw_chapters(ws: &Workspace) -> Vec<u32> {
     chapters
 }
 
-/// S4 fingerprint over every raw chapter ((number, content hash) pairs,
-/// ascending — the `digests_fingerprint` Bible pattern applied to the
-/// texts already read for this scan.
+/// Item-91 S4 fingerprint over the scan-scope chapters ((number,
+/// content hash) pairs, ascending — the `digests_fingerprint` Bible
+/// pattern applied to the texts read for this scan). V2: the hash
+/// covers the queue-scoped chapter set, not the whole volume, so a
+/// stored v1 marker (whole-volume scope) never compares equal and
+/// invalidates itself once.
 fn volume_scan_fingerprint(texts: &[(u32, String)]) -> String {
     let mut owned: Vec<String> = vec![
-        "shoya-volume-scan-v1".to_string(),
+        "shoya-volume-scan-v2".to_string(),
         VOLUME_SCAN_VERSION.to_string(),
     ];
     for (chapter, text) in texts {
         owned.push(chapter.to_string());
-        owned.push(hash_fields(&["shoya-volume-scan-chapter-v1", text]));
+        owned.push(hash_fields(&["shoya-volume-scan-chapter-v2", text]));
     }
     let fields: Vec<&str> = owned.iter().map(String::as_str).collect();
     hash_fields(&fields)
@@ -595,7 +598,12 @@ fn volume_scan_fingerprint(texts: &[(u32, String)]) -> String {
 /// fingerprint done. Failed or partially deferred runs (batch, window
 /// or classification surplus re-enters via chapter presync by design)
 /// and runs with an unreadable chapter never mark — the next run
-/// re-scans instead of trusting a partial result.
+/// re-scans instead of trusting a partial result. Item 91: the
+/// fingerprint covers the whole queue scope; a delta run (covered
+/// chapters partitioned out before the scan) marks it when the delta
+/// run itself is deferred-free, the covered remainder already having
+/// persisted window progress. A fully covered scope returns before
+/// any run and never marks here.
 fn mark_volume_scan_done(
     ws: &Workspace,
     fingerprint: &str,
@@ -607,16 +615,18 @@ fn mark_volume_scan_done(
     }
 }
 
-/// S4 volume-first scan: algorithmically scan every `raw/ch_*.md` of the
-/// volume (CPU-only, no sampling loss), aggregate by surface with
-/// `first_seen_chapter`, dedup against roster/glossary, then LLM-enrich
-/// the volume-unique unknown candidates under the volume-wide batch
-/// ceiling ([`SCANNER_VOLUME_MAX_BATCHES`]). Survivors past the ceiling
-/// stay deferred (counted here + in the summary log) and re-enter via
-/// their own chapter's presync re-scan. Best-effort: any failure logs
-/// and resolves to the partial outcome — the caller folds spend and
-/// chapter 1 proceeds with the existing roster. `enabled` is the
-/// caller's kill-switch result (off = zero calls, zero scan).
+/// Item-91 S4 volume-first scan over the queue-scoped chapters (see
+/// `super::scan_scope`): algorithmically scan the scope's
+/// `raw/ch_*.md` texts (CPU-only, no sampling loss), aggregate by
+/// surface with `first_seen_chapter`, dedup against roster/glossary,
+/// then LLM-enrich the scope-unique unknown candidates under the
+/// volume-wide batch ceiling ([`SCANNER_VOLUME_MAX_BATCHES`]).
+/// Survivors past the ceiling stay deferred (counted here + in the
+/// summary log) and re-enter via their own chapter's presync re-scan.
+/// Best-effort: any failure logs and resolves to the partial outcome
+/// — the caller folds spend and the first queued chapter proceeds
+/// with the existing roster. `enabled` is the caller's kill-switch
+/// result (off = zero calls, zero scan).
 pub(in crate::agents::pipeline) async fn run_volume_scan(
     ctx: &PipelineCtx,
     enabled: bool,
@@ -638,9 +648,16 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             };
         }
     };
+    // Item 91: only the queued chapters enter the scan (a complete
+    // queue = every raw chapter, unchanged behaviour; an empty queue
+    // falls back to the full volume — see `super::scan_scope`).
+    let scope_chapters = super::scan_scope::scope_chapters(
+        &super::scan_scope::queue_chapters_for_volume(ctx),
+        &volume_raw_chapters(&ctx.ws),
+    );
     let mut texts: Vec<(u32, String)> = Vec::new();
     let mut incomplete = false;
-    for chapter in volume_raw_chapters(&ctx.ws) {
+    for chapter in scope_chapters {
         match std::fs::read_to_string(ctx.ws.raw(chapter)) {
             Ok(text) => texts.push((chapter, text)),
             Err(e) => {
@@ -667,6 +684,56 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             ),
         });
         return ScannerOutcome::default();
+    }
+    // Item 91 progress partition: the S3 done-cache already persists
+    // every completed window (per chapter, atomic VOLUME.md write via
+    // `persist_window_done`/`flush_chapter`), so resume progress is
+    // derived from it — chapters whose windows are all done never
+    // re-enter this scan (no window, classification or enrichment
+    // spend for them), and only the uncovered delta runs. Deferred
+    // windows are by construction not in the cache, so they re-enter
+    // here; the fingerprint gate above keeps its semantics (only a
+    // deferred-free run marks), and a fully covered scope returns
+    // before any mark — partial progress alone never sets it.
+    let done_hashes = super::window_scan::window_done_hashes(
+        &ctx.ws,
+        &texts
+            .iter()
+            .map(|(chapter, _)| *chapter)
+            .collect::<Vec<_>>(),
+    );
+    let covered = super::scan_scope::covered_chapters(ctx, &texts, &done_hashes);
+    // Horizon: contiguous covered prefix within this scope (derived
+    // from the same persisted progress; the per-chapter partition
+    // below is the decision, the horizon is its human-readable
+    // summary — a resume inside the horizon scans nothing, a queue
+    // past it scans only its uncovered chapters, never from 1).
+    let scope_numbers: Vec<u32> = texts.iter().map(|(chapter, _)| *chapter).collect();
+    let horizon = super::scan_scope::horizon_prefix(&scope_numbers, &covered);
+    let horizon_label = horizon.map_or_else(|| "none".to_string(), |h| h.to_string());
+    let texts: Vec<(u32, String)> = texts
+        .into_iter()
+        .filter(|(chapter, _)| !covered.contains(chapter))
+        .collect();
+    if texts.is_empty() && !covered.is_empty() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "volume {vol}: volume-scan skipped: queued chapters covered by persisted window progress ({} chapter(s), scope horizon {horizon_label}); deferred surplus re-enters via chapter presync",
+                covered.len()
+            ),
+        });
+        return ScannerOutcome::default();
+    }
+    if !covered.is_empty() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "volume {vol}: volume-scan: {} chapter(s) already covered by persisted window progress (scope horizon {horizon_label}), scanning {} uncovered chapter(s)",
+                covered.len(),
+                texts.len()
+            ),
+        });
     }
     // Run-phase marker: past the fingerprint gate this pass really
     // spends window/union calls (potentially minutes) before any

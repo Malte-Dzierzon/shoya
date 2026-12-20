@@ -7458,6 +7458,100 @@ impl crate::llm::client::LlmClient for EchoScannerMock {
     }
 }
 
+/// Item-91 scope mock: `window_scan` answers are content-based — the
+/// fixture name of the chapter named in the window user prompt
+/// (`Chapter {n} window:`) — so parallel window calls cannot swap
+/// payloads, and every window call's chapter is recorded for exact
+/// scope assertions. Classification echoes true, `scanner_delta`
+/// echoes prompted surfaces (the `EchoScannerMock` patterns).
+struct ScopeWindowMock {
+    names: std::collections::BTreeMap<u32, String>,
+    window_chapters: std::sync::Mutex<Vec<u32>>,
+    scanner_calls: AtomicU32,
+    classification_calls: AtomicU32,
+}
+
+impl ScopeWindowMock {
+    fn window_chapters_sorted(&self) -> Vec<u32> {
+        let mut seen = self.window_chapters.lock().unwrap().clone();
+        seen.sort_unstable();
+        seen
+    }
+
+    fn window_calls(&self) -> usize {
+        self.window_chapters.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::client::LlmClient for ScopeWindowMock {
+    async fn chat(
+        &self,
+        req: &crate::llm::ChatRequest,
+    ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+        let schema = match &req.response_format {
+            Some(crate::llm::ResponseFormat::JsonSchema { json_schema }) => {
+                Some(json_schema.name.as_str())
+            }
+            _ => None,
+        };
+        let content = match schema {
+            Some("window_scan") => {
+                let user = req
+                    .messages
+                    .iter()
+                    .filter_map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let chapter: u32 = user
+                    .split("Chapter ")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|digits| digits.parse().ok())
+                    .unwrap_or(0);
+                self.window_chapters.lock().unwrap().push(chapter);
+                match self.names.get(&chapter) {
+                    Some(name) => e1_window_payload(&[(name.as_str(), name.as_str())]),
+                    None => r#"{"entries":[]}"#.to_string(),
+                }
+            }
+            Some("union_classification") => {
+                self.classification_calls.fetch_add(1, Ordering::SeqCst);
+                echo_classification_answers(req)
+            }
+            Some("scanner_delta") => {
+                self.scanner_calls.fetch_add(1, Ordering::SeqCst);
+                let body = req
+                    .messages
+                    .iter()
+                    .filter_map(|m| m.content.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let surfaces: Vec<&str> = body
+                    .split("surface=\"")
+                    .skip(1)
+                    .map(|tail| tail.split('"').next().unwrap_or(""))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let entries: Vec<_> = surfaces
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "name": s, "translated_name": s, "kind": "character", "confidence": 0.9
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "new_characters": entries, "new_terms": []
+                })
+                .to_string()
+            }
+            _ => r#"{"new_characters":[],"new_terms":[]}"#.to_string(),
+        };
+        Ok(NoToolOrchestrator::response(&content))
+    }
+}
+
 /// Scanner-D failing mock: every `scanner_delta` call errors.
 struct FailScannerMock {
     scanner_calls: AtomicU32,
@@ -7972,6 +8066,250 @@ async fn scanner_s4_fingerprint_skips_unchanged_rerun_and_rescans_on_edit() {
         !fp2.is_empty() && fp2 != fp1,
         "marker updated to edited raws"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Item 91/1: with the queue seeded to a single late chapter, the
+/// volume scan plans windows only for that chapter — zero window
+/// calls from chapter 1 (or any non-queue chapter), and only the
+/// queued chapter's surface is seeded.
+#[tokio::test]
+async fn scanner_i91_volume_scan_scopes_to_queued_late_chapter() {
+    let (dir, ws) = temp_ws("scanner_i91_scope_late");
+    let mut names = std::collections::BTreeMap::new();
+    for (chapter, name) in [(1u32, "アリステア"), (40, "カサンドラ"), (50, "ゼフィリス")]
+    {
+        names.insert(chapter, name.to_string());
+        write_raw_fixture(
+            &ws,
+            chapter,
+            &format!("{name}が現れた。{name}は静かに笑った。"),
+        );
+    }
+    let client = std::sync::Arc::new(ScopeWindowMock {
+        names,
+        window_chapters: std::sync::Mutex::new(Vec::new()),
+        scanner_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.queue.seed(vec![(1, 50)]);
+    let mut acc = Acc::default();
+    let outcome =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        vec![50],
+        "windows only from the queued chapter: {outcome:?}"
+    );
+    let roster = characters::load(&ws);
+    assert!(
+        roster.iter().any(|c| c.jp_name == "ゼフィリス"),
+        "queued chapter surface seeded: {roster:?}"
+    );
+    assert!(
+        !roster
+            .iter()
+            .any(|c| c.jp_name == "アリステア" || c.jp_name == "カサンドラ"),
+        "non-queue chapter surfaces never entered the scan: {roster:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Item 91/2: a volume scan deferred at the 50-window budget persists
+/// per-window progress (S3 done-cache in VOLUME.md) without setting
+/// the fingerprint; the restart processes only the still-open delta
+/// windows (chapters 51..=60) with zero new calls for done chapters,
+/// and the deferred-free delta run then sets the fingerprint.
+#[tokio::test]
+async fn scanner_i91_resume_after_deferred_scans_only_open_delta() {
+    let (dir, ws) = temp_ws("scanner_i91_resume_delta");
+    let kana: Vec<char> = "アイウエオカキクケコサシスセソタチツテト".chars().collect();
+    let mut names = std::collections::BTreeMap::new();
+    for chapter in 1..=60u32 {
+        let i = (chapter - 1) as usize;
+        let name: String = [kana[i % 20], kana[(i / 20) % 20], kana[(i / 400) % 20]]
+            .iter()
+            .collect();
+        names.insert(chapter, name.clone());
+        write_raw_fixture(&ws, chapter, &format!("{name}が来た。{name}は笑った。"));
+    }
+    let client = std::sync::Arc::new(ScopeWindowMock {
+        names,
+        window_chapters: std::sync::Mutex::new(Vec::new()),
+        scanner_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+    });
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.queue
+        .seed((1..=60u32).map(|chapter| (1, chapter)).collect());
+    let mut acc = Acc::default();
+
+    let first =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        first.windows_deferred, 10,
+        "60 one-window chapters defer past the 50-window budget: {first:?}"
+    );
+    assert_eq!(
+        client.window_chapters_sorted(),
+        (1..=50).collect::<Vec<u32>>(),
+        "first run windows exactly chapters 1..=50"
+    );
+    let done = volume::load(&ws);
+    assert!(
+        done.volume_scan_fingerprint.is_empty(),
+        "partial (deferred) progress alone never sets the fingerprint"
+    );
+    for chapter in 1..=50u32 {
+        assert!(
+            done.window_scan_done
+                .get(&chapter.to_string())
+                .is_some_and(|hashes| !hashes.is_empty()),
+            "chapter {chapter} window progress persisted"
+        );
+    }
+    for chapter in 51..=60u32 {
+        assert!(
+            !done.window_scan_done.contains_key(&chapter.to_string()),
+            "deferred chapter {chapter} has no done progress"
+        );
+    }
+
+    // Restart: only the open delta (51..=60) is processed — done
+    // chapters cost zero new window/classification/enrichment calls.
+    client.window_chapters.lock().unwrap().clear();
+    let scanner_before = client.scanner_calls.load(Ordering::SeqCst);
+    let second =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        (51..=60).collect::<Vec<u32>>(),
+        "resume windows only the deferred delta: {second:?}"
+    );
+    assert_eq!(second.windows_deferred, 0, "delta fits the budget");
+    let scanner_delta_calls = client.scanner_calls.load(Ordering::SeqCst) - scanner_before;
+    let roster = characters::load(&ws);
+    assert!(
+        roster.len() >= 60,
+        "all 60 chapter surfaces seeded across both runs: {}",
+        roster.len()
+    );
+    assert!(
+        !volume::load(&ws).volume_scan_fingerprint.is_empty(),
+        "deferred-free delta completion marks the scope fingerprint (enrichment calls this run: {scanner_delta_calls})"
+    );
+
+    // Third run: fingerprint gate resolves with zero calls.
+    let calls_before = client.window_calls();
+    let third =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(third.calls, 0, "unchanged scope: zero calls: {third:?}");
+    assert_eq!(client.window_calls(), calls_before, "no new window calls");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Item 91/3 (owner scenario): coverage persisted up to chapter 20;
+/// resuming with queue [9] triggers no volume scan at all, and a
+/// queue past the horizon ([25]) scans only that chapter's delta
+/// windows — never from chapter 1, never the in-between chapters.
+#[tokio::test]
+async fn scanner_i91_horizon_resume_inside_coverage_and_delta_beyond() {
+    let (dir, ws) = temp_ws("scanner_i91_horizon");
+    let kana: Vec<char> = "アイウエオカキクケコサシスセソタチツテト".chars().collect();
+    let mut names = std::collections::BTreeMap::new();
+    for chapter in 1..=25u32 {
+        let i = (chapter - 1) as usize;
+        let name: String = [kana[i % 20], kana[(i / 20) % 20], kana[(i / 400) % 20]]
+            .iter()
+            .collect();
+        names.insert(chapter, name.clone());
+        write_raw_fixture(&ws, chapter, &format!("{name}が来た。{name}は笑った。"));
+    }
+    let name_of = |chapter: u32| names[&chapter].clone();
+    let client = std::sync::Arc::new(ScopeWindowMock {
+        names: names.clone(),
+        window_chapters: std::sync::Mutex::new(Vec::new()),
+        scanner_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+    });
+
+    // Start with horizon 20: queue 1..=20 scans exactly those windows.
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.queue
+        .seed((1..=20u32).map(|chapter| (1, chapter)).collect());
+    let mut acc = Acc::default();
+    super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        (1..=20).collect::<Vec<u32>>(),
+        "initial horizon run windows chapters 1..=20"
+    );
+    // Coverage/horizon derived from persisted progress alone.
+    let persisted_covered: std::collections::HashSet<u32> = volume::load(&ws)
+        .window_scan_done
+        .iter()
+        .filter(|(_, hashes)| !hashes.is_empty())
+        .filter_map(|(chapter, _)| chapter.parse().ok())
+        .collect();
+    assert_eq!(
+        super::presync_structured::scan_scope::horizon_prefix(
+            &(1..=25u32).collect::<Vec<u32>>(),
+            &persisted_covered
+        ),
+        Some(20),
+        "persisted progress derives horizon 20"
+    );
+
+    // Resume inside the horizon at chapter 9: zero volume-scan calls
+    // of every kind (the scoped fingerprint differs, so this is the
+    // coverage skip, not the fingerprint gate).
+    client.window_chapters.lock().unwrap().clear();
+    let scanner_before = client.scanner_calls.load(Ordering::SeqCst);
+    let classification_before = client.classification_calls.load(Ordering::SeqCst);
+    let ctx9 = volume_scan_ctx(ws.clone(), client.clone());
+    ctx9.queue.seed(vec![(1, 9)]);
+    let mut acc9 = Acc::default();
+    let resumed =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx9, &mut acc9, true).await;
+    assert_eq!(
+        resumed.calls, 0,
+        "inside horizon: no scan calls: {resumed:?}"
+    );
+    assert_eq!(client.window_calls(), 0, "inside horizon: no window calls");
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        scanner_before,
+        "inside horizon: no enrichment calls"
+    );
+    assert_eq!(
+        client.classification_calls.load(Ordering::SeqCst),
+        classification_before,
+        "inside horizon: no classification calls"
+    );
+
+    // Beyond the horizon: queue [25] scans only chapter 25's delta.
+    let ctx25 = volume_scan_ctx(ws.clone(), client.clone());
+    ctx25.queue.seed(vec![(1, 25)]);
+    let mut acc25 = Acc::default();
+    let delta =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx25, &mut acc25, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        vec![25],
+        "beyond horizon: only the delta chapter windows: {delta:?}"
+    );
+    let roster = characters::load(&ws);
+    assert!(
+        roster.iter().any(|c| c.jp_name == name_of(25)),
+        "delta chapter surface seeded"
+    );
+    for chapter in 21..=24u32 {
+        assert!(
+            !roster.iter().any(|c| c.jp_name == name_of(chapter)),
+            "in-between non-queue chapter {chapter} not scanned"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
