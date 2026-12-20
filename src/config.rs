@@ -487,12 +487,6 @@ fn apply_diff(target: &mut serde_json::Value, diff: &Diff) {
     }
 }
 
-const TYPESAFE_VARS: &[&str] = &[
-    "SHOYA_TYPESAFE_API_KEY",
-    "HONYA_TYPESAFE_API_KEY",
-    "TYPESAFE_API_KEY",
-];
-
 fn non_empty(v: &str) -> Option<String> {
     let v = v.trim();
     (!v.is_empty()).then(|| v.to_string())
@@ -659,16 +653,6 @@ pub fn live_opencode_key() -> Option<String> {
 
 pub fn opencode_key_from_env() -> Option<String> {
     first_env(provider_spec(Provider::OpenCodeGo).key.env())
-}
-
-/// TypeSafe key for the System One review gate. Only the TypeSafe transport
-/// needs it; the OpenRouter transport reuses the OpenRouter key.
-pub fn resolve_typesafe_key(cfg: &AppConfig) -> Option<String> {
-    resolve_key(TYPESAFE_VARS, cfg.typesafe_api_key.as_deref())
-}
-
-pub fn typesafe_key_from_env() -> Option<String> {
-    first_env(TYPESAFE_VARS)
 }
 
 pub fn resolve_google_key(cfg: &AppConfig) -> Option<String> {
