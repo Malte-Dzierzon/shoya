@@ -24,13 +24,10 @@ __pycache__/
 *.pyc
 *.pyo
 .venv/
-web_ui/.venv/
 PLAN_UPGRADE.md
 
-# Slob observed in checkouts: hyphenated duplicate of web_ui/ (only .venv
-# and __pycache__ inside), Delta tool clones/worktrees, runtime logs, and
-# the corrupt-config backup written beside config.json.
-web-ui/
+# Slob observed in checkouts: Delta tool clones/worktrees, runtime logs,
+# and the corrupt-config backup written beside config.json.
 .delta/
 *.log
 config.json.bak

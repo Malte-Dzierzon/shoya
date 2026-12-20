@@ -46,4 +46,5 @@ src/model.rs
 /src/app/
 /src/ui/
 /src/theme/
-/web_ui/
+/src/web/
+/web/
