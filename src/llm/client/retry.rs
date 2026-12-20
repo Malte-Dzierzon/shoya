@@ -218,6 +218,7 @@ impl RetryPolicy {
                     if !keep_holding(hold_failures) {
                         return Err(e);
                     }
+                    note_transport_retry(sent, hold_failures, &e);
                     tokio::time::sleep(network_hold_backoff(hold_failures, retry_after_hint(&e)))
                         .await;
                 }
@@ -233,12 +234,32 @@ impl RetryPolicy {
                     } else {
                         base + retry_jitter()
                     };
+                    note_transport_retry(sent, hold_failures, &e);
                     tokio::time::sleep(wait).await;
                 }
                 other => return other,
             }
         }
     }
+}
+
+/// Make one transport retry/hold bus-visible. The retry driver sits below
+/// the debug client, so without this line a logical LLM call that held or
+/// retried internally still showed exactly one started/finished pair (its
+/// duration silently including every hold). Counts/scope only — the error
+/// preview is capped and carries no request/response bodies.
+fn note_transport_retry(sent: u32, hold_failures: u32, err: &LlmError) {
+    let agent = crate::debug::calls::CallMeta::current().scope.agent;
+    let agent = if agent.is_empty() {
+        "unknown".to_string()
+    } else {
+        agent
+    };
+    let preview: String = err.to_string().chars().take(160).collect();
+    crate::debug::bus::global().record_log(
+        "warn",
+        &format!("transport retry · {agent} send#{sent} hold#{hold_failures}: {preview}"),
+    );
 }
 
 impl Default for RetryPolicy {

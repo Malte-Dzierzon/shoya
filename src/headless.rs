@@ -238,6 +238,11 @@ async fn drain_events<F: FnMut(AppEvent)>(
     mut on_event: F,
 ) {
     while let Some(ev) = rx.recv().await {
+        // The curated debug-bus projection was previously wired only into
+        // the TUI (`App::on_app_event`), so headless/web-lane runs left no
+        // chapter/presync/chunk/commit records in the bus at all — only raw
+        // LLM/tool records. Mirror every event here, before the handler.
+        crate::debug::bus::global().record_app_event(&ev);
         on_event(ev);
     }
 }

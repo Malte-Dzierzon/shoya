@@ -368,6 +368,7 @@ where
         && let Ok(out) = serde_json::from_str::<TranslatorOut>(&payload)
         && !out.translated_text.is_empty()
     {
+        crate::debug::bus::global().record_tm_hit(scope.as_ref());
         on_delta(&out.translated_text);
         return Ok((out, Usage::default(), true));
     }

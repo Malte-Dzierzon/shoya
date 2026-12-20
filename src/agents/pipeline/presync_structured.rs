@@ -71,10 +71,22 @@ pub(super) async fn join_presync_outcome(
                 });
             }
             let covered = outcome.covered && outcome.chapter == chapter;
+            crate::debug::bus::global().record_presync_coverage(
+                Some(ctx.vol_number()),
+                chapter,
+                covered,
+                if covered { "covered" } else { "uncovered" },
+            );
             fold_presync_outcome(ctx, acc, outcome);
             covered
         }
         Ok(Err(e)) => {
+            crate::debug::bus::global().record_presync_coverage(
+                Some(ctx.vol_number()),
+                chapter,
+                false,
+                "lost",
+            );
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Warn,
                 msg: format!(
@@ -85,6 +97,12 @@ pub(super) async fn join_presync_outcome(
         }
         Err(_) => {
             handle.abort();
+            crate::debug::bus::global().record_presync_coverage(
+                Some(ctx.vol_number()),
+                chapter,
+                false,
+                "timeout",
+            );
             ctx.tx.send(AppEvent::Log {
                 level: LogLevel::Warn,
                 msg: format!(

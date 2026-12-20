@@ -441,6 +441,13 @@ async fn translate_chunk_parallel_worker_inner(
                     );
                     let errors = verdict.errors;
                     let advisory = verdict.advisory;
+                    crate::debug::bus::global().record_guard(
+                        chapter,
+                        chunk.index,
+                        attempt_no,
+                        &errors,
+                        &advisory,
+                    );
                     span.add_guard_ms(g0.elapsed().as_millis() as u64);
                     span.add_findings(
                         FindingKind::Mechanical,
@@ -598,6 +605,13 @@ async fn translate_chunk_parallel_worker_inner(
                                                 &spliced,
                                             )
                                             .errors;
+                                            crate::debug::bus::global().record_guard(
+                                                chapter,
+                                                chunk.index,
+                                                attempt_no,
+                                                &repair_errors,
+                                                &[],
+                                            );
                                             let mut fixed = repaired;
                                             fixed.translated_text = spliced;
                                             result.guard_errors = match state_after_assessment(
@@ -623,6 +637,13 @@ async fn translate_chunk_parallel_worker_inner(
                                         &repaired.translated_text,
                                     )
                                     .errors;
+                                    crate::debug::bus::global().record_guard(
+                                        chapter,
+                                        chunk.index,
+                                        attempt_no,
+                                        &repair_errors,
+                                        &[],
+                                    );
                                     result.guard_errors = match state_after_assessment(
                                         repair_errors.is_empty(),
                                         false,

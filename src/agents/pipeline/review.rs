@@ -439,6 +439,7 @@ pub(super) async fn run_coherence_sweep(
             &translated,
             &reference_ctx,
             ctx.target_language,
+            chapter,
         );
         tokio::pin!(fut);
         // Ping budget (`cfg.timeout()` at 500 ms ticks): pinging without

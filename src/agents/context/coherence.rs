@@ -63,6 +63,7 @@ pub async fn coherence_sweep(
     chapter_translation: &str,
     reference_ctx: &str,
     target_language: TargetLanguage,
+    chapter: u32,
 ) -> Result<(CoherenceOut, Usage, bool)> {
     let trimmed = chapter_translation.trim();
     let truncated = trimmed.chars().count() > MAX_CHAPTER_CHARS;
@@ -99,7 +100,7 @@ pub async fn coherence_sweep(
     };
 
     let (out, usage) = crate::debug::calls::with_scope(
-        Some(crate::debug::bus::DebugScope::new("coherence")),
+        Some(crate::debug::bus::DebugScope::new("coherence").with_chapter(chapter)),
         chat_structured::<CoherenceOut>(client, req, "coherence_result", coherence_schema(), 1),
     )
     .await?;
