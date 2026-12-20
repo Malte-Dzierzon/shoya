@@ -78,11 +78,7 @@ if ($DryRun) {
     Write-Output "[dry-run] download https://raw.githubusercontent.com/$Repo/$Tag/sha"
   }
   Write-Output "[dry-run] install shoya.exe + sha + sha.cmd into $Prefix"
-  Write-Output "[dry-run] write tag $Tag to $Prefix\.shoya-tag (sha web tag pin)"
   Write-Output "[dry-run] register $Prefix on User PATH (session + persistent)"
-  if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    Write-Output '[dry-run] warn: python missing (sha web needs it); shoya TUI unaffected'
-  }
   exit 0
 }
 
@@ -145,24 +141,9 @@ try {
   New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
   Copy-Item $BinSrc "$Prefix\shoya.exe" -Force
   Copy-Item $LauncherSrc "$Prefix\sha" -Force
-  # Tag pin for `sha web` self-provisioning: rewritten on every install, no prompt.
-  Set-Content -Path "$Prefix\.shoya-tag" -Encoding Ascii -Value $Tag
   # Smallest workable `sha` shim: the POSIX launcher needs Git Bash `sh`.
   # WINDOWS-MANUAL-QA: native fallback below needs a Windows host check.
-  Set-Content -Path "$Prefix\sha.cmd" -Encoding Ascii -Value '@echo off', 'where sh >nul 2>nul', 'if %errorlevel%==0 ( sh "%~dp0sha" %* & exit /b )', 'REM WINDOWS-MANUAL-QA: native fallback without sh; needs a Windows host check.', 'if /i "%~1"=="web" goto :nobash', 'if /i "%~1"=="stream" goto :nobash', 'if /i "%~1"=="debug" ("%~dp0shoya.exe" debug-monitor %2 & exit /b)', '"%~dp0shoya.exe" %*', 'exit /b %errorlevel%', ':nobash', 'echo sha: the web dashboard needs Git Bash and Python (see docs/getting-started.md)', 'exit /b 1'
-
-  # `sha web` needs python+venv: bootstrap via winget when missing; a failed
-  # bootstrap warns and continues (TUI unaffected).
-  # WINDOWS-MANUAL-QA: bootstrap path needs a Windows host check.
-  if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-      Write-Output 'python not found — installing via winget (Python.Python.3)'
-      & winget install -e --id Python.Python.3 --silent --accept-source-agreements --accept-package-agreements
-      if ($LASTEXITCODE -ne 0) { Write-Warning 'automatic python install failed (sha web needs it; TUI unaffected) — manual: winget install Python.Python.3' }
-    } else {
-      Write-Warning 'missing: python (sha web needs it; TUI unaffected) — manual: winget install Python.Python.3'
-    }
-  }
+  Set-Content -Path "$Prefix\sha.cmd" -Encoding Ascii -Value '@echo off', 'where sh >nul 2>nul', 'if %errorlevel%==0 ( sh "%~dp0sha" %* & exit /b )', 'REM WINDOWS-MANUAL-QA: native fallback without sh; needs a Windows host check.', 'if /i "%~1"=="debug" ("%~dp0shoya.exe" debug-monitor %2 & exit /b)', '"%~dp0shoya.exe" %*', 'exit /b %errorlevel%'
 
   # Register PREFIX on PATH for this session and persistently (User scope).
   if ($env:Path -notlike "*$Prefix*") { $env:Path += ";$Prefix" }

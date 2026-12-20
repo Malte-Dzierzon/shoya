@@ -119,9 +119,6 @@ if [ "$DRY" = 1 ]; then
     dry_print "download https://raw.githubusercontent.com/$REPO/$TAG/sha"
   fi
   dry_print "install shoya + sha into $PREFIX (chmod +x)"
-  dry_print "write $TAG into $PREFIX/.shoya-tag (sha web tag pin)"
-  if command -v python3 >/dev/null 2>&1 && python3 -c "import venv" >/dev/null 2>&1; then :;
-  else dry_print "warn: python3+venv missing (sha web needs it); shoya TUI unaffected"; fi
   exit 0
 fi
 
@@ -186,13 +183,6 @@ mkdir -p "$PREFIX" || die "could not create $PREFIX"
 cp "$BIN_SRC" "$PREFIX/shoya" || die "could not write $PREFIX/shoya"
 cp "$LAUNCHER_SRC" "$PREFIX/sha" || die "could not write $PREFIX/sha"
 chmod +x "$PREFIX/shoya" "$PREFIX/sha"
-# Tag pin for `sha web` self-provisioning: rewritten on every install, no prompt.
-printf '%s\n' "$TAG" > "$PREFIX/.shoya-tag" || die "could not write $PREFIX/.shoya-tag"
-
-# Optional dep: only `sha web` needs python3+venv — warn and continue.
-if command -v python3 >/dev/null 2>&1 && python3 -c "import venv" >/dev/null 2>&1; then :;
-else err "missing: python3 with venv (sha web needs it; TUI unaffected)"
-     err "manual: apt install python3 python3-venv python3-pip | dnf install python3 | pacman -S python | zypper install python3 | apk add python3 py3-virtualenv | brew install python3"; fi
 
 case ":$PATH:" in *":$PREFIX:"*) ;; *)
   err "note: $PREFIX is not on PATH — add: export PATH=\"$PREFIX:\$PATH\""; ;; esac
