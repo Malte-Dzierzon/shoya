@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
 use super::keys::normalize_source;
@@ -19,6 +20,17 @@ pub const FUZZY_MIN_EDIT_PERMILLE: u32 = 900;
 pub const FUZZY_MIN_LENGTH_RATIO_PERMILLE: u32 = 750;
 /// Cap on returned suggestions; more would bloat the prompt reference.
 pub const FUZZY_MAX_CANDIDATES: usize = 3;
+/// Hard cap on candidates trigram-scored per `suggest()` query. The
+/// snapshot selection under the sources lock applies the context,
+/// binding and a cheap byte-length band first and clones at most this
+/// many sources, so scoring work per query is bounded independent of
+/// store size (before this cap, a 20k-entry same-context store cost
+/// ~25 s per query in a debug build: every entry was cloned, trigram-
+/// scored and edit-scored). Selection follows map order, so at pools
+/// larger than the cap the scored set is an arbitrary subset — finer
+/// selection needs a length/trigram index (follow-up, only worth it
+/// if fuzzy is ever re-enabled by default).
+pub const FUZZY_MAX_SCORED: usize = 256;
 /// Char-trigram set over `chars` (empty when fewer than 3 chars).
 fn char_trigrams(chars: &[char]) -> BTreeSet<[char; 3]> {
     chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
@@ -53,6 +65,26 @@ fn edit_similarity_permille(a: &[char], b: &[char]) -> u32 {
     let dist = prev[b.len()];
     ((max_len - dist) * 1000 / max_len) as u32
 }
+
+/// Pure opt-in switch parse: `--tm-fuzzy` in argv or `SHOYA_TM_FUZZY=1`.
+fn fuzzy_switch_on(env: Option<&str>, argv_flag: bool) -> bool {
+    argv_flag || env == Some("1")
+}
+static FUZZY_ENV: LazyLock<bool> = LazyLock::new(|| {
+    fuzzy_switch_on(
+        std::env::var("SHOYA_TM_FUZZY").ok().as_deref(),
+        std::env::args().any(|a| a == "--tm-fuzzy"),
+    )
+});
+/// Whether fuzzy suggestions are opted in (`SHOYA_TM_FUZZY=1` or
+/// `--tm-fuzzy`). Default off: exact-only `get()` behavior, matching
+/// the v1 contract — see the module docs for the evidence.
+pub fn fuzzy_enabled() -> bool {
+    *FUZZY_ENV
+}
+pub(super) fn env_fuzzy_enabled() -> bool {
+    *FUZZY_ENV
+}
 impl TranslationMemory {
     /// Lexical fuzzy search over stored sources — suggestions only.
     ///
@@ -68,14 +100,23 @@ impl TranslationMemory {
     /// hit/miss counters of [`Self::get`], does not promote anything,
     /// and the same near-duplicate source still misses via `get()`
     /// afterwards. No source or payload text is logged.
+    ///
+    /// Opt-in only: when fuzzy is disabled (the default), this returns
+    /// empty immediately without touching the query counters — the
+    /// exact [`Self::get`] path is unaffected either way.
     pub fn suggest(
         &self,
         source: &str,
         context_version: &str,
         binding: &TmFuzzyBinding,
     ) -> Vec<TmSuggestion> {
+        if !self.fuzzy_enabled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         self.fuzzy_queries.fetch_add(1, Ordering::Relaxed);
-        let query_chars: Vec<char> = normalize_source(source).chars().collect();
+        let normalized = normalize_source(source);
+        let query_chars: Vec<char> = normalized.chars().collect();
+        let query_bytes = normalized.len();
         if query_chars.len() < FUZZY_MIN_SOURCE_CHARS {
             return Vec::new();
         }
@@ -89,13 +130,25 @@ impl TranslationMemory {
         // same-context corpus and scoring under any lock.
         let candidates: Vec<(String, String)> = {
             let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
-            sources
-                .iter()
-                .filter(|(_, meta)| {
-                    meta.context_version == context_version && binding.matches(meta)
-                })
-                .map(|(key, meta)| (key.clone(), meta.source.clone()))
-                .collect()
+            let mut selected: Vec<(String, String)> = Vec::with_capacity(FUZZY_MAX_SCORED);
+            for (key, meta) in sources.iter() {
+                if selected.len() >= FUZZY_MAX_SCORED {
+                    break;
+                }
+                if meta.context_version != context_version || !binding.matches(meta) {
+                    continue;
+                }
+                // Cheap byte-length band: ratio within [2/5, 5/2], a
+                // superset of the 750-permille char-length gate below
+                // for same-script near-duplicates. Rejected entries
+                // cost one `String::len` (no clone, no trigram set).
+                let cand_bytes = meta.source.len();
+                if cand_bytes * 5 < query_bytes * 2 || query_bytes * 5 < cand_bytes * 2 {
+                    continue;
+                }
+                selected.push((key.clone(), meta.source.clone()));
+            }
+            selected
         };
         // (score, key, trigram, edit, source) — payload deliberately absent.
         let mut scored: Vec<(u32, String, u32, u32, String)> = Vec::new();
@@ -111,6 +164,7 @@ impl TranslationMemory {
             if ((min_len * 1000 / max_len.max(1)) as u32) < FUZZY_MIN_LENGTH_RATIO_PERMILLE {
                 continue;
             }
+            self.fuzzy_scanned.fetch_add(1, Ordering::Relaxed);
             let trigram = trigram_dice_permille(&query_trigrams, &char_trigrams(&cand_chars));
             if trigram < FUZZY_MIN_TRIGRAM_PERMILLE {
                 continue;
@@ -174,6 +228,10 @@ impl TranslationMemory {
         }
         suggestions
     }
+    #[cfg(test)]
+    pub(crate) fn set_fuzzy_enabled(&self, on: bool) {
+        self.fuzzy_enabled.store(on, Ordering::Relaxed);
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -192,6 +250,7 @@ mod tests {
     fn fuzzy_suggests_typo_but_get_never_replays_it() {
         let (dir, path) = temp_tm_path("fuzzy-typo");
         let tm = TranslationMemory::open(path);
+        tm.set_fuzzy_enabled(true);
         let base_key = key_with(FUZZY_BASE, "v1");
         let typo_key = key_with(FUZZY_TYPO, "v1");
         tm.store_with_source(
@@ -236,6 +295,7 @@ mod tests {
     fn fuzzy_rejects_other_context_distant_short_and_length_mismatch() {
         let (dir, path) = temp_tm_path("fuzzy-reject");
         let tm = TranslationMemory::open(path);
+        tm.set_fuzzy_enabled(true);
         tm.store_with_source(
             key_with(FUZZY_BASE, "v1"),
             "payload".into(),
@@ -296,6 +356,7 @@ mod tests {
         )
         .expect("write v1 fixture");
         let tm = TranslationMemory::open(path.clone());
+        tm.set_fuzzy_enabled(true);
         assert_eq!(
             tm.get(&v1_key, "legacy source text here").as_deref(),
             Some("legacy-payload"),
@@ -332,6 +393,7 @@ mod tests {
         );
         drop(tm);
         let reopened = TranslationMemory::open(path);
+        reopened.set_fuzzy_enabled(true);
         assert_eq!(reopened.suggest(FUZZY_TYPO, "v1", &binding()).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -341,6 +403,7 @@ mod tests {
         let (dir, path) = temp_tm_path("fuzzy-journal");
         {
             let tm = TranslationMemory::open(path.clone());
+            tm.set_fuzzy_enabled(true);
             for i in 0..FLUSH_EVERY_NEW {
                 let src = if i == 3 {
                     format!("{FUZZY_BASE} Er nickte kurz und wartete.")
@@ -354,6 +417,7 @@ mod tests {
             assert!(journal_path(&path).exists(), "periodic flush must journal");
         }
         let reopened = TranslationMemory::open(path);
+        reopened.set_fuzzy_enabled(true);
         let near = "Der alte Mann öffnete langsam die Tür des verlassenen Hauses und trat ein! Er nickte kurz und wartete.";
         let suggestions = reopened.suggest(near, "v1", &binding());
         assert_eq!(suggestions.len(), 1, "journaled metadata must replay");
@@ -365,6 +429,7 @@ mod tests {
     fn fuzzy_rejects_candidates_from_other_binding_dimensions() {
         let (dir, path) = temp_tm_path("fuzzy-binding");
         let tm = TranslationMemory::open(path);
+        tm.set_fuzzy_enabled(true);
         tm.store_with_source(
             key_with(FUZZY_BASE, "v1"),
             "payload".into(),
@@ -454,6 +519,7 @@ mod tests {
         assert_eq!(auto.source_code, "und");
         let (dir, path) = temp_tm_path("fuzzy-auto");
         let tm = TranslationMemory::open(path);
+        tm.set_fuzzy_enabled(true);
         tm.store_with_source(
             key_with(FUZZY_BASE, "v1"),
             "payload".into(),
@@ -496,6 +562,7 @@ mod tests {
         )
         .expect("write v2 fixture");
         let tm = TranslationMemory::open(path);
+        tm.set_fuzzy_enabled(true);
         assert_eq!(
             tm.get(&key, FUZZY_BASE).as_deref(),
             Some("payload"),
@@ -505,6 +572,106 @@ mod tests {
             tm.suggest(FUZZY_TYPO, "v1", &binding()).is_empty(),
             "v2 metadata carries no binding and must never suggest"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn fuzzy_budget_caps_scored_candidates_in_a_20k_store() {
+        let (dir, path) = temp_tm_path("fuzzy-budget");
+        let tm = TranslationMemory::open(path);
+        tm.set_fuzzy_enabled(true);
+        let base = "The harbour office recorded every departure in a leather ledger before sunrise while the clerk copied the tide table into the margin of the page.";
+        {
+            let mut sources = tm.sources.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries = tm.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..20_000u64 {
+                let src = base.replacen("ledger", &format!("ledger{i}"), 1);
+                let key = format!("probe-{i}");
+                let mut meta = crate::llm::translation_memory::types::TmSourceMeta {
+                    source: src,
+                    context_version: "v1".into(),
+                    ..Default::default()
+                };
+                binding().stamp(&mut meta);
+                sources.insert(key.clone(), meta);
+                entries.insert(key, "payload".into());
+            }
+        }
+        // One-word variant of every entry: before the budget cap this
+        // query cloned, trigram-scored and edit-scored all 20,000
+        // entries (~25 s in a debug build); now at most
+        // FUZZY_MAX_SCORED candidates are scored.
+        let q = base.replace("clerk", "typist");
+        let t0 = std::time::Instant::now();
+        let suggestions = tm.suggest(&q, "v1", &binding());
+        let elapsed = t0.elapsed();
+        let scanned = tm.fuzzy_scanned.load(Ordering::Relaxed);
+        eprintln!(
+            "BUDGET 20k same-ctx query: {elapsed:?} scanned={scanned} suggestions={}",
+            suggestions.len()
+        );
+        assert_eq!(
+            scanned, FUZZY_MAX_SCORED as u64,
+            "scored candidates per query must be capped independent of store size"
+        );
+        assert!(
+            !suggestions.is_empty(),
+            "near-duplicates inside the budget still suggest"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "capped query took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_one_word_chunk_suggests_but_dissimilar_stays_empty() {
+        let (dir, path) = temp_tm_path("fuzzy-oneword");
+        let tm = TranslationMemory::open(path);
+        tm.set_fuzzy_enabled(true);
+        let base = "The captain stood on the bridge and watched the harbour lights fade into the morning mist while the crew prepared the ship for departure.";
+        tm.store_with_source(
+            key_with(base, "v1"),
+            "payload".into(),
+            base,
+            "v1",
+            &binding(),
+        );
+        // Chunk-scale one-word swap: measured trigram 957 / edit 978
+        // permille for this pair — comfortably above both gates.
+        let near = base.replace("morning", "evening");
+        let suggestions = tm.suggest(&near, "v1", &binding());
+        assert_eq!(suggestions.len(), 1, "one-word chunk variant must suggest");
+        assert_eq!(suggestions[0].source, base);
+        // Unrelated text in the same store: measured trigram/edit far
+        // below both gates and the length band lets nothing through.
+        let distant = "The committee approved the annual budget after discussing revenue, expenses and staffing plans for the coming fiscal year ahead of the winter recess.";
+        assert!(tm.suggest(distant, "v1", &binding()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fuzzy_switch_defaults_off_and_is_opt_in() {
+        assert!(fuzzy_switch_on(Some("1"), false), "env opt-in");
+        assert!(!fuzzy_switch_on(Some("0"), false));
+        assert!(!fuzzy_switch_on(None, false), "default off");
+        assert!(fuzzy_switch_on(None, true), "argv flag opt-in");
+        let (dir, path) = temp_tm_path("fuzzy-switch");
+        let tm = TranslationMemory::open(path);
+        tm.store_with_source(
+            key_with(FUZZY_BASE, "v1"),
+            "payload".into(),
+            FUZZY_BASE,
+            "v1",
+            &binding(),
+        );
+        // Disabled (the default at open unless opted in): a perfect
+        // near-duplicate yields nothing and is not counted as a query.
+        tm.set_fuzzy_enabled(false);
+        assert!(tm.suggest(FUZZY_TYPO, "v1", &binding()).is_empty());
+        assert_eq!(tm.stats().fuzzy_queries, 0);
+        tm.set_fuzzy_enabled(true);
+        assert_eq!(tm.suggest(FUZZY_TYPO, "v1", &binding()).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

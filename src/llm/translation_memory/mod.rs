@@ -60,10 +60,18 @@
 //! debug-gated) so fuzzy yield can be aggregated over runs with
 //! [`aggregate_tm_stats`] (U8/Q5 measurement).
 //!
-//! Default: ON — exact hits make resume/retry after a stall or crash
+//! Default: exact TM ON — hits make resume/retry after a stall or crash
 //! nearly free in background runs, and the feedback bypass keeps repairs
 //! honest. Disable with `--no-translation-memory` or
 //! `SHOYA_NO_TRANSLATION_MEMORY=1`.
+//!
+//! Fuzzy suggestions are default **off** (exact-only, the v1 behavior):
+//! production queries showed no useful candidates (the same-context
+//! gate means two different chunks essentially never share a pool — the
+//! context version hashes each chunk's own window/continuity), and the
+//! uncapped scan scaled with store size. [`TranslationMemory::suggest`]
+//! stays implemented and capped ([`FUZZY_MAX_SCORED`]) for reactivation
+//! via opt-in `SHOYA_TM_FUZZY=1` or `--tm-fuzzy`.
 
 mod fuzzy;
 mod keys;
@@ -73,8 +81,9 @@ mod store;
 mod types;
 
 pub use fuzzy::{
-    FUZZY_MAX_CANDIDATES, FUZZY_MIN_EDIT_PERMILLE, FUZZY_MIN_LENGTH_RATIO_PERMILLE,
-    FUZZY_MIN_SOURCE_CHARS, FUZZY_MIN_TRIGRAM_PERMILLE,
+    FUZZY_MAX_CANDIDATES, FUZZY_MAX_SCORED, FUZZY_MIN_EDIT_PERMILLE,
+    FUZZY_MIN_LENGTH_RATIO_PERMILLE, FUZZY_MIN_SOURCE_CHARS, FUZZY_MIN_TRIGRAM_PERMILLE,
+    fuzzy_enabled,
 };
 pub(crate) use keys::hash_fields;
 pub use keys::{
