@@ -465,10 +465,16 @@ pub trait LlmClient: Send + Sync {
 
 /// Translator output budget. Reasoning models draft large parts of the
 /// translation in hidden thinking, so the cap must cover thinking *and*
-/// content: `source_tokens * 4`, clamped to `[4096, 16384]`. Live-measured:
+/// content: `source_tokens * 5`, clamped to `[4096, 16384]`. Live-measured:
 /// a ~1500-token chunk needed ~4600 thinking + ~1800 content tokens.
+/// Night-perf re-measure (bus n=206 chunk groups): attempt-1 completions
+/// ≥7000 tok were followed by a length retry in 94% of cases (51/54) vs
+/// 74% below that — the ×4 budget (8k at a 1000-token chunk, attempt-1
+/// scaling ×2 in the translator request) sat inside the thinking tail.
+/// ×5 lifts that first-attempt budget to 10k; the token cost only binds
+/// on calls that would otherwise truncate and pay a full second attempt.
 pub fn translator_max_tokens(source_tokens: usize, explicit: Option<u32>) -> u32 {
-    let scaled = source_tokens.saturating_mul(4).clamp(4096, 16384) as u32;
+    let scaled = source_tokens.saturating_mul(5).clamp(4096, 16384) as u32;
     explicit.map(|cap| cap.max(scaled)).unwrap_or(scaled)
 }
 

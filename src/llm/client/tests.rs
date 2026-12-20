@@ -591,12 +591,12 @@ pub(super) fn body_json(client: &OpenRouterClient, req: &ChatRequest) -> serde_j
     serde_json::from_slice(bytes).unwrap()
 }
 
-/// Translator output budget: 4x source tokens clamped to [4096, 16384];
+/// Translator output budget: 5x source tokens clamped to [4096, 16384];
 /// an explicit override only wins when it asks for more.
 #[test]
 fn translator_max_tokens_scales_and_clamps() {
     assert_eq!(translator_max_tokens(100, None), 4096, "floor");
-    assert_eq!(translator_max_tokens(2000, None), 8000, "4x scaling");
+    assert_eq!(translator_max_tokens(2000, None), 10000, "5x scaling");
     assert_eq!(translator_max_tokens(5000, None), 16384, "cap");
     assert_eq!(
         translator_max_tokens(1000, Some(8000)),
@@ -605,7 +605,7 @@ fn translator_max_tokens_scales_and_clamps() {
     );
     assert_eq!(
         translator_max_tokens(1000, Some(1000)),
-        4096,
+        5000,
         "lower explicit cap must not starve the chunk"
     );
 }
