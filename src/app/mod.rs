@@ -3222,7 +3222,14 @@ impl App {
             Screen::Lexicon => self.lexicon.hints(),
         };
         let mut hints = hints_from(screen);
-        hints.extend_from_slice(chrome::global_hints());
+        // A screen that binds a global key itself (the Lexicon's Tab switches
+        // sections) wins over the global hint for that key — saying Tab twice
+        // in one footer row only confuses.
+        for global in chrome::global_hints() {
+            if !hints.iter().any(|h| h.key == global.key) {
+                hints.push(global.clone());
+            }
+        }
         hints
     }
 }
