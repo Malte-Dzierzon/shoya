@@ -31,6 +31,8 @@ import {
   filterLogLines,
   filterStructuredLogRows,
   formatCount,
+  hasStructuredLogs,
+  logSourceLabel,
   parseLogLine,
   pendingFromProgress,
   pipelineFlow,
@@ -177,10 +179,12 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
     () => checkpointVol() !== undefined && effectiveVolume() !== undefined && checkpointVol() !== effectiveVolume(),
   );
 
-  const logRows = createMemo(() => {
+  const structuredLogs = createMemo(() => {
     const snap = snapshot();
-    const structured = snap && snap.generated_ms > 0 ? snap.recent_logs ?? [] : [];
-    if (structured.length > 0) return filterStructuredLogRows(toStructuredLogRows(structured), logFilter());
+    return hasStructuredLogs(snap) ? snap?.recent_logs ?? [] : [];
+  });
+  const logRows = createMemo(() => {
+    if (structuredLogs().length > 0) return filterStructuredLogRows(toStructuredLogRows(structuredLogs()), logFilter());
     return filterLogLines(monitor()?.logs ?? [], logFilter()).map(parseLogLine);
   });
   const checkpointJson = createMemo(() => {
@@ -468,6 +472,7 @@ export function Monitor(props: { projectId?: string }): JSX.Element {
                     </Button>
                   </div>
                 </div>
+                <p class="m-0 mt-1.5 text-[12px] text-(--muted)">{logSourceLabel(structuredLogs().length > 0)}</p>
                 <div class="mt-3">
                   <SegmentedControl
                     items={LOG_FILTERS}

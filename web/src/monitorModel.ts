@@ -390,3 +390,20 @@ export function filterStructuredLogRows(rows: LogLineParts[], mode: LogFilter): 
   }
   return rows.filter((row) => row.level !== "info");
 }
+
+/**
+ * Whether the Monitor log stream can come from the producer snapshot:
+ * a snapshot exists (`generated_ms > 0`) and its `recent_logs` ring is
+ * non-empty. Otherwise the view falls back to the monitor-DTO text tail
+ * (debug.log + `[runner]` lines), whose levels are substring guesses.
+ */
+export function hasStructuredLogs(snapshot: DebugSnapshot | null | undefined): boolean {
+  return !!snapshot && snapshot.generated_ms > 0 && (snapshot.recent_logs?.length ?? 0) > 0;
+}
+
+/** Caption naming which lane feeds the log stream (honest source label). */
+export function logSourceLabel(structured: boolean): string {
+  return structured
+    ? "Structured snapshot logs — levels come from the producer."
+    : "Log tail (debug.log + runner) — no producer snapshot, levels guessed from the text.";
+}
