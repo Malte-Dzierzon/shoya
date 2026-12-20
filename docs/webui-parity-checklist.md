@@ -4,6 +4,8 @@ Stand: Scheibe 1 (Basis `b9dd0d0`). Streamlit bleibt unverändert als
 Referenz + Fallback. Jede Zeile: Streamlit-Feature → neue Umsetzung.
 Status: ✅ gebaut (Commit) · 🔨 im Bau · ⏭ entfällt (Begründung) ·
 MVP = war in Scheibe 0 schon da (wird auf Parität gehoben).
+> **Item 86 (2026-12-20):** `web_ui/` entfernt — dieses Dokument ist die
+> historische Parity-Aufzeichnung. Kanonischer Start: `shoya web` (`sha web`).
 
 Harte Regeln (Auftrag): Semantik aus dem Rust-Kern (`workspace::scan`,
 Domain-Stores, `lexicon_lock`), keine Python-Spiegelung neuer Logik;

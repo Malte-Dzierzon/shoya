@@ -6,7 +6,7 @@ remains [`AGENT.md`](../../AGENT.md) — on conflict, `AGENT.md` §2 wins.
 | Guide | Scope | File |
 | --- | --- | --- |
 | Rust styleguide | `src/`, tests, prompts, async/persistence conventions | [`rust-styleguide.md`](rust-styleguide.md) |
-| CSS / UI styleguide | `web_ui/` Streamlit dashboard (tokens, components, CSS injection) | [`css-styleguide.md`](css-styleguide.md) |
+| CSS / UI styleguide | `web/` Solid dashboard (see `web/STYLE.md`); `css-styleguide.md` below is the historical `web_ui/` reference | [`css-styleguide.md`](css-styleguide.md) |
 
 ## Rust styleguide
 
@@ -53,6 +53,9 @@ Source: [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.
   `shoya` / `~/.config/honya/` / `honya:data` compatibility names.
 
 ## CSS / UI styleguide (`web_ui/`)
+
+> **Superseded:** `web_ui/` wurde in Item 86 entfernt. Aktueller Styleguide
+> ist [`web/STYLE.md`](../../web/STYLE.md); das Folgende ist historische Referenz.
 
 - [`css-styleguide.md`](css-styleguide.md) — authoritative CSS reference
   for future `web_ui/` Streamlit work: Light/Dark color tokens, semantic

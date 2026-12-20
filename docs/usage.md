@@ -225,7 +225,7 @@ Every translation run also writes a human-readable session log into the project 
 
 The live feed behind the monitor (`<config dir>/debug-bus.jsonl`, `<config dir>/debug.log` at mode `0600`, rotated past 5 MiB) and the session logs share one switch: `SHOYA_DEBUG=0` (or deprecated `HONYA_DEBUG=0`) disables all file-backed debug output and the monitor idles.
 
-Installed without a checkout (`install.sh`/`install.ps1`), `sha` runs the sibling binary from any directory — no build is attempted. `--rebuild` needs a checkout; outside one it refuses with a hint instead of building. `sha web` self-provisions the dashboard on first run: it downloads `web_ui/` for the installed tag (pinned in `<prefix>/.shoya-tag`) into `~/.local/share/shoya/<tag>/` and reuses it offline afterwards. `SHOYA_WEB_UI_SOURCE` (dir path or URL base) overrides the download source, e.g. for mirrors or tests.
+Installed without a checkout (`install.sh`/`install.ps1`), `sha` runs the sibling binary from any directory — no build is attempted. `--rebuild` needs a checkout; outside one it refuses with a hint instead of building. `sha web` execs the sibling binary's `web` subcommand: the Solid dashboard (Axum server in `src/web/`, frontend embedded in the binary) — no downloads, no Python. From a checkout it builds the release binary first when sources changed.
 
 ## Headless runs
 
@@ -237,14 +237,14 @@ Why headless runs exist: translation is a queue, and queues belong in scripts, t
 
 Why the extra surface: the TUI is for translating; the dashboard is for watching.
 
-`web_ui/` is a Streamlit dashboard (indigo theme, sidebar nav) over the same shelf, one tab per stage:
+`shoya web` (or `sha web`) serves the Solid dashboard over the same shelf, one view per stage:
 
 - **Overview** — card grid with cover, progress and actions per project, plus the import box: loose shelf files with a supported extension and an upload field limited to `.epub .pdf .docx .html .txt .md` (narrower than the CLI importer above); importing shells out to `<bin> --import <file> [--project <name>]`, exit 0 means created.
 - **Project** — volumes and chapters with an `All · NeedsReview · Pending · Done` filter, volume-bible popover (first 2000 chars), per-chapter requeue/stop and progress bars; notices surface as a one-line banner above the list and toasts.
 - **Monitor** — read-only mirror of the Translate screen: run header with runtime from the `.honya.lock` age, a one-line pipeline bar (`translator / orchestrator / repair · workers N`), a `ch NNN done/total` chapter line, live preview and combined log. It ticks every 2 s only while a live run holds the lock, otherwise it idles at ~0 CPU.
-- **Lexicon** — native-table editors for `GLOSSARY.md` / `CHARACTERS.md` (main plus advanced columns) and rule cards for `STYLE.md`. Only the Markdown above the `<!-- honya:data … -->` block is edited; the machine block at the file end is preserved byte-identically (atomic temp → flush → rename), and saving with an active filter merges view rows back instead of dropping hidden ones.
+- **Lexicon** — entry-list editors for `GLOSSARY.md` / `CHARACTERS.md` (main plus advanced columns) and rule cards for `STYLE.md`. Project-root files are written through the domain stores (the `<!-- honya:data … -->` block is the source of truth and the table body is re-rendered, under `lexicon_lock`); volume-scoped files keep the data block byte-identical and edit only the body above it (atomic temp → flush → rename). Saving merges the sent rows back server-side, so rows hidden by an active filter are not dropped.
 - **QA & Reader** — chapter reader with line gutters, marker toggle and review filter. Review banners, legacy auto-fail boilerplate and reviewer prefixes are stripped from display; glossary/character terms get the same blue highlights as the TUI reader (case-insensitive, stem-based).
-- **Settings** — Agents & Models, Providers & Keys, Pipeline, General. Every save is read → merge → atomic write with mode `0600`; empty password fields never overwrite stored keys. The pipeline form offers the `guard-fallback` / `always` review modes and the `off` / `gate` / `standalone` review gates — `selective` review stays a config-file/TUI setting.
+- **Settings** — Agents & Models, Providers & Keys, Pipeline, General. Every save is read → merge → atomic write with mode `0600`; empty password fields never overwrite stored keys. The pipeline form offers the `guard-fallback` / `always` / `selective` review modes and the `off` / `gate` / `standalone` System-One review gates (raw passthrough onto the fresh `config.json`).
 
 ## See also
 

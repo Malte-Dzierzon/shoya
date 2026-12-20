@@ -39,7 +39,7 @@ Two paths lead to the same binaries. From a checkout, the launcher builds for yo
 $ ./sha --help
 Usage: sha [MODE] [ARGS]
   ./sha                     build if needed, launch TUI
-  sha web [--port N] [-- extra]  dashboard (first run downloads web_ui into ~/.local/share/shoya/<tag>/; reuses offline)
+  sha web [--port N] [--shelf DIR] [--dist DIR]  dashboard (Solid UI, runs `shoya web`)
   sha stream ...                alias of web (same flags)
   sha headless [ARGS]         run queue headless (maps to --headless)
   sha export [ARGS]           # render Markdown+EPUB+DOCX offline
@@ -49,8 +49,8 @@ Usage: sha [MODE] [ARGS]
   sha --version ..            passed through to shoya verbatim
   sha install [--prefix DIR] [--force]  link sha into DIR (~/.local/bin)
   sha uninstall [--prefix DIR]          remove linked sha
-  sha --help | help | -h      this help (no build, no network, no venv)
-Env: SHA_NO_BUILD=1 SHA_REBUILD=1 SHA_YES=1 SHA_QUIET=1 SHA_VERBOSE=1 SHA_NO_AUTO_INSTALL=1 SHOYA_WEB_UI_SOURCE=<dir|url> (mirror override for the web_ui download)
+  sha --help | help | -h      this help (no build, no network)
+Env: SHA_NO_BUILD=1 SHA_REBUILD=1 SHA_YES=1 SHA_QUIET=1 SHA_VERBOSE=1 SHA_NO_AUTO_INSTALL=1
 Flags: --dry-run (print only) --rebuild --yes --no-auto-install
 ```
 
