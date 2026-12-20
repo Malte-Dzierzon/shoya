@@ -241,7 +241,7 @@ fn default_continuity_sentences() -> usize {
 }
 
 fn default_parallel_workers() -> usize {
-    3
+    6
 }
 
 fn default_parallel_chapters() -> usize {

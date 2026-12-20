@@ -360,7 +360,7 @@ impl Overlay {
             release_channel: ReleaseChannel::default(),
             service_tier: None,
             parallel_lookahead: true,
-            parallel_workers: "3".to_string(),
+            parallel_workers: "6".to_string(),
             worker_stagger_ms: "400".to_string(),
             parallel_chapters: "2".to_string(),
             max_model_calls: "0".to_string(),
