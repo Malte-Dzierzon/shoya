@@ -79,6 +79,8 @@ export interface ActiveCallView {
   provider: string;
   model: string;
   agent: string;
+  /** Run-context volume stamped by the producer; absent on old snapshots. */
+  vol?: number | null;
   chapter: number | null;
   chunk: number | null;
   attempt: number | null;
@@ -86,7 +88,71 @@ export interface ActiveCallView {
   elapsed_ms: number;
   ttft_ms: number | null;
   stream_chars: number;
+  reasoning_chars?: number;
   est_tokens_per_sec: number;
+}
+
+export interface ActiveToolView {
+  name: string;
+  context: string;
+  elapsed_ms: number;
+}
+
+export interface CallStatsView {
+  agent: string;
+  model: string;
+  calls: number;
+  failures: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  duration_ms: number;
+  avg_duration_ms: number;
+  avg_ttft_ms: number | null;
+  tokens_per_sec: number;
+  cost_usd: number;
+}
+
+/** Per-stage evidence (kind: presync/chapter/chunk/prepass/review). */
+export interface StageStatusView {
+  kind: string;
+  active: number;
+  last_started_ms: number | null;
+  last_finished_ms: number | null;
+  last_duration_ms: number | null;
+  last_chapter: number | null;
+  last_vol: number | null;
+}
+
+/** One finished LLM call from the snapshot ring (exact ok/tokens/tok-s). */
+export interface RecentFinishedView {
+  id: string;
+  ts_ms: number;
+  provider: string;
+  model: string;
+  agent: string;
+  vol?: number | null;
+  chapter: number | null;
+  chunk: number | null;
+  attempt: number | null;
+  ok: boolean;
+  duration_ms: number;
+  ttft_ms: number | null;
+  think_ms?: number | null;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  tokens_per_sec: number;
+  cost_usd: number;
+  error: string | null;
+}
+
+/** One structured log line from the snapshot ring (producer level). */
+export interface RecentLogView {
+  ts_ms: number;
+  level: string;
+  msg: string;
 }
 
 export interface CachePrefixView {
@@ -112,6 +178,13 @@ export interface DebugSnapshot {
   active_calls: ActiveCallView[];
   dropped_lines: number;
   cache: CacheStatsView | null;
+  /** Per-(agent, model) call aggregates; absent on old snapshots. */
+  call_stats?: CallStatsView[];
+  active_tools?: ActiveToolView[];
+  presync_active?: boolean;
+  stages?: StageStatusView[];
+  recent_finished?: RecentFinishedView[];
+  recent_logs?: RecentLogView[];
 }
 
 // ------------------------------------------------------------ monitor DTO ---

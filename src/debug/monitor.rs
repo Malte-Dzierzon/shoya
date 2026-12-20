@@ -87,7 +87,6 @@ pub(crate) struct Monitor {
     calls: HashMap<String, CallView>,
     finished: VecDeque<CallView>,
     snapshot: Option<DebugSnapshot>,
-    snapshot_read_ms: Option<u64>,
     pub(crate) log_sel: usize,
     pub(crate) call_sel: usize,
     pub(crate) pane: Pane,
@@ -105,7 +104,6 @@ impl Monitor {
             calls: HashMap::new(),
             finished: VecDeque::new(),
             snapshot: None,
-            snapshot_read_ms: None,
             log_sel: 0,
             call_sel: 0,
             pane: Pane::Log,
@@ -163,8 +161,6 @@ impl Monitor {
         let Ok(snap) = serde_json::from_str::<DebugSnapshot>(&text) else {
             return;
         };
-        let now_ms = crate::debug::bus::snapshot_now_ms();
-        self.snapshot_read_ms = Some(now_ms);
         let live_ids: std::collections::HashSet<&str> =
             snap.active_calls.iter().map(|c| c.id.as_str()).collect();
         self.calls.retain(|id, _| live_ids.contains(id.as_str()));
@@ -180,19 +176,22 @@ impl Monitor {
     }
 
     fn source_status(&self) -> (String, bool) {
-        let Some(read_ms) = self.snapshot_read_ms else {
+        // Staleness is measured from the producer's own `generated_ms`,
+        // not from our last read: re-reading a frozen snapshot file every
+        // tick must not read as "fresh" (the old read-time check could
+        // never trip while the file existed).
+        let Some(snap) = self.snapshot.as_ref().filter(|s| s.generated_ms > 0) else {
             return ("waiting for source".to_string(), false);
         };
         let now_ms = crate::debug::bus::snapshot_now_ms();
-        let age_ms = now_ms.saturating_sub(read_ms);
+        let age_ms = now_ms.saturating_sub(snap.generated_ms);
         if age_ms > STALE_AFTER.as_millis() as u64 {
             return (format!("source stale ({}s ago)", age_ms / 1000), false);
         }
-        let run = self.snapshot.as_ref().is_some_and(|s| s.run_active);
-        let cache = self
-            .snapshot
+        let run = snap.run_active;
+        let cache = snap
+            .cache
             .as_ref()
-            .and_then(|s| s.cache.as_ref())
             .filter(|c| c.prompt_tokens > 0)
             .map(|c| {
                 format!(
@@ -203,12 +202,33 @@ impl Monitor {
                 )
             })
             .unwrap_or_default();
+        let (agg_calls, agg_completion, agg_duration) = snap
+            .call_stats
+            .iter()
+            .fold((0u64, 0u64, 0u64), |(c, t, d), s| {
+                (c + s.calls, t + s.completion_tokens, d + s.duration_ms)
+            });
+        let agg = if agg_calls > 0 && agg_duration > 0 {
+            format!(
+                " · avg {:.0} tok/s · {agg_calls} calls",
+                agg_completion as f64 / (agg_duration as f64 / 1000.0)
+            )
+        } else {
+            String::new()
+        };
+        let dropped = if snap.dropped_lines > 0 {
+            format!(" · dropped {}", snap.dropped_lines)
+        } else {
+            String::new()
+        };
         (
             format!(
-                "live · pid {} · {}{} · hb {}s ago",
-                self.snapshot.as_ref().map(|s| s.pid).unwrap_or(0),
+                "live · pid {} · {}{}{}{} · hb {}s ago",
+                snap.pid,
                 if run { "run active" } else { "idle" },
                 cache,
+                agg,
+                dropped,
                 age_ms / 1000
             ),
             true,
@@ -480,6 +500,19 @@ fn render_detail(f: &mut Frame, m: &Monitor, area: Rect) {
                     "tokens {} in / {} out · ${:.6}",
                     c.prompt, c.completion, c.cost_usd
                 )));
+                if let Some(s) = m.snapshot.as_ref().and_then(|sn| {
+                    sn.call_stats
+                        .iter()
+                        .find(|s| s.agent == c.agent && s.model == c.model)
+                }) {
+                    lines.push(Line::from(format!(
+                        "avg · {:.0} tok/s · {} avg · {} calls ({} err)",
+                        s.tokens_per_sec,
+                        fmt_ms(s.avg_duration_ms as u64),
+                        s.calls,
+                        s.failures
+                    )));
+                }
             }
             if let Some(e) = &c.error {
                 lines.push(Line::from(Span::styled(
@@ -539,6 +572,8 @@ fn render_log(f: &mut Frame, m: &Monitor, area: Rect) {
                 RowKind::LlmFinish => "✓",
                 RowKind::ToolStart => "⚙",
                 RowKind::ToolFinish => "✔",
+                RowKind::PhaseStart => "▶",
+                RowKind::PhaseFinish => "■",
                 RowKind::Log => "·",
             };
             let style = if focused && i == m.log_sel {
@@ -662,6 +697,7 @@ mod tests {
             provider: "prov".to_string(),
             model: "model-x".to_string(),
             agent: "translator".to_string(),
+            vol: Some(1),
             chapter: Some(2),
             chunk: Some(1),
             attempt: Some(0),
@@ -677,6 +713,7 @@ mod tests {
                 provider: "prov".to_string(),
                 model: "model-x".to_string(),
                 agent: "translator".to_string(),
+                vol: Some(1),
                 chapter: Some(2),
                 chunk: Some(1),
                 attempt: Some(0),
@@ -684,10 +721,17 @@ mod tests {
                 elapsed_ms: 50,
                 ttft_ms: Some(10),
                 stream_chars: 400,
+                reasoning_chars: 0,
                 est_tokens_per_sec: 20.0,
             }],
             dropped_lines: 0,
             cache: None,
+            call_stats: Vec::new(),
+            active_tools: Vec::new(),
+            presync_active: false,
+            stages: Vec::new(),
+            recent_finished: Vec::new(),
+            recent_logs: Vec::new(),
         };
         std::fs::write(&snapshot_path, serde_json::to_string(&snap).unwrap()).unwrap();
         m.refresh_snapshot();
@@ -702,7 +746,9 @@ mod tests {
             provider: "prov".to_string(),
             model: "model-x".to_string(),
             agent: "translator".to_string(),
+            vol: Some(1),
             chapter: Some(2),
+            think_ms: None,
             chunk: Some(1),
             attempt: Some(0),
             ok: true,
@@ -741,5 +787,62 @@ mod tests {
         assert!((done.tps - 40.5).abs() < 1e-9);
         assert!(!done.tps_estimated, "finish tok/s is exact, not estimated");
         assert!((done.cost_usd - 0.0012).abs() < 1e-9);
+    }
+
+    #[test]
+    fn frozen_snapshot_reads_stale_even_when_reread() {
+        use crate::debug::bus::DebugSnapshot;
+        let paths = test_paths("stale");
+        let snapshot_path = paths.snapshot.clone();
+        let mut m = Monitor::new(paths);
+        // A producer that died: the file still parses on every tick, but
+        // its generated_ms ages out — staleness must measure the producer
+        // heartbeat, not our read time.
+        let stale_ms = crate::debug::bus::snapshot_now_ms() - 60_000;
+        let snap = DebugSnapshot {
+            version: 1,
+            pid: 4242,
+            generated_ms: stale_ms,
+            run_active: false,
+            active_calls: Vec::new(),
+            dropped_lines: 3,
+            cache: None,
+            call_stats: vec![crate::debug::bus::CallStatsView {
+                agent: "translator".to_string(),
+                model: "model-x".to_string(),
+                calls: 4,
+                failures: 1,
+                prompt_tokens: 400,
+                completion_tokens: 200,
+                total_tokens: 600,
+                duration_ms: 4_000,
+                avg_duration_ms: 1_000.0,
+                avg_ttft_ms: Some(100.0),
+                tokens_per_sec: 50.0,
+                cost_usd: 0.01,
+            }],
+            active_tools: Vec::new(),
+            presync_active: false,
+            stages: Vec::new(),
+            recent_finished: Vec::new(),
+            recent_logs: Vec::new(),
+        };
+        std::fs::write(&snapshot_path, serde_json::to_string(&snap).unwrap()).unwrap();
+        m.refresh_snapshot();
+        let (status, live) = m.source_status();
+        assert!(status.contains("stale"), "{status}");
+        assert!(!live);
+        // A fresh heartbeat flips back to live and surfaces the aggregates.
+        let fresh = DebugSnapshot {
+            generated_ms: crate::debug::bus::snapshot_now_ms(),
+            ..snap
+        };
+        std::fs::write(&snapshot_path, serde_json::to_string(&fresh).unwrap()).unwrap();
+        m.refresh_snapshot();
+        let (status, live) = m.source_status();
+        assert!(live, "{status}");
+        assert!(status.contains("avg 50 tok/s"), "{status}");
+        assert!(status.contains("4 calls"), "{status}");
+        assert!(status.contains("dropped 3"), "{status}");
     }
 }

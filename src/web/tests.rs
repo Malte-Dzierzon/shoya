@@ -276,6 +276,7 @@ fn fixture_snapshot() -> DebugSnapshot {
             provider: "opencode-go".to_string(),
             model: "fixture-model".to_string(),
             agent: "translator".to_string(),
+            vol: Some(1),
             chapter: Some(1),
             chunk: Some(0),
             attempt: Some(1),
@@ -283,6 +284,7 @@ fn fixture_snapshot() -> DebugSnapshot {
             elapsed_ms: 1200,
             ttft_ms: Some(300),
             stream_chars: 400,
+            reasoning_chars: 0,
             est_tokens_per_sec: 12.5,
         }],
         dropped_lines: 0,
@@ -292,6 +294,12 @@ fn fixture_snapshot() -> DebugSnapshot {
             cache_hit_rate: 0.25,
             prefixes: Vec::new(),
         }),
+        call_stats: Vec::new(),
+        active_tools: Vec::new(),
+        presync_active: true,
+        stages: Vec::new(),
+        recent_finished: Vec::new(),
+        recent_logs: Vec::new(),
     }
 }
 
