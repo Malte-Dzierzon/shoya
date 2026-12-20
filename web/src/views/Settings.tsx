@@ -27,6 +27,8 @@ import {
   REVIEW_MODES,
   SERVICE_TIERS,
   buildModelOptions,
+  catalogAgeLabel,
+  catalogCountLabel,
   formatModelOption,
   keyStatusLabel,
   normalizeProvider,
@@ -385,11 +387,9 @@ export function Settings(): JSX.Element {
                         {(entry) => (
                           <div class="flex flex-wrap items-center gap-2 text-[13px]">
                             <span class="num font-medium text-(--fg-secondary)">{entry.slug}</span>
-                            <span class="num text-(--muted)">
-                              {entry.count !== null ? `${entry.count} models` : "no cache"}
-                            </span>
+                            <span class="num text-(--muted)">{catalogCountLabel(entry.count)}</span>
                             <Badge variant={entry.fresh ? "ok" : "neutral"}>{entry.fresh ? "fresh" : "stale / none"}</Badge>
-                            <span class="num text-(--muted)">{entry.age_secs}s old</span>
+                            <span class="num text-(--muted)">{catalogAgeLabel(entry.age_secs)}</span>
                           </div>
                         )}
                       </For>
