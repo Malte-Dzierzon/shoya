@@ -347,6 +347,19 @@ export function notesRows(text: string, charsPerLine = 24): number {
   return Math.min(8, Math.max(1, wrapped));
 }
 
+/**
+ * Textarea rows for a Notes field in the full-width entry list
+ * (Scheibe 5): the field spans the whole entry block, so it fits far
+ * more per line than the old grid cell — ~72 chars at typical widths,
+ * deliberately conservative (narrow windows wrap sooner; an extra
+ * row beats a clipped second line). Clamped to 1–6 rows: short notes
+ * stay one row tall, long ones grow but never dominate the block.
+ * Manual resize stays allowed.
+ */
+export function entryNotesRows(text: string): number {
+  return Math.min(6, notesRows(text, 72));
+}
+
 /** Textarea rows for a Style rule: its own line count, at least 4 visible. */
 export function styleRuleRows(text: string): number {
   return Math.min(8, Math.max(4, (text ?? "").split("\n").length));

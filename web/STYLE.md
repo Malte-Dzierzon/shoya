@@ -1,12 +1,13 @@
 # shoya Web UI — Style & Architecture Guide
 
 How to extend the Solid frontend (`web/`) without breaking the design
-system. This describes the state after Scheibe 4 (visibility polish on
-the Scheibe-3 state: dense Lexicon notes rows (1–8), sticky Lexicon
-column headers + QA reader titles docking under the shell header,
-SelectInput caller-width wins over the default `w-full`, title-first
-QA picker labels, Progress track on `--surface-hover`; Scheibe-3 and
-Scheibe-2 basis below). Functional mapping stays in
+system. This describes the state after Scheibe 5 (Lexicon grids
+replaced by entry lists — `EntryRow` blocks for Glossary/Characters;
+QA glossary highlights one tick up via `--accent-subtle` in
+styles.css; Scheibe-4 basis below: sticky QA reader titles docking
+under the shell header, SelectInput caller-width wins over the
+default `w-full`, title-first QA picker labels, Progress track on
+`--surface-hover`). Functional mapping stays in
 `../docs/webui-parity-checklist.md`.
 
 ## 1. Where things live
@@ -48,7 +49,7 @@ Token groups (consumed as arbitrary values, e.g. `bg-(--accent)`,
 | Surfaces | `--bg`, `--surface`, `--surface-subtle`, `--surface-hover`, `--surface-header` | page, cards, nested panels, sticky header (translucent) |
 | Ink | `--fg`, `--fg-secondary`, `--muted` | primary / secondary / tertiary text |
 | Borders | `--border`, `--border-strong` | hairlines, control borders, dashed empty states |
-| Accent | `--accent`, `--accent-hover`, `--accent-fg`, `--accent-subtle`, `--accent-border` | primary actions, focus rings, active nav/tab, links, highlights |
+| Accent | `--accent`, `--accent-hover`, `--accent-fg`, `--accent-subtle`, `--accent-border` | primary actions, focus rings, active nav/tab, links, highlights. `--accent-subtle` also backs the QA glossary-term highlights (Scheibe 5: +1 tick — light 0.08→0.13, dark 0.12→0.18; tune highlight strength here, never in the view) |
 | Status triads | `--ok/--warn/--bad` + `-subtle` + `-border` each | success/warning/danger: text, tinted bg, tinted border — always as a triad |
 | Radius | `--radius-xs` 3px, `--radius-sm` 5px, `--radius-md` 8px, `--radius-lg` 12px | lightly rounded, never pill-like (Scheibe 2): badges/meta pills/progress tracks use `--radius-sm`; the only true circle is the status dot |
 | Elevation | `--shadow-sm`, `--shadow-pop`, `--backdrop` | cards, popovers/modals, dialog backdrop |
@@ -117,7 +118,8 @@ Never import deep paths from views.
 |---|---|---|
 | `Button`, `LinkButton`, `buttonClasses` | `Button.tsx` | all clickable actions; variants `primary/secondary/ghost/danger`, sizes `sm/md`. Anchors that look like buttons use `LinkButton` |
 | `Badge`, `StatusBadge` | `Badge.tsx` | pills/labels. `StatusBadge` maps status slugs to variant+dot (+labels like `needs_review`→"Needs review", pulse for running-active states) |
-| `TextInput`, `TextArea`, `SelectInput`, `CellInput`, `CellTextArea`, `CheckLine`, `Field` | `FormControls.tsx` | token-styled controls; `Field` = label+hint wrapper; `CellInput` = dense h-8 variant for grids; `CellTextArea` = multi-line grid cell (long Notes, rows from content); `SelectInput` has the CSS chevron (`.select-input` in styles.css) and a caller width utility (`w-[170px]` etc.) replaces its default `w-full` (both classes resolved by stylesheet order — Scheibe 4) |
+| `TextInput`, `TextArea`, `SelectInput`, `CellInput`, `CellTextArea`, `CheckLine`, `Field` | `FormControls.tsx` | token-styled controls; `Field` = label+hint wrapper; `CellInput` = dense h-8 variant (entry meta rows); `CellTextArea` = multi-line entry Notes field (rows from content, resizable); `SelectInput` has the CSS chevron (`.select-input` in styles.css) and a caller width utility (`w-[170px]` etc.) replaces its default `w-full` (both classes resolved by stylesheet order — Scheibe 4) |
+| `EntryBlock`, `EntryPairHead`, `EntryHeadInput`, `EntryMetaField` | `EntryRow.tsx` | editable reference-list entries (Lexicon Glossary/Characters, Scheibe 5): hairline-separated block with a prominent Source → Target head pair (`EntryHeadInput`, h-10/15px medium, muted arrow between), a quiet label→control meta row (`EntryMetaField`), full-width Notes below, and a dezent delete button at the block edge. No table cells, no expand/collapse — the block itself is the editor; the head pair wraps instead of overflowing at narrow widths |
 | `Tabs`, `SegmentedControl` | `Tabs.tsx` | underline tab bar (arrow-key roving) / compact radio pills (filters, modes) |
 | `Modal` | `Dialog.tsx` | native `<dialog>`: focus trap/Esc/backdrop from the platform; `wide` for editors |
 | `PopoverPanel` | `Dialog.tsx` | `st.popover` equivalent: button trigger + panel, Esc/outside-close, `onOpen` for fresh data |
@@ -210,23 +212,25 @@ Per-view specifics:
   orchestration, `timer` Timeouts & resilience) plus the unchanged
   range hints.
 - **Lexicon**: segmented section (Glossary/Characters/Style) × mode
-  (Grid/Raw). Grids keep the full row list in state; filters only
-  narrow the display. Save sends the full list + `deleted_keys`
-  (server merge). Save bar is **static directly under the
-  tables** (solid surface, status text + synced/unsaved badge +
-  Save only — no scope/section chips): a sticky bottom bar in
-  document flow always covers the viewport strip behind it, so it
-  must never overlay rows. Grid cells align **top** (`align-top`)
-  so inputs sit flush with the Notes textarea tops. Notes cells
-  are real textareas (`CellTextArea`, rows from `notesRows` —
-  content-height **1–8** (Scheibe 4: empty/short notes stay one row
-  tall so the grid stays dense), resizable) and the Notes column
-  is the widest (`table-fixed` + `colgroup`); Style rule textareas
-  show ≥4 rows (`styleRuleRows`), Add-rule 5. Column headers are
-  **sticky** under the 68px shell header (`.lexicon-grid` +
-  `.lexicon-grid-wrap` in styles.css; the wrap only stops being a
-  horizontal scroll container at ≥1200px where the table always
-  fits) so labels survive a long grid scroll (Scheibe 4).
+  (List/Raw). Glossary and Characters are **entry lists**, not grids
+  (Scheibe 5; `EntryBlock`/`EntryPairHead`/`EntryMetaField` in
+  `components/EntryRow.tsx`): one entry = one hairline-separated
+  block — prominent Source → Target head pair, quiet meta row
+  (Category/Policy/Protected for Glossary, Aliases/Register for
+  Characters), full-width Notes textarea underneath (`CellTextArea`,
+  rows from `entryNotesRows` — content-height **1–6** at ~72
+  chars/line, resizable) and a dezent delete at the block edge. No
+  expand/collapse, no virtualization (462 blocks render as-is, like
+  the grid did). Glossary "Advanced fields" (Romaji/
+  DoNotTranslate/Forbidden/FirstCh) joins the meta row when toggled
+  on. Filters only narrow the display; save sends the full list +
+  `deleted_keys` (server merge) — hidden entries are written back
+  unchanged. Save bar is **static directly under the entries**
+  (solid surface, status text + synced/unsaved badge + Save only —
+  no scope/section chips): a sticky bottom bar in document flow
+  always covers the viewport strip behind it, so it must never
+  overlay entries. Style rules keep their own cards (textareas ≥4
+  rows via `styleRuleRows`, Add-rule 5).
 - **QA**: filter segmented + markers toggle, Prev/Picker/Next over
   the CONTEXT project's chapters only — the picker row always
   renders: with no visible chapter it shows the data-congruent
@@ -237,9 +241,10 @@ Per-view specifics:
   (`Vol NN · ch NNN — Title…`, project id only as the no-title
   fallback — `chapterLabel` in qaModel; the picker is scoped to
   the context project, so a leading slug hid the title). Numbered
-  Raw/Translated columns with `title`-tooltip highlights (no inner
-  scroll cap — the page scrolls; sticky header clears via
-  `scroll-padding-top`, and the RAW/TRANSLATED titles themselves
+  Raw/Translated columns with `title`-tooltip highlights on
+  `--accent-subtle` (Scheibe 5: one tick up in both modes — tune the
+  token, not the view; no inner scroll cap — the page scrolls; sticky
+  header clears via `scroll-padding-top`, and the RAW/TRANSLATED titles themselves
   dock under the shell header via `.qa-reader-title` in styles.css,
   Scheibe 4). Diagnoses: neutral card, warn only as accent
   (3px left edge + header icon/title), sized to content — no

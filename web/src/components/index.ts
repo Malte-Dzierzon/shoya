@@ -2,6 +2,8 @@ export { Badge, StatusBadge } from "./Badge";
 export type { BadgeProps, BadgeSize, BadgeVariant, StatusBadgeProps } from "./Badge";
 export { Disclosure } from "./Collapsible";
 export type { DisclosureProps } from "./Collapsible";
+export { EntryBlock, EntryHeadInput, EntryMetaField, EntryPairHead } from "./EntryRow";
+export type { EntryBlockProps, EntryHeadInputProps, EntryMetaFieldProps, EntryPairHeadProps } from "./EntryRow";
 export { FlowSteps } from "./FlowSteps";
 export type { FlowStep, FlowStepState } from "./FlowSteps";
 export { MaterialIcon } from "./MaterialIcons";
