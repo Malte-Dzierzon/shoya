@@ -171,10 +171,7 @@ function LiveStatus(props: { project: ProjectSummary }): JSX.Element {
       return () => clearInterval(timer);
     },
   );
-  const queue = () => {
-    const chapters = monitor()?.checkpoint?.["chapters"];
-    return Array.isArray(chapters) ? chapters.length : 0;
-  };
+  const queue = () => monitor()?.checkpoint?.chapters.length ?? 0;
   return (
     <div class="mt-3 rounded-(--radius-md) border border-(--border) bg-(--surface-subtle) px-4 py-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -189,8 +186,8 @@ function LiveStatus(props: { project: ProjectSummary }): JSX.Element {
         <MetaPills
           items={[
             ["pid", String(props.project.run.pid ?? monitor()?.diagnostics.run.pid ?? "—")],
-            ["vol", String(monitor()?.checkpoint?.["vol"] ?? "?")],
-            ["queue", `${queue()} ch`],
+            ["vol", String(monitor()?.checkpoint?.vol ?? "?")],
+            ["queue", monitor()?.checkpoint?.whole_project ? `${queue()} ch segment` : `${queue()} ch`],
           ]}
         />
       </div>

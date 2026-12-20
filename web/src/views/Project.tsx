@@ -154,6 +154,9 @@ export function Project(props: { projectId?: string }): JSX.Element {
         <td class="px-3 py-3 text-[13px] text-(--fg-secondary) whitespace-nowrap">
           {ch.has_translated ? <span class="text-(--ok) font-medium">Yes</span> : "—"}
         </td>
+        <td class="num px-3 py-3 text-[13px] whitespace-nowrap text-(--fg-secondary)">
+          {ch.total_chunks > 0 ? `${ch.committed_chunks}/${ch.total_chunks}` : "—"}
+        </td>
         <td class="px-3 py-3">
           <div class="flex flex-wrap items-center gap-1.5 justify-end">
             <Button
@@ -397,6 +400,7 @@ export function Project(props: { projectId?: string }): JSX.Element {
                         <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Title</th>
                         <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Status</th>
                         <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Translated</th>
+                        <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted)">Chunks</th>
                         <th class="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-(--muted) text-right">Actions</th>
                       </tr>
                     </thead>
@@ -405,7 +409,7 @@ export function Project(props: { projectId?: string }): JSX.Element {
                         each={paging().pageItems}
                         fallback={
                           <tr>
-                            <td colspan={5} class="px-3 py-8 text-center text-[13.5px] text-(--muted)">
+                            <td colspan={6} class="px-3 py-8 text-center text-[13.5px] text-(--muted)">
                               No chapters match this filter.
                             </td>
                           </tr>
