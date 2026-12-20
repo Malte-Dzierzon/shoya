@@ -80,7 +80,7 @@ whoever fetches first (TUI or backend) supplies both UIs.
 | `chunk_target_tokens` | `2500` | target chunk size |
 | `chunk_hard_cap_tokens` | `3400` | hard chunk ceiling |
 | `continuity_sentences` | `3` | prior target-language sentences per chunk |
-| `parallel_workers` | `3` | translator workers per chapter |
+| `parallel_workers` | `6` | translator workers per chapter |
 | `worker_stagger_ms` | `400` | stagger between worker starts |
 | `parallel_lookahead` | `true` | legacy serial-path draft lookahead |
 | `retry_attempts` | `2` | sends per HTTP call on transient faults (rate limits get a deeper budget) |
@@ -97,7 +97,7 @@ whoever fetches first (TUI or backend) supplies both UIs.
 | `bilingual_epub` | `false` | mirror every translated paragraph with its source in EPUB exports |
 
 The WebUI Settings tab shows its own fallback values for keys missing from
-`config.json` — `parallel_workers` 4 (Rust default 3), `chunk_target_tokens`
+`config.json` — `parallel_workers` 6 (Rust default 6), `chunk_target_tokens`
 1200 (Rust default 2500), plus `retry_attempts` 5, `retry_cooldown_secs` 30,
 `first_token_timeout_secs` 60, `loop_stall_secs` 600, and
 `max_chapter_retranslates` 1 (Rust defaults 2, 5, 35, 180, and 2). Saving the

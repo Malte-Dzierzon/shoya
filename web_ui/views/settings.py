@@ -348,7 +348,7 @@ def _pipeline_tab(cfg: dict) -> None:
         st.subheader("Concurrency & chunking")
         c1, c2 = st.columns(2)
         workers = c1.number_input("Parallel workers", 1, 16,
-                                  int(cfg.get("parallel_workers", 4) or 4),
+                                  int(cfg.get("parallel_workers", 6) or 6),
                                   help="`parallel_workers`")
         chunk = c2.number_input("Chunk target tokens", 100, 20000,
                                 int(cfg.get("chunk_target_tokens", 1200) or 1200),

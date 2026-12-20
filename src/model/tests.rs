@@ -354,11 +354,11 @@ fn app_config_defaults_missing_parallel_lookahead_to_enabled() {
 #[test]
 fn app_config_defaults_parallel_pool_fields() {
     let cfg = AppConfig::default();
-    assert_eq!(cfg.parallel_workers, 3);
+    assert_eq!(cfg.parallel_workers, 6);
     assert_eq!(cfg.worker_stagger_ms, 400);
     assert_eq!(cfg.review_mode, ReviewMode::GuardFallback);
     assert_eq!(cfg.orchestrator_mode, OrchestratorMode::ChapterPreSync);
-    assert_eq!(cfg.parallel_workers_clamped(), 3);
+    assert_eq!(cfg.parallel_workers_clamped(), 6);
 
     let over = AppConfig {
         parallel_workers: 99,
