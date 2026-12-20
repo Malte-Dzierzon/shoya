@@ -12,6 +12,8 @@ import {
   formatMs,
   parseLogLine,
   logLineLevel,
+  hasStructuredLogs,
+  logSourceLabel,
   pipelineFlow,
   producerLogLevel,
   pendingFromProgress,
@@ -463,5 +465,16 @@ describe("structured log rows", () => {
     assert.deepEqual(filterStructuredLogRows(rows(), "problems").map((r) => r.level), ["warn", "error"]);
     assert.deepEqual(filterStructuredLogRows(rows(), "pipeline").map((r) => r.text), ["chunk 3 retrying"]);
     assert.equal(filterStructuredLogRows(rows(), "all").length, 3);
+  });
+
+  it("detects the structured lane and labels its source honestly", () => {
+    const log = { ts_ms: 1_700_000_000_000, level: "warn", msg: "quota window 60s — parked quota-waiting" };
+    assert.equal(hasStructuredLogs(snapshot({ recent_logs: [log] })), true);
+    assert.equal(hasStructuredLogs(snapshot({ recent_logs: [] })), false);
+    assert.equal(hasStructuredLogs(snapshot({ generated_ms: 0, recent_logs: [log] })), false);
+    assert.equal(hasStructuredLogs(undefined), false);
+    assert.match(logSourceLabel(true), /producer/);
+    assert.match(logSourceLabel(false), /debug\.log \+ runner/);
+    assert.match(logSourceLabel(false), /no producer snapshot/);
   });
 });

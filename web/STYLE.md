@@ -212,7 +212,9 @@ Per-view specifics:
   structured `recent_logs` (producer level drives chip + problems
   filter; stamp from `ts_ms`); the monitor-DTO text tail
   (debug.log + `[runner]` lines from `project_monitor.rs`) is the
-  no-producer fallback lane and keeps the substring level guess.
+  no-producer fallback lane and keeps the substring level guess. The
+  active lane is captioned under the Logs heading (`logSourceLabel`)
+  so the fallback never masquerades as producer-typed levels.
   Diagnostics as a `Disclosure` (paths + typed checkpoint view only —
   run state already lives in the hero, no pill row; a
   `whole_project` checkpoint is labelled as the in-flight segment
