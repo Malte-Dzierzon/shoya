@@ -23,6 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use futures::{StreamExt, stream};
 use serde::Deserialize;
 
 use super::super::style_refine::style_block_for;
@@ -42,6 +43,12 @@ use crate::llm::structured::chat_structured;
 use crate::llm::{ChatRequest, Message, Usage};
 use crate::model::{AgentModel, AppEvent, LogLevel};
 use crate::workspace::Workspace;
+
+/// In-flight cap for parallel classification calls, mirroring
+/// `window_scan`'s window parallelism: classification calls are
+/// latency-bound (measured Ø ~27 s), so overlapping up to three keeps
+/// the slowest batch — not the sum — on the stage's critical path.
+const CLASSIFY_PARALLELISM: usize = 3;
 
 /// Structured payload of one classification call (E3 step 4).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -196,6 +203,8 @@ async fn classify_batch(
 /// breaks the loop with the rest deferred. Acceptance is `entity=true`
 /// plus a non-empty span passing the NFC-verbatim check against the
 /// candidate's chapter text.
+/// Batch calls overlap (bounded `buffered`, consumed in batch order
+/// below); prompts and per-batch timeouts are unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn classify_candidates(
     client: &dyn LlmClient,
@@ -216,16 +225,39 @@ pub(super) async fn classify_candidates(
         .first()
         .map(|(ch, _)| *ch)
         .unwrap_or(default_chapter);
-    let batches: Vec<&[ScannedCandidate]> = candidates.chunks(SCANNER_BATCH_SIZE).collect();
-    let taken = batches.len().min(max_batches);
+    let n_batches = candidates.len().div_ceil(SCANNER_BATCH_SIZE);
+    let taken = n_batches.min(max_batches);
     report.deferred = candidates.len().saturating_sub(taken * SCANNER_BATCH_SIZE);
+    // P2 budget pre-applied to the fetched count (one call per batch):
+    // the stage never speculatively spends past `max_calls`, so the
+    // serial loop's break-at-budget counts stay exact.
+    let fetched = taken.min(max_calls.unwrap_or(usize::MAX));
+    // Owned batch clones (the `refine::subagent` buffered pattern):
+    // borrowed slices in the stream items break the map closure's
+    // FnOnce generality; the clone cost is noise next to a call.
+    let fetched_candidates = candidates.len().min(fetched * SCANNER_BATCH_SIZE);
+    let owned: Vec<Vec<ScannedCandidate>> = candidates[..fetched_candidates]
+        .chunks(SCANNER_BATCH_SIZE)
+        .map(|b| b.to_vec())
+        .collect();
+    // Classification calls overlap at up to [`CLASSIFY_PARALLELISM`];
+    // each prompt is a pure function of its batch slice, so overlap
+    // cannot change a request. `buffered` yields in batch order and
+    // the acceptance loop below consumes exactly the serial sequence.
+    // A failed batch still aborts the stage: consumption stops there
+    // and already-started later batches drop uncounted/unapplied —
+    // accepted/dropped/deferred match the serial loop; only the
+    // speculative in-flight spend past the failure differs.
+    let mut pending = stream::iter(owned)
+        .map(|batch| async move {
+            let result =
+                classify_batch(client, model, default_chapter, chapters, &batch, timeout).await;
+            (batch, result)
+        })
+        .buffered(CLASSIFY_PARALLELISM);
     let mut processed = 0usize;
-    for batch in &batches[..taken] {
-        if max_calls.is_some_and(|budget| report.calls >= budget) {
-            report.deferred += candidates.len() - processed;
-            break;
-        }
-        match classify_batch(client, model, default_chapter, chapters, batch, timeout).await {
+    while let Some((batch, result)) = pending.next().await {
+        match result {
             Ok((payload, usage)) => {
                 report.calls += 1;
                 report.usage.add(&usage);
@@ -260,6 +292,11 @@ pub(super) async fn classify_candidates(
                 break;
             }
         }
+    }
+    if !report.failed && fetched < taken {
+        // The pre-applied budget cut the stage short: the rest counts
+        // deferred exactly as the serial loop's break-at-budget did.
+        report.deferred += candidates.len() - processed;
     }
     report
 }
@@ -908,5 +945,174 @@ mod tests {
             "the second batch's candidates deferred: {report:?}"
         );
         assert_eq!(client.classification_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Deterministic classification probe for the overlap tests:
+    /// echoes every candidate parsed from the prompt as accepted
+    /// (span = surface, present verbatim in the test texts). Calls
+    /// sleep inversely to batch index (batch 0 slowest, so completion
+    /// order differs from batch order), track peak in-flight calls,
+    /// and fail when a batch contains `fail_marker` exactly.
+    struct ClassifyProbe {
+        calls: AtomicU32,
+        inflight: AtomicU32,
+        peak: AtomicU32,
+        fail_marker: Option<String>,
+    }
+
+    #[async_trait]
+    impl LlmClient for ClassifyProbe {
+        async fn chat(&self, req: &ChatRequest) -> LlmResult<ChatResponse> {
+            let schema = match &req.response_format {
+                Some(ResponseFormat::JsonSchema { json_schema }) => json_schema.name.as_str(),
+                _ => "",
+            };
+            if schema != "union_classification" {
+                return Ok(response("{}"));
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = req
+                .messages
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let candidates: Vec<&str> = body
+                .split("candidate=\"")
+                .skip(1)
+                .map(|tail| tail.split('"').next().unwrap_or(""))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if self
+                .fail_marker
+                .as_deref()
+                .is_some_and(|m| candidates.contains(&m))
+            {
+                return Err(crate::llm::client::LlmError::Api {
+                    status: 500,
+                    message: "classify probe failure".to_string(),
+                });
+            }
+            let first_idx: usize = candidates
+                .first()
+                .and_then(|s| s.strip_prefix("Name"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let batch_idx = (first_idx / SCANNER_BATCH_SIZE) as u64;
+            let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis((3 - batch_idx.min(2)) * 100)).await;
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            let answers: Vec<_> = candidates
+                .iter()
+                .map(|s| serde_json::json!({"candidate": s, "entity": true, "span": s}))
+                .collect();
+            Ok(response(
+                &serde_json::json!({ "answers": answers }).to_string(),
+            ))
+        }
+    }
+
+    fn probe_candidates(n: usize) -> (String, Vec<ScannedCandidate>) {
+        let text: String = (0..n)
+            .map(|i| format!("Name{i} は静かに笑った。"))
+            .collect();
+        let candidates: Vec<ScannedCandidate> = (0..n)
+            .map(|i| ScannedCandidate {
+                surface: format!("Name{i}"),
+                frequency: 1,
+                evidence: vec![format!("Name{i} は静かに笑った。")],
+                first_chapter: Some(1),
+            })
+            .collect();
+        (text, candidates)
+    }
+
+    /// Overlap proof: 3 batches (40+40+40) with inverse delays
+    /// (300/200/100 ms) run concurrently (peak in-flight ≥ 2, wall
+    /// below the 600 ms serial sum) yet accepted surfaces come back
+    /// in exact input order — the serial consumption sequence.
+    #[tokio::test]
+    async fn classify_batches_overlap_and_keep_batch_order() {
+        let (text, candidates) = probe_candidates(120);
+        let client = ClassifyProbe {
+            calls: AtomicU32::new(0),
+            inflight: AtomicU32::new(0),
+            peak: AtomicU32::new(0),
+            fail_marker: None,
+        };
+        let started = std::time::Instant::now();
+        let report = classify_candidates(
+            &client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            client.peak.load(Ordering::SeqCst) >= 2,
+            "classification calls overlapped: peak={}",
+            client.peak.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "wall {elapsed:?} below the 600 ms serial sum"
+        );
+        assert_eq!(client.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(report.calls, 3, "{report:?}");
+        assert!(!report.failed, "{report:?}");
+        assert_eq!(report.deferred, 0, "{report:?}");
+        assert!(report.dropped_surfaces.is_empty(), "{report:?}");
+        let accepted: Vec<&str> = report.accepted.iter().map(|c| c.surface.as_str()).collect();
+        let expected: Vec<String> = (0..120).map(|i| format!("Name{i}")).collect();
+        assert_eq!(
+            accepted,
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "accepted in exact serial batch order"
+        );
+    }
+
+    /// Failure semantics preserved: batch 1 (first candidate Name40)
+    /// fails ⇒ only batch 0's candidates were accepted, the rest
+    /// (including the speculatively fetched batch 2) is deferred and
+    /// the stage reports failed — exactly the serial loop's outcome.
+    #[tokio::test]
+    async fn classify_failure_discards_later_batches_and_defers_rest() {
+        let (text, candidates) = probe_candidates(120);
+        let client = ClassifyProbe {
+            calls: AtomicU32::new(0),
+            inflight: AtomicU32::new(0),
+            peak: AtomicU32::new(0),
+            fail_marker: Some("Name40".to_string()),
+        };
+        let report = classify_candidates(
+            &client,
+            &AgentModel::openrouter("mock"),
+            1,
+            &[(1, &text)],
+            &candidates,
+            Duration::from_secs(5),
+            3,
+            None,
+        )
+        .await;
+        assert!(report.failed, "{report:?}");
+        assert_eq!(report.calls, 1, "only the consumed batch counted");
+        assert_eq!(report.accepted.len(), 40, "{report:?}");
+        assert_eq!(
+            report.accepted.first().map(|c| c.surface.as_str()),
+            Some("Name0")
+        );
+        assert_eq!(
+            report.accepted.last().map(|c| c.surface.as_str()),
+            Some("Name39")
+        );
+        assert!(report.dropped_surfaces.is_empty(), "{report:?}");
+        assert_eq!(report.deferred, 80, "{report:?}");
     }
 }
