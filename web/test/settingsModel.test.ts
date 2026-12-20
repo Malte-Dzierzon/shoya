@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import {
   CUSTOM_SENTINEL,
   buildModelOptions,
+  catalogAgeLabel,
+  catalogCountLabel,
   formatModelOption,
   keyStatusLabel,
   normalizeProvider,
@@ -122,5 +124,19 @@ describe("keyStatusLabel", () => {
     assert.equal(keyStatusLabel({ field: "x", label: "X", stored: true, env_override: "X_KEY" }), "env override");
     assert.equal(keyStatusLabel({ field: "x", label: "X", stored: true }), "stored");
     assert.equal(keyStatusLabel({ field: "x", label: "X", stored: false }), "not configured");
+  });
+});
+
+describe("catalog labels", () => {
+  it("renders the -1 no-timestamp sentinel honestly, never as an age", () => {
+    assert.equal(catalogAgeLabel(-1), "no timestamp");
+    assert.equal(catalogAgeLabel(42), "42s old");
+    assert.equal(catalogAgeLabel(0), "0s old");
+  });
+
+  it("pluralizes the model count and labels a missing cache", () => {
+    assert.equal(catalogCountLabel(null), "no cache");
+    assert.equal(catalogCountLabel(1), "1 model");
+    assert.equal(catalogCountLabel(5), "5 models");
   });
 });

@@ -169,3 +169,18 @@ export function keyStatusLabel(key: KeyView): string {
       return "not configured";
   }
 }
+
+/** Catalog count label; `null` = no cache on disk (producer `CatalogStatus.count`). */
+export function catalogCountLabel(count: number | null): string {
+  return count === null ? "no cache" : `${count} model${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * Catalog age label. The producer encodes "no fetch timestamp" (missing
+ * cache or a cache file with `fetched_at_unix_secs == 0`, see
+ * `catalog_status` in `src/web/settings.rs`) as `age_secs = -1`; clock
+ * skew can also go negative. Never render those as a literal "-1s old".
+ */
+export function catalogAgeLabel(ageSecs: number): string {
+  return ageSecs >= 0 ? `${ageSecs}s old` : "no timestamp";
+}
