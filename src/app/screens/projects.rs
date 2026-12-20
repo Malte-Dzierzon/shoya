@@ -390,7 +390,9 @@ impl crate::app::App {
                 return;
             }
             let __src = active.project.source_language;
-            self.reader.load(&active.workspace, chapter, __src);
+            let __target = active.project.target_language;
+            self.reader
+                .load(&active.workspace, chapter, __src, __target);
             self.screen = Screen::Reader;
         } else {
             self.toast = Some(Toast::warn("no project open"));

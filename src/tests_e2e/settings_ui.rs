@@ -63,7 +63,12 @@ fn reader_note_overlay_saves_line_annotation() {
 
     let mut app = fresh_app();
     app.active = Some(active);
-    app.reader.load(&ws, 1, crate::model::SourceLanguage::Auto);
+    app.reader.load(
+        &ws,
+        1,
+        crate::model::SourceLanguage::Auto,
+        crate::model::TargetLanguage::default(),
+    );
     app.screen = Screen::Reader;
     app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
     app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty()));
