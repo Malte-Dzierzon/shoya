@@ -549,22 +549,11 @@ fn project_cells(p: &Project, name_w: usize, foreign_busy: bool, theme: &Theme) 
             &truncate_cols(&thai_display_safe(&name_src), name_w),
             name_w,
         ),
-        vol: format!("Vol.{}  ", p.volumes.first().map(|v| v.number).unwrap_or(1)),
-        tally: format!(
-            "{}{}{} {}{}{} {}{}{} {}{}{}  ",
-            glyphs::MOON_FULL,
-            glyphs::ICON_GAP,
-            tally.0,
-            glyphs::MOON_FIRST_QUARTER,
-            glyphs::ICON_GAP,
-            tally.1,
-            glyphs::MOON_NEW,
-            glyphs::ICON_GAP,
-            tally.2,
-            glyphs::CROSS,
-            glyphs::ICON_GAP,
-            tally.3
-        ),
+        vol: format!("{} vol{}  ", p.volumes.len(), plural(p.volumes.len())),
+        tally: {
+            let t = super::project::tally_label(tally);
+            if t.is_empty() { t } else { format!("{t}  ") }
+        },
         touched: if foreign_busy {
             "running elsewhere".to_string()
         } else {
