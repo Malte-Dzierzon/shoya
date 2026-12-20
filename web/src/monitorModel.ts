@@ -228,7 +228,7 @@ export function stageModelLabel(role: string, model: string): string {
 export type PipelineFlowState = "done" | "active" | "waiting" | "unknown";
 
 export interface PipelineFlowStep {
-  key: "presync" | "translation" | "review" | "commit";
+  key: "prepass" | "presync" | "translation" | "review" | "commit";
   label: string;
   detail: string;
   state: PipelineFlowState;
@@ -258,6 +258,9 @@ interface StationSpec {
 }
 
 const STATIONS: StationSpec[] = [
+  // Per-volume pre-extraction runs on the orchestrator lane before the
+  // volume's chapters (producer `prepass` phase evidence).
+  { key: "prepass", label: "Prepass", kind: "prepass", modelRole: "orchestrator" },
   { key: "presync", label: "Presync / window scan", kind: "presync", modelRole: "orchestrator" },
   { key: "translation", label: "Chunk translation", kind: "chunk", modelRole: "translator" },
   { key: "review", label: "Review / guard", kind: "review", modelRole: "reviewer" },
@@ -267,7 +270,7 @@ const STATIONS: StationSpec[] = [
 ];
 
 /**
- * The four pipeline stations from producer stage evidence only
+ * The five pipeline stations from producer stage evidence only
  * (`stages[]` PhaseStarted/Finished pairs + the `presync_active` flag).
  * File/volume state from the monitor DTO never promotes a station:
  * absent kinds are `unknown` (never ran this session), and without a

@@ -220,7 +220,6 @@ export interface MonitorDto {
     title: string | null;
     chunk_done: number;
     chunk_total: number;
-    path: string | null;
   };
   volume_progress: { done: number; total: number; needs_review: number } | null;
   preview: { heading: string; body: string };

@@ -55,7 +55,7 @@ export function FlowSteps(props: { steps: FlowStep[] }): JSX.Element {
                 value={step.key}
                 completed={step.state === "done"}
                 disabled
-                class="flex min-w-[168px] flex-1 basis-0 items-start gap-2.5"
+                class="flex min-w-[152px] flex-1 basis-0 items-start gap-2.5"
               >
                 <BaseStepper.Indicator
                   class={[

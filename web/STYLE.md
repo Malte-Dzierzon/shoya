@@ -186,20 +186,24 @@ Per-view specifics:
   chapter table with 50/page pagination + search/filter.
 - **Monitor**: status hero (poll 2s only while running), then the
   **pipeline flow card**: `FlowSteps` is a **single nowrap row**
-  (equal `flex-1 basis-0 min-w-[168px]` stations, visible
+  (equal `flex-1 basis-0 min-w-[152px]` stations, visible
   connectors, horizontal scroll only below that width; the active
   station is filled/accented). Station states come from producer
   stage evidence only (`stages[]` PhaseStarted/Finished pairs in
   the SSE snapshot + the snapshot's own `presync_active` flag;
-  `pipelineFlow` in `monitorModel.ts`): presync←`presync`,
-  translation←`chunk`, review←`review`, commit←`chapter` (the
-  chapter phase closes on completion — there is no commit kind).
+  `pipelineFlow` in `monitorModel.ts`): prepass←`prepass` (per-volume,
+  orchestrator lane, before the volume's chapters),
+  presync←`presync`, translation←`chunk`, review←`review`,
+  commit←`chapter` (the chapter phase closes on completion — there
+  is no commit kind).
   Absent kinds and "no producer snapshot yet" render neutral
   `unknown` — an idle shelf never shows DONE; done/active details
   carry `last_duration_ms`/`last_chapter`/`last_vol` when recorded.
   Per-step details are **distinct per station**. The
   configured-stages line is a small muted footer under a hairline
-  (truncated, full text in `title`). Current-state bars are
+  (truncated, full text in `title`). The current-state card is
+  badged **On disk** (latest translated chapter/file state from the
+  monitor DTO — never the live run). Current-state bars are
   **labelled** (`Chunks 1/2 · 50%`, `Chapters 1/3 · 33%`) at equal
   heights. Logs render as **one continuous stream** in a single
   box: level chip inline left, muted stamp/source, message
@@ -209,7 +213,8 @@ Per-view specifics:
   filter; stamp from `ts_ms`); the monitor-DTO text tail
   (debug.log + `[runner]` lines from `project_monitor.rs`) is the
   no-producer fallback lane and keeps the substring level guess.
-  Diagnostics as a `Disclosure` (typed checkpoint view; a
+  Diagnostics as a `Disclosure` (paths + typed checkpoint view only —
+  run state already lives in the hero, no pill row; a
   `whole_project` checkpoint is labelled as the in-flight segment
   it is), then the SSE telemetry **card** (status chips grouped in
   one subdued chip row — `presync active` is its own badge when
