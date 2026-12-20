@@ -3739,14 +3739,6 @@ fn hash_verified_with_code(
     )
 }
 
-fn undecided_warn_count() -> usize {
-    crate::debug::bus::global()
-        .feed_lines()
-        .iter()
-        .filter(|line| line.contains("generic undetermined code `und`"))
-        .count()
-}
-
 /// Auto project + Japanese chapter text: the chapter-start resolution
 /// binds `ja` (not `und`) on verify and commit alike, so a rerun
 /// resumes every chunk the first run committed.
@@ -3821,7 +3813,10 @@ async fn auto_jp_chapter_binds_detected_ja_verify_and_commit() {
 }
 
 /// Auto project + undecidable text: binding stays `und` and the
-/// unresolved-Auto warning record fires visibly.
+/// unresolved-Auto warning record fires visibly (once per process —
+/// the test re-arms the warn-once gate and pins visibility at the
+/// feed tail right after a direct resolution, since a count taken
+/// after the whole pipeline run would race the shared 256-line ring).
 #[tokio::test]
 async fn auto_undecidable_chapter_binds_und_and_warns() {
     let (base, ws) = temp_ws("resume_auto_und");
@@ -3855,12 +3850,20 @@ async fn auto_undecidable_chapter_binds_und_and_warns() {
         SourceLanguage::Auto,
         TargetLanguage::Thai,
     );
-    let warns_before = undecided_warn_count();
-    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
+    crate::model::reset_auto_unresolved_warning_for_tests();
+    assert_eq!(
+        SourceLanguage::Auto.resolve_for_text(&raw),
+        crate::model::LanguageCode::UND
+    );
+    let feed = crate::debug::bus::global().feed_lines();
     assert!(
-        undecided_warn_count() > warns_before,
+        feed.iter()
+            .rev()
+            .take(64)
+            .any(|line| line.contains("generic undetermined code `und`")),
         "unresolved Auto chapter must leave a visible warning record"
     );
+    run_pipeline(ctx, vec![1]).await.expect("run_pipeline");
     let on_disk = translation::read_translated(&ws, 1).await;
     let all: BTreeSet<u32> = chunks.iter().map(|c| c.index as u32).collect();
     assert_eq!(
