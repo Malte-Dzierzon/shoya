@@ -505,11 +505,33 @@ pub fn render_table(terms: &[GlossaryTerm]) -> String {
 /// `glossary-blurb …B→…B` log line as the speed-vs-accuracy gauge.
 pub const TOP_K_GLOSSARY_BLURB: usize = 20;
 
-/// Case-insensitive term test with English inflection tolerance: the chunk
-/// matches when it contains the term or the term with an `s`/`es`/`ed`/`ing`
-/// ending (plus the silent-`e` drop for `ing`/`ed`). `to_lowercase` is the
-/// casefold available in Rust std. Japanese terms are unaffected — kana and
-/// kanji have no case and never take these endings.
+/// Word character for [`term_in_chunk`] token boundaries: the same
+/// alphanumeric/`_` class the audit's word scans use.
+fn is_term_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Scripts written without word separation (kana/kanji, Thai) have no
+/// token boundaries a boundary test could check; a substring test is the
+/// only occurrence signal they have.
+fn is_unsegmented_script_char(ch: char) -> bool {
+    matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{0e00}'..='\u{0e7f}')
+}
+
+/// Case-insensitive, token-boundary term test with English inflection
+/// tolerance: the term matches when its token sequence occurs in the chunk
+/// as whole tokens — the last token may also carry an `s`/`es`/`ed`/`ing`
+/// ending (plus the silent-`e` drop for `ed`/`ing` on e-stems), so inflected
+/// forms still match as tokens (`boxes` for `box`, `making` for `make`,
+/// `walked` for `walk`). A term that occurs only as a substring inside
+/// another word (`art` in `partly`) does not match: short terms otherwise
+/// pull unrelated chunks into the prompt blurb and the stem guard.
+/// Apostrophes and hyphens are separators on both sides, so `klein's`
+/// tokenizes to the same sequence as ``klein s``.
+///
+/// Two rule-based exceptions keep the substring test: terms in scripts
+/// written without word separation (kana/kanji, Thai — no boundary exists
+/// to test) and purely punctuation/symbol terms (no tokens at all).
 ///
 /// Single home for chunk matching: the pipeline snapshot filter and the
 /// Top-K blurb re-filter both go through here (the pipeline's
@@ -521,28 +543,109 @@ pub fn term_in_chunk(chunk_text_lower: &str, term: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    if chunk_text_lower.contains(needle) {
-        return true;
+    if needle.chars().any(is_unsegmented_script_char) {
+        return chunk_text_lower.contains(needle);
     }
-    // ASCII-only fast path: inflection suffixes only exist on Latin terms.
-    if !needle.is_ascii() || needle.len() < 3 {
-        return false;
+    let needle_tokens: Vec<&str> = needle
+        .split(|c: char| !is_term_word_char(c))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if needle_tokens.is_empty() {
+        return chunk_text_lower.contains(needle);
     }
-    // Plain `s` keeps the silent `e` (`makes`); `ed`/`ing` drop it (`making`).
-    for ending in ["s", "es"] {
-        let mut cand = String::with_capacity(needle.len() + 2);
-        cand.push_str(needle);
-        cand.push_str(ending);
-        if chunk_text_lower.contains(&cand) {
-            return true;
+    // Inflection variants exist only as whole last tokens, never prefixes.
+    let last = needle_tokens[needle_tokens.len() - 1];
+    let mut last_variants: Vec<String> = vec![last.to_string()];
+    if last.is_ascii() && last.len() >= 3 {
+        last_variants.push(format!("{last}s"));
+        last_variants.push(format!("{last}es"));
+        last_variants.push(format!("{last}ed"));
+        last_variants.push(format!("{last}ing"));
+        if let Some(stem) = last.strip_suffix('e') {
+            last_variants.push(format!("{stem}ed"));
+            last_variants.push(format!("{stem}ing"));
         }
     }
-    if let Some(stem) = needle.strip_suffix('e') {
-        for ending in ["ed", "ing"] {
-            let mut cand = String::with_capacity(needle.len() + 3);
-            cand.push_str(stem);
-            cand.push_str(ending);
-            if chunk_text_lower.contains(&cand) {
+    let single = needle_tokens.len() == 1;
+    let first_candidates: Vec<String> = if single {
+        last_variants.clone()
+    } else {
+        vec![needle_tokens[0].to_string()]
+    };
+    // Next whole-token span at or after `from` (separators skipped).
+    let next_token = |from: usize| -> Option<(usize, usize)> {
+        let mut start: Option<usize> = None;
+        for (i, ch) in chunk_text_lower[from..].char_indices() {
+            let at = from + i;
+            if is_term_word_char(ch) {
+                if start.is_none() {
+                    start = Some(at);
+                }
+            } else if let Some(s) = start {
+                return Some((s, at));
+            }
+        }
+        start.map(|s| (s, chunk_text_lower.len()))
+    };
+    for cand in &first_candidates {
+        let mut pos = 0usize;
+        while pos < chunk_text_lower.len() {
+            let Some(rel) = chunk_text_lower[pos..].find(cand.as_str()) else {
+                break;
+            };
+            let s = pos + rel;
+            let e = s + cand.len();
+            pos = s + chunk_text_lower[s..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            // Left boundary: the candidate must start a token.
+            if chunk_text_lower[..s]
+                .chars()
+                .next_back()
+                .is_some_and(is_term_word_char)
+            {
+                continue;
+            }
+            if single {
+                if !chunk_text_lower[e..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_term_word_char)
+                {
+                    return true;
+                }
+                continue;
+            }
+            // Multi-token: first token must end at a separator, then each
+            // following token must equal its needle token (last: a variant).
+            if chunk_text_lower[e..]
+                .chars()
+                .next()
+                .is_some_and(is_term_word_char)
+            {
+                continue;
+            }
+            let mut cur = e;
+            let mut matched = true;
+            for (idx, tok) in needle_tokens.iter().enumerate().skip(1) {
+                let Some((ts, te)) = next_token(cur) else {
+                    matched = false;
+                    break;
+                };
+                cur = te;
+                let span = &chunk_text_lower[ts..te];
+                let ok = if idx == needle_tokens.len() - 1 {
+                    last_variants.iter().any(|v| v == span)
+                } else {
+                    span == *tok
+                };
+                if !ok {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
                 return true;
             }
         }

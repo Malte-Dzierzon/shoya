@@ -375,7 +375,7 @@ fn audit_character_surface(
 /// Deliberately NOT a hard fail for the generic case. By policy definition a
 /// Preferred rendering is the default with natural context-sensitive
 /// variation allowed, and a ContextDependent rendering by construction
-/// depends on context this substring scan cannot see — a meaning-correct
+/// depends on context this token scan cannot see — a meaning-correct
 /// synonym or inflection would otherwise burn retry attempts and eventually
 /// commit worse text as NeedsReview. The string-level fact is certain
 /// (`confidence=high` that the rendering is absent); whether that is a
@@ -400,10 +400,11 @@ pub fn preferred_term_findings(
     translated: &str,
     terms: &[GlossaryTerm],
 ) -> Vec<String> {
+    let source_lower = source.to_lowercase();
     let mut findings = Vec::new();
     for term in terms {
         let jp = term.jp_term.trim();
-        if jp.is_empty() || !source.contains(jp) {
+        if jp.is_empty() || !glossary::term_in_chunk(&source_lower, jp) {
             continue;
         }
         let context_dependent = match glossary::effective_policy(term) {
@@ -498,9 +499,10 @@ pub(super) fn audit_terminology(
     translated: &str,
     terms: &[GlossaryTerm],
 ) {
+    let source_lower = source.to_lowercase();
     for term in terms {
         let jp = term.jp_term.trim();
-        if jp.is_empty() || !source.contains(jp) {
+        if jp.is_empty() || !glossary::term_in_chunk(&source_lower, jp) {
             continue;
         }
 

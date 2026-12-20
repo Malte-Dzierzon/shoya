@@ -1041,6 +1041,38 @@ fn preferred_german_inflection_satisfies_stem() {
 }
 
 #[test]
+fn token_gate_substring_only_source_never_flags_but_token_does() {
+    // W8: the source side is token-gated. A preferred term that occurs only
+    // as a substring inside a foreign word (`art` in `partly`) must not flag;
+    // the same term as a whole token (also inflected: `arts`) must flag when
+    // the rendering is absent, and pass when it is present.
+    let terms = vec![term("art", "Kunst", TermPolicy::Preferred)];
+    let absent = "Er stimmte teils zu.";
+    let substring_only =
+        preferred_term_findings(TargetLanguage::German, "He partly agreed.", absent, &terms);
+    assert!(
+        substring_only.is_empty(),
+        "substring-only source term must not flag: {substring_only:?}"
+    );
+    let token_miss =
+        preferred_term_findings(TargetLanguage::German, "The art of war.", absent, &terms);
+    assert_eq!(token_miss.len(), 1, "{token_miss:?}");
+    let inflected_miss =
+        preferred_term_findings(TargetLanguage::German, "The arts of war.", absent, &terms);
+    assert_eq!(inflected_miss.len(), 1, "{inflected_miss:?}");
+    let present = preferred_term_findings(
+        TargetLanguage::German,
+        "The art of war.",
+        "Die Kunst zählt.",
+        &terms,
+    );
+    assert!(
+        present.is_empty(),
+        "rendering present must not flag: {present:?}"
+    );
+}
+
+#[test]
 fn preferred_non_german_exact_morphology_requires_exact_substring() {
     // Exact profiles (EN here): the exact substring decides — a variant
     // the German morphology matcher would accept (Haus→Häuser) counts as
