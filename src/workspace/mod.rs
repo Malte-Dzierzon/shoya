@@ -76,6 +76,12 @@ impl Workspace {
         self.vol_dir.join("VOLUME.md")
     }
 
+    /// `<vol_dir>/class-cache.json` — persisted union classification
+    /// verdicts (W4 restart cache; corrupt/foreign files read as misses).
+    pub fn class_cache(&self) -> PathBuf {
+        self.vol_dir.join("class-cache.json")
+    }
+
     /// `<root>/images`
     pub fn images_dir(&self) -> PathBuf {
         self.root.join("images")
