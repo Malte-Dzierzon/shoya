@@ -199,6 +199,20 @@ impl TranslateScreen {
             .map(|r| (r.vol, r.number))
     }
 
+    /// True only before anything has ever run or queued: no phase, no queue,
+    /// no usage, no preview. An idle screen after a finished run keeps its
+    /// totals panel; a queued chapter keeps its "ready · next" header.
+    fn is_empty_idle(&self) -> bool {
+        self.phase == RunPhase::Idle
+            && self.queue.is_empty()
+            && self.chunk.1 == 0
+            && self.run.is_zero()
+            && self.chapter.is_zero()
+            && self.retries == 0
+            && self.preview.is_empty()
+            && self.chapter_title.is_empty()
+    }
+
     /// Set the live header's chapter title (resolved by the App from the active
     /// project when a `ChapterStarted` event arrives).
     pub fn set_chapter_title(&mut self, title: String) {
@@ -868,7 +882,9 @@ impl TranslateScreen {
         // stays visible mid-run rather than only back in Settings.
         // Short terminals compact the pipeline head (head + gauge only) so the
         // preview keeps its rows; the density is already resolved per frame.
-        let pipe_h = if ui.metrics.density.is_compact() {
+        let pipe_h = if self.is_empty_idle() {
+            3
+        } else if ui.metrics.density.is_compact() {
             4
         } else {
             9
@@ -1298,6 +1314,20 @@ impl TranslateScreen {
         if inner.height == 0 {
             return;
         }
+
+        // Never-ran idle: one hint line instead of a panel of zeroes
+        // (chunk 0/0, workers 0/1, empty gauge, idle agents, $0.0000).
+        if self.is_empty_idle() {
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "No active run — start one from Project (t: chapter, T: volume).",
+                    Style::default().fg(theme.ink_faint),
+                )))
+                .style(Style::default().bg(theme.bg_panel)),
+                inner,
+            );
+            return;
+        }
         // Short terminals compact the pipeline panel (see `render`): the head
         // and gauge rows stay, agent lines and the usage meter drop.
         let compact = area.height < 9;
@@ -1356,10 +1386,7 @@ impl TranslateScreen {
             Span::styled(
                 format!(
                     "chunk {cur} / {total} · workers {}/{} · done {}/{}   ",
-                    self.pool_active,
-                    self.pool_max.max(1),
-                    self.pool_done,
-                    total
+                    self.pool_active, self.pool_max, self.pool_done, total
                 ),
                 Style::default().fg(theme.ink_soft),
             ),
@@ -2298,6 +2325,31 @@ mod queue_panel_tests {
         assert!(
             meter.contains("run") && meter.contains("chap"),
             "meter must carry run + chapter totals on one line: {meter:?}"
+        );
+    }
+
+    /// A screen that has never run collapses to one hint line instead of a
+    /// panel of zeroes; queueing a chapter brings the full header back.
+    #[test]
+    fn empty_idle_collapses_the_pipeline_panel() {
+        let mut screen = TranslateScreen::new();
+        let models = ModelSet::default();
+        let (lines, _) = crate::ui::kit::ctx::draw_test(100, 20, |ui, area| {
+            screen.render_pipeline(ui.frame, area, 0, ui.theme, &models);
+        });
+        let text = lines.join("\n");
+        assert!(text.contains("No active run"), "empty idle hint: {text:?}");
+        assert!(!text.contains("workers"), "no zero counters: {text:?}");
+        assert!(!text.contains("retries"), "no zero meter: {text:?}");
+
+        screen.set_queue(rows());
+        let (lines, _) = crate::ui::kit::ctx::draw_test(100, 20, |ui, area| {
+            screen.render_pipeline(ui.frame, area, 0, ui.theme, &models);
+        });
+        let text = lines.join("\n");
+        assert!(
+            text.contains("ready · next"),
+            "queued header returns: {text:?}"
         );
     }
 

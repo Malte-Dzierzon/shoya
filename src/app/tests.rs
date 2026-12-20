@@ -3,6 +3,7 @@
 mod action_table_tests;
 mod clipboard_tests;
 mod completeness_tests;
+mod footer_hints_tests;
 mod image_refresh_tests;
 mod img_src_tests;
 mod live_settings_tests;

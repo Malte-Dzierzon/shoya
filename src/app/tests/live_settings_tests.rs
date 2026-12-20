@@ -146,6 +146,10 @@ fn untouched_opencodego_key_survives_a_settings_save() {
         app.cfg.bilingual_epub,
         app.cfg.fallback_models.clone(),
         app.cfg.extra_lanes.clone(),
+        app.cfg.parallel_chapters,
+        app.cfg.max_model_calls,
+        app.cfg.request_timeout_secs,
+        app.cfg.first_token_timeout_secs,
     );
     assert_eq!(
         app.cfg.opencode_api_key.as_deref(),

@@ -668,27 +668,23 @@ impl ProjectScreen {
             &thai_display_safe(&title_src),
             (area.width as usize).saturating_sub(34).max(10),
         );
-        let nvols = active.project.volumes.len();
         let vol_label = active
             .project
             .volumes
             .iter()
             .find(|v| v.number == active.vol)
             .and_then(|v| v.label.as_deref());
+        // The breadcrumb already names the volume; the dashboard's right side
+        // carries what the breadcrumb does not: the project's target language.
+        let target = active.project.target_language.label();
         let right = match vol_label {
             Some(l) => format!(
-                "Vol.{:02} {} · {} vol{}",
+                "Vol.{:02} {} · → {}",
                 active.vol,
                 thai_display_safe(l),
-                nvols,
-                if nvols == 1 { "" } else { "s" }
+                target
             ),
-            None => format!(
-                "Vol.{:02} · {} vol{}",
-                active.vol,
-                nvols,
-                if nvols == 1 { "" } else { "s" }
-            ),
+            None => format!("Vol.{:02} · → {}", active.vol, target),
         };
         let mut spans = vec![
             Span::styled(prefix, Style::default().fg(theme.accent)),
@@ -787,9 +783,9 @@ impl ProjectScreen {
         *self.tree.offset_mut() = state.offset();
     }
 
-    /// Context + detail card heights: content-sized with a comfortable floor so the
-    /// cards don't feel cramped, but without stretching the detail border to the
-    /// bottom of the column.
+    /// Context + detail card heights: the context card is fixed; the detail
+    /// card is sized to its own content, so the side column shows the cards
+    /// and then stops instead of stretching an empty bordered box.
     fn side_layout_heights(&self, active: &ActiveProject, area_h: u16) -> (u16, u16) {
         const CONTEXT_H: u16 = 7; // 5 rows + border
         let has_chapter = self
@@ -797,20 +793,14 @@ impl ProjectScreen {
             .and_then(|n| find_chapter(active, n))
             .is_some();
         let detail_body = if has_chapter {
-            let mut n = 3u16; // status · chunks · source
-            if !self.selected.is_empty() {
-                n += 1; // marked
-            }
-            n + 8 // blank · 3 usage · blank separator · t queue · M images
+            // status · chunks · source · blank · chapter usage · blank · t · M
+            8 + u16::from(!self.selected.is_empty())
         } else {
-            6 // usage · chapters · volumes · blank · prompt · M
+            2 // prompt · M
         };
-        let content_h = detail_body + 2;
-        let detail_floor = if has_chapter { 22 } else { 14 };
+        let content_h = detail_body + 2; // border
         let remainder = area_h.saturating_sub(CONTEXT_H);
-        let detail_target = (remainder * 2 / 5).max(content_h).max(detail_floor);
-        let detail_cap = ((area_h * 55) / 100).max(content_h).min(remainder);
-        let detail_h = detail_target.min(detail_cap);
+        let detail_h = content_h.min(remainder);
         if CONTEXT_H + detail_h >= area_h {
             (
                 CONTEXT_H.min(area_h),
@@ -1013,18 +1003,11 @@ impl ProjectScreen {
                 faint,
                 soft,
             ));
-            // Lifetime usage at all three levels (chapter → volume → project).
+            // Chapter usage only: the project total stays in the Context
+            // card's Σ row, and repeating all three levels here said the
+            // same numbers three times.
             lines.push(Line::raw(""));
             lines.push(usage_line("chapter", &c.usage, inner_w, theme));
-            if let Some(vol) = find_volume(active, c.number) {
-                lines.push(usage_line("volume", &vol.usage_total(), inner_w, theme));
-            }
-            lines.push(usage_line(
-                "project",
-                &active.project.usage_total(),
-                inner_w,
-                theme,
-            ));
             if !self.selected.is_empty() {
                 let nvols = self
                     .selected
@@ -1055,36 +1038,6 @@ impl ProjectScreen {
             lines.push(side_indented_line("t queue", inner_w, accent));
             lines.push(side_indented_line(M_HINT, inner_w, accent));
         } else {
-            lines.push(usage_line(
-                "project",
-                &active.project.usage_total(),
-                inner_w,
-                theme,
-            ));
-            // Nothing highlighted: project-wide stats so the card still says
-            // something useful instead of one usage line and a prompt.
-            let (done, total) = project_progress(&active.project);
-            let chapters_note = if total == 0 {
-                "empty project".to_string()
-            } else {
-                format!("{done}/{total} done")
-            };
-            lines.push(side_field_line(
-                "chapters",
-                &chapters_note,
-                inner_w,
-                faint,
-                soft,
-            ));
-            let nvols = active.project.volumes.len();
-            lines.push(side_field_line(
-                "volumes",
-                &format!("{nvols} vol{}", if nvols == 1 { "" } else { "s" }),
-                inner_w,
-                faint,
-                soft,
-            ));
-            lines.push(Line::raw(""));
             lines.push(side_indented_line(
                 "Select a chapter to see its detail.",
                 inner_w,
@@ -1125,21 +1078,7 @@ fn volume_row(v: &Volume, collapsed: bool, width: u16, theme: &Theme) -> Line<'s
         Some(l) => format!("Vol.{:02} {}", v.number, thai_display_safe(l)),
         None => format!("Vol.{:02}", v.number),
     };
-    let tally_str = format!(
-        "{}{}{} {}{}{} {}{}{} {}{}{}",
-        glyphs::MOON_FULL,
-        glyphs::ICON_GAP,
-        tally.0,
-        glyphs::MOON_FIRST_QUARTER,
-        glyphs::ICON_GAP,
-        tally.1,
-        glyphs::MOON_NEW,
-        glyphs::ICON_GAP,
-        tally.2,
-        glyphs::CROSS,
-        glyphs::ICON_GAP,
-        tally.3
-    );
+    let tally_str = tally_label(tally);
     let used = col_width(&format!("{caret} {label}  ")) + col_width(&tally_str);
     let fill = (width as usize).saturating_sub(used + 3);
     let dots = "┄".repeat(fill.min(width as usize));
@@ -1245,15 +1184,6 @@ fn find_chapter(active: &ActiveProject, number: u32) -> Option<&Chapter> {
         }
     }
     None
-}
-
-/// The volume that owns `chapter`, for per-volume usage roll-ups.
-fn find_volume(active: &ActiveProject, chapter: u32) -> Option<&Volume> {
-    active
-        .project
-        .volumes
-        .iter()
-        .find(|v| v.chapters.iter().any(|c| c.number == chapter))
 }
 
 /// Inner width of a bordered side-panel block (left + right border).
@@ -1398,6 +1328,24 @@ fn project_progress(p: &Project) -> (usize, usize) {
 
 fn vol_tally(v: &Volume) -> (u32, u32, u32, u32) {
     tally_chapters(&v.chapters)
+}
+
+/// The shelf/volume tally text: only the buckets that are non-zero, so a
+/// finished volume reads `● 2` instead of `● 2 ◐ 0 ○ 1 ✗ 0`. Empty when the
+/// scope holds no chapters at all.
+pub(crate) fn tally_label(tally: (u32, u32, u32, u32)) -> String {
+    let buckets = [
+        (glyphs::MOON_FULL, tally.0),
+        (glyphs::MOON_FIRST_QUARTER, tally.1),
+        (glyphs::MOON_NEW, tally.2),
+        (glyphs::CROSS, tally.3),
+    ];
+    buckets
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(g, n)| format!("{}{}{n}", g.as_str(), glyphs::ICON_GAP))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Done for progress: `Done` | `Appended` | `NeedsReview` (content exists).
@@ -2045,12 +1993,8 @@ mod tests {
             if collapsed {
                 let body = lines[title_y..title_y + detail_h as usize].join("\n");
                 assert!(
-                    body.contains("0/2 done"),
-                    "empty detail should report chapter stats: {body:?}"
-                );
-                assert!(
-                    body.contains("1 vol"),
-                    "empty detail should report volume stats: {body:?}"
+                    body.contains("Select a chapter"),
+                    "empty detail should point at a chapter, not repeat the dashboard: {body:?}"
                 );
             } else {
                 assert!(
@@ -2118,15 +2062,14 @@ mod tests {
     }
 
     #[test]
-    fn side_layout_gives_detail_a_comfortable_minimum() {
+    fn side_layout_sizes_detail_to_its_content() {
         let active = active_project();
         let mut screen = ProjectScreen::new();
         press(&mut screen, key(KeyCode::Down), &active);
         let (_, detail_h) = screen.side_layout_heights(&active, 40);
-        assert!(
-            detail_h >= 22,
-            "selected chapter detail should not feel cramped: {detail_h}"
-        );
+        // status · chunks · source · blank · chapter usage · blank · t · M,
+        // plus the card border — no filler floor stretching the panel.
+        assert_eq!(detail_h, 10, "detail card should fit its content exactly");
     }
 
     #[test]

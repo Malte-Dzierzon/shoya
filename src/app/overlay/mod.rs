@@ -362,6 +362,10 @@ impl Overlay {
             parallel_lookahead: true,
             parallel_workers: "3".to_string(),
             worker_stagger_ms: "400".to_string(),
+            parallel_chapters: "2".to_string(),
+            max_model_calls: "0".to_string(),
+            request_timeout_secs: "180".to_string(),
+            first_token_timeout_secs: "35".to_string(),
             review_mode: crate::model::ReviewMode::default(),
             orchestrator_mode: crate::model::OrchestratorMode::default(),
             chunk_target_tokens: String::new(),
@@ -2567,6 +2571,65 @@ mod tests {
         assert_eq!(chunk_hard_cap_tokens, 1500);
         assert!(!prepass_extract);
         assert!(!coherence_check);
+    }
+
+    #[test]
+    fn the_parallel_and_timeout_settings_round_trip_through_save() {
+        // parallel_chapters / max_model_calls / the two timeouts exist in
+        // AppConfig and the web UIs, but the TUI had no row for them.
+        let cfg = AppConfig {
+            parallel_chapters: 3,
+            max_model_calls: Some(500),
+            request_timeout_secs: 240,
+            first_token_timeout_secs: 45,
+            ..AppConfig::default()
+        };
+        let Overlay::Settings(st) = Overlay::settings_with_field(&cfg, 0) else {
+            unreachable!()
+        };
+        assert_eq!(st.parallel_chapters, "3");
+        assert_eq!(st.max_model_calls, "500");
+        assert_eq!(st.request_timeout_secs, "240");
+        assert_eq!(st.first_token_timeout_secs, "45");
+
+        let Action::SaveSettings {
+            parallel_chapters,
+            max_model_calls,
+            request_timeout_secs,
+            first_token_timeout_secs,
+            ..
+        } = st.save_action()
+        else {
+            panic!("expected a save action")
+        };
+        assert_eq!(parallel_chapters, 3);
+        assert_eq!(max_model_calls, Some(500));
+        assert_eq!(request_timeout_secs, 240);
+        assert_eq!(first_token_timeout_secs, 45);
+
+        // 0 reads back as "no limit", and junk falls back to the defaults
+        // rather than persisting a number nobody typed.
+        let Overlay::Settings(mut st) = Overlay::settings_with_field(&cfg, 0) else {
+            unreachable!()
+        };
+        st.max_model_calls = "0".into();
+        st.parallel_chapters = "99".into();
+        st.request_timeout_secs = "junk".into();
+        let Action::SaveSettings {
+            parallel_chapters,
+            max_model_calls,
+            request_timeout_secs,
+            ..
+        } = st.save_action()
+        else {
+            panic!("expected a save action")
+        };
+        assert_eq!(max_model_calls, None, "0 means no ceiling");
+        assert_eq!(parallel_chapters, 4, "clamped to the supported window");
+        assert_eq!(
+            request_timeout_secs,
+            AppConfig::default().request_timeout_secs
+        );
     }
 
     #[test]

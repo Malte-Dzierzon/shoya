@@ -390,6 +390,14 @@ pub enum Action {
         review_mode: crate::model::ReviewMode,
         /// When chapter terminology is synced into GLOSSARY/CHARACTERS.
         orchestrator_mode: crate::model::OrchestratorMode,
+        /// Chapters processed concurrently (already clamped 1..=4).
+        parallel_chapters: usize,
+        /// Model-call ceiling per run (`None` = no limit; 0 in the overlay).
+        max_model_calls: Option<u64>,
+        /// Per-request HTTP timeout in seconds (at least 1).
+        request_timeout_secs: u64,
+        /// First-token watchdog window in seconds (at least 1).
+        first_token_timeout_secs: u64,
     },
     /// Create the bundled sample project (if absent) and open it.
     CreateSample,
@@ -2537,6 +2545,10 @@ impl App {
         bilingual_epub: bool,
         fallback_models: Vec<String>,
         extra_lanes: Vec<crate::model::ExtraLane>,
+        parallel_chapters: usize,
+        max_model_calls: Option<u64>,
+        request_timeout_secs: u64,
+        first_token_timeout_secs: u64,
     ) {
         let models_changed = self.cfg.models != models;
         self.cfg.models = models.clone();
@@ -2563,6 +2575,10 @@ impl App {
         self.cfg.parallel_lookahead = parallel_lookahead;
         self.cfg.parallel_workers = parallel_workers.clamp(1, 8);
         self.cfg.worker_stagger_ms = worker_stagger_ms;
+        self.cfg.parallel_chapters = parallel_chapters.clamp(1, 4);
+        self.cfg.max_model_calls = max_model_calls;
+        self.cfg.request_timeout_secs = request_timeout_secs.max(1);
+        self.cfg.first_token_timeout_secs = first_token_timeout_secs.max(1);
         self.cfg.review_mode = review_mode;
         self.cfg.orchestrator_mode = orchestrator_mode;
         self.cfg.chunk_target_tokens = chunk_target_tokens;
@@ -3222,7 +3238,14 @@ impl App {
             Screen::Lexicon => self.lexicon.hints(),
         };
         let mut hints = hints_from(screen);
-        hints.extend_from_slice(chrome::global_hints());
+        // A screen that binds a global key itself (the Lexicon's Tab switches
+        // sections) wins over the global hint for that key — saying Tab twice
+        // in one footer row only confuses.
+        for global in chrome::global_hints() {
+            if !hints.iter().any(|h| h.key == global.key) {
+                hints.push(global.clone());
+            }
+        }
         hints
     }
 }

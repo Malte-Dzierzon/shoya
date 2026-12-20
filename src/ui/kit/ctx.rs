@@ -131,14 +131,20 @@ impl<'a, 'f> Ui<'a, 'f> {
         self.state_of(id, false)
     }
 
-    /// Paint `area` with a flat background. Terminal cells are opaque, so a
-    /// panel has to lay its ground down before drawing onto it.
+    /// Paint `area` with a flat background, blanking any glyphs already there.
+    /// Terminal cells are opaque, so a panel has to lay its ground down before
+    /// drawing onto it — and a style-only paint would leave the old glyphs
+    /// showing through in the new ground's colour.
     pub fn fill(&mut self, area: Rect, style: Style) {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        let blank = " ".repeat(area.width as usize);
+        let lines: Vec<Line<'static>> = (0..area.height)
+            .map(|_| Line::from(blank.clone()))
+            .collect();
         self.frame
-            .render_widget(Paragraph::new("").style(style), area);
+            .render_widget(Paragraph::new(lines).style(style), area);
     }
 
     /// Draw one line of spans at `area`, clipped to it.

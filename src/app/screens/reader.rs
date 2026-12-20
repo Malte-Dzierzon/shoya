@@ -16,7 +16,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use chrono::{DateTime, Utc};
 
-use crate::model::{ChapterRun, ReaderAnnotation, SourceLanguage};
+use crate::model::{ChapterRun, ReaderAnnotation, SourceLanguage, TargetLanguage};
 use crate::theme::{self, Theme};
 use crate::ui::mouse::{MouseGesture, MouseInput};
 use crate::workspace::Workspace;
@@ -94,6 +94,8 @@ pub struct ReaderScreen {
     pub(crate) translated_text: String,
     /// Detected language of the raw pane (PROJECT.md, Auto when unknown).
     source: SourceLanguage,
+    /// Project target language, named in the translation pane's title.
+    target: TargetLanguage,
     annotations: Vec<ReaderAnnotation>,
     show_annotations: bool,
     pub(crate) chapter: u32,
@@ -148,6 +150,7 @@ impl ReaderScreen {
             ja: String::new(),
             translated_text: String::new(),
             source: SourceLanguage::Auto,
+            target: TargetLanguage::default(),
             annotations: Vec::new(),
             show_annotations: true,
             chapter: 0,
@@ -184,20 +187,35 @@ impl ReaderScreen {
     /// Reload only if the Reader is already showing `chapter`.
     pub fn reload_if_showing(&mut self, ws: &Workspace, chapter: u32) {
         if self.chapter == chapter {
-            let source = self.source;
-            self.load(ws, chapter, source);
+            let (source, target) = (self.source, self.target);
+            self.load(ws, chapter, source, target);
         }
     }
 
     /// Load raw/ (source) + translated/ (translation) for a chapter.
-    pub fn load(&mut self, ws: &Workspace, chapter: u32, source: SourceLanguage) {
+    pub fn load(
+        &mut self,
+        ws: &Workspace,
+        chapter: u32,
+        source: SourceLanguage,
+        target: TargetLanguage,
+    ) {
         self.chapter = chapter;
-        self.source = source;
+        self.target = target;
         self.scroll = 0;
         self.translation_scroll = 0;
         self.diff_mode = false;
         self.ja = std::fs::read_to_string(ws.raw(chapter))
             .unwrap_or_else(|_| "(raw not found)".to_string());
+        // A stored `Auto` names no language; the chapter text itself decides
+        // when it carries a decisive script signal, so the pane header can
+        // say "Japanese (Source)" instead of "Auto (Source)".
+        self.source = if source.is_auto() {
+            let detected = SourceLanguage::detect(&self.ja);
+            if detected.is_auto() { source } else { detected }
+        } else {
+            source
+        };
         let translated = std::fs::read_to_string(ws.translated(chapter))
             .unwrap_or_else(|_| "(not translated yet)".to_string());
         // Decompose Thai SARA AM so it never lands as a width-2 single cell that
@@ -460,6 +478,10 @@ impl ReaderScreen {
         self.source.raw_label()
     }
 
+    fn translation_header(&self) -> String {
+        format!("Translation · {}", self.target.label())
+    }
+
     pub fn render(&mut self, ui: &mut crate::ui::kit::Ui, area: Rect, acts: &[Act]) {
         if self.diff_mode {
             if self.compare.is_some() {
@@ -500,7 +522,7 @@ impl ReaderScreen {
                 MODE_TRANSLATION => {
                     self.ja_area = Rect::default();
                     self.translation_area = body;
-                    Self::render_empty_pane(f, body, theme, "Translation");
+                    Self::render_empty_pane(f, body, theme, &self.translation_header());
                 }
                 _ => {
                     let cols = Layout::default()
@@ -510,7 +532,7 @@ impl ReaderScreen {
                     self.ja_area = cols[0];
                     self.translation_area = cols[1];
                     Self::render_empty_pane(f, cols[0], theme, &self.source_header());
-                    Self::render_empty_pane(f, cols[1], theme, "Translation");
+                    Self::render_empty_pane(f, cols[1], theme, &self.translation_header());
                 }
             }
 
@@ -541,7 +563,7 @@ impl ReaderScreen {
                     f,
                     body,
                     theme,
-                    "Translation",
+                    &self.translation_header(),
                     &self.translated_text,
                     theme.translated_text,
                     self.effective_translation_scroll(),
@@ -571,7 +593,7 @@ impl ReaderScreen {
                     f,
                     cols[1],
                     theme,
-                    "Translation",
+                    &self.translation_header(),
                     &self.translated_text,
                     theme.translated_text,
                     self.effective_translation_scroll(),
@@ -1937,6 +1959,28 @@ mod tests {
             r.translation_scroll, r.review_lines[0],
             "wraps to the first banner"
         );
+    }
+
+    #[test]
+    fn load_resolves_auto_source_from_the_text_and_names_the_target() {
+        let dir =
+            std::env::temp_dir().join(format!("shoya-reader-src-test-{}", std::process::id()));
+        let raw = dir.join("Vol_01/raw");
+        let translated = dir.join("Vol_01/translated");
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::create_dir_all(&translated).unwrap();
+        std::fs::write(
+            raw.join("ch_001.md"),
+            "夜が深くなるほど、その図書館は本当の姿を現す。\nレイは古い扉を押し開けた。",
+        )
+        .unwrap();
+        std::fs::write(translated.join("ch_001.md"), "ยิ่งราตรีดิ่งลึก\n").unwrap();
+        let ws = Workspace::new(dir.clone(), 1);
+        let mut r = ReaderScreen::new();
+        r.load(&ws, 1, SourceLanguage::Auto, TargetLanguage::GERMAN);
+        assert_eq!(r.source_header(), "Japanese (Source)");
+        assert_eq!(r.translation_header(), "Translation · German");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

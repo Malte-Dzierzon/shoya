@@ -389,6 +389,10 @@ impl crate::app::App {
                 bilingual_epub,
                 fallback_models,
                 extra_lanes,
+                parallel_chapters,
+                max_model_calls,
+                request_timeout_secs,
+                first_token_timeout_secs,
             } => {
                 self.save_settings(
                     *models,
@@ -422,6 +426,10 @@ impl crate::app::App {
                     bilingual_epub,
                     fallback_models,
                     extra_lanes,
+                    parallel_chapters,
+                    max_model_calls,
+                    request_timeout_secs,
+                    first_token_timeout_secs,
                 );
             }
             Action::CreateSample => {
