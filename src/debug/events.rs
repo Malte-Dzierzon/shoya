@@ -209,10 +209,30 @@ impl Recorder {
                     "chapter {chapter} chunked · {total_chunks} chunks · ~{est_tokens_total} tok"
                 ),
             )),
-            AppEvent::ChapterStateChanged { chapter, state } => Some((
-                "info",
-                format!("chapter {chapter} → {}", Self::state_label(state)),
-            )),
+            AppEvent::ChapterStateChanged { chapter, state } => {
+                let label = Self::state_label(state);
+                // Terminal states close the chapter phase when the
+                // authoritative ChapterCompleted/Failed event is not
+                // (also) sent — bench-verified on the appended path.
+                // Tracked-only: a duplicated completion must not emit a
+                // synthetic 0-duration finish.
+                let terminal_ok = match label.as_str() {
+                    "done" | "needs_review" => Some(true),
+                    "failed" => Some(false),
+                    _ => None,
+                };
+                if let Some(ok) = terminal_ok {
+                    self.record_phase_finish_if_tracked(
+                        "chapter",
+                        self.current_vol(),
+                        Some(*chapter),
+                        None,
+                        ok,
+                        &label,
+                    );
+                }
+                Some(("info", format!("chapter {chapter} → {label}")))
+            }
             AppEvent::ChapterUsage { chapter, delta } => {
                 if delta.is_zero() {
                     None
@@ -869,6 +889,30 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("\"phase_finished\"") && l.contains("\"chunk\"")),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn chapter_terminal_state_closes_tracked_phase_once() {
+        let recorder = test_recorder("chapter-terminal-state");
+        recorder.record_app_event(&AppEvent::ChapterStarted { chapter: 3 });
+        recorder.record_app_event(&AppEvent::ChapterStateChanged {
+            chapter: 3,
+            state: crate::model::ChapterStatus::Done,
+        });
+        // Duplicated authoritative completion after the state-close must
+        // not emit a synthetic 0-duration chapter finish on top.
+        recorder.record_app_event(&AppEvent::ChapterCompleted { chapter: 3 });
+        let lines = recorder.feed_lines();
+        let chapter_finishes: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("\"phase_finished\"") && l.contains("\"kind\":\"chapter\""))
+            .collect();
+        assert_eq!(chapter_finishes.len(), 1, "{lines:?}");
+        assert!(
+            chapter_finishes[0].contains("\"detail\":\"done\""),
+            "{}",
+            chapter_finishes[0]
         );
     }
 

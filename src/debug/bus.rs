@@ -570,6 +570,7 @@ struct Inner {
     active: Mutex<HashMap<String, Arc<CallLive>>>,
     tools: Mutex<HashMap<String, ActiveTool>>,
     phases: Mutex<HashMap<String, PhaseStart>>,
+    finished_phases: Mutex<std::collections::HashSet<String>>,
     call_stats: Mutex<HashMap<(String, String), CallAgg>>,
     refine_tools: Mutex<HashMap<String, Instant>>,
     current_vol: Mutex<Option<u32>>,
@@ -598,6 +599,7 @@ impl Recorder {
                 active: Mutex::new(HashMap::new()),
                 tools: Mutex::new(HashMap::new()),
                 phases: Mutex::new(HashMap::new()),
+                finished_phases: Mutex::new(std::collections::HashSet::new()),
                 call_stats: Mutex::new(HashMap::new()),
                 refine_tools: Mutex::new(HashMap::new()),
                 recent_finished: Mutex::new(VecDeque::new()),
@@ -661,7 +663,7 @@ impl Recorder {
         let key = phase_key(kind, vol, chapter, chunk);
         let id = self.next_id("phase");
         let fresh = match self.inner.phases.lock() {
-            Ok(mut phases) => match phases.entry(key) {
+            Ok(mut phases) => match phases.entry(key.clone()) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(PhaseStart {
                         id: id.clone(),
@@ -683,6 +685,9 @@ impl Recorder {
             last.last_vol = vol;
         }
         if fresh {
+            if let Ok(mut done) = self.inner.finished_phases.lock() {
+                done.remove(&key);
+            }
             self.emit(&DebugRecord::PhaseStarted {
                 id,
                 ts_ms: now_ms(),
@@ -715,8 +720,25 @@ impl Recorder {
             .and_then(|mut phases| phases.remove(&key));
         let (id, duration_ms) = match open {
             Some(start) => (start.id, start.started.elapsed().as_millis() as u64),
-            None => (self.next_id("phase"), 0),
+            None => {
+                // Already finished once (duplicate completion signal):
+                // neither emit nor overwrite the stage's last duration
+                // with a synthetic 0.
+                let dup = self
+                    .inner
+                    .finished_phases
+                    .lock()
+                    .map(|done| done.contains(&key))
+                    .unwrap_or(false);
+                if dup {
+                    return;
+                }
+                (self.next_id("phase"), 0)
+            }
         };
+        if let Ok(mut done) = self.inner.finished_phases.lock() {
+            done.insert(key);
+        }
         if let Ok(mut stages) = self.inner.stage_last.lock() {
             let last = stages.entry(kind.to_string()).or_default();
             last.last_finished_ms = Some(now_ms());
@@ -737,6 +759,31 @@ impl Recorder {
         });
     }
 
+    /// Finish a phase only when a start is tracked; no synthetic
+    /// 0-duration record otherwise. For secondary completion signals
+    /// (e.g. `ChapterStateChanged(done)`) that may duplicate the
+    /// authoritative finish event.
+    pub(crate) fn record_phase_finish_if_tracked(
+        &self,
+        kind: &str,
+        vol: Option<u32>,
+        chapter: Option<u32>,
+        chunk: Option<usize>,
+        ok: bool,
+        detail: &str,
+    ) {
+        let key = phase_key(kind, vol, chapter, chunk);
+        let tracked = self
+            .inner
+            .phases
+            .lock()
+            .map(|phases| phases.contains_key(&key))
+            .unwrap_or(false);
+        if tracked {
+            self.record_phase_finish(kind, vol, chapter, chunk, ok, detail);
+        }
+    }
+
     /// Forget open chunk phases of one chapter without emitting (the
     /// chapter watchdog re-queues its chunks; their spans restart fresh on
     /// the next start announcement instead of measuring across the trip).
@@ -752,6 +799,9 @@ impl Recorder {
     pub(crate) fn clear_phases(&self) {
         if let Ok(mut phases) = self.inner.phases.lock() {
             phases.clear();
+        }
+        if let Ok(mut done) = self.inner.finished_phases.lock() {
+            done.clear();
         }
     }
 
