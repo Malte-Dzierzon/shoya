@@ -44,6 +44,44 @@ fn decode_choice<T: DeserializeOwned>(
     Ok((value, usage))
 }
 
+/// Stable bus error for a structured response the transport delivered
+/// fine (`Ok`) but the structured layer cannot use: no choices, empty
+/// payload (the [`LlmError::EmptyContent`] case), or a `length`-finish
+/// whose payload is not even parsable JSON (truncated without usable
+/// content). `None` for non-structured requests and usable payloads.
+/// The debug-bus decorator reports this on the `llm_finished` record so
+/// bus-based failure counts see structured losses instead of `ok=true`;
+/// the caller still receives the untouched `Ok(resp)` and the
+/// structured drivers keep their existing retry/error semantics.
+pub(crate) fn structured_response_error(
+    req: &ChatRequest,
+    resp: &super::ChatResponse,
+) -> Option<String> {
+    let Some(ResponseFormat::JsonSchema { json_schema }) = &req.response_format else {
+        return None;
+    };
+    let target = &json_schema.name;
+    let Some(choice) = resp.choices.first() else {
+        return Some(format!("structured_empty_choices for {target}"));
+    };
+    let raw = structured_payload(&choice.message);
+    let cleaned = strip_fences(&raw);
+    let finish_reason = choice.finish_reason.as_deref().unwrap_or("unknown");
+    if cleaned.is_empty() {
+        return Some(format!(
+            "structured_empty_content: the model returned empty content for {target} \
+             (finish_reason={finish_reason})"
+        ));
+    }
+    if finish_reason == "length" && serde_json::from_str::<serde_json::Value>(cleaned).is_err() {
+        return Some(format!(
+            "structured_length_truncation: content truncated at finish_reason=length \
+             for {target} (unparsable JSON)"
+        ));
+    }
+    None
+}
+
 /// Stamp the strict-schema preparation both drivers need: structured output
 /// and tool_choice are mutually exclusive, so clear tool_choice.
 fn prepare_structured(req: &mut ChatRequest, schema_name: &'static str, schema: serde_json::Value) {

@@ -190,7 +190,13 @@ impl LlmClient for DebugClient {
         match self.inner.chat(req).await {
             Ok(resp) => {
                 let usage = resp.usage;
-                call.finish(usage.as_ref(), None);
+                // Transport succeeded, but a structured payload the
+                // structured layer cannot use (empty / length-truncated)
+                // is an application failure: report it on the bus record
+                // (`ok=false` + stable reason) while still returning the
+                // untouched `Ok(resp)` to the caller.
+                let app_error = crate::llm::structured::structured_response_error(req, &resp);
+                call.finish(usage.as_ref(), app_error);
                 Ok(resp)
             }
             Err(e) => {
@@ -220,7 +226,11 @@ impl LlmClient for DebugClient {
         match self.inner.chat_stream(req, &mut track).await {
             Ok(resp) => {
                 let usage = resp.usage;
-                call.finish(usage.as_ref(), None);
+                // Same structured application-failure reporting as
+                // `chat`: bus `ok=false` + stable reason, caller still
+                // receives the untouched `Ok(resp)`.
+                let app_error = crate::llm::structured::structured_response_error(req, &resp);
+                call.finish(usage.as_ref(), app_error);
                 Ok(resp)
             }
             Err(e) => {
@@ -237,6 +247,7 @@ mod tests {
     use super::*;
     use crate::debug::bus::{FEED_FILE, SNAPSHOT_FILE};
     use crate::llm::providers::mock::MockClient;
+    use crate::llm::{ChatResponse, Choice, JsonSchemaSpec, ResponseFormat, ResponseMessage};
 
     fn test_recorder(tag: &str) -> Recorder {
         let dir =
@@ -299,5 +310,132 @@ mod tests {
             recorder.snapshot().active_calls.is_empty(),
             "finish clears the live row"
         );
+    }
+
+    struct StubClient {
+        resp: ChatResponse,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for StubClient {
+        async fn chat(&self, _req: &ChatRequest) -> LlmResult<crate::llm::ChatResponse> {
+            Ok(self.resp.clone())
+        }
+    }
+
+    fn stub_response(content: Option<&str>, finish_reason: &str) -> ChatResponse {
+        ChatResponse {
+            id: None,
+            model: None,
+            service_tier: None,
+            usage: None,
+            choices: vec![Choice {
+                index: 0,
+                finish_reason: Some(finish_reason.to_string()),
+                message: ResponseMessage {
+                    role: Some("assistant".to_string()),
+                    content: content.map(str::to_string),
+                    tool_calls: None,
+                },
+            }],
+        }
+    }
+
+    fn structured_req() -> ChatRequest {
+        let mut req = ChatRequest::new("test/model", vec![crate::llm::Message::user("hi")]);
+        req.response_format = Some(ResponseFormat::JsonSchema {
+            json_schema: JsonSchemaSpec {
+                name: "review_result".to_string(),
+                strict: true,
+                schema: serde_json::json!({}),
+            },
+        });
+        req
+    }
+
+    /// Run one structured request through the decorator; the caller must
+    /// still see transport `Ok`. Returns the bus finish record's
+    /// `(ok, error)`.
+    async fn structured_finish(
+        tag: &str,
+        resp: ChatResponse,
+        stream: bool,
+    ) -> (bool, Option<String>) {
+        let recorder = test_recorder(tag);
+        let inner = Arc::new(StubClient { resp }) as Arc<dyn LlmClient>;
+        let client = DebugClient::wrap_with(inner, "openrouter", recorder.clone());
+        let req = structured_req();
+        if stream {
+            let mut sink = |_d: StreamDelta<'_>| {};
+            client
+                .chat_stream(&req, &mut sink)
+                .await
+                .expect("transport result stays Ok for the caller");
+        } else {
+            client
+                .chat(&req)
+                .await
+                .expect("transport result stays Ok for the caller");
+        }
+        let lines = recorder.feed_lines();
+        let finish: crate::debug::bus::DebugRecord =
+            serde_json::from_str(lines.last().expect("finish record")).unwrap();
+        match finish {
+            crate::debug::bus::DebugRecord::LlmFinished { ok, error, .. } => (ok, error),
+            other => panic!("expected llm_finished, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_empty_content_at_length_is_bus_failure() {
+        for stream in [false, true] {
+            let tag = if stream {
+                "struct-empty-stream"
+            } else {
+                "struct-empty"
+            };
+            let (ok, error) = structured_finish(tag, stub_response(None, "length"), stream).await;
+            assert!(
+                !ok,
+                "empty structured content at length must not report ok=true"
+            );
+            let error = error.expect("stable failure reason on the bus record");
+            assert!(
+                error.contains("structured_empty_content")
+                    && error.contains("finish_reason=length"),
+                "stable reason names the empty-content/length cause: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_length_truncation_is_bus_failure() {
+        let (ok, error) = structured_finish(
+            "struct-truncated",
+            stub_response(Some("{\"partial\":"), "length"),
+            false,
+        )
+        .await;
+        assert!(
+            !ok,
+            "length-truncated structured payload must report ok=false"
+        );
+        let error = error.expect("stable failure reason on the bus record");
+        assert!(
+            error.contains("structured_length_truncation"),
+            "stable reason names the truncation cause: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn structured_success_stays_bus_ok() {
+        let (ok, error) = structured_finish(
+            "struct-ok",
+            stub_response(Some("{\"ok\":true}"), "stop"),
+            false,
+        )
+        .await;
+        assert!(ok, "usable structured payload keeps ok=true");
+        assert_eq!(error, None);
     }
 }
