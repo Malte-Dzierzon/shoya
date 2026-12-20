@@ -703,6 +703,14 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
             .collect::<Vec<_>>(),
     );
     let covered = super::scan_scope::covered_chapters(ctx, &texts, &done_hashes);
+    // Horizon: contiguous covered prefix within this scope (derived
+    // from the same persisted progress; the per-chapter partition
+    // below is the decision, the horizon is its human-readable
+    // summary — a resume inside the horizon scans nothing, a queue
+    // past it scans only its uncovered chapters, never from 1).
+    let scope_numbers: Vec<u32> = texts.iter().map(|(chapter, _)| *chapter).collect();
+    let horizon = super::scan_scope::horizon_prefix(&scope_numbers, &covered);
+    let horizon_label = horizon.map_or_else(|| "none".to_string(), |h| h.to_string());
     let texts: Vec<(u32, String)> = texts
         .into_iter()
         .filter(|(chapter, _)| !covered.contains(chapter))
@@ -711,11 +719,21 @@ pub(in crate::agents::pipeline) async fn run_volume_scan(
         ctx.tx.send(AppEvent::Log {
             level: LogLevel::Info,
             msg: format!(
-                "volume {vol}: volume-scan skipped: queued chapters covered by persisted window progress ({} chapter(s)); deferred surplus re-enters via chapter presync",
+                "volume {vol}: volume-scan skipped: queued chapters covered by persisted window progress ({} chapter(s), scope horizon {horizon_label}); deferred surplus re-enters via chapter presync",
                 covered.len()
             ),
         });
         return ScannerOutcome::default();
+    }
+    if !covered.is_empty() {
+        ctx.tx.send(AppEvent::Log {
+            level: LogLevel::Info,
+            msg: format!(
+                "volume {vol}: volume-scan: {} chapter(s) already covered by persisted window progress (scope horizon {horizon_label}), scanning {} uncovered chapter(s)",
+                covered.len(),
+                texts.len()
+            ),
+        });
     }
     // Run-phase marker: past the fingerprint gate this pass really
     // spends window/union calls (potentially minutes) before any

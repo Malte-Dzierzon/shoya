@@ -8209,6 +8209,110 @@ async fn scanner_i91_resume_after_deferred_scans_only_open_delta() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Item 91/3 (owner scenario): coverage persisted up to chapter 20;
+/// resuming with queue [9] triggers no volume scan at all, and a
+/// queue past the horizon ([25]) scans only that chapter's delta
+/// windows — never from chapter 1, never the in-between chapters.
+#[tokio::test]
+async fn scanner_i91_horizon_resume_inside_coverage_and_delta_beyond() {
+    let (dir, ws) = temp_ws("scanner_i91_horizon");
+    let kana: Vec<char> = "アイウエオカキクケコサシスセソタチツテト".chars().collect();
+    let mut names = std::collections::BTreeMap::new();
+    for chapter in 1..=25u32 {
+        let i = (chapter - 1) as usize;
+        let name: String = [kana[i % 20], kana[(i / 20) % 20], kana[(i / 400) % 20]]
+            .iter()
+            .collect();
+        names.insert(chapter, name.clone());
+        write_raw_fixture(&ws, chapter, &format!("{name}が来た。{name}は笑った。"));
+    }
+    let name_of = |chapter: u32| names[&chapter].clone();
+    let client = std::sync::Arc::new(ScopeWindowMock {
+        names: names.clone(),
+        window_chapters: std::sync::Mutex::new(Vec::new()),
+        scanner_calls: AtomicU32::new(0),
+        classification_calls: AtomicU32::new(0),
+    });
+
+    // Start with horizon 20: queue 1..=20 scans exactly those windows.
+    let ctx = volume_scan_ctx(ws.clone(), client.clone());
+    ctx.queue
+        .seed((1..=20u32).map(|chapter| (1, chapter)).collect());
+    let mut acc = Acc::default();
+    super::presync_structured::scanner::maybe_run_volume_scan(&ctx, &mut acc, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        (1..=20).collect::<Vec<u32>>(),
+        "initial horizon run windows chapters 1..=20"
+    );
+    // Coverage/horizon derived from persisted progress alone.
+    let persisted_covered: std::collections::HashSet<u32> = volume::load(&ws)
+        .window_scan_done
+        .iter()
+        .filter(|(_, hashes)| !hashes.is_empty())
+        .filter_map(|(chapter, _)| chapter.parse().ok())
+        .collect();
+    assert_eq!(
+        super::presync_structured::scan_scope::horizon_prefix(
+            &(1..=25u32).collect::<Vec<u32>>(),
+            &persisted_covered
+        ),
+        Some(20),
+        "persisted progress derives horizon 20"
+    );
+
+    // Resume inside the horizon at chapter 9: zero volume-scan calls
+    // of every kind (the scoped fingerprint differs, so this is the
+    // coverage skip, not the fingerprint gate).
+    client.window_chapters.lock().unwrap().clear();
+    let scanner_before = client.scanner_calls.load(Ordering::SeqCst);
+    let classification_before = client.classification_calls.load(Ordering::SeqCst);
+    let ctx9 = volume_scan_ctx(ws.clone(), client.clone());
+    ctx9.queue.seed(vec![(1, 9)]);
+    let mut acc9 = Acc::default();
+    let resumed =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx9, &mut acc9, true).await;
+    assert_eq!(
+        resumed.calls, 0,
+        "inside horizon: no scan calls: {resumed:?}"
+    );
+    assert_eq!(client.window_calls(), 0, "inside horizon: no window calls");
+    assert_eq!(
+        client.scanner_calls.load(Ordering::SeqCst),
+        scanner_before,
+        "inside horizon: no enrichment calls"
+    );
+    assert_eq!(
+        client.classification_calls.load(Ordering::SeqCst),
+        classification_before,
+        "inside horizon: no classification calls"
+    );
+
+    // Beyond the horizon: queue [25] scans only chapter 25's delta.
+    let ctx25 = volume_scan_ctx(ws.clone(), client.clone());
+    ctx25.queue.seed(vec![(1, 25)]);
+    let mut acc25 = Acc::default();
+    let delta =
+        super::presync_structured::scanner::maybe_run_volume_scan(&ctx25, &mut acc25, true).await;
+    assert_eq!(
+        client.window_chapters_sorted(),
+        vec![25],
+        "beyond horizon: only the delta chapter windows: {delta:?}"
+    );
+    let roster = characters::load(&ws);
+    assert!(
+        roster.iter().any(|c| c.jp_name == name_of(25)),
+        "delta chapter surface seeded"
+    );
+    for chapter in 21..=24u32 {
+        assert!(
+            !roster.iter().any(|c| c.jp_name == name_of(chapter)),
+            "in-between non-queue chapter {chapter} not scanned"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn scanner_d_volume_scan_kill_switch_off_makes_zero_calls() {
     let (dir, ws) = temp_ws("scanner_d_killswitch");

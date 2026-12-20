@@ -84,9 +84,12 @@ pub(super) fn covered_chapters(
 /// such that every existing chapter up to `H` is covered. `None` when
 /// the first existing chapter is not covered (or there are none).
 /// Purely derived for logging/tests — the scan decision itself is
-/// per-chapter (see `covered_chapters` in `scanner.rs`), so a gap in
+/// per-chapter (see `covered_chapters` above), so a gap in
 /// the prefix never hides uncovered queue chapters behind it.
-pub(super) fn horizon_prefix(all_sorted: &[u32], covered: &HashSet<u32>) -> Option<u32> {
+pub(in crate::agents::pipeline) fn horizon_prefix(
+    all_sorted: &[u32],
+    covered: &HashSet<u32>,
+) -> Option<u32> {
     let mut horizon = None;
     for &chapter in all_sorted {
         if covered.contains(&chapter) {
