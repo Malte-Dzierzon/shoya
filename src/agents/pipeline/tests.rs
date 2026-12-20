@@ -9499,12 +9499,12 @@ async fn pool_repetition_retries_with_feedback_then_cleans() {
 }
 
 #[test]
-fn phase3_metadata_turn_capped_at_two_rounds() {
-    assert_eq!(metadata_tool_rounds(), 2);
-    assert!(
-        metadata_tool_rounds() <= 2,
-        "metadata turn: round 1 batches upserts, round 2 optionally advances the recap"
-    );
+fn phase3_metadata_turn_capped_at_three_rounds() {
+    // Two tool batches (upserts, optional recap) plus the closing
+    // tool-call-free round `run_tool_loop` needs to return Ok. The old
+    // cap of 2 forgot the stop round, so the documented recap flow
+    // could never finish.
+    assert_eq!(metadata_tool_rounds(), 3);
     assert!(
         metadata_tool_rounds() < ORCHESTRATOR_MAX_TOOL_ROUNDS,
         "metadata turn stays well below the orchestrator budget"
@@ -9512,10 +9512,10 @@ fn phase3_metadata_turn_capped_at_two_rounds() {
 }
 
 /// A model that never stops calling tools must hit the hard break after
-/// exactly 2 chat rounds on the capped metadata loop (round counter on
-/// the loop).
+/// exactly the budgeted number of chat rounds on the capped metadata
+/// loop (round counter on the loop).
 #[tokio::test]
-async fn phase3_metadata_tool_loop_hard_breaks_after_two_rounds() {
+async fn phase3_metadata_tool_loop_hard_breaks_after_budget_rounds() {
     use crate::llm::tool_loop::ToolExecutor;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9564,7 +9564,6 @@ async fn phase3_metadata_tool_loop_hard_breaks_after_two_rounds() {
     }
 
     let rounds = metadata_tool_rounds();
-    assert!(rounds <= 2, "loop budget is at most 2 rounds");
     let client = AlwaysToolClient {
         calls: AtomicUsize::new(0),
     };
@@ -9574,13 +9573,98 @@ async fn phase3_metadata_tool_loop_hard_breaks_after_two_rounds() {
     };
     assert_eq!(
         client.calls.load(Ordering::SeqCst),
-        2,
-        "hard break after exactly 2 tool rounds"
+        rounds,
+        "hard break after exactly the budgeted number of tool rounds"
     );
     assert!(
-        format!("{err:?}").contains("exceeded 2 rounds"),
-        "hard-break error names the 2-round cap: {err:?}"
+        format!("{err:?}").contains(&format!("exceeded {rounds} rounds")),
+        "hard-break error names the round cap: {err:?}"
     );
+}
+
+/// The documented metadata flow needs exactly 3 loop rounds at the
+/// current budget: upsert batch, recap call, tool-call-free stop. A
+/// scripted client replaying that sequence must finish Ok — with the
+/// old budget of 2 it fell out of the loop as "exceeded 2 rounds".
+#[tokio::test]
+async fn phase3_metadata_flow_needs_third_round_to_finish() {
+    use crate::llm::tool_loop::ToolExecutor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecapFlowClient {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::client::LlmClient for RecapFlowClient {
+        async fn chat(
+            &self,
+            _req: &crate::llm::ChatRequest,
+        ) -> crate::llm::client::Result<crate::llm::ChatResponse> {
+            let turn = self.calls.fetch_add(1, Ordering::SeqCst);
+            let (finish_reason, content, tool_calls) = match turn {
+                0 => (
+                    "tool_calls",
+                    None,
+                    Some(vec![crate::llm::ToolCall {
+                        id: "call_1".to_string(),
+                        kind: "function".to_string(),
+                        function: crate::llm::FunctionCall {
+                            name: "upsert_glossary_term".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                    }]),
+                ),
+                1 => (
+                    "tool_calls",
+                    None,
+                    Some(vec![crate::llm::ToolCall {
+                        id: "call_2".to_string(),
+                        kind: "function".to_string(),
+                        function: crate::llm::FunctionCall {
+                            name: "update_volume_recap".to_string(),
+                            arguments: "{}".to_string(),
+                        },
+                    }]),
+                ),
+                _ => ("stop", Some("done".to_string()), None),
+            };
+            Ok(crate::llm::ChatResponse {
+                id: None,
+                model: None,
+                service_tier: None,
+                usage: None,
+                choices: vec![crate::llm::Choice {
+                    index: 0,
+                    finish_reason: Some(finish_reason.to_string()),
+                    message: crate::llm::ResponseMessage {
+                        role: Some("assistant".to_string()),
+                        content,
+                        tool_calls,
+                    },
+                }],
+            })
+        }
+    }
+
+    struct SequenceNoopTools;
+    #[async_trait::async_trait]
+    impl ToolExecutor for SequenceNoopTools {
+        async fn execute(&self, _name: &str, _args: &str) -> anyhow::Result<String> {
+            Ok("{\"ok\":true}".to_string())
+        }
+    }
+
+    let rounds = metadata_tool_rounds();
+    assert_eq!(rounds, 3, "budget covers upserts + recap + stop round");
+    let client = RecapFlowClient {
+        calls: AtomicUsize::new(0),
+    };
+    let out = run_tool_loop(&client, ChatRequest::default(), &SequenceNoopTools, rounds)
+        .await
+        .expect("documented 3-round flow must finish Ok");
+    assert_eq!(client.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(out.tool_calls, 2, "upsert batch + recap both executed");
 }
 
 #[test]
