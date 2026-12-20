@@ -97,7 +97,10 @@ pub(super) fn welcome_items(st: &WelcomeState) -> [(&'static str, &'static str);
             },
             "explore offline, no API key needed",
         ),
-        ("Import a file", "EPUB · PDF · HTML · Markdown"),
+        (
+            "Import a file",
+            crate::document_import::supported_import_summary(),
+        ),
         (
             "Set OpenRouter API key",
             if st.api_key_present {
@@ -733,6 +736,14 @@ pub struct SettingsState {
     pub parallel_workers: String,
     /// Delay between worker starts in ms, as typed (digits only).
     pub worker_stagger_ms: String,
+    /// Chapters processed concurrently, as typed (digits only; 1..=4).
+    pub parallel_chapters: String,
+    /// Model-call ceiling per run, as typed (digits only; 0 = no limit).
+    pub max_model_calls: String,
+    /// Per-request HTTP timeout in seconds, as typed (digits only).
+    pub request_timeout_secs: String,
+    /// First-token watchdog window in seconds, as typed (digits only).
+    pub first_token_timeout_secs: String,
     /// How much of the review step the deterministic Rust guard takes over.
     pub review_mode: crate::model::ReviewMode,
     /// When chapter terminology is synced into GLOSSARY/CHARACTERS.
@@ -879,6 +890,10 @@ impl SettingsState {
             SField::ChunkHardCapTokens => self.chunk_hard_cap_tokens.clone(),
             SField::ParallelWorkers => self.parallel_workers.clone(),
             SField::WorkerStaggerMs => self.worker_stagger_ms.clone(),
+            SField::ParallelChapters => self.parallel_chapters.clone(),
+            SField::MaxModelCalls => self.max_model_calls.clone(),
+            SField::RequestTimeoutSecs => self.request_timeout_secs.clone(),
+            SField::FirstTokenTimeoutSecs => self.first_token_timeout_secs.clone(),
             // Every text/number row above is exhaustive: reaching here means
             // a new `SField` was added without its contents, which must trip
             // tests instead of rendering a blank row.
@@ -924,6 +939,12 @@ impl SettingsState {
             parallel_lookahead: cfg.parallel_lookahead,
             parallel_workers: cfg.parallel_workers_clamped().to_string(),
             worker_stagger_ms: cfg.worker_stagger_ms.to_string(),
+            parallel_chapters: cfg.parallel_chapters_clamped().to_string(),
+            max_model_calls: cfg
+                .max_model_calls
+                .map_or_else(|| "0".to_string(), |n| n.to_string()),
+            request_timeout_secs: cfg.request_timeout_secs.to_string(),
+            first_token_timeout_secs: cfg.first_token_timeout_secs.to_string(),
             review_mode: cfg.review_mode,
             orchestrator_mode: cfg.orchestrator_mode,
             chunk_target_tokens: cfg.chunk_target_tokens.to_string(),
@@ -995,6 +1016,10 @@ impl SettingsState {
             SField::ChunkHardCapTokens => &mut self.chunk_hard_cap_tokens,
             SField::ParallelWorkers => &mut self.parallel_workers,
             SField::WorkerStaggerMs => &mut self.worker_stagger_ms,
+            SField::ParallelChapters => &mut self.parallel_chapters,
+            SField::MaxModelCalls => &mut self.max_model_calls,
+            SField::RequestTimeoutSecs => &mut self.request_timeout_secs,
+            SField::FirstTokenTimeoutSecs => &mut self.first_token_timeout_secs,
             SField::FallbackModels => &mut self.fallback_models,
             SField::ExtraLanes => &mut self.extra_lanes,
             _ => return None,
@@ -1490,6 +1515,44 @@ impl SettingsState {
             .unwrap_or_else(|_| AppConfig::default().worker_stagger_ms)
     }
 
+    /// Chapters processed concurrently. Non-numeric falls back to the
+    /// AppConfig default; clamped to the supported 1..=4 window.
+    pub(super) fn parallel_chapters_value(&self) -> usize {
+        self.parallel_chapters
+            .trim()
+            .parse::<usize>()
+            .unwrap_or_else(|_| AppConfig::default().parallel_chapters)
+            .clamp(1, 4)
+    }
+
+    /// Model-call ceiling per run. `0` (or non-numeric) means no limit.
+    pub(super) fn max_model_calls_value(&self) -> Option<u64> {
+        match self.max_model_calls.trim().parse::<u64>() {
+            Ok(0) | Err(_) => None,
+            Ok(n) => Some(n),
+        }
+    }
+
+    /// Per-request HTTP timeout in seconds. Non-numeric falls back to the
+    /// AppConfig default.
+    pub(super) fn request_timeout_secs_value(&self) -> u64 {
+        self.request_timeout_secs
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_else(|_| AppConfig::default().request_timeout_secs)
+            .max(1)
+    }
+
+    /// First-token watchdog window in seconds. Non-numeric falls back to
+    /// the AppConfig default.
+    pub(super) fn first_token_timeout_secs_value(&self) -> u64 {
+        self.first_token_timeout_secs
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_else(|_| AppConfig::default().first_token_timeout_secs)
+            .max(1)
+    }
+
     /// The `SaveSettings` action for the current working copy — shared by the
     /// TUI's Enter key and the GUI's Save button. Env-supplied keys stay `None`
     /// so they never overwrite saved config.
@@ -1536,6 +1599,10 @@ impl SettingsState {
             parallel_lookahead: self.parallel_lookahead,
             parallel_workers: self.parallel_workers_value(),
             worker_stagger_ms: self.worker_stagger_ms_value(),
+            parallel_chapters: self.parallel_chapters_value(),
+            max_model_calls: self.max_model_calls_value(),
+            request_timeout_secs: self.request_timeout_secs_value(),
+            first_token_timeout_secs: self.first_token_timeout_secs_value(),
             review_mode: self.review_mode,
             orchestrator_mode: self.orchestrator_mode,
             chunk_target_tokens: self.chunk_target_tokens_value(),

@@ -436,9 +436,10 @@ impl Overlay {
         let soft = Style::default().fg(ui.theme.ink_soft).bg(bg);
         let dim = Style::default().fg(ui.theme.ink_faint).bg(bg);
         for (n, line) in [
-            "AI-assisted Japanese → Thai / English / German light-novel translation.",
+            "AI-assisted novel translation; source language auto-detected.",
+            "Target language is per project (German by default).",
             "",
-            "Import an EPUB, then a three-agent pipeline works through it:",
+            "Import a file, then a three-agent pipeline works through it:",
             "Orchestrator ◆ plans · Translator ▲ drafts · Reviewer ■ checks.",
             "",
         ]
@@ -967,9 +968,14 @@ impl Overlay {
     fn render_settings_kit(&self, ui: &mut crate::ui::kit::Ui, area: Rect, st: &SettingsState) {
         use crate::ui::kit::form;
         use crate::ui::kit::list::ListState;
-        use crate::ui::kit::modal::{self, Sizing};
+        use crate::ui::kit::modal::Sizing;
 
-        let frame = modal_frame(ui, area, "Settings", Sizing::large(), None, 2);
+        // Capped below `large()`'s 140: the form (rail + labels + values)
+        // never needs more than ~112 columns, and at 80 the percentage
+        // sizing still governs, so narrow terminals are unaffected.
+        let mut sizing = Sizing::large();
+        sizing.max_width = 112;
+        let frame = modal_frame(ui, area, "Settings", sizing, None, 1);
 
         // Rail on the left, form on the right. At narrow widths the rail
         // collapses to a single strip of initials rather than stealing the
@@ -988,23 +994,8 @@ impl Overlay {
 
         if st.search.is_some() {
             self.render_settings_search(ui, form_area, st);
-            modal::footer_hint(
-                ui,
-                Rect {
-                    height: 1,
-                    ..frame.footer
-                },
-                "  ↑↓ pick · ↵ jump to field · Esc cancel search",
-            );
-            modal::footer_hint(
-                ui,
-                Rect {
-                    y: frame.footer.y + 1,
-                    height: 1,
-                    ..frame.footer
-                },
-                "  type to filter all settings",
-            );
+            // No key hints here: the global footer already advertises the
+            // search keys while this overlay is open.
             return;
         }
 
@@ -1037,15 +1028,6 @@ impl Overlay {
                 ..frame.footer
             },
             fields.get(focused),
-        );
-        modal::footer_hint(
-            ui,
-            Rect {
-                y: frame.footer.y + 1,
-                height: 1,
-                ..frame.footer
-            },
-            "  ↵ save / pick model · / search · tab section · ←→ change · Esc close",
         );
         if st.model_picker.is_some() {
             super::model_picker::render_picker(ui, area, st);
