@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.17.0 (2026-12-24)
+
+Upgrade note: data-compatible — existing projects, configs, and
+settings load unchanged; runtime paths (`~/.config/honya/`), markers
+(`honya:data`), and CLI flags are unchanged. Users of the old
+Streamlit backend switch to `shoya web` (see Changed below).
+
+### Changed
+
+- Streamlit `web_ui/` is removed entirely. The web UI now runs only
+  via `shoya web` (Axum server with the Solid frontend embedded in
+  the binary); `sha web` delegates to `shoya web` and no longer
+  provisions a Python/Streamlit environment.
+- Volume scan is scoped to the queued chapters instead of reading
+  every raw chapter from chapter 1: it resumes from the persisted
+  per-window progress, and a queue inside already-covered scope
+  scans only its uncovered horizon delta (or nothing) instead of
+  rescanning from chapter 1 — a single-chapter start no longer
+  pays the ~8-minute full-volume scan lead-in.
+
+### Fixed
+
+- Lexicon sync round budget raised from 2 to 3: the closing
+  tool-call-free stop round was counted against the cap, so the
+  documented upserts (+ optional recap) flow could never finish
+  cleanly and was logged as a skipped sync.
+- Structured-layer failures are now reported on the debug bus as
+  `ok=false` with a stable `structured_*` reason instead of a
+  transport-level `ok=true`, so bus-based failure counts no longer
+  understate structured losses. Caller-visible results are
+  unchanged.
+
 ## v0.16.0 (2026-12-20)
 
 Upgrade note: data-compatible — existing projects, configs, and
