@@ -1213,7 +1213,7 @@ impl Recorder {
                     agg.duration_ms as f64 / agg.calls as f64
                 },
                 avg_ttft_ms: (agg.ttft_samples > 0)
-                    .then(|| agg.ttft_sum_ms as f64 / agg.ttft_samples as f64),
+                    .then_some(agg.ttft_sum_ms as f64 / agg.ttft_samples as f64),
                 tokens_per_sec: if agg.duration_ms == 0 {
                     0.0
                 } else {
