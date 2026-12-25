@@ -28,6 +28,24 @@ async fn main() -> anyhow::Result<()> {
     // Reap a stale Windows self-update sidecar; no-op elsewhere.
     update::cleanup_stale_old_exe();
 
+    // First-start layout reconcile: upgrades that bypassed `shoya update`
+    // (an old updater pushing this binary, a tarball, a cargo build) leave
+    // stale sibling binaries, copied launchers and Streamlit legacy
+    // behind. Cheap stat-only scan; only acts on a legacy/stale finding.
+    // Best-effort — manual `shoya update` stays the loud, unconditional
+    // path (and subsumes this, so skip it there). Never runs for
+    // target/debug test/dev builds (guard inside reconcile_startup).
+    if !matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("update" | "self-update" | "upgrade")
+    ) && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = shoya::ops::install_layout::reconcile_startup(
+            &exe,
+            std::env::var_os("PATH").as_deref(),
+        );
+    }
+
     // Subcommands run before the TUI: update/version/help must not require an API key.
     match std::env::args().nth(1).as_deref() {
         Some("update" | "self-update" | "upgrade") => {

@@ -187,7 +187,7 @@ chmod +x "$PREFIX/shoya" "$PREFIX/sha"
 
 # Prune pre-Item86 Streamlit leftovers (program-owned install artifacts only;
 # user data under ~/.config/honya and bookshelf projects are never touched).
-if [ -f "$PREFIX/web_ui/app.py" ]; then
+if [ -f "$PREFIX/web_ui/app.py" ] || [ -d "$PREFIX/web_ui/.venv" ]; then
   rm -rf "$PREFIX/web_ui" || die "could not remove legacy $PREFIX/web_ui"
   log "removed legacy: $PREFIX/web_ui"
 fi
@@ -202,7 +202,7 @@ fi
 DATA_ROOT="${XDG_DATA_HOME:-${HOME:-}/.local/share}/shoya"
 if [ -d "$DATA_ROOT" ]; then
   for d in "$DATA_ROOT"/*/; do
-    if [ -f "$d/web_ui/app.py" ]; then
+    if [ -f "$d/web_ui/app.py" ] || [ -d "$d/web_ui/.venv" ]; then
       rm -rf "$d" || die "could not remove legacy $d"
       log "removed legacy: $d"
     fi

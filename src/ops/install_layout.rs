@@ -14,6 +14,12 @@
 //! User data (`~/.config/honya`, bookshelf projects) is never touched:
 //! pruning is limited to exact legacy names in install dirs, behind
 //! marker checks, and skipped for the config dir itself.
+//!
+//! Upgrades that bypass `shoya update` (an old updater pushing this binary,
+//! a tarball, a cargo build) never run that code, so the first start of a
+//! new binary runs `reconcile_startup`: a cheap stat-only scan that only
+//! acts when it finds legacy artifacts, a stale copied launcher, or a
+//! stale sibling binary. Manual `shoya update` remains unconditional.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -145,6 +151,27 @@ fn candidate_binaries(dirs: &[PathBuf], current_exe: &Path) -> Vec<PathBuf> {
     bins
 }
 
+/// A `web_ui` tree is the removed Streamlit dashboard when it carries any
+/// of its program-owned artifacts. Remnants count: partial cleanups left
+/// only `.venv/` + `__pycache__/` skeletons (no `app.py`) in real
+/// checkouts, invisible to `git status` via the Python `.gitignore` rules.
+fn web_ui_is_legacy(web_ui: &Path) -> bool {
+    web_ui.join("app.py").is_file()
+        || web_ui.join("requirements.txt").is_file()
+        || web_ui.join(".venv").is_dir()
+        || web_ui.join("components").is_dir()
+        || web_ui.join("views").is_dir()
+        || web_ui.join("__pycache__").is_dir()
+}
+
+/// Any prunable legacy artifact directly in `dir` (stat-only checks).
+fn dir_has_legacy(dir: &Path) -> bool {
+    web_ui_is_legacy(&dir.join("web_ui"))
+        || (dir.join("web-ui").join(".venv").is_dir()
+            || dir.join("web-ui").join("__pycache__").is_dir())
+        || dir.join(".shoya-tag").is_file()
+}
+
 /// Remove program-owned pre-Item-86 artifacts from one install dir.
 /// Marker-gated; never runs in the user config dir.
 fn prune_dir(dir: &Path, removed: &mut Vec<PathBuf>) -> Result<()> {
@@ -152,14 +179,14 @@ fn prune_dir(dir: &Path, removed: &mut Vec<PathBuf>) -> Result<()> {
         return Ok(());
     }
     let web_ui = dir.join("web_ui");
-    if web_ui.join("app.py").is_file() {
+    if web_ui_is_legacy(&web_ui) {
         std::fs::remove_dir_all(&web_ui)
             .with_context(|| format!("removing legacy {}", web_ui.display()))?;
         removed.push(web_ui);
     }
     // Hyphenated duplicate observed in checkouts (only .venv/__pycache__).
     let web_ui_dup = dir.join("web-ui");
-    if web_ui_dup.join(".venv").is_dir() {
+    if web_ui_dup.join(".venv").is_dir() || web_ui_dup.join("__pycache__").is_dir() {
         std::fs::remove_dir_all(&web_ui_dup)
             .with_context(|| format!("removing legacy {}", web_ui_dup.display()))?;
         removed.push(web_ui_dup);
@@ -184,7 +211,7 @@ fn prune_provisioned(root: &Path, removed: &mut Vec<PathBuf>) -> Result<()> {
         .flatten()
     {
         let tag_dir = entry.path();
-        if tag_dir.is_dir() && tag_dir.join("web_ui").join("app.py").is_file() {
+        if tag_dir.is_dir() && web_ui_is_legacy(&tag_dir.join("web_ui")) {
             std::fs::remove_dir_all(&tag_dir)
                 .with_context(|| format!("removing legacy {}", tag_dir.display()))?;
             removed.push(tag_dir);
@@ -208,7 +235,91 @@ pub fn reconcile(
         current_exe,
         path_var,
         provisioned_root().as_deref(),
+        false,
     )
+}
+
+/// True for `target/debug` builds (cargo test / dev runs): startup
+/// reconcile must never let a test binary overwrite a real PATH install.
+fn in_debug_target(exe: &Path) -> bool {
+    exe.parent().and_then(|p| p.file_name()) == Some(OsStr::new("debug"))
+        && exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            == Some(OsStr::new("target"))
+}
+
+/// Stat-only scan: would a startup reconcile change anything — legacy
+/// artifacts anywhere, a stale copied `sha`, or a sibling binary that is
+/// older (or differently sized) than the running one?
+fn startup_needed(current_exe: &Path, dirs: &[PathBuf], provisioned: Option<&Path>) -> bool {
+    let config_dir = crate::config::config_dir();
+    if dirs
+        .iter()
+        .any(|d| !is_same(d, &config_dir) && dir_has_legacy(d))
+    {
+        return true;
+    }
+    if let Some(root) = provisioned
+        && root.is_dir()
+        && let Ok(entries) = std::fs::read_dir(root)
+        && entries
+            .flatten()
+            .any(|e| web_ui_is_legacy(&e.path().join("web_ui")))
+    {
+        return true;
+    }
+    let launcher = install_launcher::launcher_content();
+    let sha_stale = dirs.iter().any(|d| {
+        let sha = d.join("sha");
+        std::fs::symlink_metadata(&sha).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && std::fs::read_to_string(&sha).is_ok_and(|c| c != launcher)
+    });
+    if sha_stale {
+        return true;
+    }
+    let Ok(cur) = std::fs::metadata(current_exe) else {
+        return false;
+    };
+    candidate_binaries(dirs, current_exe)
+        .iter()
+        .filter(|c| !is_same(c, current_exe))
+        .any(|c| {
+            std::fs::metadata(c).is_ok_and(|m| {
+                m.len() != cur.len()
+                    || match (m.modified(), cur.modified()) {
+                        (Ok(a), Ok(b)) => a < b,
+                        _ => false,
+                    }
+            })
+        })
+}
+
+/// First-start cleanup for upgrades that bypassed `shoya update` (the
+/// binary performing such an upgrade predates reconcile). Acts only on a
+/// `startup_needed` finding, never copies over a newer binary elsewhere,
+/// and never runs for `target/debug` builds. Idempotent.
+pub fn reconcile_startup(current_exe: &Path, path_var: Option<&OsStr>) -> Result<LayoutReport> {
+    reconcile_startup_with(current_exe, path_var, provisioned_root().as_deref())
+}
+
+fn reconcile_startup_with(
+    current_exe: &Path,
+    path_var: Option<&OsStr>,
+    provisioned: Option<&Path>,
+) -> Result<LayoutReport> {
+    if in_debug_target(current_exe) {
+        return Ok(LayoutReport::default());
+    }
+    let dirs = candidate_dirs(current_exe, path_var);
+    if !startup_needed(current_exe, &dirs, provisioned) {
+        return Ok(LayoutReport {
+            install_dirs: dirs,
+            ..Default::default()
+        });
+    }
+    reconcile_with_data(current_exe, current_exe, path_var, provisioned, true)
 }
 
 fn reconcile_with_data(
@@ -216,6 +327,7 @@ fn reconcile_with_data(
     current_exe: &Path,
     path_var: Option<&OsStr>,
     provisioned: Option<&Path>,
+    only_older: bool,
 ) -> Result<LayoutReport> {
     let dirs = candidate_dirs(current_exe, path_var);
     let mut report = LayoutReport {
@@ -238,8 +350,19 @@ fn reconcile_with_data(
     } else {
         new_bin
     };
+    let source_mtime = std::fs::metadata(source).and_then(|m| m.modified()).ok();
     for cand in candidate_binaries(&dirs, current_exe) {
         if is_same(&cand, source) || is_same(&cand, current_exe) || is_same(&cand, new_bin) {
+            continue;
+        }
+        // Startup reconcile never downgrades a newer build elsewhere.
+        if only_older
+            && let (Some(src_t), Ok(cand_t)) = (
+                source_mtime,
+                std::fs::metadata(&cand).and_then(|m| m.modified()),
+            )
+            && cand_t > src_t
+        {
             continue;
         }
         update::replace_executable(source, &cand)
@@ -293,6 +416,15 @@ mod tests {
         std::fs::write(path, content).unwrap();
     }
 
+    fn set_mtime(path: &Path, t: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
     /// Simulated pre-Item-86 install: prefix with old binary + copied old
     /// `sha` (Streamlit provisioning) + `web_ui/` with venv, a checkout
     /// whose `target/release/shoya` the `sha` script prefers, a symlinked
@@ -341,6 +473,7 @@ mod tests {
             &current_exe,
             Some(path_var.as_os_str()),
             Some(&data),
+            false,
         )
         .unwrap();
 
@@ -393,6 +526,7 @@ mod tests {
             &current_exe,
             Some(path_var.as_os_str()),
             Some(&data),
+            false,
         )
         .unwrap();
         assert!(again.removed_legacy.is_empty(), "{again:?}");
@@ -427,9 +561,14 @@ mod tests {
 
         let current_exe = prefix.join("shoya");
         let path_var = std::env::join_paths([&prefix, &linkdir]).unwrap();
-        let report =
-            reconcile_with_data(&current_exe, &current_exe, Some(path_var.as_os_str()), None)
-                .unwrap();
+        let report = reconcile_with_data(
+            &current_exe,
+            &current_exe,
+            Some(path_var.as_os_str()),
+            None,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             std::fs::read_to_string(checkout.join("target/release/shoya")).unwrap(),
@@ -441,6 +580,116 @@ mod tests {
         );
         assert!(!prefix.join("web_ui").exists());
         assert!(!report.is_clean(), "{report:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Live layout (Item 111): the running binary is the checkout's fresh
+    /// build, but the PATH binary is an old copy, the copied `sha` is
+    /// stale, `.shoya-tag` lingers, and the checkout `web_ui/` has no
+    /// `app.py` — only the `.venv`/`__pycache__` skeleton a partial
+    /// cleanup left, invisible to `git status`. Data dir exists but is
+    /// empty. First start of the new binary must clean all of it.
+    #[test]
+    fn startup_reconcile_cleans_live_layout_without_app_py() {
+        let root = temp_root("startup-live");
+        let prefix = root.join("prefix");
+        let checkout = root.join("checkout");
+        let data = root.join("share").join("shoya");
+        std::fs::create_dir_all(&data).unwrap();
+
+        write(&prefix.join("shoya"), "old");
+        set_mtime(
+            &prefix.join("shoya"),
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60),
+        );
+        write(&prefix.join("sha"), "#!/bin/sh\n# old: streamlit web_ui\n");
+        write(&prefix.join(".shoya-tag"), "v0.16.0\n");
+        let running = checkout.join("target").join("release").join("shoya");
+        write(&running, "new-binary-content-longer");
+        write(&checkout.join("sha"), install_launcher::launcher_content());
+        // Skeleton only: no app.py / requirements.txt (partial cleanup).
+        write(&checkout.join("web_ui/.venv/bin/python"), "py");
+        write(&checkout.join("web_ui/__pycache__/app.pyc"), "pyc");
+
+        let path_var = std::env::join_paths([&prefix]).unwrap();
+        let report =
+            reconcile_startup_with(&running, Some(path_var.as_os_str()), Some(&data)).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(prefix.join("shoya")).unwrap(),
+            "new-binary-content-longer"
+        );
+        assert!(!checkout.join("web_ui").exists(), "skeleton must be pruned");
+        assert!(!prefix.join(".shoya-tag").exists());
+        assert_eq!(
+            std::fs::read_to_string(prefix.join("sha")).unwrap(),
+            install_launcher::launcher_content()
+        );
+        assert!(!report.is_clean(), "{report:?}");
+
+        // Idempotent: once clean, startup reconcile is a no-op scan.
+        let again =
+            reconcile_startup_with(&running, Some(path_var.as_os_str()), Some(&data)).unwrap();
+        assert!(again.is_clean(), "{again:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Startup reconcile must never downgrade a newer build elsewhere:
+    /// a differently-sized but strictly newer sibling survives untouched
+    /// even though the size mismatch triggers the scan.
+    #[test]
+    fn startup_reconcile_never_downgrades_newer_binary() {
+        let root = temp_root("startup-newer");
+        let prefix = root.join("prefix");
+        let checkout = root.join("checkout");
+        let running = prefix.join("shoya");
+        write(&running, "running");
+        set_mtime(
+            &running,
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60),
+        );
+        let newer = checkout.join("target").join("release").join("shoya");
+        write(&newer, "newer-different-size-binary");
+        set_mtime(
+            &newer,
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        );
+        write(&checkout.join("sha"), install_launcher::launcher_content());
+
+        let path_var = std::env::join_paths([&prefix]).unwrap();
+        let report = reconcile_startup_with(&running, Some(path_var.as_os_str()), None).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&newer).unwrap(),
+            "newer-different-size-binary"
+        );
+        assert!(report.updated_binaries.is_empty(), "{report:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `target/debug` builds (cargo test / dev runs) never startup-
+    /// reconcile: a spawned test binary must not touch a real install.
+    #[test]
+    fn startup_reconcile_skips_debug_target_builds() {
+        let root = temp_root("startup-debug");
+        let prefix = root.join("prefix");
+        write(&prefix.join("shoya"), "real-old-binary");
+        write(&prefix.join("web_ui/app.py"), "import streamlit");
+        let debug_exe = root.join("proj").join("target").join("debug").join("shoya");
+        write(&debug_exe, "debug-build");
+
+        let path_var = std::env::join_paths([&prefix]).unwrap();
+        let report = reconcile_startup_with(&debug_exe, Some(path_var.as_os_str()), None).unwrap();
+
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(prefix.join("shoya")).unwrap(),
+            "real-old-binary"
+        );
+        assert!(prefix.join("web_ui/app.py").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
