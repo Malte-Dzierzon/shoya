@@ -146,7 +146,7 @@ try {
   Set-Content -Path "$Prefix\sha.cmd" -Encoding Ascii -Value '@echo off', 'where sh >nul 2>nul', 'if %errorlevel%==0 ( sh "%~dp0sha" %* & exit /b )', 'REM WINDOWS-MANUAL-QA: native fallback without sh; needs a Windows host check.', 'if /i "%~1"=="debug" ("%~dp0shoya.exe" debug-monitor %2 & exit /b)', '"%~dp0shoya.exe" %*', 'exit /b %errorlevel%'
 
   # Prune pre-Item86 Streamlit leftovers in PREFIX (program-owned only).
-  if (Test-Path "$Prefix\web_ui\app.py") { Remove-Item -Recurse -Force "$Prefix\web_ui" -ErrorAction Stop; Write-Output "removed legacy: $Prefix\web_ui" }
+  if ((Test-Path "$Prefix\web_ui\app.py") -or (Test-Path "$Prefix\web_ui\.venv")) { Remove-Item -Recurse -Force "$Prefix\web_ui" -ErrorAction Stop; Write-Output "removed legacy: $Prefix\web_ui" }
   if (Test-Path "$Prefix\web-ui\.venv") { Remove-Item -Recurse -Force "$Prefix\web-ui" -ErrorAction Stop; Write-Output "removed legacy: $Prefix\web-ui" }
   if (Test-Path "$Prefix\.shoya-tag") { Remove-Item -Force "$Prefix\.shoya-tag" -ErrorAction Stop; Write-Output "removed legacy: $Prefix\.shoya-tag" }
 
