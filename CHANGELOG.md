@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.17.1 (2026-12-25)
+
+Upgrade note: data-compatible — existing projects, configs, and
+settings load unchanged; user settings and bookshelf projects are
+never touched. On the next `shoya update` after upgrading, the
+installation is automatically reconciled: legacy Streamlit
+artifacts are removed and copied `sha` launchers are refreshed.
+
+### Fixed
+
+- Self-update now updates the whole active installation instead of
+  only the running binary: every `shoya` binary location the user
+  launches from (including the checkout `target/release` binary the
+  `sha` launcher prefers) is brought to the new build, and copied
+  `sha` launchers are refreshed so `sha web` runs `shoya web`.
+- Updates remove pre-Item-86 Streamlit leftovers (program-owned
+  install artifacts only): `web_ui/` with its venv, the `web-ui/`
+  duplicate, the `.shoya-tag` pin, and provisioned per-tag copies
+  under the data dir (`~/.local/share/shoya/<tag>/`).
+- `shoya update` no longer silently no-ops when the version is
+  already current: it verifies the active installation layout,
+  repairs stale binaries/launchers, removes legacy structures, and
+  reports what it changed.
+- `install.sh` / `install.ps1` prune the same legacy artifacts from
+  the install prefix when installing.
+
 ## v0.17.0 (2026-12-24)
 
 Upgrade note: data-compatible — existing projects, configs, and
