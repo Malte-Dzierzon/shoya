@@ -119,6 +119,7 @@ if [ "$DRY" = 1 ]; then
     dry_print "download https://raw.githubusercontent.com/$REPO/$TAG/sha"
   fi
   dry_print "install shoya + sha into $PREFIX (chmod +x)"
+  dry_print "prune legacy Streamlit artifacts in $PREFIX (web_ui/, web-ui/, .shoya-tag) + provisioned copies"
   exit 0
 fi
 
@@ -183,6 +184,30 @@ mkdir -p "$PREFIX" || die "could not create $PREFIX"
 cp "$BIN_SRC" "$PREFIX/shoya" || die "could not write $PREFIX/shoya"
 cp "$LAUNCHER_SRC" "$PREFIX/sha" || die "could not write $PREFIX/sha"
 chmod +x "$PREFIX/shoya" "$PREFIX/sha"
+
+# Prune pre-Item86 Streamlit leftovers (program-owned install artifacts only;
+# user data under ~/.config/honya and bookshelf projects are never touched).
+if [ -f "$PREFIX/web_ui/app.py" ]; then
+  rm -rf "$PREFIX/web_ui" || die "could not remove legacy $PREFIX/web_ui"
+  log "removed legacy: $PREFIX/web_ui"
+fi
+if [ -d "$PREFIX/web-ui/.venv" ]; then
+  rm -rf "$PREFIX/web-ui" || die "could not remove legacy $PREFIX/web-ui"
+  log "removed legacy: $PREFIX/web-ui"
+fi
+if [ -f "$PREFIX/.shoya-tag" ]; then
+  rm -f "$PREFIX/.shoya-tag" || die "could not remove legacy $PREFIX/.shoya-tag"
+  log "removed legacy: $PREFIX/.shoya-tag"
+fi
+DATA_ROOT="${XDG_DATA_HOME:-${HOME:-}/.local/share}/shoya"
+if [ -d "$DATA_ROOT" ]; then
+  for d in "$DATA_ROOT"/*/; do
+    if [ -f "$d/web_ui/app.py" ]; then
+      rm -rf "$d" || die "could not remove legacy $d"
+      log "removed legacy: $d"
+    fi
+  done
+fi
 
 case ":$PATH:" in *":$PREFIX:"*) ;; *)
   err "note: $PREFIX is not on PATH — add: export PATH=\"$PREFIX:\$PATH\""; ;; esac

@@ -84,22 +84,15 @@ fn prefix_on_path(prefix: &Path) -> bool {
     path_contains(std::env::var_os("PATH").as_deref(), prefix)
 }
 
+/// The embedded `sha` launcher content (repo-root `sha`, baked in at compile time).
+pub(crate) fn launcher_content() -> &'static str {
+    LAUNCHER
+}
+
 /// Write `content` to `<prefix>/sha` atomically (temp file, flush, rename).
-fn install_to(prefix: &Path, content: &str, force: bool, dry_run: bool) -> Result<()> {
+/// Quiet: callers own user-facing output.
+pub(crate) fn write_launcher(prefix: &Path, content: &str) -> Result<PathBuf> {
     let dest = prefix.join("sha");
-    if dry_run {
-        println!(
-            "would install: {} (dry-run, no changes made)",
-            dest.display()
-        );
-        return Ok(());
-    }
-    if !force && std::fs::symlink_metadata(&dest).is_ok() {
-        bail!(
-            "{} exists; re-run with --force to overwrite",
-            dest.display()
-        );
-    }
     std::fs::create_dir_all(prefix)
         .with_context(|| format!("cannot create {}", prefix.display()))?;
     let tmp = prefix.join(format!(".sha.tmp.{}", std::process::id()));
@@ -121,6 +114,26 @@ fn install_to(prefix: &Path, content: &str, force: bool, dry_run: bool) -> Resul
         let _ = std::fs::remove_file(&tmp);
         format!("cannot install {}", dest.display())
     })?;
+    Ok(dest)
+}
+
+/// Write `content` to `<prefix>/sha`, honoring `--force`/`--dry-run` UX.
+fn install_to(prefix: &Path, content: &str, force: bool, dry_run: bool) -> Result<()> {
+    let dest = prefix.join("sha");
+    if dry_run {
+        println!(
+            "would install: {} (dry-run, no changes made)",
+            dest.display()
+        );
+        return Ok(());
+    }
+    if !force && std::fs::symlink_metadata(&dest).is_ok() {
+        bail!(
+            "{} exists; re-run with --force to overwrite",
+            dest.display()
+        );
+    }
+    write_launcher(prefix, content)?;
     println!("installed: {}", dest.display());
     if !prefix_on_path(prefix) {
         eprintln!(
