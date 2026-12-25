@@ -407,7 +407,8 @@ mod tests {
                 .fix
                 .as_deref()
                 .is_some_and(|f| f.contains("single-pane")),
-            "narrow fix must name the collapse: {:?}", narrow.fix
+            "narrow fix must name the collapse: {:?}",
+            narrow.fix
         );
         assert_eq!(check_size_at(59, 30).verdict, Verdict::Bad);
         assert_eq!(check_size_at(100, 10).verdict, Verdict::Degraded);

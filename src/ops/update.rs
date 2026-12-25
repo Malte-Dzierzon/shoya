@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::install_layout::{self, LayoutReport};
 use crate::model::{AppEvent, EventTx, LogLevel, ReleaseChannel, UpdateMode};
 
 const REPO: &str = "Malte-Dzierzon/shoya";
@@ -233,7 +234,7 @@ async fn auto_update_stable() -> AutoUpdate {
     }
     let version = tag.trim_start_matches('v').to_string();
     match install_release(&tag, target).await {
-        Ok(()) => AutoUpdate::Installed(version),
+        Ok(_) => AutoUpdate::Installed(version),
         Err(_) => AutoUpdate::Available(version),
     }
 }
@@ -268,7 +269,7 @@ pub fn spawn_background_update(tx: EventTx, mode: UpdateMode, channel: ReleaseCh
                     msg: format!("building shoya {version} from source in the background…"),
                 });
                 match install_dev_build(&sha).await {
-                    Ok(()) => tx.send(AppEvent::UpdateInstalled { version }),
+                    Ok(_) => tx.send(AppEvent::UpdateInstalled { version }),
                     Err(e) => {
                         tx.send(AppEvent::Log {
                             level: LogLevel::Warn,
@@ -298,6 +299,33 @@ pub async fn run_self_update(channel: ReleaseChannel) -> Result<()> {
     }
 }
 
+/// Reconcile every discovered install location against the running exe
+/// (the already-up-to-date repair path of `shoya update`).
+fn reconcile_running_exe() -> Result<LayoutReport> {
+    let exe = std::env::current_exe().context("resolving the current executable path")?;
+    install_layout::reconcile(&exe, &exe, std::env::var_os("PATH").as_deref())
+}
+
+/// Print what a reconcile changed — or that the active installation was
+/// verified clean. Never a silent no-op.
+fn print_layout_report(report: &LayoutReport) {
+    for p in &report.updated_binaries {
+        println!("  updated: {}", p.display());
+    }
+    for p in &report.refreshed_launchers {
+        println!("  refreshed launcher: {}", p.display());
+    }
+    for p in &report.removed_legacy {
+        println!("  removed legacy: {}", p.display());
+    }
+    if report.is_clean() {
+        println!(
+            "  active installation verified ({} location(s)); no legacy structures found.",
+            report.install_dirs.len()
+        );
+    }
+}
+
 async fn run_self_update_stable() -> Result<()> {
     let current = current_version();
     println!("shoya {} — checking for updates…", version_string());
@@ -317,14 +345,20 @@ async fn run_self_update_stable() -> Result<()> {
         .ok_or_else(|| anyhow!("no published release found for {REPO}"))?;
 
     if !stable_wants(&tag) {
+        // No version bump — but the rest of the installation may still
+        // belong to an older layout (copied old `sha`, shadow binary,
+        // Streamlit leftovers). Verify and repair instead of no-op.
         println!("Already up to date (shoya {current}).");
+        let report = reconcile_running_exe()?;
+        print_layout_report(&report);
         return Ok(());
     }
     println!("Updating shoya {} → {tag} …", version_string());
 
-    install_release(&tag, target).await?;
+    let report = install_release(&tag, target).await?;
 
     println!("✓ shoya is now {tag}. Restart it to use the new version.");
+    print_layout_report(&report);
     Ok(())
 }
 
@@ -341,6 +375,8 @@ async fn run_self_update_dev() -> Result<()> {
 
     if built_commit() == Some(sha.as_str()) {
         println!("Already up to date (dev {}).", short_sha(&sha));
+        let report = reconcile_running_exe()?;
+        print_layout_report(&report);
         return Ok(());
     }
     println!(
@@ -348,19 +384,20 @@ async fn run_self_update_dev() -> Result<()> {
         short_sha(&sha)
     );
 
-    install_dev_build(&sha).await?;
+    let report = install_dev_build(&sha).await?;
 
     println!(
         "✓ shoya is now dev {}. Restart it to use the new version.",
         short_sha(&sha)
     );
+    print_layout_report(&report);
     Ok(())
 }
 
 /// Download the source of `main` at `sha`, build it with the local Rust
 /// toolchain, and replace the running executable with the result. Writes nothing
 /// to stdout (safe inside the TUI); cargo output is captured, not inherited.
-async fn install_dev_build(sha: &str) -> Result<()> {
+async fn install_dev_build(sha: &str) -> Result<LayoutReport> {
     let cargo_ok = tokio::process::Command::new("cargo")
         .arg("--version")
         .output()
@@ -417,9 +454,10 @@ async fn install_dev_build(sha: &str) -> Result<()> {
     }
 
     let current_exe = std::env::current_exe().context("resolving the current executable path")?;
-    replace_executable(&new_bin, &current_exe)?;
+    let report =
+        install_layout::reconcile(&new_bin, &current_exe, std::env::var_os("PATH").as_deref())?;
     drop(guard);
-    Ok(())
+    Ok(report)
 }
 
 /// Locate the directory holding the extracted source's Cargo.toml (one level of
@@ -441,7 +479,7 @@ fn find_cargo_root(root: &Path) -> Option<std::path::PathBuf> {
 /// the running executable in place. The quiet core shared by the `shoya update`
 /// subcommand and the background [`auto_update`] — it writes nothing to stdout,
 /// so it is safe to call from inside the TUI.
-async fn install_release(tag: &str, target: &str) -> Result<()> {
+async fn install_release(tag: &str, target: &str) -> Result<LayoutReport> {
     let (archive, archive_url, sum_url) = release_asset(tag, target);
 
     // Private 0700 staging prevents local file swaps mid-update.
@@ -466,9 +504,10 @@ async fn install_release(tag: &str, target: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("the downloaded archive did not contain a `shoya` binary"))?;
 
     let current_exe = std::env::current_exe().context("resolving the current executable path")?;
-    replace_executable(&new_bin, &current_exe)?;
+    let report =
+        install_layout::reconcile(&new_bin, &current_exe, std::env::var_os("PATH").as_deref())?;
     drop(guard);
-    Ok(())
+    Ok(report)
 }
 
 /// Extract the downloaded release archive into `dest_dir`.
@@ -593,7 +632,7 @@ fn sha256_hex(file: &Path) -> Result<String> {
 }
 
 /// Replace `current_exe` with `new_bin`, staging in the same dir to avoid cross-device renames.
-fn replace_executable(new_bin: &Path, current_exe: &Path) -> Result<()> {
+pub(crate) fn replace_executable(new_bin: &Path, current_exe: &Path) -> Result<()> {
     let dir = current_exe.parent().unwrap_or_else(|| Path::new("."));
     let staged = dir.join(".shoya-update.new");
     std::fs::copy(new_bin, &staged).with_context(|| {
