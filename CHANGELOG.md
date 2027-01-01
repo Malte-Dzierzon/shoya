@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.17.2 (2027-01-01)
+
+Upgrade note: data-compatible — existing projects, configs, and
+settings load unchanged; user settings and bookshelf projects are
+never touched, and neither is the user-level `~/.streamlit/`
+directory. After installing 0.17.2 by any path (old updater,
+tarball, cargo build, install.sh), the first launch performs the
+installation cleanup automatically.
+
+### Fixed
+
+- First-launch reconcile: installs that bypassed `shoya update`
+  (an old updater pushing the new binary, a tarball, a cargo
+  build) now clean themselves up on the first start of the new
+  binary — a cheap stat-only scan that only acts when it finds
+  work to do. Stale `shoya` binaries elsewhere on PATH are
+  updated (only older copies; a newer build is never downgraded),
+  copied `sha` launchers are refreshed so `sha web` runs
+  `shoya web`, and pre-Item-86 Streamlit legacy is pruned —
+  including remnants reduced to a `.venv`/`__pycache__` skeleton
+  (the prune markers are broadened to `.venv`, `components`,
+  `views`, and `__pycache__` in the updater and in
+  `install.sh`/`install.ps1`).
+
 ## v0.17.1 (2026-12-25)
 
 Upgrade note: data-compatible — existing projects, configs, and
